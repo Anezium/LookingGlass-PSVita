@@ -369,6 +369,132 @@ fn every_campaign_visit_releases_and_restores_all_controller_static_worlds() {
 }
 
 
+#[cfg(feature = "vita_renderer")]
+fn bounds_bits(bounds: Bounds) -> ([u32; 3], [u32; 3]) {
+    (bounds.min.to_array().map(f32::to_bits), bounds.max.to_array().map(f32::to_bits))
+}
+
+#[cfg(feature = "vita_renderer")]
+fn assert_tree(base: &Node, fast: &Node) {
+    match (base, fast) {
+        (Node::Leaf { bounds: a, hulls: x }, Node::Leaf { bounds: b, hulls: y }) => {
+            assert_eq!(bounds_bits(*a), bounds_bits(*b));
+            assert_eq!(x, y);
+        }
+        (Node::Branch { bounds: a, left: x, right: y }, Node::Branch { bounds: b, left, right }) => {
+            assert_eq!(bounds_bits(*a), bounds_bits(*b));
+            assert_tree(x, left);
+            assert_tree(y, right);
+        }
+        _ => panic!("collision tree shape differs"),
+    }
+}
+
+#[cfg(feature = "vita_renderer")]
+fn assert_same_geometry(a: &StaticGeometry, b: &StaticGeometry) {
+    assert!(same_bits(&a.hulls, &b.hulls), "hull planes, order or bounds differ");
+    match (&a.tree, &b.tree) {
+        (Some(a), Some(b)) => assert_tree(a, b),
+        (None, None) => {}
+        _ => panic!("collision tree presence differs"),
+    }
+    assert_eq!(a.flight_grid, b.flight_grid);
+    match (&a.sah, &b.sah) {
+        (Some(a), Some(b)) => {
+            assert_eq!(a.finite, b.finite);
+            assert_eq!(a.indices, b.indices);
+            assert_eq!(a.nodes.len(), b.nodes.len());
+            for (a, b) in a.nodes.iter().zip(&b.nodes) {
+                assert_eq!((bounds_bits(a.bounds), a.first, a.second),
+                           (bounds_bits(b.bounds), b.first, b.second));
+            }
+            assert_eq!(a.legacy.len(), b.legacy.len());
+            for (a, b) in a.legacy.iter().zip(&b.legacy) {
+                assert_eq!((bounds_bits(a.bounds), a.parent), (bounds_bits(b.bounds), b.parent));
+            }
+            assert_eq!(a.order.len(), b.order.len());
+            for (a, b) in a.order.iter().zip(&b.order) {
+                assert_eq!((a.hull, a.leaf), (b.hull, b.leaf));
+            }
+        }
+        (None, None) => {}
+        _ => panic!("SAH presence differs"),
+    }
+}
+
+#[cfg(feature = "vita_renderer")]
+#[test]
+fn fast_collision_matches_curved_patch() -> anyhow::Result<()> {
+    use crate::bsp::{MapVertex, Shader, Surface};
+    use crate::render::vita_renderer::with_config;
+    use macroquad::prelude::Vec2;
+
+    let vertices = (0..15)
+        .map(|i| {
+            let (x, y) = ((i % 5) as f32, (i / 5) as f32);
+            MapVertex {
+                position: Vec3::new(x * 4., y * 4., x * y - x * x),
+                normal: Vec3::Z,
+                uv: Vec2::new(x, y),
+                light_uv: Vec2::ZERO,
+                color: [255; 4],
+            }
+        })
+        .collect();
+    let map = Bsp {
+        vertices,
+        surfaces: vec![Surface {
+            shader: 0,
+            kind: 2,
+            first_vertex: 0,
+            vertex_count: 15,
+            first_index: 0,
+            index_count: 0,
+            lightmap: -1,
+            patch_width: 5,
+            patch_height: 3,
+        }],
+        shaders: vec![Shader { name: "patch".into(), flags: 0, contents: 1 }],
+        world_surfaces: 0..1,
+        world_min: Vec3::new(0., 0., -16.),
+        world_max: Vec3::new(16., 8., 1.),
+        visibility: Default::default(),
+        difficulty: Default::default(),
+        models: vec![],
+        fogs: vec![],
+        indices: vec![],
+        lightmaps: vec![],
+        entities: vec![],
+        planes: vec![],
+        side_planes: vec![],
+        brushes: vec![],
+        world_brushes: 0..0,
+    };
+    let surface = &map.surfaces[0];
+    let (vertices, indices) = map.triangulate(surface);
+    let (positions, fast_indices) = map.patch_positions(surface);
+    assert_eq!(indices, fast_indices);
+    assert_eq!(vertices.len(), positions.len());
+    for (vertex, position) in vertices.iter().zip(positions) {
+        assert_eq!(vertex.position.to_array().map(f32::to_bits), position.to_array().map(f32::to_bits));
+    }
+
+    let build = |fast| with_config(|c| {
+        c.collision_build_fast = fast;
+        c.collision_geometry_share = false;
+        c.collision_sah = true;
+    }, || World::from_bsp_mask(&map, PLAYER_MASK, true));
+    let base = build(false)?;
+    let fast = build(true)?;
+    let (base, fast) = (&base.static_geometry, &fast.static_geometry);
+    assert_eq!(base.hulls.len(), 64);
+    assert!(base.sah.as_ref().unwrap().nodes.len() > 1);
+    assert!(fast.hulls.iter().zip(&base.hulls).any(|(a, b)| a.planes.capacity() < b.planes.capacity()));
+    assert_same_geometry(base, fast);
+    assert!(triangle_hull_fast(Vec3::ZERO, Vec3::X, Vec3::X * 2.).is_none());
+    Ok(())
+}
+
 #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
 #[test]
 fn fast_collision_matches_every_map() -> anyhow::Result<()> {
@@ -383,25 +509,6 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
     let mut assets = crate::assets::Assets::open(&data)?;
     let maps = assets.maps();
     assert_eq!(maps.len(), 36, "expected the full set of maps");
-
-    fn bounds_bits(bounds: Bounds) -> ([u32; 3], [u32; 3]) {
-        (bounds.min.to_array().map(f32::to_bits), bounds.max.to_array().map(f32::to_bits))
-    }
-
-    fn assert_tree(base: &Node, fast: &Node) {
-        match (base, fast) {
-            (Node::Leaf { bounds: a, hulls: x }, Node::Leaf { bounds: b, hulls: y }) => {
-                assert_eq!(bounds_bits(*a), bounds_bits(*b));
-                assert_eq!(x, y);
-            }
-            (Node::Branch { bounds: a, left: x, right: y }, Node::Branch { bounds: b, left, right }) => {
-                assert_eq!(bounds_bits(*a), bounds_bits(*b));
-                assert_tree(x, left);
-                assert_tree(y, right);
-            }
-            _ => panic!("collision tree shape differs"),
-        }
-    }
 
     for name in maps {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
@@ -428,34 +535,7 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
 
             let a = &base.static_geometry;
             let b = &fast.static_geometry;
-            assert!(same_bits(&a.hulls, &b.hulls), "hull planes, order or bounds differ");
-            match (&a.tree, &b.tree) {
-                (Some(a), Some(b)) => assert_tree(a, b),
-                (None, None) => {}
-                _ => panic!("collision tree presence differs"),
-            }
-            assert_eq!(a.flight_grid, b.flight_grid);
-            match (&a.sah, &b.sah) {
-                (Some(a), Some(b)) => {
-                    assert_eq!(a.finite, b.finite);
-                    assert_eq!(a.indices, b.indices);
-                    assert_eq!(a.nodes.len(), b.nodes.len());
-                    for (a, b) in a.nodes.iter().zip(&b.nodes) {
-                        assert_eq!((bounds_bits(a.bounds), a.first, a.second),
-                                   (bounds_bits(b.bounds), b.first, b.second));
-                    }
-                    assert_eq!(a.legacy.len(), b.legacy.len());
-                    for (a, b) in a.legacy.iter().zip(&b.legacy) {
-                        assert_eq!((bounds_bits(a.bounds), a.parent), (bounds_bits(b.bounds), b.parent));
-                    }
-                    assert_eq!(a.order.len(), b.order.len());
-                    for (a, b) in a.order.iter().zip(&b.order) {
-                        assert_eq!((a.hull, a.leaf), (b.hull, b.leaf));
-                    }
-                }
-                (None, None) => {}
-                _ => panic!("SAH presence differs"),
-            }
+            assert_same_geometry(a, b);
             println!("PASS fast collision {name} mask={mask:#x} hulls={}", a.hulls.len());
         }
     }

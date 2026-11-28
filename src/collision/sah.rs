@@ -55,19 +55,17 @@ impl Hierarchy {
         certificate(tree,NONE,&mut legacy,&mut order);
         let mut ranks:Vec<u32>=(0..order.len() as u32).collect();
         let mut nodes=Vec::new();let mut indices=Vec::with_capacity(hulls.len());
-        let bound = |rank: u32| hulls[order[rank as usize].hull as usize].bounds;
         if fast {
             // Rank order is fixed by the legacy certificates. Keep the same arithmetic and
             // partition sequence while removing repeated lookups and center calculations.
-            let bounds: Vec<_> = (0..order.len() as u32).map(bound).collect();
+            let bounds: Vec<_> = order.iter().map(|rank| hulls[rank.hull as usize].bounds).collect();
             let centers: Vec<_> = bounds.iter()
                 .map(|&b| [0usize, 1, 2].map(|axis| Self::center(b, axis)))
                 .collect();
-            Self::split(&|r| bounds[r as usize], &|r, a| centers[r as usize][a],
+            Self::split_fast(&bounds, &centers,
                 &mut ranks, &mut nodes, &mut indices, 0);
         } else {
-            Self::split(&bound, &|r, a| Self::center(bound(r), a),
-                &mut ranks, &mut nodes, &mut indices, 0);
+            Self::split(hulls,&order,&mut ranks,&mut nodes,&mut indices,0);
         }
         let finite=hulls.iter().all(|h|h.bounds.min.is_finite()&&h.bounds.max.is_finite()&&h.bounds.min.cmple(h.bounds.max).all());
         let out=Self{nodes:nodes.into_boxed_slice(),indices:indices.into_boxed_slice(),legacy:legacy.into_boxed_slice(),order:order.into_boxed_slice(),finite};
@@ -85,14 +83,55 @@ impl Hierarchy {
         (f64::from(bounds.min[axis]) + f64::from(bounds.max[axis])) * 0.5
     }
 
-    fn split(
-        bound: &impl Fn(u32) -> Bounds,
-        center: &impl Fn(u32, usize) -> f64,
+    fn split(hulls:&[Hull],order:&[Original],ranks:&mut[u32],nodes:&mut Vec<SpatialNode>,indices:&mut Vec<u32>,depth:usize)->u32 {
+        let bound=|rank:u32|hulls[order[rank as usize].hull as usize].bounds;
+        let bounds=ranks.iter().map(|&r|bound(r)).reduce(Bounds::union).unwrap();
+        let id=nodes.len() as u32;nodes.push(SpatialNode{bounds,first:0,second:0});
+        if ranks.len()<=8 || depth==48 {
+            nodes[id as usize].first=indices.len() as u32;nodes[id as usize].second=LEAF|ranks.len() as u32;
+            indices.extend_from_slice(ranks);return id;
+        }
+        let area=|b:Bounds| {let d=(b.max.as_dvec3()-b.min.as_dvec3()).max(glam::DVec3::ZERO);2.*(d.x*d.y+d.x*d.z+d.y*d.z)};
+        let center=|r:u32,a:usize| {let b=bound(r);(b.min[a] as f64+b.max[a] as f64)*0.5};
+        let mut best=(f64::INFINITY,0usize,0usize,0f64,1f64);
+        for axis in 0..3 {
+            let mn=ranks.iter().map(|&r|center(r,axis)).fold(f64::INFINITY,f64::min);
+            let mx=ranks.iter().map(|&r|center(r,axis)).fold(f64::NEG_INFINITY,f64::max);
+            if !mn.is_finite()||!mx.is_finite()||mx<=mn {continue;}
+            let bin=|r|(((center(r,axis)-mn)/(mx-mn)*16.) as usize).min(15);
+            let mut bs=[None::<Bounds>;16];let mut ns=[0usize;16];
+            for &r in ranks.iter(){let i=bin(r);ns[i]+=1;bs[i]=Some(bs[i].map_or(bound(r),|a|a.union(bound(r))));}
+            for cut in 1..16 {
+                let nl:usize=ns[..cut].iter().sum();let nr=ranks.len()-nl;if nl==0||nr==0{continue;}
+                let a=bs[..cut].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                let b=bs[cut..].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                let cost=area(a)*nl as f64+area(b)*nr as f64;
+                if cost<best.0 {best=(cost,axis,cut,mn,mx);}
+            }
+        }
+        let mut middle=0;
+        if best.0.is_finite() {
+            for i in 0..ranks.len() {
+                let bin=(((center(ranks[i],best.1)-best.3)/(best.4-best.3)*16.)as usize).min(15);
+                if bin<best.2 {ranks.swap(i,middle);middle+=1;}
+            }
+        }
+        if middle==0||middle==ranks.len(){middle=ranks.len()/2;}
+        let (a,b)=ranks.split_at_mut(middle);
+        let left=Self::split(hulls,order,a,nodes,indices,depth+1);
+        let right=Self::split(hulls,order,b,nodes,indices,depth+1);
+        nodes[id as usize].first=left;nodes[id as usize].second=right;id
+    }
+    fn split_fast(
+        rank_bounds: &[Bounds],
+        centers: &[[f64; 3]],
         ranks: &mut [u32],
         nodes: &mut Vec<SpatialNode>,
         indices: &mut Vec<u32>,
         depth: usize,
     ) -> u32 {
+        let bound = |rank: u32| rank_bounds[rank as usize];
+        let center = |rank: u32, axis: usize| centers[rank as usize][axis];
         let bounds=ranks.iter().map(|&r|bound(r)).reduce(Bounds::union).unwrap();
         let id=nodes.len() as u32;nodes.push(SpatialNode{bounds,first:0,second:0});
         if ranks.len()<=8 || depth==48 {
@@ -125,8 +164,8 @@ impl Hierarchy {
         }
         if middle==0||middle==ranks.len(){middle=ranks.len()/2;}
         let (a,b)=ranks.split_at_mut(middle);
-        let left=Self::split(bound,center,a,nodes,indices,depth+1);
-        let right=Self::split(bound,center,b,nodes,indices,depth+1);
+        let left=Self::split_fast(rank_bounds,centers,a,nodes,indices,depth+1);
+        let right=Self::split_fast(rank_bounds,centers,b,nodes,indices,depth+1);
         nodes[id as usize].first=left;nodes[id as usize].second=right;id
     }
     fn gather(&self,id:u32,g:&StaticGeometry,q:&SweepBounds,out:&mut[u32;CANDIDATES],len:&mut usize,c:&mut Counts)->bool {

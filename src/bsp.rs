@@ -404,6 +404,7 @@ impl Bsp {
     /// Collision only needs the positions and indices of the tessellated patch.
     /// Keep the control point accumulation and triangle order identical to `triangulate`.
     pub(crate) fn patch_positions(&self, surface: &Surface) -> (Vec<Vec3>, Vec<u16>) {
+        debug_assert!(surface.kind == 2 && surface.patch_width >= 3 && surface.patch_height >= 3);
         let verts =
             &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
         let cells = ((surface.patch_height - 1) / 2) * ((surface.patch_width - 1) / 2);

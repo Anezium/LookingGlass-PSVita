@@ -1559,11 +1559,16 @@ impl Pvs {
         // Interned by the shared list itself, so each distinct list is held once, not also as a key.
         let mut intern: std::collections::BTreeSet<Arc<Lists>> = std::collections::BTreeSet::new();
         let clusters = (0..count)
-            .map(|c| Self::intern(&mut intern, &list(Some(c))))
+            .map(|c| {
+                let l = list(Some(c));
+                if let Some(shared) = intern.get(&l) { return shared.clone(); }
+                let shared = Arc::new(Lists { opaque: l.opaque.clone(), alpha: l.alpha.clone() });
+                intern.insert(shared.clone());
+                shared
+            })
             .collect();
         Self { clusters, unknown }
     }
-
     fn intern(intern: &mut std::collections::BTreeSet<Arc<Lists>>, list: &Lists) -> Arc<Lists> {
         if let Some(shared) = intern.get(list) {
             return shared.clone();
@@ -3948,6 +3953,88 @@ pub(crate) async fn visualizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fast_load_keys_default_off_and_require_booleans() {
+        let check = |bytes: &[u8], collision, pvs| {
+            let config = parse_runtime_config(bytes).unwrap().0;
+            assert_eq!(config.collision_build_fast, collision);
+            assert_eq!(config.pvs_compile_fast, pvs);
+            let json = serde_json::to_value(config).unwrap();
+            assert_eq!(json.get("collision_build_fast").and_then(|v| v.as_bool()), collision.then_some(true));
+            assert_eq!(json.get("pvs_compile_fast").and_then(|v| v.as_bool()), pvs.then_some(true));
+        };
+        check(b"{}", false, false);
+        check(br#"{"collision_build_fast":false,"pvs_compile_fast":true}"#, false, true);
+        check(br#"{"collision_build_fast":true,"pvs_compile_fast":false}"#, true, false);
+        for key in ["collision_build_fast", "pvs_compile_fast"] {
+            for invalid in ["1", "null", r#""true""#] {
+                assert!(parse_runtime_config(format!(r#"{{"{key}":{invalid}}}"#).as_bytes()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fast_pvs_preserves_lists_across_block_boundaries() {
+        use crate::visibility::Visibility;
+
+        for count in [0usize, 1, 63, 64, 65] {
+            let used = count.div_ceil(8);
+            let stride = used + 2;
+            let mut vis = Vec::new();
+            vis.extend_from_slice(&(count as i32).to_le_bytes());
+            vis.extend_from_slice(&(stride as i32).to_le_bytes());
+            for from in 0..count {
+                let mut row = vec![0u8; used];
+                // Omit the self bit. Use asymmetric visibility to detect row/column swaps.
+                let to = (from + 1) % count;
+                if to != from {
+                    row[to / 8] |= 1 << (to % 8);
+                }
+                if count % 8 != 0 {
+                    row[used - 1] |= u8::MAX << (count % 8);
+                }
+                vis.extend(row);
+                vis.extend([u8::MAX; 2]);
+            }
+            let mut leaf = [0u8; 48];
+            leaf[..4].copy_from_slice(&(-1i32).to_le_bytes());
+            let visibility = Visibility::parse(&[0; 36], &leaf, &[], &vis, 1, 0).unwrap();
+            for first in (0..=count).step_by(64) {
+                let mut viewers = vec![u64::MAX; count];
+                visibility.seen_by_block(first, &mut viewers);
+                for (to, word) in viewers.into_iter().enumerate() {
+                    let expected = (first..count.min(first + 64)).fold(0u64, |bits, from| {
+                        bits | ((visibility.sees_clusters(from, &[to]) as u64) << (from - first))
+                    });
+                    assert_eq!(word, expected, "count={count} first={first} target={to}");
+                }
+            }
+
+            let mut sources = vec![None, Some(vec![]), None, Some(vec![])];
+            if count > 0 {
+                sources[2] = Some(vec![count - 1]);
+                sources[3] = Some(vec![0, count - 1]);
+            }
+            let (opaque, alpha) = ([2, 1, 0], [3]);
+            let reference = Pvs::compile(count, |cluster| {
+                let visible = |&id: &usize| cluster.is_none_or(|from| {
+                    sources[id].as_ref().is_none_or(|source| visibility.sees_clusters(from, source))
+                });
+                Lists {
+                    opaque: opaque.into_iter().filter(visible).collect(),
+                    alpha: alpha.into_iter().filter(visible).collect(),
+                }
+            });
+            let fast = Pvs::compile_blocks(&visibility, &sources, &opaque, &alpha);
+            assert!(fast.same_lists(&reference), "count={count}");
+            for (i, list) in fast.clusters.iter().enumerate() {
+                for (j, other) in fast.clusters[..i].iter().enumerate() {
+                    assert_eq!(Arc::ptr_eq(list, other), Arc::ptr_eq(&reference.clusters[i], &reference.clusters[j]));
+                }
+            }
+        }
+    }
+
     #[test]
     fn retained_owner_sizes() {
         // `Scene::draw` and `finish_fx` trade their retained owners through take()/Some()
