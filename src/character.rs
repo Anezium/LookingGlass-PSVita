@@ -1509,12 +1509,13 @@ impl Character {
         sim.animator.restore(&snapshot.animator);
 
         let AliceArt {
-            snapshot_visit: _, body_input: _, skin_identity: _, _material_layers,
+            snapshot_visit: _, body_input, skin_identity: _, _material_layers,
             mut power_art, mut water_art, mut meshes, material, mut visual_art,
             skeleton, face, acting: mut acting_art,
             #[cfg(any(debug_assertions, not(target_os = "vita")))]
             require_body_input: _,
         } = art;
+        drop(body_input);
         for layer in &_material_layers {
             layer.reset_actor_cache();
         }
@@ -3490,7 +3491,6 @@ mod split_art_tests {
         cold.restore(&snapshot).unwrap();
         let mut dirty = Character::load(assets).unwrap();
         let skeleton = Arc::clone(&dirty.sim.skeleton);
-        let outgoing_visit = dirty.art.snapshot_visit.id();
         let mut wet = Player::new(Vec3::ZERO);
         wet.immersion.level = 3;
         wet.immersion.kind = crate::water::Liquid::Water;
@@ -3516,6 +3516,7 @@ mod split_art_tests {
         assert!(dirty.sim.visuals.dice.throw(1, Vec3::ZERO, Vec3::X));
 
         dirty.validate_reuse(&snapshot).unwrap();
+        let outgoing_visit = dirty.art.snapshot_visit.id();
         let mut reused = dirty.restore_reused(&snapshot);
         assert_eq!(serde_json::to_vec(&reused.snapshot()).unwrap(),
                    serde_json::to_vec(&cold.snapshot()).unwrap());
