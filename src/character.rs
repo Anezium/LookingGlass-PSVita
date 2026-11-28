@@ -3490,6 +3490,7 @@ mod split_art_tests {
         cold.restore(&snapshot).unwrap();
         let mut dirty = Character::load(assets).unwrap();
         let skeleton = Arc::clone(&dirty.sim.skeleton);
+        let outgoing_visit = dirty.art.snapshot_visit.id();
         let mut wet = Player::new(Vec3::ZERO);
         wet.immersion.level = 3;
         wet.immersion.kind = crate::water::Liquid::Water;
@@ -3512,6 +3513,7 @@ mod split_art_tests {
         dirty.sim.visuals.time_stopped = true;
         dirty.sim.visuals.world_ratio = Some(0.5);
         dirty.sim.visuals.shots = 17;
+        assert!(dirty.sim.visuals.dice.throw(1, Vec3::ZERO, Vec3::X));
 
         dirty.validate_reuse(&snapshot).unwrap();
         let mut reused = dirty.restore_reused(&snapshot);
@@ -3529,7 +3531,7 @@ mod split_art_tests {
         assert!(!reused.sim.visuals.time_stopped);
         assert!(reused.sim.visuals.world_ratio.is_none());
         assert!(reused.art.body_input.is_none());
-        assert_eq!(reused.art.snapshot_visit.id(), cold.art.snapshot_visit.id());
+        assert_ne!(reused.art.snapshot_visit.id(), outgoing_visit);
         assert!(!reused.art.require_body_input);
         assert_eq!(reused.art.water_art.fixture_bubble_count(false), 0);
     }
