@@ -279,7 +279,7 @@ impl Art {
     pub(crate) fn reset_for_restore(&mut self) {
         self.reset_emitter();
         let Self { shell, bubbles: _, events: _, warning_duration: _, warning_frame: _,
-            back: _, mouth: _, view: _ } = self;
+            back: _, mouth: _, view: _, bubble_timeline: _ } = self;
         shell.reset_render_cache();
     }
     pub fn atmosphere(&self, atmosphere: &Atmosphere, camera: Vec3) {

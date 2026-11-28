@@ -1118,6 +1118,7 @@ impl Puppet {
         self.overrides.hidden.insert(name.to_lowercase(), !visible);
     }
     /// Return a Dice summon puppet to its load-time state before Alice reuses it.
+    /// The emitter timelines are immutable tables derived from the retained clips.
     pub(crate) fn reset_summon_render_cache(&mut self) {
         let Self { model, attachments, mouth, material: _, handoff, watch, overrides } = self;
         *attachments = true;
@@ -1131,7 +1132,7 @@ impl Puppet {
             glow_subset: _, skin_identity, late_skin_overlays: _, afterimage_normals: _,
             live_skin_current, current_skin, frozen, electric, burst, visible,
             props, effects, magma_skins, own_effect, _material_layers, blink,
-            data: _, meshes, attachments, electric_attachments, electric_props,
+            data: _, meshes, attachments, electric_attachments, electric_props, emitter_timelines: _,
         } = model;
         debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
         for effect in own_effect.iter_mut().chain(effects.values_mut()) {
