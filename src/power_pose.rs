@@ -138,6 +138,11 @@ pub struct Performance {
     pub state: State,
 }
 impl Performance {
+    pub(crate) fn restore(&mut self, saved: &State) {
+        let Self { clips: _, state } = self;
+        *state = saved.clone();
+    }
+
     pub fn load(assets: &mut Assets, def: &Definition, bones: usize) -> Result<Self> {
         let mut clips = BTreeMap::new();
         for &name in RAGE.iter().chain(&TEA) {
@@ -422,13 +427,14 @@ impl Art {
     }
     pub(crate) fn reset_render_cache(&mut self, meshes: &mut [Option<Mesh>]) {
         self.skin(meshes, &State::fresh());
-        for layer in &self._layers {
+        let Self { skins: _, props, cup: (_, cup), aura, _layers } = self;
+        for layer in _layers {
             layer.reset_actor_cache();
         }
-        self.aura.remaining.set(0.);
-        self.cup.1.reset_render_cache();
-        for attachment in &mut self.props {
-            attachment.prop.reset_render_cache();
+        aura.reset_view();
+        cup.reset_render_cache();
+        for Attachment { form: _, tag: _, start: _, growth: _, scale: _, prop } in props {
+            prop.reset_render_cache();
         }
     }
     pub fn atmosphere(&self, camera: Vec3) {

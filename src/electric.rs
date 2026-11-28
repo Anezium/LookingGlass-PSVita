@@ -45,6 +45,11 @@ impl Art {
         CACHE.with(|c| *c.borrow_mut() = Rc::downgrade(&art));
         Ok(art)
     }
+    pub(crate) fn reset_render_cache(&self) {
+        let Self { texture: _, deforms: _, _surface } = self;
+        _surface.reset_actor_cache();
+    }
+
     pub fn draw(&self, mesh: &Mesh, remaining: f32) {
     if crate::character::skinning::overlap::gather_only() { return; }
         if remaining <= 0. {

@@ -1075,15 +1075,16 @@ impl Art {
         })
     }
     pub(crate) fn reset_for_restore(&mut self) {
-        self.emitters.clear();
-        for effect in self.poof.iter_mut().chain(std::iter::once(&mut self.spawn)) {
+        let Self { puppets, shield, ice, trails: _, emitters, poof, spawn, atmosphere: _ } = self;
+        emitters.clear();
+        for effect in poof.iter_mut().chain(std::iter::once(spawn)) {
             *effect = effect.fork();
         }
-        for puppet in &mut self.puppets {
-            puppet.reset_render_cache();
+        for puppet in puppets {
+            puppet.reset_summon_render_cache();
         }
-        self.shield.reset_render_cache();
-        self.ice.reset_render_cache();
+        shield.reset_render_cache();
+        ice.reset_render_cache();
     }
     pub(crate) fn extract_render_pose(&self, input:&mut RenderInput) {
         input.puppet=input.demon.as_ref().map(|d| {

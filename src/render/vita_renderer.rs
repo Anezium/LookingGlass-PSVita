@@ -3890,6 +3890,23 @@ pub(crate) async fn visualizer(
 mod tests {
     use super::*;
     #[test]
+    fn alice_asset_reuse_is_a_strict_opt_in() {
+        let parse = |json: &[u8]| parse_runtime_config(json).map(|(config, _)| config);
+        for config in [Config::default(), parse(b"{}").unwrap(),
+                       parse(br#"{"alice_asset_reuse":false}"#).unwrap()] {
+            assert!(!config.alice_asset_reuse);
+            assert!(serde_json::to_value(config).unwrap().get("alice_asset_reuse").is_none());
+        }
+        let enabled = parse(br#"{"alice_asset_reuse":true}"#).unwrap();
+        assert!(enabled.alice_asset_reuse);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["alice_asset_reuse"], true);
+        for value in ["null", "0", "1", r#""true""#, "[]", "{}"] {
+            assert!(parse(format!(r#"{{"alice_asset_reuse":{value}}}"#).as_bytes()).is_err(),
+                    "accepted {value}");
+        }
+    }
+
+    #[test]
     fn retained_owner_sizes() {
         // `Scene::draw` and `finish_fx` trade their retained owners through take()/Some()
         // pairs every frame; both payloads are boxed, so each swap moves one pointer.

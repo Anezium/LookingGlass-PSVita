@@ -275,7 +275,9 @@ impl Art {
     }
     pub(crate) fn reset_for_restore(&mut self) {
         self.reset_emitter();
-        self.shell.reset_render_cache();
+        let Self { shell, bubbles: _, events: _, warning_duration: _, warning_frame: _,
+            back: _, mouth: _, view: _ } = self;
+        shell.reset_render_cache();
     }
     pub fn atmosphere(&self, atmosphere: &Atmosphere, camera: Vec3) {
         *self.view.borrow_mut() = (atmosphere.clone(), camera);

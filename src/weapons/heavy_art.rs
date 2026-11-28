@@ -189,9 +189,11 @@ impl Art {
         self.emitters.clear();
     }
     pub(super) fn reset_for_restore(&mut self) {
-        self.clear();
-        self.beam.core.reset_render_cache();
-        for prop in &mut self.props {
+        let Self { props, beam, templates: _, emitters, atmosphere: _ } = self;
+        let BeamRig { skeleton: _, pose: _, root: _, tip: _, core } = beam;
+        emitters.clear();
+        core.reset_render_cache();
+        for prop in props {
             prop.reset_render_cache();
         }
     }

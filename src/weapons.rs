@@ -348,16 +348,18 @@ impl Actions {
         Ok(())
     }
     pub(crate) fn restore_validated(&mut self, s: &Snapshot) {
-        self.playing = s.playing.clone();
-        self.selected = s.selected;
-        self.pose = s.pose.clone();
-        self.start = s.start.clone();
-        self.variation = s.variation;
-        self.blade_clock = s.migrated_blade_clock();
-        self.return_pending = false;
-        self.jack_clock = s.jack_clock;
-        self.jacks_clock = s.jacks_clock;
-        self.cooldowns = s.cooldowns;
+        let Self { clips: _, playing, selected, pose, start, variation, cooldowns,
+            blade_clock, jack_clock, jacks_clock, return_pending, time_stopped: _, available: _ } = self;
+        *playing = s.playing.clone();
+        *selected = s.selected;
+        *pose = s.pose.clone();
+        *start = s.start.clone();
+        *variation = s.variation;
+        *blade_clock = s.migrated_blade_clock();
+        *return_pending = false;
+        *jack_clock = s.jack_clock;
+        *jacks_clock = s.jacks_clock;
+        *cooldowns = s.cooldowns;
     }
     pub fn ready_to_attack(&self, selected: usize) -> bool {
         selected < 10
@@ -1079,12 +1081,13 @@ impl Prop {
         })
     }
     pub(crate) fn reset_render_cache(&mut self) {
-        self.occurrences = PropOccurrences::default();
-        self.culled = false;
-        for layer in &self._material_layers {
+        // Every draw that uses the scratch meshes animates them first.
+        let Self { _material_layers, geometry: _, meshes: _, occurrences, bounds: _, culled } = self;
+        *occurrences = PropOccurrences::default();
+        *culled = false;
+        for layer in _material_layers {
             layer.reset_actor_cache();
         }
-        // Every draw that uses the scratch meshes animates them first.
     }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
         self.geometry.point(attachment, tag, scale)
@@ -1769,7 +1772,15 @@ impl Visuals {
         }
     }
     pub(crate) fn fresh_runtime(self) -> Self {
-        Self::with_assets(self.ice_data, self.bomb_data, self.dice_data, self.prop_geometry)
+        let Self {
+            ice_data, bomb_data, dice_data, prop_geometry,
+            heavy: _, ice: _, jacks: _, ice_refund: _, ice_drain: _, owner_immersed: _,
+            bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
+            world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
+            flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+        } = self;
+        Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry)
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
         self.jacks
@@ -2482,12 +2493,17 @@ impl VisualArt {
         self.bomb_art.clear();
     }
     pub(crate) fn reset_for_restore(&mut self) {
-        self.heavy_art.reset_for_restore();
-        self.ice_art.reset_for_restore();
-        self.bomb_art.reset_for_restore();
-        self.dice_art.reset_for_restore();
-        self._swipe_surface.reset_actor_cache();
-        for prop in &mut self.props {
+        let Self {
+            heavy_art, ice_art, bomb_art, dice_art, props, _swipe_surface,
+            effect_material: _, spark_texture: _, swipe_texture: _, return_texture: _,
+            ice_data: _, bomb_data: _,
+        } = self;
+        heavy_art.reset_for_restore();
+        ice_art.reset_for_restore();
+        bomb_art.reset_for_restore();
+        dice_art.reset_for_restore();
+        _swipe_surface.reset_actor_cache();
+        for prop in props {
             prop.reset_render_cache();
         }
     }

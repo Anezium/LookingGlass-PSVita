@@ -70,7 +70,8 @@ pub(crate) struct Art {
 }
 impl Art {
     pub(crate) fn reset_render_cache(&mut self) {
-        for prop in self.props.values_mut() {
+        let Self { props } = self;
+        for prop in props.values_mut() {
             prop.reset_render_cache();
         }
     }
@@ -167,11 +168,13 @@ impl Acting {
         self.cues.clear();
     }
     pub fn reset(&mut self) {
-        self.state = State::default();
-        self.health = None;
-        self.hurt = false;
-        self.dialogue = None;
-        self.cues.clear();
+        let Self { clips: _, commands: _, prop_models: _, sounds: _, cues,
+            state, dialogue, health, hurt } = self;
+        *state = State::default();
+        *health = None;
+        *hurt = false;
+        *dialogue = None;
+        cues.clear();
     }
     pub fn health(&mut self, health: f32) {
         if self.health.is_some_and(|old| health > 0. && health < old) {

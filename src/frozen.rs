@@ -36,7 +36,8 @@ impl Art {
         Ok(a)
     }
     pub(crate) fn reset_render_cache(&self) {
-        for surface in &self._surfaces {
+        let Self { textures: _, _surfaces } = self;
+        for surface in _surfaces {
             surface.reset_actor_cache();
         }
     }

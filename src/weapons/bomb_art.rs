@@ -66,8 +66,9 @@ impl Art {
         self.emitters.clear();
     }
     pub(super) fn reset_for_restore(&mut self) {
-        self.clear();
-        for prop in &mut self.props {
+        let Self { props, templates: _, emitters, atmosphere: _ } = self;
+        emitters.clear();
+        for prop in props {
             prop.reset_render_cache();
         }
     }
