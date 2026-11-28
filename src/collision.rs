@@ -1389,6 +1389,28 @@ impl World {
                 continue;
             }
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if split && load_split::lean() != 0 {
+                let mark = std::time::Instant::now();
+                let (v, i) = map.patch_positions(surface);
+                load_split::add(1, mark); load_split::calls(1, (i.len() / 3) as u64);
+                let mark = std::time::Instant::now();
+                for t in i.chunks_exact(3) {
+                    let lean = triangle_hull_lean(v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
+                    if load_split::lean() == 2 {
+                        let (w, j) = map.triangulate(surface);
+                        assert_eq!(j, i, "patch indices differ");
+                        let old = triangle_hull(w[t[0] as usize].position, w[t[1] as usize].position, w[t[2] as usize].position);
+                        let bits = |h: &Option<Hull>| h.as_ref().map(|h| (h.planes.iter().map(|p| (p.normal.to_array().map(f32::to_bits), p.distance.to_bits())).collect::<Vec<_>>(),
+                            h.bounds.min.to_array().map(f32::to_bits), h.bounds.max.to_array().map(f32::to_bits)));
+                        assert_eq!(bits(&old), bits(&lean), "lean triangle hull differs");
+                        load_split::calls(2, 1);
+                    }
+                    if let Some(hull) = lean { hulls.push(hull); }
+                }
+                load_split::add(2, mark);
+                continue;
+            }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             let mark = std::time::Instant::now();
             let (v, i) = map.triangulate(surface);
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -2279,7 +2301,51 @@ pub(crate) mod load_split {
     pub(crate) fn calls(slot: usize, n: u64) {
         CALLS.with(|c| { let mut v = c.get(); v[slot] += n; c.set(v); });
     }
+    /// `LOOKING_GLASS_LOAD_SPLIT_LEAN`: 0 off, 1 lean patch hulls, 2 lean plus a bit check against the shipped path.
+    pub(crate) fn lean() -> u8 {
+        static LEAN: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *LEAN.get_or_init(|| match std::env::var("LOOKING_GLASS_LOAD_SPLIT_LEAN").as_deref() { Ok("1") => 1, Ok("2") => 2, _ => 0 })
+    }
     pub(crate) fn take() -> ([u64;8], [u64;8]) { (NS.with(|c| c.replace([0;8])), CALLS.with(|c| c.replace([0;8]))) }
+}
+/// I17 host prototype of `triangle_hull`: the same planes in the same order with the same float
+/// operations, built in fixed arrays and stored in one exactly sized allocation.
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+fn triangle_hull_lean(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
+    let cross = (b - a).cross(c - a);
+    if cross.length_squared() < 1e-6 {
+        return None;
+    }
+    let n = cross.normalize();
+    let thickness = 0.125;
+    let points = [a + n * thickness, b + n * thickness, c + n * thickness,
+        a - n * thickness, b - n * thickness, c - n * thickness];
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut normals = [Vec3::ZERO; 36];
+    normals[..8].copy_from_slice(&[n, -n, Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]);
+    let mut count = 8;
+    for edge in [b - a, c - b, a - c, n] {
+        let edge = edge.normalize();
+        let side = edge.cross(n);
+        if side.length_squared() > 1e-6 { normals[count] = side.normalize(); count += 1; }
+        for axis in axes {
+            let bevel = edge.cross(axis);
+            if bevel.length_squared() > 1e-6 {
+                let unit = bevel.normalize();
+                normals[count] = unit; normals[count + 1] = -unit; count += 2;
+            }
+        }
+    }
+    let mut planes = [Plane { normal: Vec3::ZERO, distance: 0. }; 36];
+    let mut kept = 0;
+    for &normal in &normals[..count] {
+        if planes[..kept].iter().any(|p| p.normal.dot(normal) > 0.99999) { continue; }
+        let distance = points.iter().map(|p| normal.dot(*p)).fold(f32::NEG_INFINITY, f32::max);
+        planes[kept] = Plane { normal, distance }; kept += 1;
+    }
+    let min = points.iter().copied().reduce(Vec3::min)?;
+    let max = points.iter().copied().reduce(Vec3::max)?;
+    Some(Hull { planes: planes[..kept].to_vec(), bounds: Bounds { min, max } })
 }
 #[cfg(test)]
 mod dynamic_tests;

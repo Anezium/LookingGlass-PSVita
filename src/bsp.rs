@@ -403,6 +403,47 @@ impl Bsp {
     }
 }
 
+impl Bsp {
+    /// I17 host prototype: the positions and indices `triangulate` returns for a patch, with the
+    /// position arithmetic in the same order and nothing else computed.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn patch_positions(&self, surface: &Surface) -> (Vec<Vec3>, Vec<u16>) {
+        let verts =
+            &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
+        const STEPS: usize = 4;
+        let cells = ((surface.patch_height - 1) / 2) * ((surface.patch_width - 1) / 2);
+        let mut vertices = Vec::with_capacity(cells * (STEPS + 1) * (STEPS + 1));
+        let mut indices = Vec::with_capacity(cells * STEPS * STEPS * 6);
+        for py in (0..surface.patch_height - 2).step_by(2) {
+            for px in (0..surface.patch_width - 2).step_by(2) {
+                let base = vertices.len() as u16;
+                for y in 0..=STEPS {
+                    for x in 0..=STEPS {
+                        let bu = bernstein(x as f32 / STEPS as f32);
+                        let bv = bernstein(y as f32 / STEPS as f32);
+                        let mut position = Vec3::ZERO;
+                        for j in 0..3 {
+                            for i in 0..3 {
+                                let c = &verts[(py + j) * surface.patch_width + px + i];
+                                position += c.position * (bu[i] * bv[j]);
+                            }
+                        }
+                        vertices.push(position);
+                    }
+                }
+                for y in 0..STEPS {
+                    for x in 0..STEPS {
+                        let a = base + (y * (STEPS + 1) + x) as u16;
+                        let c = a + (STEPS + 1) as u16;
+                        indices.extend_from_slice(&[a, c, a + 1, a + 1, c, c + 1]);
+                    }
+                }
+            }
+        }
+        (vertices, indices)
+    }
+}
+
 fn bernstein(t: f32) -> [f32; 3] {
     [(1. - t) * (1. - t), 2. * t * (1. - t), t * t]
 }
