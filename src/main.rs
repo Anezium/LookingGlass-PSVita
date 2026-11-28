@@ -3,6 +3,8 @@
 // formatted engine record, including its newline, in one serialized operation.
 #[macro_use]
 mod logging;
+#[cfg(any(all(target_os = "vita", feature = "vita_renderer"), test))]
+mod log_card;
 mod mesh;
 mod config_input;
 mod allocation_census;
