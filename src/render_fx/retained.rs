@@ -11,6 +11,7 @@ mod packet_cull;
 mod fill_cuts;
 mod add_program;
 mod actor_lean;
+pub(super) use actor_lean::FogCache;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
 use state_cache::{vertices_equal, UploadPlan, UniformCache, SubmitCache};
@@ -916,7 +917,17 @@ impl Gpu {
             && ((!zero_glow && subset.is_none()) || previous_lean == Some(Route::ActorLeanFogFree)) {
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             let test_started = std::time::Instant::now();
-            let drawn = fog_free_route(actual, [lean[4], lean[5]], || actor_lean::fog_free(p, u));
+            let drawn = fog_free_route(actual, [lean[4], lean[5]], || {
+                let (admitted, scanned) = actor_lean::fog_free(p, u);
+                if scanned != 0 {
+                    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                    count("vita_actor_fog_free_vertices", scanned as u64);
+                    if c.spike_log_ms > 0. {
+                        crate::spike_log::actor_fog_free_vertices(scanned as u64);
+                    }
+                }
+                admitted
+            });
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             if matches!(actual, Route::ActorLean | Route::ActorLeanOpaque) {
                 count("vita_actor_fog_free_tests", 1);

@@ -187,9 +187,90 @@ const FOG_B_W: usize = 146;
 /// Same coordinate limit as `outside_light`.
 const FOG_LIMIT: f32 = 8192.;
 
+/// A result belongs to one immutable vertex revision. After a revision change
+/// the failing index is only a hint: always test the current vertex at that index.
+#[derive(Clone, Copy)]
+struct FogTest {
+    vertices: u64,
+    eye: Vec3,
+    limit2: f32,
+    far: Option<usize>,
+}
+
+#[derive(Default)]
+pub(in crate::render_fx) struct FogCache {
+    test: std::cell::Cell<Option<FogTest>>,
+    bounds: std::cell::Cell<Option<(u64, Vec3, Vec3)>>,
+}
+
+fn distance2(position: Vec3, eye: Vec3) -> f32 {
+    let d = position - eye;
+    d.dot(d)
+}
+
+/// The extreme component differences bound the rounded f32 differences used
+/// by distance2. Squaring and summing nonnegative components preserve the
+/// bounds, including at the strict cutoff. Only finite vertex boxes enter here.
+fn classify_box(lo: Vec3, hi: Vec3, eye: Vec3, limit2: f32) -> Option<bool> {
+    let far = (lo - eye).abs().max((hi - eye).abs());
+    if far.dot(far) < limit2 { return Some(true); }
+    let near = (lo - eye).max(eye - hi).max(Vec3::ZERO);
+    if near.dot(near) >= limit2 { return Some(false); }
+    None
+}
+
+fn distance_test(p: &Pass, eye: Vec3, limit2: f32) -> (bool, usize) {
+    let vertices = &p.geometry().vertices;
+    let mut scanned = 0;
+    // Short packets are cheaper to scan. Unpublished arrays have no revision.
+    let cache = p.geometry.as_ref().filter(|_| vertices.len() >= 16);
+    if let Some(g) = cache {
+        let revision = g.version.vertices;
+        if let Some(test) = g.fog.test.get() {
+            let unchanged = test.vertices == revision;
+            if unchanged && test.eye == eye && test.limit2 == limit2 {
+                return (test.far.is_none(), 0);
+            }
+            if let Some(index) = test.far.filter(|&i| i != 0 && i < vertices.len()) {
+                scanned += 1;
+                if !(distance2(vertices[index].position, eye) < limit2) {
+                    g.fog.test.set(Some(FogTest { vertices: revision, eye, limit2, far: Some(index) }));
+                    return (false, scanned);
+                }
+            }
+            let bounds = g.fog.bounds.get().filter(|&(v, _, _)| v == revision);
+            // Build a box only after an admitted revision recurs. Its earlier
+            // scan proved every position finite. One-use animated arrays never
+            // pay the extra walk to compute bounds.
+            let bounds = bounds.or_else(|| {
+                if !unchanged || test.far.is_some() { return None; }
+                let first = vertices[0].position;
+                let (lo, hi) = vertices[1..].iter().fold((first, first), |(lo, hi), v| {
+                    (lo.min(v.position), hi.max(v.position))
+                });
+                scanned += vertices.len();
+                let bounds = (revision, lo, hi);
+                g.fog.bounds.set(Some(bounds));
+                Some(bounds)
+            });
+            if let Some((_, lo, hi)) = bounds {
+                if let Some(admitted) = classify_box(lo, hi, eye, limit2) {
+                    return (admitted, scanned);
+                }
+            }
+        }
+    }
+    // A non-finite position fails the comparison.
+    let far = vertices.iter().position(|v| !(distance2(v.position, eye) < limit2));
+    if let Some(g) = cache {
+        g.fog.test.set(Some(FogTest { vertices: g.version.vertices, eye, limit2, far }));
+    }
+    (!vertices.is_empty() && far.is_none(), scanned + far.map_or(vertices.len(), |i| i + 1))
+}
+
 /// `actor_fogfree_route`: `fogged(rgb,FogMode)` returns `rgb` for every fragment of this
 /// packet under payload `u`, so the fog-free twin draws the same pixels. Decided per draw
-/// from the payload words the program reads; nothing is kept across draws.
+/// from the payload words the program reads, with cached geometry evidence where valid.
 ///
 /// The call runs only for `FogMode >= 0`. Each fog term has its own `if(X.w>0.0)` guard,
 /// and NaN fails the guard here as it does there. With the liquid and both volume terms off
@@ -204,8 +285,8 @@ const FOG_LIMIT: f32 = 8192.;
 /// CPU-skinned packets, the same assumption `cull_lights` makes. On a single-sample target
 /// (the key requires `msaa_samples=1`) a fragment's `worldPosition` is a convex combination of
 /// its triangle's vertices, and distance is convex, so no fragment is farther from the eye
-/// than the packet's farthest vertex. Every vertex is tested, until one fails. A GPU-skinned
-/// packet has only placeholder geometry on the CPU and is refused.
+/// than the packet's farthest vertex. When a cached result or bounds cannot
+/// decide, scan the vertices until one fails. GPU skinning is refused.
 ///
 /// The threshold is `0.35*w` in f32 from the live word. `dist` is mediump (`render.rs`): a
 /// backend that keeps half precision rounds it by 0.25 at 630. The margin `2 + s/4096` covers
@@ -213,28 +294,22 @@ const FOG_LIMIT: f32 = 8192.;
 /// cutoff up to about `w = 6000`. The Vita shader compiler uses f32 here.
 /// `s = |eye| + 0.35w` (largest coordinate) bounds every coordinate of a vertex that passes.
 /// The CPU test compares squared f32 distances: its own rounding is below 0.01 unit here.
-pub(super) fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool {
-    if p.gpu_skin.is_some() || u[..16] != Mat4::IDENTITY.to_cols_array() { return false; }
-    if !(u[FOG_MODE] >= 0.) { return true; }
-    if u[LIQUID_W] > 0. || u[FOG_A_W] > 0. || u[FOG_B_W] > 0. { return false; }
+pub(super) fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> (bool, usize) {
+    if p.gpu_skin.is_some() || u[..16] != Mat4::IDENTITY.to_cols_array() { return (false, 0); }
+    if !(u[FOG_MODE] >= 0.) { return (true, 0); }
+    if u[LIQUID_W] > 0. || u[FOG_A_W] > 0. || u[FOG_B_W] > 0. { return (false, 0); }
     let w = u[DISTANCE + 3];
-    if !(w > 0.) { return true; }
+    if !(w > 0.) { return (true, 0); }
     let bounded = |values: &[f32]| values.iter().all(|x| x.abs() <= FOG_LIMIT);
     if !(w >= 1. && w <= 65504. && u[FOG_MODE] <= 3.5 && bounded(&u[DISTANCE..DISTANCE + 3])
         && bounded(&u[GAIN..GAIN + 4]) && bounded(&u[EYE..EYE + 3])) {
-        return false;
+        return (false, 0);
     }
     let eye = Vec3::from_slice(&u[EYE..EYE + 3]);
     let radius = 0.35f32 * w;
     let limit = radius - 2. - (eye.abs().max_element() + radius) / 4096.;
-    if !(limit > 0.) { return false; }
-    let limit2 = limit * limit;
-    let vertices = &p.geometry().vertices;
-    // A non-finite position fails the comparison.
-    let far = vertices.iter().position(|v| { let d = v.position - eye; !(d.dot(d) < limit2) });
-    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-    count("vita_actor_fog_free_vertices", far.map_or(vertices.len(), |i| i + 1) as u64);
-    !vertices.is_empty() && far.is_none()
+    if !(limit > 0.) { return (false, 0); }
+    distance_test(p, eye, limit * limit)
 }
 
 /// Host census line for one actor draw: the payload facts the selector reads and the route.
@@ -263,6 +338,7 @@ pub(super) fn census(p: &Pass, u: &[f32; UNIFORM_FLOATS], depth_write: bool, rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool { super::fog_free(p, u).0 }
     fn pass() -> Pass {
         Pass {
             gpu_skin: None,
@@ -543,6 +619,37 @@ mod tests {
         assert!(fog_free(&p, &u), "no fog call at all");
         u[FOG_MODE] = f32::NAN;
         assert!(fog_free(&p, &u), "NaN fails the call's guard");
+    }
+    #[test]
+    fn fog_cache_reuses_only_live_geometry_and_exact_distance_evidence() {
+        let mut p = pass();
+        p.mesh.vertices.resize(32, p.mesh.vertices[0]);
+        p.mesh.vertices[31].position = Vec3::new(100., 0., 0.);
+        p.mesh.vertices[30].position = Vec3::new(0., 100., 0.);
+        p.geometry = Some(std::rc::Rc::new(crate::render_fx::prepared::Geometry::new(
+            crate::render_fx::copy_mesh(&p.mesh),
+        )));
+        let eye = Vec3::new(-350., -350., 0.);
+        assert_eq!(distance_test(&p, eye, 630. * 630.), (true, 32));
+        assert_eq!(distance_test(&p, eye, 630. * 630.), (true, 0));
+        // The box straddles the cutoff while every actual vertex passes.
+        assert_eq!(distance_test(&p, eye + Vec3::X, 630. * 630.), (true, 64));
+        assert_eq!(distance_test(&p, Vec3::ZERO, 630. * 630.), (true, 0));
+        assert_eq!(distance_test(&p, Vec3::splat(1000.), 630. * 630.), (false, 0));
+
+        let g = std::rc::Rc::get_mut(p.geometry.as_mut().unwrap()).unwrap();
+        g.mesh.vertices[31].position = Vec3::new(630., 0., 0.);
+        g.advance_owned(false);
+        // Equality at the old cutoff fails, even though the old box passed.
+        assert_eq!(distance_test(&p, Vec3::ZERO, 630. * 630.), (false, 32));
+        let g = std::rc::Rc::get_mut(p.geometry.as_mut().unwrap()).unwrap();
+        g.mesh.vertices[31].position.x = f32::NAN;
+        g.advance_owned(false);
+        assert_eq!(distance_test(&p, Vec3::ZERO, 630. * 630.), (false, 1));
+        let g = std::rc::Rc::get_mut(p.geometry.as_mut().unwrap()).unwrap();
+        g.mesh.vertices[31].position.x = 629.;
+        g.advance_owned(false);
+        assert_eq!(distance_test(&p, Vec3::ZERO, 630. * 630.), (true, 33));
     }
     #[test]
     fn the_key_is_off_by_default_and_strict() {

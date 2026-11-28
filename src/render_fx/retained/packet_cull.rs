@@ -224,14 +224,18 @@ mod tests {
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None},material:None,lit:false,clamp:false,cutout:0.,
             cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:super::super::super::Appearance::default(),filter_fade:0.};
-        pass.geometry = Some(std::rc::Rc::new(super::super::super::prepared::Geometry { mesh: quad(5.), version: g.version, valid: true }));
+        pass.geometry = Some(std::rc::Rc::new(super::super::super::prepared::Geometry {
+            mesh: quad(5.), version: g.version, valid: true, fog: Default::default(),
+        }));
         assert_eq!(bounds.of(&pass, &mut scanned), (vec3(5., 0., 0.), vec3(6., 2., 3.)));
         assert_eq!(scanned, 3);
         assert_eq!(bounds.of(&pass, &mut scanned).0, vec3(5., 0., 0.));
         assert_eq!(scanned, 3, "same generation: no scan");
         g.mesh = quad(-7.);
         g.advance_owned(false);
-        pass.geometry = Some(std::rc::Rc::new(super::super::super::prepared::Geometry { mesh: quad(-7.), version: g.version, valid: true }));
+        pass.geometry = Some(std::rc::Rc::new(super::super::super::prepared::Geometry {
+            mesh: quad(-7.), version: g.version, valid: true, fog: Default::default(),
+        }));
         assert_eq!(bounds.of(&pass, &mut scanned).0, vec3(-7., 0., 0.));
         assert_eq!(scanned, 6);
     }
