@@ -1324,6 +1324,85 @@ fn acknowledge_checkpoint(result: Result<()>, levels: &mut [crate::level::Slot])
     Ok(())
 }
 
+fn preview_saves_enabled(options: &Options, survey_active: bool) -> bool {
+    !(survey_active
+        || options.npc_preview
+        || options.combat_preview
+        || options.larva_preview
+        || options.weapon_preview
+        || options.hud_preview
+        || options.shelf_preview
+        || options.start_at.is_some()
+        || options.story_preview.is_some())
+}
+
+fn menu_deletion_allowed(saves_writable: bool, kit_active: bool) -> bool {
+    saves_writable && !kit_active
+}
+
+#[cfg(test)]
+mod save_deletion_tests {
+    use super::*;
+
+    fn normal_options() -> Options {
+        Options {
+            difficulty: Default::default(),
+            save_dir: Default::default(),
+            #[cfg(not(target_os = "vita"))]
+            save_dir_explicit: false,
+            load: None,
+            new_game: false,
+            data: Default::default(),
+            map: "potears2".into(),
+            direct_map: false,
+            entry: None,
+            capture: None,
+            frames: None,
+            fly: false,
+            no_audio: false,
+            audio_capture: None,
+            hud_preview: false,
+            weapon_preview: false,
+            npc_preview: false,
+            combat_preview: false,
+            larva_preview: false,
+            start_at: None,
+            story_preview: None,
+            shelf_preview: false,
+        }
+    }
+
+    #[test]
+    fn each_staged_preview_disables_menu_deletion() {
+        let previews: [(&str, fn(&mut Options)); 8] = [
+            ("npc", |o| o.npc_preview = true),
+            ("combat", |o| o.combat_preview = true),
+            ("larva", |o| o.larva_preview = true),
+            ("weapon", |o| o.weapon_preview = true),
+            ("hud", |o| o.hud_preview = true),
+            ("shelf", |o| o.shelf_preview = true),
+            ("start-at", |o| o.start_at = Some(Vec3::ZERO)),
+            ("story", |o| o.story_preview = Some("entry".into())),
+        ];
+        assert!(menu_deletion_allowed(preview_saves_enabled(&normal_options(), false), false));
+        for (name, apply) in previews {
+            let mut options = normal_options();
+            apply(&mut options);
+            assert!(!menu_deletion_allowed(preview_saves_enabled(&options, false), false), "{name}");
+        }
+    }
+
+    #[test]
+    fn survey_bench_and_replay_kits_disable_menu_deletion() {
+        let options = normal_options();
+        assert!(!menu_deletion_allowed(preview_saves_enabled(&options, true), false));
+        let enabled = preview_saves_enabled(&options, false);
+        let bench_writable = crate::frame_profile::saves_writable(enabled, true);
+        assert!(!menu_deletion_allowed(bench_writable, false));
+        assert!(!menu_deletion_allowed(enabled, true));
+    }
+}
+
 pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     #[cfg(target_os="vita")]
     let mut r13_survey = crate::r13_survey::Survey::open(&mut options)?;
@@ -1370,16 +1449,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     escape_menu.backdrop();
     ui.toast("Opening Wonderland...", screen_height() - 70.);
     next_frame().await;
-    let saves_enabled = !(options.npc_preview
-        || options.combat_preview
-        || options.larva_preview
-        || options.weapon_preview
-        || options.hud_preview
-        || options.shelf_preview
-        || options.start_at.is_some()
-        || options.story_preview.is_some());
-    #[cfg(target_os="vita")]
-    let saves_enabled=saves_enabled && r13_survey.is_none();
+    #[cfg(target_os = "vita")]
+    let survey_active = r13_survey.is_some();
+    #[cfg(not(target_os = "vita"))]
+    let survey_active = false;
+    let saves_enabled = preview_saves_enabled(&options, survey_active);
     #[cfg(feature="vita_renderer")]
     let mut route_session=crate::route_replay::Session::open(&mut options)?;
     #[cfg(feature = "vita_renderer")]
@@ -1411,6 +1485,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
     anyhow::ensure!(replay_census.is_none() || r13_survey.is_none(),
         "phase_census_window and r13 survey are exclusive");
+    let kit_active = replay.as_ref().is_some_and(|r| r.replaying());
+    #[cfg(feature = "vita_renderer")]
+    let kit_active = kit_active || route_session.is_some();
     let replay_resume = replay.as_mut().and_then(|r| r.take_resume());
     let store = if live_chapter {
         store.discarding_writes()
@@ -1494,6 +1571,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         {
             return Ok(());
         }
+        #[cfg(target_os = "vita")]
+        let saves_writable = crate::frame_profile::saves_writable(saves_enabled, bench_session);
+        #[cfg(not(target_os = "vita"))]
+        let saves_writable = saves_enabled;
         match start::choose(
             &mut options,
             &mut escape_menu,
@@ -1501,6 +1582,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             &mut input,
             &mut audio,
             &store,
+            menu_deletion_allowed(saves_writable, kit_active),
             &maps,
         )
         .await
@@ -2926,7 +3008,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 else if host_transition.starts_with("new-game") || lag_save_action == Some(lag_control::SaveAction::NewGame) { crate::menu::Action::NewGame(options.difficulty) }
                 else if lag_save_action == Some(lag_control::SaveAction::MenuSave) { crate::menu::Action::Save(Slot::One) }
                 else if lag_save_action == Some(lag_control::SaveAction::Resume) { crate::menu::Action::Resume } else {
-                owner_yield!(step_guards, escape_menu.run(std::sync::Arc::make_mut(&mut preferences), &mut audio, &store, pos, yaw, &mut input))
+                owner_yield!(step_guards, escape_menu.run(std::sync::Arc::make_mut(&mut preferences), &mut audio, &store, menu_deletion_allowed(saves_writable, kit_active), pos, yaw, &mut input))
             };
             #[cfg(feature = "native_timing")]
             timing.with(|r| r.discontinuity(crate::native_timing::Milestone::ModalExit, crate::native_timing::MODAL));

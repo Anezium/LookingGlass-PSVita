@@ -16,6 +16,7 @@ pub async fn choose(
     input: &mut crate::input::Input,
     audio: &mut Audio,
     store: &Store,
+    deletion_allowed: bool,
     maps: &[String],
 ) -> Start {
     menu.frontend = true;
@@ -23,7 +24,7 @@ pub async fn choose(
     loop {
         let probe = crate::transition_memory::host_start_chapter();
         let action = if probe.is_some() { Action::Chapters } else {
-            menu.run(preferences, audio, store, Vec3::ZERO, 0., input).await
+            menu.run(preferences, audio, store, deletion_allowed, Vec3::ZERO, 0., input).await
         };
         match action {
             Action::Chapters => {
