@@ -75,6 +75,7 @@ pub struct Config {
     /// Write the load diagnostics of the first gameplay frame and the audio-memory line of a clip
     /// admitted during play at the next flush point (`spike_log.rs`, `play_line`), not on the game
     /// thread inside the frame. Same bytes and order on each stream. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub play_log_buffer: bool,
     /// Preload, with the level's sounds, the combat sounds of the enemy kinds placed in the map, Alice's
     /// pain cries and the weapon flesh hits, so the first hit or death does not read and decode a clip
@@ -91,9 +92,11 @@ pub struct Config {
     pub nav_sweep_cache: bool,
     /// Save screen: wire the original Delete button and its confirmation (manual and quick
     /// slots only). Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save_delete: bool,
     /// Save screen: wire the original Prev/Next buttons and page number, with pages of
     /// extra manual slots (slot5 and up) after the first page. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save_pages: bool,
     /// Draw omission diagnostics only; these never belong in a release config.
     pub diag_skip_ant_corpses: bool,
@@ -125,6 +128,7 @@ pub struct Config {
     pub actor_lean_lights: bool,
     /// Draw an unlit lean actor packet with a twin program whose fog is the identity when a
     /// conservative bound proves its fog factor is exactly zero. Needs `actor_lean_shader`. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub actor_fogfree_route: bool,
     /// Skip fully certified zero-RGB actor glow following opaque, depth-writing skin.
     pub actor_zero_glow: bool,
@@ -246,6 +250,7 @@ pub struct Config {
     /// Own-effect and swim-bubble emitter gates answer from one cached emitter timeline per
     /// clip instead of a full animation-event state per slot, and a birth's tag pose walks
     /// only the tag's parent chain instead of the whole skeleton. Same bits. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub emitter_fast: bool,
     /// School two publishes the other movers' colliders only when a rider's body trace will read
     /// them, and builds a mover's collider only when something can read it. Default off.
@@ -582,10 +587,12 @@ pub struct Config {
     pub audio_player_prefetch: bool,
     /// With `audio_voice_prefetch`, admit story WAVs up to 1.25 MiB instead of 1 MiB
     /// (`audio/voice.rs`), so jlair2's 1,060,974 B `jbwk004.wav` is not read in play. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub voice_wav_cap_1_25: bool,
     /// Read 8/16-bit integer PCM WAVs straight into the decoded sample buffers instead of
     /// through rodio's per-sample iterator. Same samples bit for bit; other files keep the
     /// rodio path. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wav_direct_decode: bool,
     pub audio_block_mix: bool,
     pub audio_preresample: bool,
@@ -4575,7 +4582,7 @@ mod tests {
         assert!(!c.save_delete && !c.save_pages);
         for key in ["save_delete", "save_pages"] {
             let off = serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap();
-            assert_eq!(off[key], false);
+            assert!(off.get(key).is_none());
             let on = serde_json::to_value(serde_json::from_str::<Config>(&format!(r#"{{"{key}":true}}"#)).unwrap()).unwrap();
             assert_eq!(on[key], true);
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());
@@ -5082,8 +5089,8 @@ mod tests {
     fn play_log_buffer_and_voice_wav_cap_default_off_and_are_strict() {
         for key in ["play_log_buffer", "voice_wav_cap_1_25"] {
             let off = serde_json::to_value(Config::default()).unwrap();
-            assert_eq!(off[key], false);
-            assert_eq!(serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap()[key], false);
+            assert!(off.get(key).is_none());
+            assert!(serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap().get(key).is_none());
             let on: Config = serde_json::from_value(serde_json::json!({key: true})).unwrap();
             on.validate().unwrap();
             assert_eq!(serde_json::to_value(on).unwrap()[key], true);
@@ -5092,7 +5099,7 @@ mod tests {
             }
             let (release, rejected) = parse_runtime_config(include_bytes!("../../configs/PL-release.json")).unwrap();
             assert!(rejected.is_none());
-            assert_eq!(serde_json::to_value(release).unwrap()[key], false, "the fallback predates {key}");
+            assert!(serde_json::to_value(release).unwrap().get(key).is_none(), "the fallback predates {key}");
         }
     }
     // Historical console configs must stay usable by their original SELF. Their omitted
