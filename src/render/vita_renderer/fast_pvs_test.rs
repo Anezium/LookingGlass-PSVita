@@ -25,7 +25,7 @@ fn fast_pvs_matches_every_map() -> Result<()> {
     let cleanup = CleanUp(directory);
     let binary = env!("CARGO_BIN_EXE_looking-glass");
     let mut config: serde_json::Value =
-        serde_json::from_str(include_str!("../configs/PL-v11-2-ship.json"))?;
+        serde_json::from_str(include_str!("../../../configs/PL-v11-2-ship.json"))?;
     config["pvs_method"] = "sources".into();
     config["pvs_cache"] = false.into();
     config["pvs_verify"] = true.into();

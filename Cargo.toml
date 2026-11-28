@@ -6,6 +6,11 @@ rust-version = "1.86"
 publish = false
 description = "Local Rust compatibility research for user-supplied Alice game data"
 
+[[test]]
+name = "fast_pvs"
+path = "src/render/vita_renderer/fast_pvs_test.rs"
+required-features = ["vita_renderer"]
+
 [features]
 default = []
 # Local A/B experiment: only frame-boundary wall timing, no GL observers.
