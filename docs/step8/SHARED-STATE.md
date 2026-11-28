@@ -715,5 +715,5 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/viewer/sim_audit.rs:199` | `STACK_ARMED` | diagnostic | Set once when a worker arms stack sampling; unarmed builds return before the thread-local lookup. No simulation state. |
 | `src/frame_profile.rs:586` | `WORKER_PROFILE_ARMED` | diagnostic | Latches when a sim worker initializes. Worker-local profile state and hot counts are harvested separately from the owner arrays. |
 | `src/frame_profile.rs:599` | `WORKER_RECORDING` | diagnostic | Lets hot counters skip TLS access unless the owner or worker is recording. Counter ownership still follows the calling thread. |
-| `src/log_card/vita.rs:61` | `CAPTURING` | diagnostic | Vita log mirror admission flag. Disabled stdout/stderr writes skip the capture lock. |
-| `src/log_card/vita.rs:62` | `CAPTURE` | diagnostic | Vita log buffer and file guarded by a mutex. Append from any stdout/stderr writer. Only load, viewer exit and process shutdown drain to disk. |
+| `src/log_card/vita.rs:62` | `CAPTURING` | diagnostic | Vita log mirror admission flag. Disabled stdout/stderr writes skip the capture lock. |
+| `src/log_card/vita.rs:63` | `CAPTURE` | diagnostic | Vita log buffer and file guarded by a mutex. Append from any stdout/stderr writer. Only load, viewer exit and process shutdown drain to disk. |

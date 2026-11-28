@@ -22,7 +22,8 @@ struct CardFile(i32);
 
 impl CardFile {
     fn open(path: &str) -> io::Result<Self> {
-        let path = CString::new(path)?;
+        // Bypass newlib's path normalization as well as its descriptor table.
+        let path = CString::new(path.replacen("ux0:", "ux0:/", 1))?;
         let fd = unsafe { sceIoOpen(path.as_ptr(), CREATE_NEW, 0o600) };
         status(fd).map(|()| Self(fd))
     }
