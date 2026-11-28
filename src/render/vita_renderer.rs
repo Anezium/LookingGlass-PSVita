@@ -1433,7 +1433,57 @@ struct Pvs {
 impl Pvs {
     fn new(groups: &[Group], visibility: &crate::visibility::Visibility) -> Self {
         if config().pvs_method=="legacy" {return Self::legacy(groups,visibility);}
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if crate::collision::load_split::on() && crate::collision::load_split::lean() != 0 {
+            let start=std::time::Instant::now();
+            let lean=Self::sources_blocks(groups,visibility);
+            println!("[lg/load-split] pvs_blocks ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+            if crate::collision::load_split::lean() == 2 {
+                let old=Self::sources(groups,visibility);
+                assert!(*old.unknown==*lean.unknown && old.clusters.len()==lean.clusters.len()
+                    && old.clusters.iter().zip(&lean.clusters).all(|(a,b)|**a==**b), "lean PVS differs");
+                println!("[lg/load-split] pvs_blocks verified clusters={}",old.clusters.len());
+            }
+            return lean;
+        }
         Self::sources(groups,visibility)
+    }
+    /// I17 host prototype of `sources`: the same lists, from one transposed 64-cluster block of
+    /// PVS bits at a time (per group, one word = OR of its source clusters' columns).
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    fn sources_blocks(groups:&[Group],visibility:&crate::visibility::Visibility)->Self {
+        let faces=visibility.face_clusters();
+        let sources=groups.iter().map(|g| {
+            if g.recipe.model.is_some() || g.recipe.motion.is_some() {return None;}
+            if g.faces.is_empty() {return visibility.bounds_clusters(g.min,g.max);}
+            let mut clusters=g.faces.iter().flat_map(|&f|faces[f].iter().copied()).collect::<Vec<_>>();
+            if g.recipe.deform.is_some() {
+                let bounds=visibility.bounds_clusters(g.min,g.max)?;
+                clusters.extend(bounds);
+            }
+            clusters.sort_unstable();clusters.dedup();Some(clusters)
+        }).collect::<Vec<_>>();
+        let mut opaque_order=(0..groups.len()).filter(|&id|groups[id].recipe.opaque).collect::<Vec<_>>();
+        opaque_order.sort_by_key(|&id|(groups[id].recipe.rank,groups[id].recipe.blend,groups[id].recipe.cull,id));
+        let alpha_order=(0..groups.len()).filter(|&id|!groups[id].recipe.opaque).collect::<Vec<_>>();
+        let count=visibility.cluster_count();
+        let unknown=Arc::new(Lists{opaque:opaque_order.clone(),alpha:alpha_order.clone()});
+        let mut seen=vec![0u64;count];let mut word=vec![0u64;groups.len()];
+        let mut intern: std::collections::BTreeSet<Arc<Lists>> = std::collections::BTreeSet::new();
+        let mut clusters=Vec::with_capacity(count);
+        for first in (0..count).step_by(64) {
+            visibility.seen_by_block(first,&mut seen);
+            for (id,s) in sources.iter().enumerate() {
+                word[id]=match s {None=>u64::MAX,Some(s)=>s.iter().fold(0,|w,&to|w|seen[to])};
+            }
+            for k in 0..64.min(count-first) {
+                let l=Lists{opaque:opaque_order.iter().copied().filter(|&id|word[id]>>k&1!=0).collect(),
+                    alpha:alpha_order.iter().copied().filter(|&id|word[id]>>k&1!=0).collect()};
+                if let Some(shared)=intern.get(&l) {clusters.push(shared.clone());continue;}
+                let shared=Arc::new(l);intern.insert(shared.clone());clusters.push(shared);
+            }
+        }
+        Self{clusters,unknown}
     }
     fn sources(groups:&[Group],visibility:&crate::visibility::Visibility)->Self {
         let source_start=std::time::Instant::now();

@@ -179,6 +179,25 @@ impl Visibility {
         }
         Some(visible)
     }
+    /// I17 host prototype: for the 64 viewing clusters starting at `first`, the word of bits
+    /// `sees(first + k, to)` for every target cluster `to` (bit k), written into `out`.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn seen_by_block(&self, first: usize, out: &mut [u64]) {
+        out.fill(0);
+        for k in 0..64.min(self.clusters.saturating_sub(first)) {
+            let from = first + k;
+            let row = &self.rows[from * self.stride..from * self.stride + self.stride];
+            for (byte, &bits) in row.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let to = byte * 8 + bits.trailing_zeros() as usize;
+                    if to < self.clusters { out[to] |= 1 << k; }
+                    bits &= bits - 1;
+                }
+            }
+            out[from] |= 1 << k;
+        }
+    }
     fn sees(&self, from: usize, to: usize) -> bool {
         from == to || self.rows[from * self.stride + to / 8] & (1 << (to % 8)) != 0
     }
