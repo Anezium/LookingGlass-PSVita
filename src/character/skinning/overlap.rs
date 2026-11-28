@@ -1566,6 +1566,31 @@ mod tests {
 
     #[test]
     #[cfg(feature = "vita_renderer")]
+    fn lazy_layout_starts_unparked_and_repins_on_listed_map_switches() {
+        crate::render::vita_renderer::with_config(|config| {
+            config.sim_overlap_normal = true;
+            config.sim_overlap_lazy_layout = true;
+        }, || {
+            startup(2, false);
+            for (listed, masks, moved) in [
+                (false, [0x20000, 0x40000], false),
+                (true, [0x40000, 0x20000], true),
+                (true, [0x40000, 0x20000], false),
+                (false, [0x20000, 0x40000], true),
+                (true, [0x40000, 0x20000], true),
+            ] {
+                assert_eq!(park_cpu1(listed), (masks, moved));
+                let mut second_on_worker_one = false;
+                cpu_pair(|| {}, || {
+                    second_on_worker_one = std::thread::current().name() == Some("skin-persistent-1");
+                });
+                assert_eq!(second_on_worker_one, !listed);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "vita_renderer")]
     fn each_install_moves_the_workers_to_its_map_masks() {
         use crate::skin_worker::Worker;
         crate::render::vita_renderer::with_config(|config| config.sim_overlap_normal = true, || {

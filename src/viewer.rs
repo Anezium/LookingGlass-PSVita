@@ -1560,25 +1560,34 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     let mut snapshots_were_enabled = false;
     let mut acoustic_view = None;
     #[cfg(feature = "vita_renderer")]
-    let sim_overlap = crate::render::vita_renderer::config().sim_overlap;
-    #[cfg(not(feature = "vita_renderer"))]
-    let sim_overlap = false;
-    let mut sim_audit = sim_audit::Audit::new();
-    let mut sim_worker = sim_overlap.then(|| blocked_step::Worker::new(&sim_audit)).transpose()?;
-    let mut pending: Option<lag_frame::Frame> = None;
-    #[cfg(feature = "vita_renderer")]
     let layout_config = crate::render::vita_renderer::config();
     #[cfg(feature = "vita_renderer")]
+    let (sim_overlap, lazy_sim_layout) = (layout_config.sim_overlap, layout_config.sim_overlap_lazy_layout);
+    #[cfg(not(feature = "vita_renderer"))]
+    let (sim_overlap, lazy_sim_layout) = (false, false);
+    let mut sim_audit = sim_audit::Audit::new();
+    let mut sim_worker = start_sim_worker(sim_overlap, lazy_sim_layout, &sim_audit)?;
+    let mut pending: Option<lag_frame::Frame> = None;
+    #[cfg(feature = "vita_renderer")]
     let mut reserved_visit = None;
+    #[cfg(feature = "vita_renderer")]
+    let mut lazy_spawn_failed = false;
     macro_rules! commit_sim_layout {
         ($map:expr, $visit:expr) => {{
             #[cfg(feature = "vita_renderer")]
             if layout_config.sim_overlap_normal {
                 assert!(pending.is_none(), "layout switch before retained presentation drained");
-                assert!(sim_worker.as_ref().is_some_and(blocked_step::Worker::idle));
                 let map = $map;
                 let visit = $visit.id();
-                let reserved = layout_config.sim_overlap_maps.iter().any(|name| name == map);
+                let listed = layout_config.sim_overlap_maps.iter().any(|name| name == map);
+                let layout = prepare_sim_layout_worker(&mut sim_worker, lazy_sim_layout, listed,
+                    &mut lazy_spawn_failed, || blocked_step::Worker::new(&sim_audit));
+                let reserved = layout.reserved();
+                match layout {
+                    SimLayout::Spawned => eprintln!("[lg/sim-worker] map={map} visit={visit} spawned=lazy"),
+                    SimLayout::SpawnFailed(error) => eprintln!("[lg/sim-worker] map={map} visit={visit} spawn_failed={error:#} fallback=serial"),
+                    SimLayout::Serial | SimLayout::Reserved => {}
+                }
                 let ([skin0, skin1], repinned) = crate::character::skinning::overlap::park_cpu1(reserved);
                 reserved_visit = reserved.then_some(visit);
                 let workers = if reserved { 1 } else { 2 };
@@ -6610,6 +6619,57 @@ mod snapshot_dispatch_tests {
     }
 }
 
+fn start_sim_worker(
+    overlap: bool,
+    lazy_layout: bool,
+    audit: &sim_audit::Audit,
+) -> Result<Option<blocked_step::Worker>> {
+    (overlap && !lazy_layout).then(|| blocked_step::Worker::new(audit)).transpose()
+}
+
+#[cfg(feature = "vita_renderer")]
+enum SimLayout {
+    Serial,
+    Reserved,
+    Spawned,
+    SpawnFailed(anyhow::Error),
+}
+
+#[cfg(feature = "vita_renderer")]
+impl SimLayout {
+    fn reserved(&self) -> bool {
+        matches!(self, Self::Reserved | Self::Spawned)
+    }
+}
+
+#[cfg(feature = "vita_renderer")]
+fn prepare_sim_layout_worker(
+    worker: &mut Option<blocked_step::Worker>,
+    lazy_layout: bool,
+    listed: bool,
+    lazy_spawn_failed: &mut bool,
+    spawn: impl FnOnce() -> Result<blocked_step::Worker>,
+) -> SimLayout {
+    if let Some(worker) = worker {
+        assert!(worker.idle());
+        return if listed { SimLayout::Reserved } else { SimLayout::Serial };
+    }
+    assert!(lazy_layout, "lag layout without its sim worker");
+    if !listed || *lazy_spawn_failed {
+        return SimLayout::Serial;
+    }
+    match spawn() {
+        Ok(started) => {
+            *worker = Some(started);
+            SimLayout::Spawned
+        }
+        Err(error) => {
+            *lazy_spawn_failed = true;
+            SimLayout::SpawnFailed(error)
+        }
+    }
+}
+
 #[cfg(feature = "vita_renderer")]
 fn assert_unload_ready(pending_retained: bool, sim_worker: Option<&blocked_step::Worker>) {
     assert!(!pending_retained, "scene unload before retained presentation drained");
@@ -6622,6 +6682,75 @@ fn assert_unload_ready(pending_retained: bool, sim_worker: Option<&blocked_step:
 #[cfg(all(test, feature = "vita_renderer"))]
 mod unload_ready_tests {
     use super::*;
+
+    #[test]
+    fn lazy_layout_quit_before_any_listed_install_has_no_worker() {
+        let audit = sim_audit::Audit::default();
+        let mut worker = start_sim_worker(true, true, &audit).unwrap();
+        assert!(worker.is_none());
+        let layout = prepare_sim_layout_worker(&mut worker, true, false, &mut false,
+            || panic!("spawn on an unlisted visit"));
+        assert!(matches!(layout, SimLayout::Serial));
+        assert_unload_ready(false, worker.as_ref());
+        assert!(worker.is_none());
+    }
+
+    #[test]
+    fn lazy_layout_spawns_once_and_joins_on_quit() {
+        let audit = sim_audit::Audit::default();
+        let mut worker = start_sim_worker(true, true, &audit).unwrap();
+        let mut spawn_failed = false;
+        let mut attempts = 0;
+        for (listed, spawned, present) in [
+            (false, false, false),
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let layout = prepare_sim_layout_worker(&mut worker, true, listed, &mut spawn_failed, || {
+                attempts += 1;
+                blocked_step::Worker::new_with_exit_probe(&audit, Some(Box::new(|| {
+                    panic!("sim worker exit probe");
+                })))
+            });
+            assert_eq!(matches!(layout, SimLayout::Spawned), spawned);
+            assert_eq!(layout.reserved(), listed);
+            assert_eq!(worker.is_some(), present);
+            assert_unload_ready(false, worker.as_ref());
+        }
+        assert_eq!(attempts, 1);
+        assert!(!spawn_failed);
+        // A detached thread cannot propagate its exit panic to the viewer.
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker.take())))
+            .expect_err("viewer quit must join the sim worker");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"sim worker exit probe"));
+    }
+
+    #[test]
+    fn lazy_spawn_failure_keeps_later_visits_serial() {
+        let mut worker = None;
+        let mut spawn_failed = false;
+        let layout = prepare_sim_layout_worker(&mut worker, true, true, &mut spawn_failed,
+            || Err(std::io::Error::other("injected spawn failure").into()));
+        assert!(!layout.reserved());
+        assert!(matches!(layout, SimLayout::SpawnFailed(error) if error.to_string() == "injected spawn failure"));
+        assert!(spawn_failed);
+        for listed in [false, true, true] {
+            let layout = prepare_sim_layout_worker(&mut worker, true, listed, &mut spawn_failed,
+                || panic!("spawn retried after failure"));
+            assert!(matches!(layout, SimLayout::Serial));
+            assert_unload_ready(false, worker.as_ref());
+            assert!(worker.is_none());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "lag layout without its sim worker")]
+    fn eager_layout_requires_its_worker() {
+        prepare_sim_layout_worker(&mut None, false, false, &mut false,
+            || panic!("eager layout attempted a late spawn"));
+    }
 
     #[test]
     fn scene_unload_accepts_idle_worker_and_exit_after_drop() {

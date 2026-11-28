@@ -355,8 +355,15 @@ def compare_files(off, lag, label, expected_files, expect_jpeg=True, fixed_saved
     }
 
 
+def lag_config(lag_map, lazy_layout):
+    if lazy_layout:
+        return dict(skin_workers=2, sim_overlap=True, sim_overlap_normal=True,
+                    sim_overlap_lazy_layout=True, sim_overlap_maps=[lag_map])
+    return dict(skin_workers=1, sim_overlap=True, sim_overlap_maps=[lag_map])
+
+
 def verify_reload(binary, data_dir, config_path, sim_path, out_root, case_name,
-                  slot_name, off_bytes, lag_bytes, lag_map='potears2'):
+                  slot_name, off_bytes, lag_bytes, lag_map='potears2', *, lazy_layout=False):
     assert off_bytes == lag_bytes, f'{case_name}: reload source bytes differ'
     filename = f'{slot_name}.json'
     reload_env = dict(
@@ -402,7 +409,7 @@ def verify_reload(binary, data_dir, config_path, sim_path, out_root, case_name,
         play_lag = run_viewer(
             binary, data_dir, config_path, sim_path, out_root / f'{case_name}_replay_lag',
             tape_src=tape,
-            overrides=dict(skin_workers=1, sim_overlap=True, sim_overlap_maps=[lag_map]),
+            overrides=lag_config(lag_map, lazy_layout),
             extra_env=dict(LOOKING_GLASS_TRANSITION_RESUME='1'),
         )
         compare_channels(play_off, play_lag, f'{case_name}:reload-replay(OFF vs LAG1)')
@@ -432,6 +439,7 @@ def main():
     ap.add_argument('--sim', required=True)
     ap.add_argument('--tape', required=True, help='Path to a2-04.lgtape (potears2)')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--lazy-layout', action='store_true', help='use lazy normal overlap with two skin workers')
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -454,7 +462,7 @@ def main():
     tape_quit59 = tapes_dir / 'potears2_quit59.lgtape'
     slice_tape(args.tape, tape_quit59, 60, quit_frame=55)
 
-    lag_overrides = dict(skin_workers=1, sim_overlap=True, sim_overlap_maps=['potears2'])
+    lag_overrides = lag_config('potears2', args.lazy_layout)
     write_env = dict(LOOKING_GLASS_REPLAY_WRITES='1', LOOKING_GLASS_SAVE_FIXED_AT=FIXED_SAVED_AT)
     results = []
 
@@ -486,7 +494,7 @@ def main():
             reload_summary = verify_reload(
                 args.binary, args.data, args.config, args.sim, out, name,
                 slot_name, off['files'][rel_file]['raw'], lag['files'][rel_file]['raw'],
-                lag_map=rmap,
+                lag_map=rmap, lazy_layout=args.lazy_layout,
             )
         row = dict(
             case=name,
@@ -674,6 +682,7 @@ def main():
         binary=str(args.binary),
         binary_sha256=sha256_bytes(Path(args.binary).read_bytes()),
         fixed_saved_at=int(FIXED_SAVED_AT),
+        overlap_config=lag_overrides,
         cases=results,
         writer_off_vs_on_finale_equal=True,
         writer_off_vs_delayed_finale_equal=True,

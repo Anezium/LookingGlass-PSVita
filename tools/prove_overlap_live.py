@@ -10,6 +10,10 @@ visits dispatch and retain.
 replay: the PotEars2 tape crossing the same maps by natural exits, OFF against the normal
 layout, exact on every oracle channel, with dispatch and retention only on listed visits.
 
+route: record from PotEars1 with scheduled natural exits to PotEars2 and Hedge3. Replay
+the same tape with eager and lazy normal layout, checking exact channels, per-visit retention,
+the first lazy spawn and both repins.
+
 ui: host live play on PotEars2 with the normal layout and lag one admitted, driven through the UI
 states that heads of a listed visit can now reach (review S34 F1). `LOOKING_GLASS_LIVE_KEYS` holds
 keys at the framework capture, as physical keys arrive, so the real Start (Escape) path runs,
@@ -62,9 +66,16 @@ ROLLBACK_FRAMES = (120, 200, 300, 480)
 REPLAY_EXITS = ','.join(f'{f}:natural-exit={m}' for f, m in zip((400, 800, 1200, 1600), EXIT_ORDER))
 
 
-def normal_config(base):
-    config = dict(base, sim_overlap=True, sim_overlap_normal=True, sim_overlap_maps=LISTED,
+def normal_overrides(lazy_layout, listed_maps=LISTED):
+    config = dict(sim_overlap=True, sim_overlap_normal=True, sim_overlap_maps=listed_maps,
                   skin_workers=2)
+    if lazy_layout:
+        config['sim_overlap_lazy_layout'] = True
+    return config
+
+
+def normal_config(base, lazy_layout):
+    config = dict(base, **normal_overrides(lazy_layout))
     assert config['skin_overlap'] and config['audio_pcm_worker']
     assert config['audio_producer_affinity'] == 0x40000
     return config
@@ -181,7 +192,7 @@ def epochs(stdout, owner_frames=()):
 
 def run_live(args, out):
     base = json.loads(Path(args.config).read_text())
-    config = normal_config(base)
+    config = normal_config(base, args.lazy_layout)
     tap_env = dict(LOOKING_GLASS_LIVE_EPOCH_TAPS='1', LOOKING_GLASS_SIM_AUDIT='1',
                    LOOKING_GLASS_SIM_FENCE_EVERY='9')
     live_args = ['--map', 'potears2', '--new-game', '--frames', '600']
@@ -244,8 +255,7 @@ def run_replay(args, out):
     base = json.loads(Path(args.config).read_text())
     plan = dict(LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS=REPLAY_EXITS, LOOKING_GLASS_SIM_AUDIT='1')
     arms = {}
-    for name, overrides in (('off', {}), ('lag', dict(sim_overlap=True, sim_overlap_normal=True,
-                                                       sim_overlap_maps=LISTED, skin_workers=2))):
+    for name, overrides in (('off', {}), ('lag', normal_overrides(args.lazy_layout))):
         arms[name] = saves.run_viewer(args.binary, args.data, args.config, args.sim,
                                       out / f'replay_{name}', tape_src=args.tape,
                                       overrides=overrides, extra_env=plan, timeout_s=900)
@@ -266,6 +276,59 @@ def run_replay(args, out):
     return dict(multimap_replay=summary)
 
 
+
+def run_route(args, out):
+    route = ['potears1', 'potears2', 'hedge3']
+    env = dict(TAPE_TIME, LOOKING_GLASS_SIM_AUDIT='1',
+               LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS='80:natural-exit=potears2,210:natural-exit=hedge3')
+    tape_name = 'potears1-potears2-hedge3.lgtape'
+    recording = out / 'route_record'
+    common = (args.binary, args.data, args.config, args.sim)
+    saves.run_viewer(*common, recording, replay_record=tape_name, replay_start='chapter:potears1',
+                     stop_after=300, extra_env=dict(env, LOOKING_GLASS_REPLAY_SYNTH='1'))
+    tape = recording / 'private' / tape_name
+    arms = {}
+    summaries = {}
+    for name, lazy in (('eager', False), ('lazy', True)):
+        arm = arms[name] = saves.run_viewer(*common, out / f'route_{name}', tape_src=tape,
+                                           overrides=normal_overrides(lazy), extra_env=env)
+        rows, counts = visits(arm['stdout_lines'], arm['stderr_lines'])
+        assert [row['map'] for row in rows] == route, (name, rows)
+        assert rows[0]['visit'] < rows[1]['visit'] < rows[2]['visit'], (name, rows)
+        check_visits(rows, counts, name)
+        log = arm['stderr_lines']
+        spawns = [line for line in log if line.startswith('[lg/sim-worker]')]
+        listed_visit = rows[1]['visit']
+        assert spawns == ([f'[lg/sim-worker] map=potears2 visit={listed_visit} spawned=lazy'] if lazy else []), spawns
+        layouts = [line for line in log if line.startswith('[lg/skin-layout]')]
+        ordered_positions = [log.index(line) for line in layouts[:1] + spawns + layouts[1:]]
+        assert ordered_positions == sorted(ordered_positions), (name, layouts, spawns)
+        expected_layouts = [
+            (0x20000, 0x40000, not lazy),
+            (0x40000, 0x20000, True),
+            (0x20000, 0x40000, True),
+        ]
+        assert layouts == [
+            f"[lg/skin-layout] map={row['map']} visit={row['visit']} "
+            f"skin-0={skin0:#x} skin-1={skin1:#x} repinned={str(moved).lower()}"
+            for row, (skin0, skin1, moved) in zip(rows, expected_layouts)
+        ], (name, layouts)
+        endings = [line for line in arm['stdout_lines'] if line.startswith('[lg/replay] done ')]
+        assert len(endings) == 1 and 'reason=tape-end' in endings[0] and 'result=PASS' in endings[0], endings
+        assert arm['checks'] and arm['events'], (name, 'missing replay checks or events')
+        summaries[name] = dict(visits=rows, overlap=counts, spawns=spawns, layouts=layouts,
+                               replay=endings[0])
+
+    eager, lazy = arms['eager'], arms['lazy']
+    saves.compare_channels(eager, lazy, 'unlisted_to_listed_route')
+    for channel in ('checks', 'events', 'census'):
+        assert eager[channel] == lazy[channel], f'route: {channel} differ'
+    assert summaries['eager']['overlap'] == summaries['lazy']['overlap'], summaries
+    return dict(route=summaries, tape_sha256=hashlib.sha256(tape.read_bytes()).hexdigest(),
+                frames=lazy['frames'], checks=len(lazy['checks']), events=len(lazy['events']),
+                channels_exact=True)
+
+
 def sim_events(arm):
     return [json.loads(line.split(' ', 1)[1]) for line in arm['stdout_lines']
             if line.startswith('SIM_EVENT ')]
@@ -275,7 +338,7 @@ def run_controls(args, out):
     """I6 controls on a PotEars2 tape prefix with the normal layout admitted by the replay."""
     tape = out / 'potears2-400.lgtape'
     saves.slice_tape(args.tape, tape, 400)
-    lag = dict(sim_overlap=True, sim_overlap_normal=True, sim_overlap_maps=LISTED, skin_workers=2)
+    lag = normal_overrides(args.lazy_layout)
 
     def arm(name, overrides, env, timeout_s=300):
         work = out / name
@@ -368,21 +431,29 @@ UI_LINE = re.compile(r'^LIVE_UI frame=(\d+) t=([0-9.]+) map=(\S+) paused=(\w+) m
 UI_STATES = ('paused', 'inventory', 'menu', 'escape', 'dead', 'muted')
 # Seconds after the first live capture. Enter and E (Cross and Triangle on the Vita) are held as
 # skip keys at entry; Escape is Start, Tab is Select, I is the inventory, P pauses, M mutes.
-UI_KEYS = ','.join(['0:Enter:3', '3.5:E:1.5', '6:P:0.1', '8:P:0.1', '10:I:0.1', '12:I:0.1',
-                    '14:Tab:0.1', '16:Tab:0.1', '18:Escape:0.1', '21:Escape:0.1']
-                   + [f'{t}:Enter:0.1' for t in range(24, 35)] + ['37:M:0.1', '40:M:0.1'])
+UI_START_KEYS = ['0:Enter:3', '3.5:E:1.5', '6:P:0.1', '8:P:0.1', '10:I:0.1', '12:I:0.1',
+                 '14:Tab:0.1', '16:Tab:0.1', '18:Escape:0.1', '21:Escape:0.1']
+UI_KEYS = ','.join(UI_START_KEYS + [f'{t}:Enter:0.1' for t in range(24, 35)]
+                   + ['37:M:0.1', '40:M:0.1'])
 UI_DIE_FRAME = 2600
 
 
 def run_ui(args, out):
     base = json.loads(Path(args.config).read_text())
-    config = normal_config(base)
+    config = normal_config(base, args.lazy_layout)
     assert config['save_preview'] == 'throttled', 'the frozen preview frame needs save_preview throttled'
+    keys, die_frame = UI_KEYS, UI_DIE_FRAME
+    if args.tower_pacing:
+        keys = ','.join(UI_START_KEYS + [f'{t}:Enter:0.1' for t in range(33, 51)]
+                        + ['55:M:0.25', '59:M:0.25'])
+        die_frame = 410
+    if args.ui_die_frame is not None:
+        die_frame = args.ui_die_frame
     stdout, stderr, elapsed = launch(
         args.binary, args.data, config, args.sim, out / 'ui_states_live',
         ['--map', 'potears2', '--new-game', '--frames', '5200'],
-        dict(LOOKING_GLASS_SIM_AUDIT='1', LOOKING_GLASS_LIVE_KEYS=UI_KEYS,
-             LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS=f'{UI_DIE_FRAME}:die'), timeout_s=900)
+        dict(LOOKING_GLASS_SIM_AUDIT='1', LOOKING_GLASS_LIVE_KEYS=keys,
+             LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS=f'{die_frame}:die'), timeout_s=900)
     assert not any('panicked' in line for line in stdout + stderr), 'panic in the UI-state run'
     heads = []
     for line in stdout:
@@ -427,7 +498,7 @@ def run_ui(args, out):
                                           and e['generation'] == 0 for e in events), 'no frozen serial frame'
     order = [states[n]['first_frame'] for n in ('paused', 'inventory', 'menu', 'escape', 'dead', 'muted')]
     assert order == sorted(order), states
-    assert states['dead']['first_frame'] >= UI_DIE_FRAME
+    assert states['dead']['first_frame'] >= die_frame
     retry = [line for line in stderr if '"kind":"death-retry"' in line and '"event":"end"' in line]
     assert len(retry) == 1 and '"success":true' in retry[0], 'no death retry from the death screen'
     rows, counts = visits(stdout, stderr)
@@ -436,7 +507,7 @@ def run_ui(args, out):
     skip_heads = [h for h in heads if h['t'] - heads[0]['t'] < 5.0]
     summary = dict(states=states, visits=rows, overlap=counts, heads=len(heads),
                    dispatch=len(dispatch), pending=len(pending), scripted_heads=sum(h['scripted'] for h in heads),
-                   skip_held_heads=len(skip_heads), elapsed_s=elapsed, keys=UI_KEYS, die_frame=UI_DIE_FRAME)
+                   skip_held_heads=len(skip_heads), elapsed_s=elapsed, keys=keys, die_frame=die_frame)
     print('ui_states_live', json.dumps(summary), flush=True)
     return dict(ui_states_live=summary)
 
@@ -506,7 +577,7 @@ def edit_tape(src, dst, presses=(), holds=(), bind=None):
 
 def run_mute(args, out):
     """The mute fix on the PotEars2 tape: muted from the start and toggled twice by M."""
-    lag = dict(sim_overlap=True, sim_overlap_normal=True, sim_overlap_maps=LISTED, skin_workers=2)
+    lag = normal_overrides(args.lazy_layout)
     toggled = out / 'a2-04-mute-toggles.lgtape'
     edit_tape(args.tape, toggled, presses=[(f, KEY_BITS['M']) for f in MUTE_PRESSES], bind={MUTE_ROW: 'M'})
     plan = dict(LOOKING_GLASS_SIM_AUDIT='1', **TAPE_TIME)
@@ -578,7 +649,7 @@ def scene_summary(stdout, stderr, label):
 def run_scene(args, out):
     base = json.loads(Path(args.config).read_text())
     # Test-only coverage: centipede1 is listed here, never in a shipped profile.
-    lag = dict(sim_overlap=True, sim_overlap_normal=True, sim_overlap_maps=[SCENE_MAP], skin_workers=2)
+    lag = normal_overrides(args.lazy_layout, [SCENE_MAP])
     report = {}
     action = dict(LOOKING_GLASS_SIM_AUDIT='1', LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS=f'{SCENE_FRAME}:scene={SCENE_THREAD}')
     skipped_tape = out / 'centipede1-scene-skip.lgtape'
@@ -602,8 +673,9 @@ def run_scene(args, out):
         print('scene', label, json.dumps(summary), flush=True)
         shutil.rmtree(out / f'{label}_off')
         shutil.rmtree(out / f'{label}_lag')
-    config = dict(normal_config(base), sim_overlap_maps=[SCENE_MAP])
-    for label, keys in (('live_watched', SCENE_LIVE_WATCH), ('live_skipped', SCENE_LIVE_SKIP)):
+    config = dict(normal_config(base, args.lazy_layout), sim_overlap_maps=[SCENE_MAP])
+    skip_keys = ','.join(f'{t}:Enter:3' for t in range(8, 113, 4)) if args.tower_pacing else SCENE_LIVE_SKIP
+    for label, keys in (('live_watched', SCENE_LIVE_WATCH), ('live_skipped', skip_keys)):
         env = dict(action, LOOKING_GLASS_LIVE_KEYS=keys)
         stdout, stderr, elapsed = launch(args.binary, args.data, config, args.sim, out / label,
                                          ['--map', SCENE_MAP, '--new-game', '--frames', '3000'], env, timeout_s=900)
@@ -638,18 +710,24 @@ def run_scene(args, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('live', 'replay', 'controls', 'ui', 'mute', 'scene'))
+    parser.add_argument('mode', choices=('live', 'replay', 'controls', 'ui', 'mute', 'scene', 'route'))
     for name in ('binary', 'data', 'config', 'sim', 'out'):
         parser.add_argument(f'--{name}', required=True)
     parser.add_argument('--tape')
+    parser.add_argument('--lazy-layout', action='store_true', help='enable lazy layout in the normal overlap arms')
+    parser.add_argument('--tower-pacing', action='store_true', help='use the slower live UI and scene key schedules')
+    parser.add_argument('--ui-die-frame', type=int, help='UI mode: override the death injection frame for host pacing')
     parser.add_argument('--scene-tape', help='scene mode: a centipede1 tape (fp-centipede1-01)')
     args = parser.parse_args()
+    if args.ui_die_frame is not None and (args.mode != 'ui' or not 0 < args.ui_die_frame < 5200):
+        parser.error('--ui-die-frame requires UI mode and a frame between 1 and 5199')
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report = dict(live=run_live, replay=run_replay, controls=run_controls, ui=run_ui, mute=run_mute,
-                  scene=run_scene)[args.mode](args, out)
+                  scene=run_scene, route=run_route)[args.mode](args, out)
     report.update(binary=str(args.binary),
-                  binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest())
+                  binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest(),
+                  lazy_layout=args.lazy_layout or args.mode == 'route')
     (out / f'{args.mode}-proof.json').write_text(json.dumps(report, indent=2) + '\n')
     print('PASS', args.mode, flush=True)
 

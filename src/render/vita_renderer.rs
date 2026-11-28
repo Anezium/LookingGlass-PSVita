@@ -591,6 +591,10 @@ pub struct Config {
     /// Buffer stamped simulation and presentation timings until viewer teardown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub diag_sim_timing: bool,
+    /// Start with the unlisted-map skin worker masks and create the sim worker on the first
+    /// listed map install. Requires sim_overlap_normal. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sim_overlap_lazy_layout: bool,
     /// Replay this tape file instead of the pad. Empty: off.
     pub replay_play: String,
     /// Where a recording or opted-in live diagnostic starts: "save:<slot>" or "chapter:<map>[$<entrance>][@<difficulty>]".
@@ -873,6 +877,7 @@ impl Default for Config {
             sim_overlap_live: false,
             sim_overlap_cap_30: false,
             diag_sim_timing: false,
+            sim_overlap_lazy_layout: false,
             replay_play: String::new(),
             replay_start: String::new(),
             replay_check_every: 30,
@@ -960,6 +965,8 @@ impl Config {
             "phase_census_window requires replay_play, explicit positive spike frame bounds, and phase_census off");
         ensure!(!self.sim_overlap || self.replay_record.is_empty(), "replay_record and sim_overlap are exclusive");
         ensure!(!self.sim_overlap || self.renderer == "vita", "sim_overlap requires renderer=vita");
+        ensure!(!self.sim_overlap_lazy_layout || self.sim_overlap_normal,
+            "sim_overlap_lazy_layout requires sim_overlap_normal");
         ensure!(!self.sim_overlap_normal || (
             self.sim_overlap && !self.sim_overlap_maps.is_empty()
                 && !self.diag_overlap && !self.sim_overlap_live
@@ -5592,6 +5599,31 @@ mod tests {
         let both = br#"{"replay_record":"play.lgtape","replay_start":"chapter:potears2","sim_overlap":true}"#;
         let error = parse_runtime_config(both).err().expect("recording with overlap was accepted");
         assert_eq!(error.to_string(), "replay_record and sim_overlap are exclusive");
+    }
+
+    #[test]
+    fn lazy_sim_layout_requires_normal_overlap_and_starts_with_unreserved_masks() {
+        let default = Config::default();
+        assert!(!default.sim_overlap_lazy_layout);
+        assert!(serde_json::to_value(default).unwrap().get("sim_overlap_lazy_layout").is_none());
+        let error = parse_runtime_config(br#"{"sim_overlap_lazy_layout":true}"#)
+            .err().expect("lazy layout was accepted without normal overlap");
+        assert_eq!(error.to_string(), "sim_overlap_lazy_layout requires sim_overlap_normal");
+
+        let release = include_bytes!("../../configs/PL-release.json");
+        assert!(!parse_runtime_config(release).unwrap().0.sim_overlap_lazy_layout);
+        let mut profile: serde_json::Value = serde_json::from_slice(release).unwrap();
+        assert!(profile.get("sim_overlap_lazy_layout").is_none());
+        profile["sim_overlap_lazy_layout"] = true.into();
+        let (lazy, _) = parse_runtime_config(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(lazy.sim_overlap_lazy_layout);
+
+        for (enabled, expected) in [(false, [0x40000, 0x20000]), (true, [0x20000, 0x40000])] {
+            with_config(|config| {
+                config.sim_overlap_normal = true;
+                config.sim_overlap_lazy_layout = enabled;
+            }, || assert_eq!([crate::skin_worker::mask(0), crate::skin_worker::mask(1)], expected));
+        }
     }
 
     #[test]
