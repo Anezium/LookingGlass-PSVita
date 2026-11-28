@@ -6019,6 +6019,8 @@ interactions
     audio.finish()?;
     drop(outgoing);
     memory.finish(true);
+    #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+    crate::log_card::flush();
     Ok(())
 }
 

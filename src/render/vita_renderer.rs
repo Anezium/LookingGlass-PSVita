@@ -608,6 +608,12 @@ pub struct Config {
     pub quality:String,
     pub opaque_order:String,
     pub world_alpha:bool,
+    #[cfg(target_os = "vita")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub log_to_card: bool,
+    #[cfg(target_os = "vita")]
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub log_to_card_path: String,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -854,6 +860,10 @@ impl Default for Config {
             world_viewport_scale: 1.,
             depth_sentinel: false, scaled_depth_fix: true, scaled_target: "resolve".into(),
             render_scale:0.75,msaa_samples:1,quality:"low".into(),opaque_order:"front_to_back".into(),world_alpha:true,
+            #[cfg(target_os = "vita")]
+            log_to_card: false,
+            #[cfg(target_os = "vita")]
+            log_to_card_path: String::new(),
         }
     }
 }
@@ -1157,11 +1167,19 @@ pub fn config() -> &'static Config {
 pub fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
+        #[cfg(target_os = "vita")]
+        crate::log_card::begin_config();
         let parsed = read_runtime_config(std::path::Path::new(CONFIG_PATH), crate::config_input::MissingFile::for_platform());
         let c = parsed.unwrap_or_else(|e| {
             eprintln!("[lg/vita-renderer] invalid config {CONFIG_PATH}: {e:#}; using defaults");
             Config::default()
         });
+        #[cfg(target_os = "vita")]
+        let c = {
+            let mut c = c;
+            c.log_to_card = crate::log_card::configure(c.log_to_card, &c.log_to_card_path);
+            c
+        };
         for line in config_log_lines(&c) {
             println!("{line}");
         }
