@@ -140,6 +140,13 @@ impl Art {
         self.idle = self.idle.fork();
         self.shell_emit = self.shell_emit.fork();
     }
+    pub(super) fn reset_for_restore(&mut self) {
+        self.clear();
+        self.wand.reset_render_cache();
+        for prop in self.walls.iter_mut().chain(&mut self.jacks).chain(&mut self.shell) {
+            prop.reset_render_cache();
+        }
+    }
     pub fn wand(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.wand.draw_frame(pose, scale, fullbright, time, true);
     }

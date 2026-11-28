@@ -1115,6 +1115,19 @@ impl Puppet {
     pub(crate) fn surface_visible(&mut self, name: &str, visible: bool) {
         self.overrides.hidden.insert(name.to_lowercase(), !visible);
     }
+    pub(crate) fn reset_render_cache(&mut self) {
+        self.reset_effects();
+        self.model.skin_identity = Default::default();
+        self.model.current_skin = None;
+        self.model.live_skin_current = false;
+        self.model.visible.fill(false);
+        self.model.electric_attachments = Vec::new();
+        self.model.electric_props = Vec::new();
+        self.model.blink.apply(&mut self.model.meshes, 0., false);
+        for prop in self.model.props.values_mut().chain(self.model.attachments.iter_mut().map(|(_, _, prop)| prop)) {
+            prop.reset_render_cache();
+        }
+    }
     pub(crate) fn reset_effects(&mut self) {
         if let Some(effect) = &self.model.own_effect {
             self.model.own_effect = Some(effect.fork());

@@ -65,6 +65,12 @@ impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
     }
+    pub(super) fn reset_for_restore(&mut self) {
+        self.clear();
+        for prop in &mut self.props {
+            prop.reset_render_cache();
+        }
+    }
     pub fn draw(
         &mut self,
         simulation: (&bomb::State, &bomb::Data),

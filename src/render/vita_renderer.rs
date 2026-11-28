@@ -546,6 +546,9 @@ pub struct Config {
     pub texture_cache: String,
     /// One upload per resolved asset path for the duration of a load.
     pub load_texture_share: bool,
+    /// Keep the active character's loaded resources across an in-game save restore.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alice_asset_reuse: bool,
     pub route_heading_lock:bool,
     /// Input-only diagnostic: recover recorded world wishes without camera waits.
     pub route_world_wish: bool,
@@ -826,6 +829,7 @@ impl Default for Config {
             shader_cache_namespace:String::new(),
             texture_cache:"off".into(),
             load_texture_share: false,
+            alice_asset_reuse: false,
             route_heading_lock:true,
             route_world_wish: false,
             replay_record: String::new(),

@@ -1269,7 +1269,16 @@ impl Restored {
         crate::loading_screen::run_ready(Self::build_async(assets, game, true))
     }
     /// `build` with its stage boundaries open to a loading frame.
-    pub async fn build_async(assets: &mut Assets, mut game: Game, install_voices: bool) -> Result<Self> {
+    pub async fn build_async(assets: &mut Assets, game: Game, install_voices: bool) -> Result<Self> {
+        Self::build_transition(assets, game, install_voices, None).await
+    }
+
+    pub(crate) async fn build_transition(
+        assets: &mut Assets,
+        mut game: Game,
+        install_voices: bool,
+        reusable: Option<&mut Option<Character>>,
+    ) -> Result<Self> {
         let mut timing = crate::startup::Phase::new("save_restore");
         let (level, migrate) = prepare(assets, &mut game, true)?;
         timing.mark("prepare_migrate");
@@ -1308,16 +1317,32 @@ impl Restored {
         timing.mark("npc_models_restore");
         crate::loading_screen::between("npc_models_restore").await;
         crate::transition_memory::fault("npcs")?;
-        let mut alice = Character::load(assets)?;
-        alice.restore(&game.character)?;
-        world.set_weapon_obstacles(alice.ice_targets());
-        alice.power_appearance(&game.stats);
+        let fresh = if let Some(alice) = reusable.as_deref().and_then(Option::as_ref) {
+            alice.validate_reuse(&game.character)?;
+            None
+        } else {
+            let mut alice = Character::load(assets)?;
+            alice.restore(&game.character)?;
+            world.set_weapon_obstacles(alice.ice_targets());
+            alice.power_appearance(&game.stats);
+            Some(alice)
+        };
         timing.mark("alice_models_restore");
         crate::loading_screen::between("alice_models_restore").await;
         crate::transition_memory::fault("alice")?;
         let steam = crate::particles::Steam::load(assets, &scene.map)?;
         timing.mark("steam_textures");
         crate::transition_memory::fault("steam")?;
+        let alice = match fresh {
+            Some(alice) => alice,
+            None => {
+                let mut alice = reusable.and_then(Option::take).expect("validated reusable character")
+                    .restore_reused(&game.character);
+                world.set_weapon_obstacles(alice.ice_targets());
+                alice.power_appearance(&game.stats);
+                alice
+            }
+        };
         Ok(Self {
             scene,
             world,

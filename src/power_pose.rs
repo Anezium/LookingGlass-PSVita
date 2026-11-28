@@ -420,6 +420,14 @@ impl Art {
             }
         }
     }
+    pub(crate) fn reset_render_cache(&mut self, meshes: &mut [Option<Mesh>]) {
+        self.skin(meshes, &State::fresh());
+        self.aura.remaining.set(0.);
+        self.cup.1.reset_render_cache();
+        for attachment in &mut self.props {
+            attachment.prop.reset_render_cache();
+        }
+    }
     pub fn atmosphere(&self, camera: Vec3) {
         self.aura.camera.set(camera);
     }

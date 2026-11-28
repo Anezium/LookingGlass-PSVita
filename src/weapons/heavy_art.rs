@@ -188,6 +188,13 @@ impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
     }
+    pub(super) fn reset_for_restore(&mut self) {
+        self.clear();
+        self.beam.core.reset_render_cache();
+        for prop in &mut self.props {
+            prop.reset_render_cache();
+        }
+    }
     pub fn load(a: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<Self> {
         let mut props = vec![];
         for (name, clip) in [

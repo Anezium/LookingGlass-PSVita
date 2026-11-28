@@ -273,6 +273,10 @@ impl Art {
     pub(crate) fn reset_emitter(&mut self) {
         self.bubbles = self.bubbles.fork();
     }
+    pub(crate) fn reset_for_restore(&mut self) {
+        self.reset_emitter();
+        self.shell.reset_render_cache();
+    }
     pub fn atmosphere(&self, atmosphere: &Atmosphere, camera: Vec3) {
         *self.view.borrow_mut() = (atmosphere.clone(), camera);
     }

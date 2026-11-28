@@ -68,6 +68,14 @@ pub struct Acting {
 pub(crate) struct Art {
     props: BTreeMap<String, Prop>,
 }
+impl Art {
+    pub(crate) fn reset_render_cache(&mut self) {
+        for prop in self.props.values_mut() {
+            prop.reset_render_cache();
+        }
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct State {
     idle: f32,
@@ -130,7 +138,7 @@ impl Acting {
             hurt: false,
         }, Art { props }))
     }
-    pub fn restore(&mut self, state: &State) -> Result<()> {
+    pub(crate) fn validate_snapshot(&self, state: &State) -> Result<()> {
         ensure!(
             state.idle.is_finite() && state.idle >= 0. && state.weapon <= UNARMED,
             "Invalid saved idle performance"
@@ -145,11 +153,18 @@ impl Acting {
                 "Invalid saved gesture time"
             );
         }
+        Ok(())
+    }
+    pub fn restore(&mut self, state: &State) -> Result<()> {
+        self.validate_snapshot(state)?;
+        self.restore_validated(state);
+        Ok(())
+    }
+    pub(crate) fn restore_validated(&mut self, state: &State) {
         self.state = state.clone();
         self.health = None;
         self.hurt = false;
         self.cues.clear();
-        Ok(())
     }
     pub fn reset(&mut self) {
         self.state = State::default();

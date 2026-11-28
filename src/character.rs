@@ -657,6 +657,11 @@ impl AliceSim {
         self.actions.restore(&s.actions)?;
         self.acting.restore(&s.acting)?;
         self.visuals.restore(&s.projectiles)?;
+        self.restore_pose(s);
+        Ok(())
+    }
+
+    fn restore_pose(&mut self, s: &Snapshot) {
         self.animator.restore(&s.animator);
         self.face_time = s.face_time;
         self.mouth = 0.;
@@ -664,7 +669,6 @@ impl AliceSim {
         self.anchors = s.anchors;
         self.viewmodel = s.viewmodel.clone();
         self.water = Default::default();
-        Ok(())
     }
 
     #[must_use = "true means the owner must clear the heavy, ice and bomb emitter history (art-side write)"]
@@ -1446,6 +1450,73 @@ impl Character {
         self.art.visual_art.clear();
         self.art.water_art.reset_emitter();
         Ok(())
+    }
+
+    pub(crate) fn validate_reuse(&self, snapshot: &Snapshot) -> Result<()> {
+        snapshot.validate(self.sim.skeleton.bones.len())?;
+        self.sim.actions.validate_snapshot(&snapshot.actions)?;
+        self.sim.acting.validate_snapshot(&snapshot.acting)?;
+        snapshot.projectiles.validate()
+    }
+
+    /// Commit a validated restore. The old runtime is still available for
+    /// rollback until the destination builder calls this after its final fault point.
+    pub(crate) fn restore_reused(self, snapshot: &Snapshot) -> Self {
+        let Self { sim, mut art } = self;
+        // Exhaustive so a new runtime field must be classified here.
+        let AliceSim {
+            foot_rig, mut acting, face, sound_events, mut power_pose, skeleton, mut animator,
+            scale, mut actions, visuals, upper, tags,
+            body_arena: _, body_scratch: _, weapon_notice: _, foot_state: _,
+            mouth: _, face_time: _, power_remaining: _, facing: _, anchors: _, viewmodel: _, water: _,
+        } = sim;
+        actions.time_stopped = false;
+        actions.restore_validated(&snapshot.actions);
+        acting.reset();
+        acting.restore_validated(&snapshot.acting);
+        animator.unarmed = false;
+        power_pose.state = snapshot.power.clone();
+        let mut visuals = visuals.fresh_runtime();
+        visuals.restore_validated(&snapshot.projectiles);
+        let mut sim = AliceSim {
+            body_arena: Default::default(),
+            body_scratch: Vec::new(),
+            weapon_notice: None,
+            foot_rig,
+            foot_state: snapshot.feet.clone(),
+            acting,
+            face,
+            mouth: 0.,
+            face_time: snapshot.face_time,
+            sound_events,
+            power_pose,
+            power_remaining: 0.,
+            skeleton,
+            animator,
+            scale,
+            facing: snapshot.facing,
+            actions,
+            visuals,
+            upper,
+            tags,
+            anchors: snapshot.anchors,
+            viewmodel: snapshot.viewmodel.clone(),
+            water: Default::default(),
+        };
+        sim.animator.restore(&snapshot.animator);
+
+        art.body_input = None;
+        art.snapshot_visit = Default::default();
+        art.skin_identity = Default::default();
+        #[cfg(any(debug_assertions, not(target_os = "vita")))]
+        { art.require_body_input = false; }
+        art.power_art.reset_render_cache(&mut art.meshes);
+        art.face.apply(&mut art.meshes, 0., false);
+        art.water_art.reset_for_restore();
+        art.visual_art.reset_for_restore();
+        art.acting.reset_render_cache();
+        art.atmosphere(&Default::default(), Vec3::ZERO);
+        Self { sim, art }
     }
 
     pub fn die(&mut self) {
