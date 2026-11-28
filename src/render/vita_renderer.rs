@@ -395,11 +395,11 @@ pub struct Config {
     /// Draw autosprite and autosprite2 world and sky-room surfaces facing the camera, as the
     /// desktop renderer does every frame, instead of their load-time facing (the hatter1 torch
     /// collapses to a sliver, the jlair2 flames hang at their authored angle). Their groups keep
-    /// the same (parameter, rank, cell) split - draw count unchanged - but the geometry moves
-    /// from the immutable world buffers into one small stream rewritten each frame with the
-    /// desktop billboard math. A picture change (owner approval 2026-11-28). Batches whose
-    /// deforms also move vertices, or that ride a model matrix, scripted motion or vertex
-    /// animation, stay frozen and are counted at load. Default off.
+    /// the same (parameter, rank, cell) split and use bounds that cover every facing. Visible
+    /// world alpha groups use a stream rewritten with the desktop billboard math when the
+    /// eye moves. A picture change (owner approval 2026-11-28). Batches with an opaque world
+    /// stage, a vertex-moving deform, a model matrix, scripted motion or vertex animation
+    /// stay frozen and are counted at load. Default off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub autosprite_live: bool,
     pub cell_size: f32,
@@ -1773,16 +1773,7 @@ impl Renderer {
                 .filter(|d| matches!(d, Deform::Sprite(_) | Deform::WaveNormal(..)))
                 .count()
                 + b.deforms.len().saturating_sub(1);
-            // `autosprite_live`: a batch this stream can re-face exactly. The billboard runs
-            // on the authored corners, so anything that moves vertices on the CPU or rides a
-            // matrix would compose differently (the shader would move the billboarded
-            // positions; the desktop moves before the billboard): those stay frozen.
-            let sprite_locked = c.autosprite_live.then(|| {
-                b.deforms.iter().find_map(|d| if let Deform::Sprite(lock) = d { Some(*lock) } else { None })
-            }).flatten().filter(|_| {
-                b.animation.is_none() && b.motion.is_none() && b.model.is_none()
-                    && !b.deforms.iter().any(|d| matches!(d, Deform::Wave(..) | Deform::Move(..) | Deform::Bulge(..)))
-            });
+            let sprite_locked = if c.autosprite_live { sprite_stream::world_sprite_lock(b) } else { None };
             let sprite = sprite_locked.is_some();
             if c.autosprite_live && b.deforms.iter().any(|d| matches!(d, Deform::Sprite(_))) {
                 if sprite { autosprite_streamed += 1; } else { autosprite_frozen += 1; }
@@ -2798,17 +2789,16 @@ impl Renderer {
             count("vita_world_parameter_reuses", self.alpha_order.len() as u64 - builds);
         }
         water_probe::add(|f| &mut f.parameter_time, probe_parameters);
-        // `autosprite_live`: re-face the sprite quads and upload the stream once per frame;
-        // the alpha pass of the same frame reuses the upload (and, when the FX pipeline
-        // holds the alpha draws, that upload is what its later submission reads).
-        if let Some(sprites) = self.sprites.as_mut() {
+        // The alpha list has passed PVS, frustum and pixel-size culling. Upload before
+        // either direct alpha draws or the later retained FX submission reads the stream.
+        if let Some(sprites) = self.sprites.as_mut().filter(|sprites| {
+            alpha && sprites.needs_rewrite(eye, &self.alpha_order, &self.groups)
+        }) {
             let started = MetricInstant::now();
-            let bytes = {
-                let gl = unsafe { get_internal_gl() };
-                sprites.rewrite(gl.quad_context, eye, time)
-            };
+            let gl = unsafe { get_internal_gl() };
+            let bytes = sprites.rewrite(gl.quad_context, eye);
             count("vita_world_autosprite_rewrite_ns", started.elapsed().as_nanos() as u64);
-            if bytes > 0 { count("vita_world_autosprite_upload_bytes", bytes as u64); }
+            count("vita_world_autosprite_upload_bytes", bytes as u64);
         }
         // Uniform values are program storage. These programs are private to
         // this Renderer; sky, FX and HUD use other programs. Alpha uses this same

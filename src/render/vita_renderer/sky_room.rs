@@ -404,7 +404,7 @@ impl SkyRoom {
                     let first = moving.0.len();
                     let Some((base_element, indices, _, _, source)) = pack(&mut moving, b, &ranges) else { continue };
                     let quads = sprite_stream::quads_of_batch(b, locked, first, &source);
-                    let (min, max) = sprite_stream::covering_bounds(&quads, b.bounds);
+                    let (min, max) = sprite_stream::covering_bounds(&quads, b.bounds, false);
                     set.sprite_quads.extend(quads);
                     sprites_streamed += 1;
                     (STREAM, base_element, indices, min, max)
@@ -546,12 +546,13 @@ impl SkyRoom {
             resources.pipelines.push(pipeline);
             CopyPass { shader, pipeline, target: None }
         });
-        println!("[lg/sky-live] map_props={} sets={} vertices={vertices} layer_triangles={triangles} gpu_bytes={gpu_bytes} pipelines={} animated_props={animated} frozen_sprites={sprites} face_shaders={} alpha={} scale={} copy_program={} lite_program={}",
+        let frozen_sprites = sprites - sprites_streamed;
+        println!("[lg/sky-live] map_props={} sets={} vertices={vertices} layer_triangles={triangles} gpu_bytes={gpu_bytes} pipelines={} animated_props={animated} frozen_sprites={frozen_sprites} face_shaders={} alpha={} scale={} copy_program={} lite_program={}",
             scene.sky_props.len(), sets.len(), pipelines.len(), faces.as_ref().map_or(0, |f| f.batches.len()),
             c.sky_live_alpha, c.sky_live_scale, copy.is_some(), lite.is_some());
         if c.autosprite_live {
             let quads: usize = sets.iter().map(|s| s.sprite_quads.len()).sum();
-            println!("[lg/sky-live] autosprite_live streamed_batches={sprites_streamed} quads={quads} frozen={}", sprites - sprites_streamed);
+            println!("[lg/sky-live] autosprite_live streamed_batches={sprites_streamed} quads={quads} frozen={frozen_sprites}");
         }
         Some(Self { sets, faces, pipelines, copy, lite, atlas: scene.atlas.raw_miniquad_id(), current: None })
     }

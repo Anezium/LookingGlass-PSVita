@@ -4,11 +4,10 @@
 //! load facing: the hatter1 torch collapses to a sliver seen edge-on, and the jlair2
 //! flames hang at their authored angle. The desktop renderer re-faces them every frame
 //! after the deforms (`render.rs`'s billboard), and this key does the same for the batches
-//! it covers. Their groups keep the exact key-off (parameter, rank, cell) split - the draw
-//! count cannot change - but their geometry moves from the immutable world buffers into
-//! one small stream (Stream vertices, Immutable indices, the `sky_live` room pattern),
-//! and each frame the quads are rewritten from their authored corners with the same
-//! `axial_positions`/`facing_positions` the desktop draw calls, then uploaded once.
+//! it covers. Their groups keep the (parameter, rank, cell) split and use bounds that
+//! cover the full sweep of their new facing. World alpha geometry moves into one small
+//! stream. When a group is visible and the eye has moved, the quads are rewritten from
+//! their authored corners with the desktop's billboard math and uploaded once.
 //!
 //! Covered: retained world batches whose deforms carry a Sprite and nothing that would
 //! compose differently with the billboard - no wave/bulge/move deform (the shader applies
@@ -38,52 +37,71 @@ pub(super) struct PendingSprites {
 pub(super) struct SpriteStream {
     vertex: BufferId,
     index: BufferId,
-    /// Kept for the host world-packet proof, which resolves each group's draw range.
     pub(super) template: Vec<WorldVertex>,
+    /// Kept for the host world-packet proof, which resolves each group's draw range.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     pub(super) indices: Vec<u16>,
     quads: Vec<Quad>,
     bytes: usize,
-    /// Bits of the last rewrite's camera and time. The opaque and alpha passes of one
-    /// frame share both, so the second rewrites and uploads nothing.
-    camera: [u32; 3],
-    time: u32,
+    camera: Option<[u32; 3]>,
 }
 impl SpriteStream {
-    /// Vertices are uploaded each frame, indices once - the same pair the sky-live room
-    /// stream uses, so vitaGL orphans the vertex buffer the same way.
+    /// An empty Stream VBO selects miniquad's compact stream path on Vita. Each full
+    /// upload then uses glBufferData, which lets vitaGL retire the old backing.
     pub(super) fn new(ctx: &mut dyn RenderingBackend, resources: &mut ConstructionResources,
                       template: Vec<WorldVertex>, indices: Vec<u16>, quads: Vec<Quad>) -> Self {
         let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream,
-            BufferSource::slice(&template));
+            BufferSource::empty::<WorldVertex>(template.len()));
+        ctx.buffer_update(vertex, BufferSource::slice(&template));
         let index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable,
             BufferSource::slice(&indices));
         resources.buffers.extend([vertex, index]);
         let bytes = template.len() * std::mem::size_of::<WorldVertex>() + indices.len() * 2;
-        Self { vertex, index, template, indices, quads, bytes, camera: [u32::MAX; 3], time: u32::MAX }
+        Self {
+            vertex, index, template, quads, bytes, camera: None,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            indices,
+        }
     }
     pub(super) fn buffers(&self) -> (BufferId, BufferId) { (self.vertex, self.index) }
     pub(super) fn bytes(&self) -> usize { self.bytes }
     pub(super) fn quads(&self) -> usize { self.quads.len() }
     pub(super) fn vertices(&self) -> usize { self.template.len() }
-    /// Rewrite the quads for `camera` and upload the template. Returns the bytes pushed;
-    /// zero when this camera and time were already uploaded.
-    pub(super) fn rewrite(&mut self, ctx: &mut dyn RenderingBackend, camera: Vec3, time: f32) -> usize {
-        let bits = camera.to_array().map(f32::to_bits);
-        if self.camera == bits && self.time == time.to_bits() { return 0; }
-        self.camera = bits;
-        self.time = time.to_bits();
+    /// Only the alpha pass can reference these buffers. An unchanged eye can reuse the
+    /// previous upload even when the simulation clock advances or all groups go offscreen.
+    pub(super) fn needs_rewrite(&self, camera: Vec3, order: &[(f32, usize)], groups: &[Group]) -> bool {
+        self.camera != Some(camera.to_array().map(f32::to_bits))
+            && order.iter().any(|&(_, id)| groups[id].bindings.index_buffer == self.index)
+    }
+    pub(super) fn rewrite(&mut self, ctx: &mut dyn RenderingBackend, camera: Vec3) -> usize {
         for quad in &self.quads {
             for (id, position) in quad.ids.iter().zip(reface(quad, camera)) {
                 self.template[*id as usize].position = position.to_array();
             }
         }
         ctx.buffer_update(self.vertex, BufferSource::slice(&self.template));
+        self.camera = Some(camera.to_array().map(f32::to_bits));
         self.template.len() * std::mem::size_of::<WorldVertex>()
     }
     pub(super) fn delete(&mut self, ctx: &mut dyn RenderingBackend) {
         ctx.delete_buffer(self.vertex);
         ctx.delete_buffer(self.index);
     }
+}
+/// A batch with an opaque stage stays together in immutable storage. The opaque list
+/// can cache the backing address for direct GXM draws, and later stages may depth-test
+/// against that batch's opaque geometry.
+pub(super) fn world_sprite_lock(batch: &crate::render::Batch) -> Option<bool> {
+    if batch.animation.is_some() || batch.motion.is_some() || batch.model.is_some()
+        || batch.deforms.iter().any(|d| matches!(d, Deform::Wave(..) | Deform::Move(..) | Deform::Bulge(..)))
+        || batch.layers.iter().any(|layer| opaque_stage(&layer.spec))
+    {
+        return None;
+    }
+    batch.deforms.iter().find_map(|deform| match deform {
+        Deform::Sprite(locked) => Some(*locked),
+        _ => None,
+    })
 }
 /// The quad's new world-space positions: the desktop math, locked or free.
 pub(super) fn reface(quad: &Quad, camera: Vec3) -> [Vec3; 4] {
@@ -104,23 +122,30 @@ pub(super) fn reface_through(quad: &Quad, camera: Vec3, pose: Mat4, inverse: Mat
     };
     faced.map(|position| inverse.transform_point3(position))
 }
-/// Bounds covering every billboard facing of `quads`: a sphere per quad around its own
-/// center, sized by the farthest authored corner, with the axial midpoints' excursions
-/// included and a margin for skewed quads. The authored box when nothing re-faces.
-pub(super) fn covering_bounds(quads: &[Quad], fallback: (Vec3, Vec3)) -> (Vec3, Vec3) {
+/// Bounds covering every facing and the authored vertices. World autosprite2 corners
+/// sweep around their own edge midpoint. For sky poses keep the room's spherical bound
+/// because the desktop chooses its axis from the transformed corners.
+pub(super) fn covering_bounds(quads: &[Quad], fallback: (Vec3, Vec3), world: bool) -> (Vec3, Vec3) {
     let (mut min, mut max) = fallback;
     for quad in quads {
         let center = quad.corners.iter().map(|&corner| corner).sum::<Vec3>() / 4.;
         let mut radius = quad.corners.iter().map(|corner| corner.distance(center)).fold(0., f32::max);
         if quad.locked {
-            let first = usize::from(quad.corners[0].distance_squared(quad.corners[1])
-                > quad.corners[1].distance_squared(quad.corners[2]));
+            let first = usize::from(!(quad.corners[0].distance_squared(quad.corners[1])
+                <= quad.corners[1].distance_squared(quad.corners[2])));
             let ids = [first, (first + 1) % 4, (first + 2) % 4, (first + 3) % 4];
             let [a, b, c, d] = ids.map(|i| quad.corners[i]);
             let lower = (a + b) * 0.5;
             let upper = (c + d) * 0.5;
             let low_radius = a.distance(b) * 0.5;
             let high_radius = c.distance(d) * 0.5;
+            if world {
+                let low = Vec3::splat(low_radius + 1.);
+                let high = Vec3::splat(high_radius + 1.);
+                min = min.min(lower - low).min(upper - high);
+                max = max.max(lower + low).max(upper + high);
+                continue;
+            }
             radius = radius.max(((lower - center).length_squared() + low_radius * low_radius).sqrt());
             radius = radius.max(((upper - center).length_squared() + high_radius * high_radius).sqrt());
         } else {
@@ -192,7 +217,7 @@ pub(super) fn build(ctx: &mut dyn RenderingBackend, resources: &mut Construction
         ensure!(offset + p.geometry.vertices.len() <= u16::MAX as usize,
             "autosprite stream exceeds u16 vertices");
         let batch_quads = std::mem::take(&mut sprite.quads);
-        let bounds = covering_bounds(&batch_quads, (p.geometry.min, p.geometry.max));
+        let bounds = covering_bounds(&batch_quads, (p.geometry.min, p.geometry.max), true);
         template.append(&mut p.geometry.vertices);
         let base = indices.len() as i32;
         indices.extend(p.geometry.indices.drain(..).map(|id| id + offset as u16));
@@ -240,6 +265,40 @@ mod tests {
             model: None,
         }
     }
+    #[test]
+    fn opaque_and_depth_writing_cutout_stages_keep_the_batch_immutable() {
+        let mut batch = quad_batch([Vec3::ZERO; 4], &[]);
+        let layer = |spec| crate::render::Layer { spec, textures: Vec::new(), material: 0, lit: false };
+        batch.layers.push(layer(Stage { blend: Blend::Add, ..Stage::default() }));
+        assert_eq!(world_sprite_lock(&batch), Some(false));
+
+        batch.layers.push(layer(Stage { blend: Blend::Opaque, ..Stage::default() }));
+        assert_eq!(world_sprite_lock(&batch), None);
+
+        let cutout = &mut batch.layers[1].spec;
+        cutout.blend = Blend::Alpha;
+        cutout.alpha_test = 2;
+        cutout.depth_write = true;
+        assert_eq!(world_sprite_lock(&batch), None);
+
+        batch.layers[1].spec.depth_write = false;
+        assert_eq!(world_sprite_lock(&batch), Some(false));
+    }
+
+    #[test]
+    fn axial_world_bounds_follow_the_edge_midpoints() {
+        let quad = Quad {
+            ids: [0, 1, 2, 3],
+            corners: [vec3(-8., 0., -32.), vec3(8., 0., -32.),
+                vec3(8., 0., 32.), vec3(-8., 0., 32.)],
+            locked: true,
+            uvs: [Vec2::ZERO; 4],
+        };
+        let (min, max) = covering_bounds(&[quad], (vec3(-8., 0., -32.), vec3(8., 0., 32.)), true);
+        assert_eq!(min, vec3(-9., -9., -41.));
+        assert_eq!(max, vec3(9., 9., 41.));
+    }
+
     /// One four-vertex face packs to one quad in authored order, and the shared desktop
     /// math places each new corner at the free billboard's exact radius from the center.
     #[test]
@@ -300,7 +359,11 @@ mod tests {
         };
         for locked in [true, false] {
             quad.locked = locked;
-            let (min, max) = covering_bounds(std::slice::from_ref(&quad), (Vec3::ZERO, Vec3::ZERO));
+            let authored = quad.corners.iter().fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(min, max), &corner| (min.min(corner), max.max(corner)));
+            let quads = std::slice::from_ref(&quad);
+            let (min, max) = covering_bounds(quads, authored, true);
+            let (room_min, room_max) = covering_bounds(quads, authored, false);
             for step in 0..24 {
                 let angle = step as f32 * std::f32::consts::TAU / 24.;
                 let camera = vec3(angle.cos(), angle.sin(), 0.3) * 250. + vec3(-2372., 2622., -435.);
@@ -314,12 +377,12 @@ mod tests {
                     * Mat4::from_quat(Quat::from_rotation_z(0.7)) * Mat4::from_translation(-Vec3::ONE);
                 let room = reface_through(&quad, camera, pose, pose.inverse());
                 for position in room {
-                    assert!(min.cmple(position).all() && position.cmple(max).all(),
-                        "locked={locked} posed corner {position:?} outside {min:?}..{max:?}");
+                    assert!(room_min.cmple(position).all() && position.cmple(room_max).all(),
+                        "locked={locked} posed corner {position:?} outside {room_min:?}..{room_max:?}");
                 }
             }
         }
         // Nothing to re-face: the authored box.
-        assert_eq!(covering_bounds(&[], (Vec3::ONE, Vec3::splat(2.))), (Vec3::ONE, Vec3::splat(2.)));
+        assert_eq!(covering_bounds(&[], (Vec3::ONE, Vec3::splat(2.)), true), (Vec3::ONE, Vec3::splat(2.)));
     }
 }
