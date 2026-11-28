@@ -46,6 +46,8 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,--section-start=.init_array=0x82180000");
         if std::env::var_os("CARGO_FEATURE_VITA_RENDERER").is_some() {
             println!("cargo:rustc-link-arg=-Wl,--wrap=invoke_splashscreen");
+            println!("cargo:rustc-link-arg=-Wl,--wrap=_write_r");
+            println!("cargo:rustc-link-arg=-Wl,--wrap=_exit");
         }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
