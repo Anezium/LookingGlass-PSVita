@@ -662,6 +662,16 @@ mod tests {
         assert!(fog_free(&p, &u), "NaN fails the call's guard");
     }
     #[test]
+    fn grouped_distance_scan_keeps_the_first_failure_and_counts_the_batch() {
+        let mut vertices = vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 11];
+        for (index, scanned) in [1, 5, 5, 5, 5, 9, 9, 9, 9, 10, 11].into_iter().enumerate() {
+            vertices[index].position.x = f32::NAN;
+            assert_eq!(scan_distances(&vertices, Vec3::ZERO, 1.), (Some(index), scanned));
+            vertices[index].position.x = 0.;
+        }
+        assert_eq!(scan_distances(&vertices, Vec3::ZERO, 1.), (None, 11));
+    }
+    #[test]
     fn fog_cache_reuses_only_live_geometry_and_exact_distance_evidence() {
         let mut p = pass();
         p.mesh.vertices.resize(32, p.mesh.vertices[0]);
