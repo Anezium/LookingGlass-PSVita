@@ -3955,13 +3955,13 @@ mod tests {
     use super::*;
     #[test]
     fn fast_load_keys_default_off_and_require_booleans() {
-        let check = |bytes: &[u8], collision, pvs| {
+        let check = |bytes: &[u8], collision: bool, pvs: bool| {
             let config = parse_runtime_config(bytes).unwrap().0;
             assert_eq!(config.collision_build_fast, collision);
             assert_eq!(config.pvs_compile_fast, pvs);
             let json = serde_json::to_value(config).unwrap();
-            assert_eq!(json.get("collision_build_fast").and_then(|v| v.as_bool()), collision.then_some(true));
-            assert_eq!(json.get("pvs_compile_fast").and_then(|v| v.as_bool()), pvs.then_some(true));
+            assert_eq!(json.get("collision_build_fast"), collision.then_some(&serde_json::Value::Bool(true)));
+            assert_eq!(json.get("pvs_compile_fast"), pvs.then_some(&serde_json::Value::Bool(true)));
         };
         check(b"{}", false, false);
         check(br#"{"collision_build_fast":false,"pvs_compile_fast":true}"#, false, true);
