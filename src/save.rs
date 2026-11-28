@@ -1340,6 +1340,7 @@ impl Restored {
                     .restore_reused(&game.character);
                 world.set_weapon_obstacles(alice.ice_targets());
                 alice.power_appearance(&game.stats);
+                timing.mark("alice_runtime_restore");
                 alice
             }
         };
