@@ -1,8 +1,9 @@
-use super::{valid_path, Buffer, FILE_LIMIT, PENDING_LIMIT};
+use super::{valid_path, Buffer, GAP_MAX, PENDING_LIMIT};
 use std::{
     ffi::{c_char, c_void, CString},
     io::{self, Write},
     sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard},
+    time::Instant,
 };
 
 const CONFIG_BUFFER: usize = 16 * 1024;
@@ -28,10 +29,12 @@ impl CardFile {
         status(fd).map(|()| Self(fd))
     }
 
-    fn sync_and_close(self) -> io::Result<()> {
-        let sync = status(unsafe { sceIoSyncByFd(self.0, 0) });
-        let close = status(unsafe { sceIoClose(self.0) });
-        sync.and(close)
+    fn sync(&self) -> io::Result<()> {
+        status(unsafe { sceIoSyncByFd(self.0, 0) })
+    }
+
+    fn close(self) -> io::Result<()> {
+        status(unsafe { sceIoClose(self.0) })
     }
 }
 
@@ -49,18 +52,27 @@ impl Write for CardFile {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(()) // Direct sceIoWrite. We sync the card when closing.
+        Ok(()) // Direct sceIoWrite. We sync the card explicitly.
     }
 }
 
 enum Capture {
     Off,
     Config(Buffer),
-    On(Buffer, CardFile),
+    On(Buffer),
 }
 
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CAPTURE: Mutex<Capture> = Mutex::new(Capture::Off);
+
+// Only flushers take this mutex. Writers can continue filling CAPTURE while
+// the staged bytes are on their way to the card.
+struct CardIo {
+    file: Option<CardFile>,
+    ready: Vec<u8>,
+}
+
+static CARD_IO: Mutex<CardIo> = Mutex::new(CardIo { file: None, ready: Vec::new() });
 
 fn capture() -> MutexGuard<'static, Capture> {
     CAPTURE.lock().unwrap_or_else(|error| error.into_inner())
@@ -74,97 +86,128 @@ pub(crate) fn begin_config() {
     }
 }
 
-pub(crate) fn configure(enabled: bool, path: &str) {
+pub(crate) fn configure(enabled: bool, path: &str) -> bool {
     CAPTURING.store(false, Ordering::Release);
     let initial = std::mem::replace(&mut *capture(), Capture::Off);
     if !enabled {
-        return;
+        return false;
     }
     if !valid_path(path) {
         eprintln!("[lg/log-card] invalid log_to_card_path; capture disabled");
-        return;
+        return false;
     }
     let mut bytes = match initial {
         Capture::Config(bytes) => bytes,
         _ => Buffer::new(),
     };
-    if let Err(error) = bytes.reserve(PENDING_LIMIT) {
-        eprintln!("[lg/log-card] reserving log buffer failed: {error}");
-        return;
+    let capacity = PENDING_LIMIT + GAP_MAX;
+    let mut ready = Vec::new();
+    if let Err(error) = bytes.reserve(capacity).and_then(|()| ready.try_reserve_exact(capacity)) {
+        eprintln!("[lg/log-card] reserving log buffers failed: {error}");
+        return false;
     }
     match CardFile::open(path) {
         Ok(file) => {
-            *capture() = Capture::On(bytes, file);
+            let mut sink = CARD_IO.lock().unwrap_or_else(|error| error.into_inner());
+            *sink = CardIo { file: Some(file), ready };
+            *capture() = Capture::On(bytes);
             CAPTURING.store(true, Ordering::Release);
+            drop(sink);
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 previous(info);
-                finish();
+                drain(Boundary::Panic);
             }));
+            true
         }
-        Err(error) => eprintln!("[lg/log-card] opening {path} failed: {error}"),
+        Err(error) => {
+            eprintln!("[lg/log-card] opening {path} failed: {error}");
+            false
+        }
     }
 }
 
-fn report_error(result: io::Result<()>) {
-    if let Err(error) = result {
-        // Capture is disabled and the state lock has been released.
-        let _ = writeln!(io::stderr(), "[lg/log-card] write or close failed: {error}");
-    }
+#[derive(Clone, Copy)]
+enum Boundary {
+    Flush,
+    Panic,
+    Exit,
 }
 
 pub(crate) fn flush() {
-    if !CAPTURING.load(Ordering::Acquire) {
-        return;
+    if CAPTURING.load(Ordering::Acquire) {
+        drain(Boundary::Flush);
     }
-    let mut state = capture();
-    if let Capture::On(bytes, file) = &mut *state {
-        if let Err(error) = bytes.drain(file, false) {
+}
+
+fn drain(boundary: Boundary) {
+    let exiting = matches!(boundary, Boundary::Exit);
+    let syncing = !matches!(boundary, Boundary::Flush);
+    let mut sink = CARD_IO.lock().unwrap_or_else(|error| error.into_inner());
+    let CardIo { file, ready } = &mut *sink;
+    let Some(card) = file.as_mut() else { return; };
+    {
+        let mut state = capture();
+        ready.clear();
+        if let Capture::On(bytes) = &mut *state {
+            bytes.stage(ready, syncing);
+        }
+        if exiting {
             CAPTURING.store(false, Ordering::Release);
-            if let Capture::On(_, file) = std::mem::replace(&mut *state, Capture::Off) {
-                let _ = file.sync_and_close();
-            }
-            drop(state);
-            report_error(Err(error));
+            *state = Capture::Off;
         }
     }
-}
 
-fn finish() {
-    // Concurrent exit and panic must wait until the active close has synced.
-    let mut state = capture();
-    CAPTURING.store(false, Ordering::Release);
-    if let Capture::On(mut bytes, mut file) = std::mem::replace(&mut *state, Capture::Off) {
-        let write = bytes.drain(&mut file, true);
-        let close = file.sync_and_close();
-        drop(state);
-        report_error(write.and(close));
+    let bytes = ready.len();
+    let start = Instant::now();
+    let write = card.write_all(ready);
+    let elapsed = start.elapsed();
+    let sync = if syncing { card.sync() } else { Ok(()) };
+    let close = if exiting {
+        file.take().map_or(Ok(()), CardFile::close)
+    } else {
+        Ok(())
+    };
+    let result = write.and(sync).and(close);
+    if result.is_err() && !exiting {
+        CAPTURING.store(false, Ordering::Release);
+        *capture() = Capture::Off;
+    }
+    drop(sink);
+
+    // Reporting can go back through the wrapper, so release both locks first.
+    if let Err(error) = result {
+        let _ = writeln!(io::stderr(), "[lg/log-card] write, sync or close failed: {error}");
+    } else if bytes != 0 && !exiting {
+        let _ = writeln!(io::stderr(), "[lg/log-card] flush bytes={bytes} ms={:.3}",
+            elapsed.as_secs_f64() * 1000.);
     }
 }
 
-// Both Rust's write() and newlib's FILE writes lower to _write_r. Mirror the
-// submitted bytes even if the regular sink fails. Leave its return and errno
-// alone, and never hold the state lock across a PrincessLog call.
+// Both Rust's write() and newlib's FILE writes lower to _write_r. Only the
+// accepted prefix is final; the caller can retry the tail or an interrupted call.
 #[no_mangle]
 unsafe extern "C" fn __wrap__write_r(
     reent: *mut c_void, fd: i32, bytes: *const u8, len: usize,
 ) -> isize {
-    if (fd == 1 || fd == 2) && len != 0 && CAPTURING.load(Ordering::Acquire) {
-        // The newlib ABI requires a readable buffer for the duration of write.
-        let input = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let accepted = unsafe { __real__write_r(reent, fd, bytes, len) };
+    if (fd == 1 || fd == 2) && accepted > 0 && accepted as usize <= len
+        && CAPTURING.load(Ordering::Acquire)
+    {
+        let input = unsafe { std::slice::from_raw_parts(bytes, accepted as usize) };
         match &mut *capture() {
             Capture::Off => {}
-            Capture::Config(buffer) => buffer.push(input, CONFIG_BUFFER, FILE_LIMIT),
-            Capture::On(buffer, _) => buffer.push(input, PENDING_LIMIT, FILE_LIMIT),
+            Capture::Config(buffer) => buffer.push(input, CONFIG_BUFFER),
+            Capture::On(buffer) => buffer.push(input, PENDING_LIMIT),
         }
     }
-    unsafe { __real__write_r(reent, fd, bytes, len) }
+    accepted
 }
 
 // Newlib calls _exit after running exit handlers and flushing its FILE streams.
 // This covers the normal return from main as well as std::process::exit.
 #[no_mangle]
 unsafe extern "C" fn __wrap__exit(status: i32) -> ! {
-    finish();
+    drain(Boundary::Exit);
     unsafe { __real__exit(status) }
 }

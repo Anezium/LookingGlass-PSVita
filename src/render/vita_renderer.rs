@@ -1168,7 +1168,11 @@ pub fn config() -> &'static Config {
             Config::default()
         });
         #[cfg(target_os = "vita")]
-        crate::log_card::configure(c.log_to_card, &c.log_to_card_path);
+        let c = {
+            let mut c = c;
+            c.log_to_card = crate::log_card::configure(c.log_to_card, &c.log_to_card_path);
+            c
+        };
         for line in config_log_lines(&c) {
             println!("{line}");
         }

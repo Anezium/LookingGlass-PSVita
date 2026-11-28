@@ -1,7 +1,10 @@
 //! Vita stdout/stderr mirror. The buffer is also exercised by the host unit gate.
-use std::io::{self, Write};
+use std::io::Write;
 
 const TRUNCATED: &[u8] = b"[lg/log-card] truncated\n";
+const GAP_PREFIX: &str = "[lg/log-card] dropped ";
+const GAP_SUFFIX: &str = " bytes\n";
+const GAP_MAX: usize = GAP_PREFIX.len() + 20 + GAP_SUFFIX.len();
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const PENDING_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -18,47 +21,65 @@ struct Buffer {
     bytes: Vec<u8>,
     complete: usize,
     written: usize,
+    dropped: usize,
     truncated: bool,
 }
 
 impl Buffer {
     fn new() -> Self {
-        Self { bytes: Vec::new(), complete: 0, written: 0, truncated: false }
+        Self { bytes: Vec::new(), complete: 0, written: 0, dropped: 0, truncated: false }
     }
 
     fn reserve(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
         self.bytes.try_reserve_exact(capacity - self.bytes.len())
     }
 
-    fn push(&mut self, bytes: &[u8], pending_limit: usize, file_limit: usize) {
+    fn push(&mut self, bytes: &[u8], pending_limit: usize) {
         if self.truncated {
             return;
         }
-        let room = pending_limit.min(file_limit - TRUNCATED.len() - self.written)
-            - self.bytes.len();
+        if self.dropped != 0 {
+            self.dropped = self.dropped.saturating_add(bytes.len());
+            return;
+        }
+
+        let file_room = FILE_LIMIT - TRUNCATED.len() - self.written;
+        let room = pending_limit.min(file_room) - self.bytes.len();
         let prefix = &bytes[..room.min(bytes.len())];
         if let Some(last) = prefix.iter().rposition(|&b| b == b'\n') {
             self.complete = self.bytes.len() + last + 1;
         }
         self.bytes.extend_from_slice(prefix);
         if prefix.len() < bytes.len() {
+            self.dropped = (self.bytes.len() - self.complete)
+                .saturating_add(bytes.len() - prefix.len());
             self.bytes.truncate(self.complete);
-            self.truncated = true;
+            self.truncated = file_room <= pending_limit;
         }
     }
 
-    fn drain(&mut self, out: &mut impl Write, finishing: bool) -> io::Result<()> {
+    // Both vectors are preallocated. Keep any partial line for the next flush
+    // and hand off the complete prefix without copying it.
+    fn stage(&mut self, ready: &mut Vec<u8>, finishing: bool) {
+        ready.clear();
         let end = if finishing { self.bytes.len() } else { self.complete };
-        out.write_all(&self.bytes[..end])?;
-        self.written += end;
-        self.bytes.drain(..end);
+        ready.extend_from_slice(&self.bytes[end..]);
+        std::mem::swap(&mut self.bytes, ready);
+        ready.truncate(end);
         self.complete = 0;
-        if self.truncated && self.written <= FILE_LIMIT - TRUNCATED.len() {
-            out.write_all(TRUNCATED)?;
-            // A later boundary or shutdown must never repeat the marker.
-            self.written = FILE_LIMIT;
+        self.written += end;
+
+        if self.dropped != 0 {
+            let gap_len = GAP_PREFIX.len() + self.dropped.ilog10() as usize + 1 + GAP_SUFFIX.len();
+            if !self.truncated && gap_len <= FILE_LIMIT - TRUNCATED.len() - self.written {
+                let _ = write!(ready, "{GAP_PREFIX}{}{GAP_SUFFIX}", self.dropped);
+                self.written += gap_len;
+            } else {
+                ready.extend_from_slice(TRUNCATED);
+                self.truncated = true;
+            }
+            self.dropped = 0;
         }
-        Ok(())
     }
 }
 
@@ -89,34 +110,51 @@ mod tests {
         }
     }
 
+    fn drain(buffer: &mut Buffer, out: &mut Vec<u8>, finishing: bool) {
+        let mut ready = Vec::with_capacity(PENDING_LIMIT + GAP_MAX);
+        buffer.stage(&mut ready, finishing);
+        out.extend_from_slice(&ready);
+    }
+
     #[test]
     fn log_card_keeps_partial_line_until_next_boundary() {
         let mut buffer = Buffer::new();
-        buffer.reserve(PENDING_LIMIT).unwrap();
+        buffer.reserve(PENDING_LIMIT + GAP_MAX).unwrap();
         let mut out = Vec::new();
-        buffer.push(b"stdout\nstder", PENDING_LIMIT, FILE_LIMIT);
-        buffer.drain(&mut out, false).unwrap();
+        buffer.push(b"stdout\nstder", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, false);
         assert_eq!(out, b"stdout\n");
-        buffer.push(b"r\nlast", PENDING_LIMIT, FILE_LIMIT);
-        buffer.drain(&mut out, false).unwrap();
-        buffer.drain(&mut out, true).unwrap();
+        buffer.push(b"r\nlast", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, false);
+        drain(&mut buffer, &mut out, true);
         assert_eq!(out, b"stdout\nstderr\nlast");
     }
 
     #[test]
-    fn log_card_truncates_on_line_boundary_at_both_limits() {
-        for (pending, committed) in [(12, 0), (PENDING_LIMIT, FILE_LIMIT - TRUNCATED.len() - 12)] {
-            let mut buffer = Buffer::new();
-            buffer.written = committed;
-            let mut out = Vec::new();
-            buffer.push(b"first\nsecond", pending, FILE_LIMIT);
-            buffer.drain(&mut out, false).unwrap();
-            buffer.push(b" unfinished\n", pending, FILE_LIMIT);
-            buffer.drain(&mut out, false).unwrap();
-            buffer.push(b"ignored\n", pending, FILE_LIMIT);
-            buffer.drain(&mut out, true).unwrap();
-            assert_eq!(out, b"first\n[lg/log-card] truncated\n");
-            assert!(committed + out.len() <= FILE_LIMIT);
-        }
+    fn log_card_recovers_from_pending_overflow_including_config_staging() {
+        let mut buffer = Buffer::new();
+        let mut out = Vec::new();
+        buffer.push(b"first\nunfinished", 12);
+        buffer.push(b" tail\n", 12);
+        drain(&mut buffer, &mut out, false);
+        buffer.push(b"second\n", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, false);
+        buffer.push(b"quit", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, true);
+        assert_eq!(out, b"first\n[lg/log-card] dropped 16 bytes\nsecond\nquit");
+    }
+
+    #[test]
+    fn log_card_keeps_one_terminal_marker_at_file_limit() {
+        let mut buffer = Buffer::new();
+        let committed = FILE_LIMIT - TRUNCATED.len() - 12;
+        buffer.written = committed;
+        let mut out = Vec::new();
+        buffer.push(b"first\nsecond unfinished\n", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, false);
+        buffer.push(b"ignored\n", PENDING_LIMIT);
+        drain(&mut buffer, &mut out, true);
+        assert_eq!(out, b"first\n[lg/log-card] truncated\n");
+        assert!(committed + out.len() <= FILE_LIMIT);
     }
 }
