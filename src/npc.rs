@@ -1117,6 +1117,46 @@ impl Puppet {
     pub(crate) fn surface_visible(&mut self, name: &str, visible: bool) {
         self.overrides.hidden.insert(name.to_lowercase(), !visible);
     }
+    /// Return a Dice summon puppet to its load-time state before Alice reuses it.
+    pub(crate) fn reset_summon_render_cache(&mut self) {
+        let Self { model, attachments, mouth, material: _, handoff, watch, overrides } = self;
+        *attachments = true;
+        *mouth = 0.;
+        *handoff = None; // Only the cinematic Alice starts with a handoff slot.
+        *watch = Default::default();
+        *overrides = Default::default();
+        // The shared material is configured by AliceArt before the next draw.
+
+        let ModelArt {
+            glow_subset: _, skin_identity, late_skin_overlays: _, afterimage_normals: _,
+            live_skin_current, current_skin, frozen, electric, burst, visible,
+            props, effects, magma_skins, own_effect, _material_layers, blink,
+            data: _, meshes, attachments, electric_attachments, electric_props,
+        } = model;
+        debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
+        for effect in own_effect.iter_mut().chain(effects.values_mut()) {
+            *effect = effect.fork();
+        }
+        *skin_identity = Default::default();
+        *current_skin = None;
+        *live_skin_current = true;
+        visible.fill(false);
+        for layer in _material_layers {
+            layer.reset_actor_cache();
+        }
+        if let Some(frozen) = frozen {
+            frozen.reset_render_cache();
+        }
+        if let Some(electric) = electric {
+            electric.reset_render_cache();
+        }
+        *electric_attachments = Vec::new();
+        *electric_props = Vec::new();
+        blink.apply(meshes, 0., false);
+        for prop in props.values_mut().chain(attachments.iter_mut().map(|(_, _, prop)| prop)) {
+            prop.reset_render_cache();
+        }
+    }
     pub(crate) fn reset_effects(&mut self) {
         if let Some(effect) = &self.model.own_effect {
             self.model.own_effect = Some(effect.fork());

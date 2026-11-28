@@ -17,6 +17,12 @@ pub(super) struct Aura {
     pub remaining: Cell<f32>,
 }
 impl Aura {
+    pub(super) fn reset_view(&self) {
+        let Self { texture: _, stage: _, deforms: _, camera, remaining } = self;
+        camera.set(Vec3::ZERO);
+        remaining.set(0.);
+    }
+
     pub fn load(
         assets: &mut Assets,
         specs: &BTreeMap<String, texture::MaterialSpec>,

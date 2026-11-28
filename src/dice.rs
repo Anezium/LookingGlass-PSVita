@@ -1074,6 +1074,18 @@ impl Art {
             atmosphere: Default::default(),
         })
     }
+    pub(crate) fn reset_for_restore(&mut self) {
+        let Self { puppets, shield, ice, trails: _, emitters, poof, spawn, atmosphere: _ } = self;
+        emitters.clear();
+        for effect in poof.iter_mut().chain(std::iter::once(spawn)) {
+            *effect = effect.fork();
+        }
+        for puppet in puppets {
+            puppet.reset_summon_render_cache();
+        }
+        shield.reset_render_cache();
+        ice.reset_render_cache();
+    }
     pub(crate) fn extract_render_pose(&self, input:&mut RenderInput) {
         input.puppet=input.demon.as_ref().map(|d| {
             let growth=match d.phase { Phase::Appear=>(d.time/0.7).clamp(0.01,1.), Phase::Vanish=>(1.-d.time/0.5).max(0.), _=>1. };

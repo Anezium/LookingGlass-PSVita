@@ -136,9 +136,20 @@ impl Art {
         })
     }
     pub fn clear(&mut self) {
-        self.stream = self.stream.fork();
-        self.idle = self.idle.fork();
-        self.shell_emit = self.shell_emit.fork();
+        let Self { stream, idle, shell_emit, .. } = self;
+        for emitter in [stream, idle, shell_emit] {
+            *emitter = emitter.fork();
+        }
+    }
+    pub(super) fn reset_for_restore(&mut self) {
+        self.clear();
+        let Self { walls, jacks, wand, shell, frozen, stream: _, idle: _, shell_emit: _,
+            swipe: _, atmosphere: _ } = self;
+        wand.reset_render_cache();
+        frozen.reset_render_cache();
+        for prop in walls.iter_mut().chain(jacks).chain(shell) {
+            prop.reset_render_cache();
+        }
     }
     pub fn wand(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.wand.draw_frame(pose, scale, fullbright, time, true);

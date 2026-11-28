@@ -263,7 +263,7 @@ impl Actions {
             jacks_clock: self.jacks_clock,
         }
     }
-    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+    pub(crate) fn validate_snapshot(&self, s: &Snapshot) -> Result<()> {
         ensure!(
             s.selected <= UNARMED
                 && s.pose.len() == self.pose.len()
@@ -324,33 +324,42 @@ impl Actions {
                 .all(|t| t.is_finite() && (0.0..=360.).contains(t)),
             "Invalid saved weapon cooldown"
         );
-        self.playing = s.playing.clone();
-        self.selected = s.selected;
-        self.pose = s.pose.clone();
-        self.start = s.start.clone();
-        self.variation = s.variation;
         ensure!(
             s.blade_clock
                 .is_none_or(|t| t.is_finite() && (0. ..=4.8).contains(&t)),
             "Invalid saved Blade recovery"
         );
-        self.blade_clock = s.migrated_blade_clock();
-        self.return_pending = false;
         ensure!(
             s.jack_clock
                 .is_none_or(|[age, cycle]| (cycle == 3. || cycle == 8.)
                     && (0. ..=cycle + 1.3).contains(&age)),
             "Invalid saved Jackbomb recovery"
         );
-        self.jack_clock = s.jack_clock;
-        self.jacks_clock = s.jacks_clock;
         ensure!(
             s.jacks_clock
                 .is_none_or(|[a, c]| (c == 2.5 || c == 6.5) && (0. ..=c + 1.3).contains(&a)),
             "Invalid saved Jacks recovery"
         );
-        self.cooldowns = s.cooldowns;
         Ok(())
+    }
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        self.validate_snapshot(s)?;
+        self.restore_validated(s);
+        Ok(())
+    }
+    pub(crate) fn restore_validated(&mut self, s: &Snapshot) {
+        let Self { clips: _, playing, selected, pose, start, variation, cooldowns,
+            blade_clock, jack_clock, jacks_clock, return_pending, time_stopped: _, available: _ } = self;
+        *playing = s.playing.clone();
+        *selected = s.selected;
+        *pose = s.pose.clone();
+        *start = s.start.clone();
+        *variation = s.variation;
+        *blade_clock = s.migrated_blade_clock();
+        *return_pending = false;
+        *jack_clock = s.jack_clock;
+        *jacks_clock = s.jacks_clock;
+        *cooldowns = s.cooldowns;
     }
     pub fn ready_to_attack(&self, selected: usize) -> bool {
         selected < 10
@@ -1071,6 +1080,15 @@ impl Prop {
             occurrences: PropOccurrences::default(),
         })
     }
+    pub(crate) fn reset_render_cache(&mut self) {
+        // Every draw that uses the scratch meshes animates them first.
+        let Self { _material_layers, geometry: _, meshes: _, occurrences, bounds: _, culled } = self;
+        *occurrences = PropOccurrences::default();
+        *culled = false;
+        for layer in _material_layers {
+            layer.reset_actor_cache();
+        }
+    }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
         self.geometry.point(attachment, tag, scale)
     }
@@ -1621,6 +1639,10 @@ impl Visuals {
     }
     pub fn restore(&mut self, s: &ProjectileSave) -> Result<()> {
         s.validate()?;
+        self.restore_validated(s);
+        Ok(())
+    }
+    pub(crate) fn restore_validated(&mut self, s: &ProjectileSave) {
         let s = s.migrated();
         self.clear();
         self.heavy = s.heavy;
@@ -1633,7 +1655,6 @@ impl Visuals {
         self.projectiles = s.projectiles;
         self.shots = s.shots;
         self.impacts = s.impacts;
-        Ok(())
     }
     pub(crate) fn load(assets: &mut Assets) -> Result<(Self, VisualArt)> {
         let mut props = Vec::new();
@@ -1690,18 +1711,41 @@ impl Visuals {
         let dice_data = crate::dice::Data::load(assets)?;
         let dice_art = crate::dice::Art::load(assets, &specs)?;
         let prop_geometry = props.iter().map(|p| Arc::clone(&p.geometry)).collect();
-        let sim = Self {
+        let sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        let art = VisualArt {
+            swipe_texture,
+            _swipe_surface: swipe_surface,
+            heavy_art,
+            ice_art,
+            bomb_art,
+            dice_art,
+            props,
+            effect_material,
+            spark_texture,
+            return_texture,
+            ice_data,
+            bomb_data,
+        };
+        Ok((sim, art))
+    }
+    fn with_assets(
+        ice_data: Arc<ice::Data>,
+        bomb_data: Arc<bomb::Data>,
+        dice_data: crate::dice::Data,
+        prop_geometry: Vec<Arc<PropGeometry>>,
+    ) -> Self {
+        Self {
             time_stopped: false,
             world_ratio: None,
             heavy: Default::default(),
             ice: Default::default(),
-            ice_data: Arc::clone(&ice_data),
+            ice_data,
             jacks: Default::default(),
             ice_refund: 0.,
             ice_drain: false,
             owner_immersed: false,
             bombs: bomb::State::default(),
-            bomb_data: Arc::clone(&bomb_data),
+            bomb_data,
             blasts: Vec::new(),
             owner_velocity: Vec3::ZERO,
             dice: crate::dice::State::default(),
@@ -1725,22 +1769,18 @@ impl Visuals {
             hits: Vec::new(),
             prop_geometry,
             view_muzzle: None,
-        };
-        let art = VisualArt {
-            swipe_texture,
-            _swipe_surface: swipe_surface,
-            heavy_art,
-            ice_art,
-            bomb_art,
-            dice_art,
-            props,
-            effect_material,
-            spark_texture,
-            return_texture,
-            ice_data,
-            bomb_data,
-        };
-        Ok((sim, art))
+        }
+    }
+    pub(crate) fn fresh_runtime(self) -> Self {
+        let Self {
+            ice_data, bomb_data, dice_data, prop_geometry,
+            heavy: _, ice: _, jacks: _, ice_refund: _, ice_drain: _, owner_immersed: _,
+            bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
+            world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
+            flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+        } = self;
+        Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry)
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
         self.jacks
@@ -2451,6 +2491,21 @@ impl VisualArt {
         self.heavy_art.clear();
         self.ice_art.clear();
         self.bomb_art.clear();
+    }
+    pub(crate) fn reset_for_restore(&mut self) {
+        let Self {
+            heavy_art, ice_art, bomb_art, dice_art, props, _swipe_surface,
+            effect_material: _, spark_texture: _, swipe_texture: _, return_texture: _,
+            ice_data: _, bomb_data: _,
+        } = self;
+        heavy_art.reset_for_restore();
+        ice_art.reset_for_restore();
+        bomb_art.reset_for_restore();
+        dice_art.reset_for_restore();
+        _swipe_surface.reset_actor_cache();
+        for prop in props {
+            prop.reset_render_cache();
+        }
     }
     pub(crate) fn draw_held_input(&mut self, input: &HeldInput, fullbright: bool) {
         if let Some((at,size,time))=input.cannon { self.heavy_art.cannon(at,size,time,fullbright); }

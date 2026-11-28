@@ -2200,15 +2200,30 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 // cache window; the guard clears it on success and every error.
                 let _share = crate::texture::load_scope();
                 let mut outgoing = unload_scene!();
-                let outgoing_alice = if crate::transition_memory::legacy_overlap() { Some(alice) } else { drop(alice); None };
+                #[cfg(feature = "vita_renderer")]
+                let reuse_alice = outgoing.is_none() && layout_config.alice_asset_reuse;
+                #[cfg(not(feature = "vita_renderer"))]
+                let reuse_alice = false;
+                let mut outgoing_alice = if reuse_alice || outgoing.is_some() {
+                    Some(alice)
+                } else {
+                    drop(alice);
+                    None
+                };
                 owner_yield!($guards, crate::loading_screen::released());
                 memory.after_release();
-                let result = match owner_yield!($guards, Box::pin(save::Restored::build_async(&mut assets, incoming, true))) {
+                let reusable = reuse_alice.then_some(&mut outgoing_alice);
+                let result = match owner_yield!($guards, Box::pin(save::Restored::build_transition(&mut assets, incoming, true, reusable))) {
                     Ok(restored) => {
                         apply_loaded!(restored, $pause, $install, $guards);
                         Ok(())
                     }
                     Err(error) => {
+                        if reuse_alice {
+                            // The recovery path restores the outgoing checkpoint with
+                            // the original fresh character, including its audio clocks.
+                            drop(outgoing_alice.take());
+                        }
                         let character = rollback_resources!(checkpoint, outgoing, particles, audio_checkpoint, true, $guards);
                         alice = if let Some(alice) = outgoing_alice { alice } else {
                             character.expect("successful outgoing rebuild includes Alice")

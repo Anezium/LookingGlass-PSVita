@@ -65,6 +65,13 @@ impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
     }
+    pub(super) fn reset_for_restore(&mut self) {
+        let Self { props, templates: _, emitters, atmosphere: _ } = self;
+        emitters.clear();
+        for prop in props {
+            prop.reset_render_cache();
+        }
+    }
     pub fn draw(
         &mut self,
         simulation: (&bomb::State, &bomb::Data),

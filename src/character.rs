@@ -166,21 +166,24 @@ impl Animator {
         }
     }
     fn restore(&mut self, s: &AnimatorSave) {
-        self.last_feet = s.last_feet;
-        self.last_rope_length = s.last_rope_length;
-        self.sound_span = None;
-        self.sound_clip = None;
-        self.resume_audio = true;
-        self.motion = s.motion;
-        self.time = s.time;
-        self.transition = s.transition;
-        self.previous = s.previous.clone();
-        self.pose = s.pose.clone();
-        self.jumps = s.jumps;
-        self.landings = s.landings;
-        self.large = s.large;
-        self.offset = s.offset;
-        self.previous_offset = s.previous_offset;
+        let Self { last_feet, last_rope_length, scale: _, sound_clip, resume_audio,
+            sound_span, clips: _, motion, time, transition, previous, pose, jumps,
+            landings, large, unarmed: _, offset, previous_offset } = self;
+        *last_feet = s.last_feet;
+        *last_rope_length = s.last_rope_length;
+        *sound_span = None;
+        *sound_clip = None;
+        *resume_audio = true;
+        *motion = s.motion;
+        *time = s.time;
+        *transition = s.transition;
+        *previous = s.previous.clone();
+        *pose = s.pose.clone();
+        *jumps = s.jumps;
+        *landings = s.landings;
+        *large = s.large;
+        *offset = s.offset;
+        *previous_offset = s.previous_offset;
     }
     fn new(clips: Vec<Animation>) -> Self {
         let pose = clips[6].sample(0., true);
@@ -652,11 +655,16 @@ impl AliceSim {
 
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         s.validate(self.skeleton.bones.len())?;
-        self.power_pose.state = s.power.clone();
+        self.power_pose.restore(&s.power);
         self.foot_state = s.feet.clone();
         self.actions.restore(&s.actions)?;
         self.acting.restore(&s.acting)?;
         self.visuals.restore(&s.projectiles)?;
+        self.restore_pose(s);
+        Ok(())
+    }
+
+    fn restore_pose(&mut self, s: &Snapshot) {
         self.animator.restore(&s.animator);
         self.face_time = s.face_time;
         self.mouth = 0.;
@@ -664,7 +672,6 @@ impl AliceSim {
         self.anchors = s.anchors;
         self.viewmodel = s.viewmodel.clone();
         self.water = Default::default();
-        Ok(())
     }
 
     #[must_use = "true means the owner must clear the heavy, ice and bomb emitter history (art-side write)"]
@@ -1446,6 +1453,95 @@ impl Character {
         self.art.visual_art.clear();
         self.art.water_art.reset_emitter();
         Ok(())
+    }
+
+    pub(crate) fn validate_reuse(&self, snapshot: &Snapshot) -> Result<()> {
+        snapshot.validate(self.sim.skeleton.bones.len())?;
+        self.sim.actions.validate_snapshot(&snapshot.actions)?;
+        self.sim.acting.validate_snapshot(&snapshot.acting)?;
+        snapshot.projectiles.validate()
+    }
+
+    /// Commit a validated restore. The old runtime is still available for
+    /// rollback until the destination builder calls this after its final fault point.
+    pub(crate) fn restore_reused(self, snapshot: &Snapshot) -> Self {
+        let Self { sim, art } = self;
+        // Exhaustive so a new runtime field must be classified here.
+        let AliceSim {
+            foot_rig, mut acting, face, sound_events, mut power_pose, skeleton, mut animator,
+            scale, mut actions, visuals, upper, tags,
+            body_arena: _, body_scratch: _, weapon_notice: _, foot_state: _,
+            mouth: _, face_time: _, power_remaining: _, facing: _, anchors: _, viewmodel: _, water: _,
+        } = sim;
+        actions.time_stopped = false;
+        actions.restore_validated(&snapshot.actions);
+        acting.reset();
+        acting.restore_validated(&snapshot.acting);
+        animator.unarmed = false;
+        power_pose.restore(&snapshot.power);
+        let mut visuals = visuals.fresh_runtime();
+        visuals.restore_validated(&snapshot.projectiles);
+        let mut sim = AliceSim {
+            body_arena: Default::default(),
+            body_scratch: Vec::new(),
+            weapon_notice: None,
+            foot_rig,
+            foot_state: snapshot.feet.clone(),
+            acting,
+            face,
+            mouth: 0.,
+            face_time: snapshot.face_time,
+            sound_events,
+            power_pose,
+            power_remaining: 0.,
+            skeleton,
+            animator,
+            scale,
+            facing: snapshot.facing,
+            actions,
+            visuals,
+            upper,
+            tags,
+            anchors: snapshot.anchors,
+            viewmodel: snapshot.viewmodel.clone(),
+            water: Default::default(),
+        };
+        sim.animator.restore(&snapshot.animator);
+
+        let AliceArt {
+            snapshot_visit: _, body_input, skin_identity: _, _material_layers,
+            mut power_art, mut water_art, mut meshes, material, mut visual_art,
+            skeleton, face, acting: mut acting_art,
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            require_body_input: _,
+        } = art;
+        drop(body_input);
+        for layer in &_material_layers {
+            layer.reset_actor_cache();
+        }
+        power_art.reset_render_cache(&mut meshes);
+        face.apply(&mut meshes, 0., false);
+        water_art.reset_for_restore();
+        visual_art.reset_for_restore();
+        acting_art.reset_render_cache();
+        let art = AliceArt {
+            snapshot_visit: Default::default(),
+            body_input: None,
+            skin_identity: Default::default(),
+            _material_layers,
+            power_art,
+            water_art,
+            meshes,
+            material,
+            visual_art,
+            skeleton,
+            face,
+            acting: acting_art,
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            require_body_input: false,
+        };
+        art.atmosphere(&Default::default(), Vec3::ZERO);
+        Self { sim, art }
     }
 
     pub fn die(&mut self) {
@@ -3358,6 +3454,8 @@ mod split_art_tests {
         macroquad::Window::new("Overlap leaf fixtures", async move {
             let mut assets = Assets::open(std::path::Path::new(&data)).unwrap();
             character_round_trip_and_art_ops(&mut assets);
+            validate_reuse_matches_cold_restore(&mut assets);
+            restore_reused_scrubs_runtime(&mut assets);
             crate::npc::test_split_and_owned_slots(&mut assets);
             crate::cheshire::test_pure_capture(&mut assets);
             crate::targeting::test_pure_capture(&mut assets);
@@ -3365,6 +3463,78 @@ mod split_art_tests {
             crate::level::test_hud_capture(&mut assets);
             macroquad::miniquad::window::quit();
         });
+    }
+
+    fn validate_reuse_matches_cold_restore(assets: &mut Assets) {
+        let alice = Character::load(assets).unwrap();
+        let valid = serde_json::to_value(alice.snapshot()).unwrap();
+        for (pointer, invalid, message) in [
+            ("/animator/time", serde_json::json!(-1), "Invalid saved Alice animation"),
+            ("/actions/selected", serde_json::json!(100), "Invalid saved weapon pose"),
+            ("/acting/idle", serde_json::json!(-1), "Invalid saved idle performance"),
+            ("/projectiles/dice_count", serde_json::json!(4), "Invalid saved Dice count"),
+        ] {
+            let mut invalid_save = valid.clone();
+            *invalid_save.pointer_mut(pointer).unwrap() = invalid;
+            let snapshot = serde_json::from_value(invalid_save).unwrap();
+            let reuse = alice.validate_reuse(&snapshot).unwrap_err();
+            assert_eq!(reuse.to_string(), message);
+            assert_eq!(serde_json::to_value(alice.snapshot()).unwrap(), valid);
+            let mut cold = Character::load(assets).unwrap();
+            assert_eq!(cold.restore(&snapshot).unwrap_err().to_string(), message);
+        }
+    }
+
+    fn restore_reused_scrubs_runtime(assets: &mut Assets) {
+        let mut cold = Character::load(assets).unwrap();
+        let snapshot = cold.snapshot();
+        cold.restore(&snapshot).unwrap();
+        let mut dirty = Character::load(assets).unwrap();
+        let skeleton = Arc::clone(&dirty.sim.skeleton);
+        let mut wet = Player::new(Vec3::ZERO);
+        wet.immersion.level = 3;
+        wet.immersion.kind = crate::water::Liquid::Water;
+        wet.breath.shell = true;
+        wet.breath.submerged = 15.25;
+        dirty.reset(&wet, 0.25);
+        assert!(dirty.sim.water.render_state().1.is_some());
+        let _ = dirty.extract_body(wet.feet);
+        assert!(dirty.art.body_input.is_some());
+        assert!(dirty.art.water_art.fixture_bubble_count(true) > 0);
+        dirty.art.require_body_input = true;
+        dirty.sim.body_scratch.push(snapshot.anchors[0]);
+        dirty.sim.weapon_notice = Some("stale weapon notice");
+        dirty.sim.mouth = 1.;
+        dirty.sim.power_pose.state.sync(Some(crate::power_pose::Form::Rage));
+        dirty.sim.power_remaining = 1.;
+        dirty.sim.animator.unarmed = true;
+        dirty.sim.animator.sound_clip = Some(0);
+        dirty.sim.actions.time_stopped = true;
+        dirty.sim.visuals.time_stopped = true;
+        dirty.sim.visuals.world_ratio = Some(0.5);
+        dirty.sim.visuals.shots = 17;
+        assert!(dirty.sim.visuals.dice.throw(1, Vec3::ZERO, Vec3::X));
+
+        dirty.validate_reuse(&snapshot).unwrap();
+        let outgoing_visit = dirty.art.snapshot_visit.id();
+        let mut reused = dirty.restore_reused(&snapshot);
+        assert_eq!(serde_json::to_vec(&reused.snapshot()).unwrap(),
+                   serde_json::to_vec(&cold.snapshot()).unwrap());
+        assert!(Arc::ptr_eq(&reused.sim.skeleton, &skeleton));
+        assert!(reused.sim.body_scratch.is_empty());
+        assert!(reused.sim.weapon_notice.is_none());
+        assert_eq!(reused.sim.mouth, 0.);
+        assert_eq!(reused.sim.power_remaining, 0.);
+        assert_eq!(reused.sim.water.render_state(), cold.sim.water.render_state());
+        assert!(!reused.sim.animator.unarmed);
+        assert!(reused.sim.animator.sound_clip.is_none());
+        assert!(!reused.sim.actions.time_stopped);
+        assert!(!reused.sim.visuals.time_stopped);
+        assert!(reused.sim.visuals.world_ratio.is_none());
+        assert!(reused.art.body_input.is_none());
+        assert_ne!(reused.art.snapshot_visit.id(), outgoing_visit);
+        assert!(!reused.art.require_body_input);
+        assert_eq!(reused.art.water_art.fixture_bubble_count(false), 0);
     }
 
     fn character_round_trip_and_art_ops(assets: &mut Assets) {

@@ -569,6 +569,9 @@ pub struct Config {
     pub texture_cache: String,
     /// One upload per resolved asset path for the duration of a load.
     pub load_texture_share: bool,
+    /// Keep the active character's loaded resources across an in-game save restore.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alice_asset_reuse: bool,
     pub route_heading_lock:bool,
     /// Input-only diagnostic: recover recorded world wishes without camera waits.
     pub route_world_wish: bool,
@@ -872,6 +875,7 @@ impl Default for Config {
             shader_cache_namespace:String::new(),
             texture_cache:"off".into(),
             load_texture_share: false,
+            alice_asset_reuse: false,
             route_heading_lock:true,
             route_world_wish: false,
             replay_record: String::new(),
@@ -4091,6 +4095,23 @@ mod tests {
                     assert_eq!(Arc::ptr_eq(list, other), Arc::ptr_eq(&reference.clusters[i], &reference.clusters[j]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn alice_asset_reuse_is_a_strict_opt_in() {
+        let parse = |json: &[u8]| parse_runtime_config(json).map(|(config, _)| config);
+        for config in [Config::default(), parse(b"{}").unwrap(),
+                       parse(br#"{"alice_asset_reuse":false}"#).unwrap()] {
+            assert!(!config.alice_asset_reuse);
+            assert!(serde_json::to_value(config).unwrap().get("alice_asset_reuse").is_none());
+        }
+        let enabled = parse(br#"{"alice_asset_reuse":true}"#).unwrap();
+        assert!(enabled.alice_asset_reuse);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["alice_asset_reuse"], true);
+        for value in ["null", "0", "1", r#""true""#, "[]", "{}"] {
+            assert!(parse(format!(r#"{{"alice_asset_reuse":{value}}}"#).as_bytes()).is_err(),
+                    "accepted {value}");
         }
     }
 

@@ -35,6 +35,12 @@ impl Art {
         CACHE.with(|c| *c.borrow_mut() = Rc::downgrade(&a));
         Ok(a)
     }
+    pub(crate) fn reset_render_cache(&self) {
+        let Self { textures: _, _surfaces } = self;
+        for surface in _surfaces {
+            surface.reset_actor_cache();
+        }
+    }
     pub fn draw(&self, mesh: &Mesh) {
     if crate::character::skinning::overlap::gather_only() { return; }
         for (i, tex) in self.textures.iter().enumerate() {
