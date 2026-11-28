@@ -59,6 +59,79 @@ impl Hierarchy {
         println!("COLLISION_SAH_LOAD hulls={} nodes={} certificates={} bytes={} build_us={}",hulls.len(),out.nodes.len(),out.legacy.len(),bytes,start.elapsed().as_micros());
         out
     }
+    /// I17 host prototype of `build`: the same hierarchy, with each rank's bounds and f64 centres
+    /// computed once into contiguous arrays instead of through `order` and `hulls` on every use.
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub fn build_lean(hulls:&[Hull],tree:&Node)->Self {
+        assert!(hulls.len()<(LEAF as usize)/2);
+        let mut legacy=Vec::new();let mut order=Vec::with_capacity(hulls.len());
+        fn certificate(n:&Node,parent:u32,nodes:&mut Vec<Certificate>,order:&mut Vec<Original>) {
+            let id=nodes.len() as u32;
+            let bounds=match n {Node::Leaf{bounds,..}|Node::Branch{bounds,..}=>*bounds};
+            nodes.push(Certificate{bounds,parent});
+            match n {
+                Node::Leaf{hulls,..}=>order.extend(hulls.iter().map(|&h|Original{hull:h as u32,leaf:id})),
+                Node::Branch{left,right,..}=>{certificate(left,id,nodes,order);certificate(right,id,nodes,order);}
+            }
+        }
+        certificate(tree,NONE,&mut legacy,&mut order);
+        let rb:Vec<Bounds>=order.iter().map(|o|hulls[o.hull as usize].bounds).collect();
+        let centers:Vec<[f64;3]>=rb.iter().map(|b|[0,1,2].map(|a|(b.min[a] as f64+b.max[a] as f64)*0.5)).collect();
+        let mut ranks:Vec<u32>=(0..order.len() as u32).collect();
+        let mut nodes=Vec::new();let mut indices=Vec::with_capacity(hulls.len());
+        Self::split_lean(&rb,&centers,&mut ranks,&mut nodes,&mut indices,0);
+        let finite=hulls.iter().all(|h|h.bounds.min.is_finite()&&h.bounds.max.is_finite()&&h.bounds.min.cmple(h.bounds.max).all());
+        Self{nodes:nodes.into_boxed_slice(),indices:indices.into_boxed_slice(),legacy:legacy.into_boxed_slice(),order:order.into_boxed_slice(),finite}
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    fn split_lean(rb:&[Bounds],centers:&[[f64;3]],ranks:&mut[u32],nodes:&mut Vec<SpatialNode>,indices:&mut Vec<u32>,depth:usize)->u32 {
+        let bound=|rank:u32|rb[rank as usize];
+        let bounds=ranks.iter().map(|&r|bound(r)).reduce(Bounds::union).unwrap();
+        let id=nodes.len() as u32;nodes.push(SpatialNode{bounds,first:0,second:0});
+        if ranks.len()<=8 || depth==48 {
+            nodes[id as usize].first=indices.len() as u32;nodes[id as usize].second=LEAF|ranks.len() as u32;
+            indices.extend_from_slice(ranks);return id;
+        }
+        let area=|b:Bounds| {let d=(b.max.as_dvec3()-b.min.as_dvec3()).max(glam::DVec3::ZERO);2.*(d.x*d.y+d.x*d.z+d.y*d.z)};
+        let center=|r:u32,a:usize| centers[r as usize][a];
+        let mut best=(f64::INFINITY,0usize,0usize,0f64,1f64);
+        for axis in 0..3 {
+            let mn=ranks.iter().map(|&r|center(r,axis)).fold(f64::INFINITY,f64::min);
+            let mx=ranks.iter().map(|&r|center(r,axis)).fold(f64::NEG_INFINITY,f64::max);
+            if !mn.is_finite()||!mx.is_finite()||mx<=mn {continue;}
+            let bin=|r|(((center(r,axis)-mn)/(mx-mn)*16.) as usize).min(15);
+            let mut bs=[None::<Bounds>;16];let mut ns=[0usize;16];
+            for &r in ranks.iter(){let i=bin(r);ns[i]+=1;bs[i]=Some(bs[i].map_or(bound(r),|a|a.union(bound(r))));}
+            for cut in 1..16 {
+                let nl:usize=ns[..cut].iter().sum();let nr=ranks.len()-nl;if nl==0||nr==0{continue;}
+                let a=bs[..cut].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                let b=bs[cut..].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                let cost=area(a)*nl as f64+area(b)*nr as f64;
+                if cost<best.0 {best=(cost,axis,cut,mn,mx);}
+            }
+        }
+        let mut middle=0;
+        if best.0.is_finite() {
+            for i in 0..ranks.len() {
+                let bin=(((center(ranks[i],best.1)-best.3)/(best.4-best.3)*16.)as usize).min(15);
+                if bin<best.2 {ranks.swap(i,middle);middle+=1;}
+            }
+        }
+        if middle==0||middle==ranks.len(){middle=ranks.len()/2;}
+        let (a,b)=ranks.split_at_mut(middle);
+        let left=Self::split_lean(rb,centers,a,nodes,indices,depth+1);
+        let right=Self::split_lean(rb,centers,b,nodes,indices,depth+1);
+        nodes[id as usize].first=left;nodes[id as usize].second=right;id
+    }
+    /// Bit identity of two hierarchies, for the I17 prototype check.
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub fn same_bits(&self,other:&Self)->bool {
+        let b=|x:&Bounds|(x.min.to_array().map(f32::to_bits),x.max.to_array().map(f32::to_bits));
+        self.finite==other.finite&&self.indices==other.indices
+            &&self.nodes.len()==other.nodes.len()&&self.nodes.iter().zip(other.nodes.iter()).all(|(x,y)|b(&x.bounds)==b(&y.bounds)&&x.first==y.first&&x.second==y.second)
+            &&self.legacy.len()==other.legacy.len()&&self.legacy.iter().zip(other.legacy.iter()).all(|(x,y)|b(&x.bounds)==b(&y.bounds)&&x.parent==y.parent)
+            &&self.order.len()==other.order.len()&&self.order.iter().zip(other.order.iter()).all(|(x,y)|x.hull==y.hull&&x.leaf==y.leaf)
+    }
     pub fn storage_bytes(&self)->usize {
         self.nodes.len()*std::mem::size_of::<SpatialNode>()+self.indices.len()*4+
         self.legacy.len()*std::mem::size_of::<Certificate>()+self.order.len()*8

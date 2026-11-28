@@ -576,6 +576,43 @@ impl Node {
             right: Box::new(Self::build(hulls, b)),
         }
     }
+    /// I17 host prototype of `build`: the same tree, with the sort keys and bounds read from
+    /// contiguous arrays computed once. Sorting the same `usize` slice with the same comparison
+    /// results gives the same permutation.
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    fn build_lean(hulls: &[Hull], indices: &mut [usize]) -> Self {
+        let bounds: Vec<Bounds> = hulls.iter().map(|h| h.bounds).collect();
+        let keys: [Vec<f32>; 3] = [0, 1, 2].map(|axis| bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect());
+        Self::build_lean_inner(&bounds, &keys, indices)
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    fn build_lean_inner(hb: &[Bounds], keys: &[Vec<f32>; 3], indices: &mut [usize]) -> Self {
+        let bounds = indices.iter().map(|&i| hb[i]).reduce(Bounds::union).unwrap();
+        if indices.len() <= 8 {
+            return Self::Leaf { bounds, hulls: indices.to_vec() };
+        }
+        let extent = bounds.max - bounds.min;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 };
+        let key = &keys[axis];
+        indices.sort_unstable_by(|&a, &b| key[a].total_cmp(&key[b]));
+        let middle = indices.len() / 2;
+        let (a, b) = indices.split_at_mut(middle);
+        Self::Branch {
+            bounds,
+            left: Box::new(Self::build_lean_inner(hb, keys, a)),
+            right: Box::new(Self::build_lean_inner(hb, keys, b)),
+        }
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    fn same_bits(&self, other: &Self) -> bool {
+        let b = |x: &Bounds| (x.min.to_array().map(f32::to_bits), x.max.to_array().map(f32::to_bits));
+        match (self, other) {
+            (Self::Leaf { bounds: x, hulls: h }, Self::Leaf { bounds: y, hulls: k }) => b(x) == b(y) && h == k,
+            (Self::Branch { bounds: x, left: l, right: r }, Self::Branch { bounds: y, left: m, right: n }) =>
+                b(x) == b(y) && l.same_bits(m) && r.same_bits(n),
+            _ => false,
+        }
+    }
     fn visit(&self, query: &SweepBounds, callback: &mut impl FnMut(usize)) {
         match self {
             Self::Leaf { bounds, hulls } => {
@@ -935,6 +972,19 @@ impl StaticGeometry {
         }
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let mark = std::time::Instant::now();
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let tree = if load_split::on() && load_split::lean() != 0 && !hulls.is_empty() {
+            let tree = Node::build_lean(&hulls, &mut (0..hulls.len()).collect::<Vec<_>>());
+            if load_split::lean() == 2 {
+                assert!(tree.same_bits(&Node::build(&hulls, &mut (0..hulls.len()).collect::<Vec<_>>())), "lean tree differs");
+            }
+            Some(tree)
+        } else if hulls.is_empty() {
+            None
+        } else {
+            Some(Node::build(&hulls, &mut (0..hulls.len()).collect::<Vec<_>>()))
+        };
+        #[cfg(not(all(feature="sim_maps_probe",not(target_os="vita"))))]
         let tree = if hulls.is_empty() {
             None
         } else {
@@ -957,6 +1007,22 @@ impl StaticGeometry {
         Self::with_acceleration(hulls, tree, true)
     }
     fn with_acceleration(hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool) -> Self {
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let lean = load_split::on() && load_split::lean() != 0;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let sah = if accelerate && sah_switch() { tree.as_ref().map(|t| if lean {
+            let mark = std::time::Instant::now();
+            let lean_sah = sah::Hierarchy::build_lean(&hulls,t);
+            load_split::add(5, mark);
+            if load_split::lean() == 2 { assert!(lean_sah.same_bits(&sah::Hierarchy::build(&hulls,t)), "lean SAH differs"); }
+            lean_sah
+        } else {
+            let mark = std::time::Instant::now();
+            let built = sah::Hierarchy::build(&hulls,t);
+            if load_split::on() { load_split::add(5, mark); }
+            built
+        }) } else {None};
+        #[cfg(not(all(feature="sim_maps_probe",not(target_os="vita"))))]
         let sah = if accelerate && sah_switch() { tree.as_ref().map(|t| sah::Hierarchy::build(&hulls,t)) } else {None};
         #[cfg(feature="vita_renderer")]
         let flight_grid=crate::render::vita_renderer::config().sim_flight_memo.then(||flight_grid::FlightGrid::build(&hulls)).flatten();
@@ -1478,9 +1544,9 @@ impl World {
             let calls = scope.finish();
             let (ns, counts) = load_split::take();
             let ms = |n: u64| n as f64 / 1e6;
-            eprintln!("[lg/load-split] collision mask={mask:#x} hulls={} brush_hulls={brush_count} patch_hulls={patch_count} patch_triangles={} planes={planes} hull_bytes={hull_bytes} total_ms={:.3} map_hulls_ms={:.3} brushes_ms={:.3} triangulate_ms={:.3} triangle_hull_ms={:.3} node_ms={:.3} accel_ms={:.3} traversal_ms={:.3} alloc_calls_hulls={hull_calls} alloc_calls_accel={} alloc_calls_traversal={}",
+            eprintln!("[lg/load-split] collision mask={mask:#x} hulls={} brush_hulls={brush_count} patch_hulls={patch_count} patch_triangles={} planes={planes} hull_bytes={hull_bytes} total_ms={:.3} map_hulls_ms={:.3} brushes_ms={:.3} triangulate_ms={:.3} triangle_hull_ms={:.3} node_ms={:.3} accel_ms={:.3} sah_ms={:.3} traversal_ms={:.3} alloc_calls_hulls={hull_calls} alloc_calls_accel={} alloc_calls_traversal={}",
                 brush_count + patch_count, counts[1], ms(start.elapsed().as_nanos() as u64), ms(hulls_ns), ms(ns[0]), ms(ns[1]), ms(ns[2]),
-                ms(ns[3]), ms(ns[4]), ms(traversal_ns), accel_calls - hull_calls, calls - accel_calls);
+                ms(ns[3]), ms(ns[4]), ms(ns[5]), ms(traversal_ns), accel_calls - hull_calls, calls - accel_calls);
         }
         Ok(Self {
             traversal,
