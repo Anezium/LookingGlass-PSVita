@@ -933,6 +933,8 @@ impl StaticGeometry {
                 return found;
             }
         }
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let mark = std::time::Instant::now();
         let tree = if hulls.is_empty() {
             None
         } else {
@@ -941,7 +943,13 @@ impl StaticGeometry {
                 &mut (0..hulls.len()).collect::<Vec<_>>(),
             ))
         };
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if load_split::on() { load_split::add(3, mark); }
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let mark = std::time::Instant::now();
         let built = std::sync::Arc::new(Self::with_acceleration(hulls, tree, accelerate));
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if load_split::on() { load_split::add(4, mark); }
         if share { LIVE_GEOMETRY.with(|live| live.borrow_mut().push(std::sync::Arc::downgrade(&built))); }
         built
     }
@@ -1322,6 +1330,8 @@ impl World {
     }
     /// The static hulls of `map` under `mask`, its liquids, and how many hulls are brushes.
     fn map_hulls(map: &Bsp, mask: i32) -> Result<(Vec<Hull>, Vec<(i32, Hull)>, usize)> {
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let brushes_start = std::time::Instant::now();
         let mut hulls = Vec::new();
         let mut liquids = Vec::new();
         for index in map.world_brushes.clone() {
@@ -1368,13 +1378,23 @@ impl World {
             }
         }
         let brush_count = hulls.len();
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let split = load_split::on();
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if split { load_split::add(0, brushes_start); }
         for index in map.world_surfaces.clone() {
             let surface = &map.surfaces[index];
             let shader = &map.shaders[surface.shader];
             if surface.kind != 2 || shader.contents & mask == 0 || shader.flags & 0x4000 != 0 {
                 continue;
             }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            let mark = std::time::Instant::now();
             let (v, i) = map.triangulate(surface);
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if split { load_split::add(1, mark); load_split::calls(1, (i.len() / 3) as u64); }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            let mark = std::time::Instant::now();
             for t in i.chunks_exact(3) {
                 if let Some(hull) = triangle_hull(
                     v[t[0] as usize].position,
@@ -1384,6 +1404,8 @@ impl World {
                     hulls.push(hull);
                 }
             }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if split { load_split::add(2, mark); }
         }
         Ok((hulls, liquids, brush_count))
     }
@@ -1411,11 +1433,35 @@ impl World {
     fn from_bsp_mask(map: &Bsp, mask: i32, accelerate: bool) -> Result<Self> {
         crate::phase_census::solid_publication();
         let _r13_memory = crate::allocation_census::Scope::new(3);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let split = load_split::on().then(|| { let _ = load_split::take(); (std::time::Instant::now(), crate::kernel_alloc::Scope::begin()) });
         let (hulls, liquids, brush_count) = Self::map_hulls(map, mask)?;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let hull_stats = split.as_ref().map(|(start, _)| {
+            let planes: usize = hulls.iter().map(|h| h.planes.len()).sum();
+            let capacity: usize = hulls.iter().map(|h| h.planes.capacity()).sum();
+            (start.elapsed().as_nanos() as u64, crate::kernel_alloc::Scope::calls_so_far(), planes,
+                capacity * std::mem::size_of::<Plane>() + hulls.capacity() * std::mem::size_of::<Hull>())
+        });
         let patch_count = hulls.len() - brush_count;
         let static_geometry = StaticGeometry::shared_or_built(hulls, accelerate);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let accel_calls = split.as_ref().map(|_| crate::kernel_alloc::Scope::calls_so_far());
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let mark = std::time::Instant::now();
+        let traversal = crate::traversal::Traversal::load(map)?;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if let (Some((start, scope)), Some((hulls_ns, hull_calls, planes, hull_bytes)), Some(accel_calls)) = (split, hull_stats, accel_calls) {
+            let traversal_ns = mark.elapsed().as_nanos() as u64;
+            let calls = scope.finish();
+            let (ns, counts) = load_split::take();
+            let ms = |n: u64| n as f64 / 1e6;
+            eprintln!("[lg/load-split] collision mask={mask:#x} hulls={} brush_hulls={brush_count} patch_hulls={patch_count} patch_triangles={} planes={planes} hull_bytes={hull_bytes} total_ms={:.3} map_hulls_ms={:.3} brushes_ms={:.3} triangulate_ms={:.3} triangle_hull_ms={:.3} node_ms={:.3} accel_ms={:.3} traversal_ms={:.3} alloc_calls_hulls={hull_calls} alloc_calls_accel={} alloc_calls_traversal={}",
+                brush_count + patch_count, counts[1], ms(start.elapsed().as_nanos() as u64), ms(hulls_ns), ms(ns[0]), ms(ns[1]), ms(ns[2]),
+                ms(ns[3]), ms(ns[4]), ms(traversal_ns), accel_calls - hull_calls, calls - accel_calls);
+        }
         Ok(Self {
-            traversal: crate::traversal::Traversal::load(map)?,
+            traversal,
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
@@ -2213,6 +2259,28 @@ fn triangle_hull(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
     })
 }
 
+/// Host-only load split for the I17 investigation: `LOOKING_GLASS_LOAD_SPLIT=1` prints one
+/// `[lg/load-split]` line per static collision build. Off by default; never compiled for the Vita.
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+pub(crate) mod load_split {
+    use std::{cell::Cell, time::Instant};
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_LOAD_SPLIT").is_some())
+    }
+    thread_local! {
+        pub(crate) static NS: Cell<[u64;8]> = const { Cell::new([0;8]) };
+        pub(crate) static CALLS: Cell<[u64;8]> = const { Cell::new([0;8]) };
+    }
+    pub(crate) fn add(slot: usize, start: Instant) {
+        let n = start.elapsed().as_nanos() as u64;
+        NS.with(|c| { let mut v = c.get(); v[slot] += n; c.set(v); });
+    }
+    pub(crate) fn calls(slot: usize, n: u64) {
+        CALLS.with(|c| { let mut v = c.get(); v[slot] += n; c.set(v); });
+    }
+    pub(crate) fn take() -> ([u64;8], [u64;8]) { (NS.with(|c| c.replace([0;8])), CALLS.with(|c| c.replace([0;8]))) }
+}
 #[cfg(test)]
 mod dynamic_tests;
 #[cfg(test)]
