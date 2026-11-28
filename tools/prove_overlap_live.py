@@ -447,6 +447,8 @@ def run_ui(args, out):
         keys = ','.join(UI_START_KEYS + [f'{t}:Enter:0.1' for t in range(33, 51)]
                         + ['55:M:0.25', '59:M:0.25'])
         die_frame = 410
+    if args.ui_die_frame is not None:
+        die_frame = args.ui_die_frame
     stdout, stderr, elapsed = launch(
         args.binary, args.data, config, args.sim, out / 'ui_states_live',
         ['--map', 'potears2', '--new-game', '--frames', '5200'],
@@ -714,8 +716,11 @@ def main():
     parser.add_argument('--tape')
     parser.add_argument('--lazy-layout', action='store_true', help='enable lazy layout in the normal overlap arms')
     parser.add_argument('--tower-pacing', action='store_true', help='use the slower live UI and scene key schedules')
+    parser.add_argument('--ui-die-frame', type=int, help='UI mode: override the death injection frame for host pacing')
     parser.add_argument('--scene-tape', help='scene mode: a centipede1 tape (fp-centipede1-01)')
     args = parser.parse_args()
+    if args.ui_die_frame is not None and (args.mode != 'ui' or not 0 < args.ui_die_frame < 5200):
+        parser.error('--ui-die-frame requires UI mode and a frame between 1 and 5199')
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report = dict(live=run_live, replay=run_replay, controls=run_controls, ui=run_ui, mute=run_mute,
