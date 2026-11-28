@@ -8,7 +8,12 @@ thread_local! { static NEXT: Cell<u64> = const { Cell::new(1) }; }
 fn generation() -> u64 { NEXT.with(|n| { let v=n.get(); n.set(v.checked_add(1).expect("FX generation overflow")); v }) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Version { pub identity: u64, pub vertices: u64, pub topology: u64 }
-pub(crate) struct Geometry { pub mesh: Mesh, pub version: Version, pub valid: bool }
+pub(crate) struct Geometry {
+    pub mesh: Mesh,
+    pub version: Version,
+    pub valid: bool,
+    pub(super) fog: super::retained::FogCache,
+}
 impl std::ops::Deref for Geometry { type Target = Mesh; fn deref(&self) -> &Mesh { &self.mesh } }
 pub(super) fn valid(mesh: &Mesh) -> bool {
     !mesh.vertices.is_empty() && !mesh.indices.is_empty() && mesh.vertices.len() <= 65536
@@ -21,7 +26,7 @@ impl Geometry {
         // Rebuilding animated vertices must not rescan unchanged merged topology.
         mesh.surface = None;
         debug_assert!(valid(&mesh));
-        let mut g=Self {mesh, valid:true, version:Version {
+        let mut g=Self {mesh, valid:true, fog: Default::default(), version:Version {
             identity:generation(), vertices:generation(), topology:generation() }};
         if let Some(old)=previous {
             g.version.identity=old.identity;
@@ -42,7 +47,7 @@ impl Geometry {
     pub(crate) fn new(mut mesh: Mesh) -> Self {
         // Recipes own geometry caches; cached geometry must not own its recipe.
         mesh.surface = None;
-        Self { valid: valid(&mesh), mesh, version: Version {
+        Self { valid: valid(&mesh), mesh, fog: Default::default(), version: Version {
             identity: generation(), vertices: generation(), topology: generation() } }
     }
 }

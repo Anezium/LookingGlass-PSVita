@@ -81,6 +81,8 @@ struct Frame {
     actor_glow_subset: u32,
     #[cfg(feature = "vita_renderer")]
     actor_routes: [u32; 3],
+    #[cfg(feature = "vita_renderer")]
+    actor_fog_free_vertices: u64,
     /// The open simulation block and when it started.
     block: Option<(usize, Instant)>,
     sim_ms: [f64; SIM.len()],
@@ -357,6 +359,9 @@ impl Frame {
         {
             let [culled, lean_lit, full] = self.actor_routes;
             let _ = write!(out, " actor_lights_culled_to_zero={culled} actor_lean_lit={lean_lit} actor_full={full}");
+            if crate::render::vita_renderer::config().actor_fogfree_route {
+                let _ = write!(out, " actor_fog_free_vertices={}", self.actor_fog_free_vertices);
+            }
         }
         if self.flight_work[0] > 0 {
             let [calls,tests,traversals,witnesses,short,free]=self.flight_work;
@@ -539,6 +544,10 @@ pub(crate) fn actor_routes(culled: bool, lean_lit: bool, full: bool) {
         f.actor_routes[1] += u32::from(lean_lit);
         f.actor_routes[2] += u32::from(full);
     });
+}
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn actor_fog_free_vertices(vertices: u64) {
+    FRAME.with(|f| f.borrow_mut().actor_fog_free_vertices += vertices);
 }
 /// One NPC kind's update this frame, from `npc::profile`: actors updated and milliseconds in think,
 /// movement, animation and combat.
