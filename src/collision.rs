@@ -545,30 +545,9 @@ impl Node {
         }
     }
     fn build(hulls: &[Hull], indices: &mut [usize]) -> Self {
-        let bounds = |i: usize| hulls[i].bounds;
-        let key = |i, axis| {
-            let b = bounds(i);
-            b.min[axis] + b.max[axis]
-        };
-        Self::build_ordered(indices, &bounds, &key)
-    }
-
-    fn build_fast(hulls: &[Hull], indices: &mut [usize]) -> Self {
-        let bounds: Vec<_> = hulls.iter().map(|h| h.bounds).collect();
-        let keys = [0usize, 1, 2].map(|axis| {
-            bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect::<Vec<_>>()
-        });
-        Self::build_ordered(indices, &|i| bounds[i], &|i, axis| keys[axis][i])
-    }
-
-    fn build_ordered(
-        indices: &mut [usize],
-        bound: &impl Fn(usize) -> Bounds,
-        key: &impl Fn(usize, usize) -> f32,
-    ) -> Self {
         let bounds = indices
             .iter()
-            .map(|&i| bound(i))
+            .map(|&i| hulls[i].bounds)
             .reduce(Bounds::union)
             .unwrap();
         if indices.len() <= 8 {
@@ -585,13 +564,55 @@ impl Node {
         } else {
             2
         };
-        indices.sort_unstable_by(|&a, &b| key(a, axis).total_cmp(&key(b, axis)));
+        indices.sort_unstable_by(|&a, &b| {
+            (hulls[a].bounds.min[axis] + hulls[a].bounds.max[axis])
+                .total_cmp(&(hulls[b].bounds.min[axis] + hulls[b].bounds.max[axis]))
+        });
         let middle = indices.len() / 2;
         let (a, b) = indices.split_at_mut(middle);
         Self::Branch {
             bounds,
-            left: Box::new(Self::build_ordered(a, bound, key)),
-            right: Box::new(Self::build_ordered(b, bound, key)),
+            left: Box::new(Self::build(hulls, a)),
+            right: Box::new(Self::build(hulls, b)),
+        }
+    }
+
+    fn build_fast(hulls: &[Hull], indices: &mut [usize]) -> Self {
+        let bounds: Vec<_> = hulls.iter().map(|h| h.bounds).collect();
+        let keys = [0usize, 1, 2].map(|axis| {
+            bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect::<Vec<_>>()
+        });
+        Self::build_cached(&bounds, &keys, indices)
+    }
+
+    fn build_cached(hull_bounds: &[Bounds], keys: &[Vec<f32>; 3], indices: &mut [usize]) -> Self {
+        let bounds = indices
+            .iter()
+            .map(|&i| hull_bounds[i])
+            .reduce(Bounds::union)
+            .unwrap();
+        if indices.len() <= 8 {
+            return Self::Leaf {
+                bounds,
+                hulls: indices.to_vec(),
+            };
+        }
+        let extent = bounds.max - bounds.min;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let key = &keys[axis];
+        indices.sort_unstable_by(|&a, &b| key[a].total_cmp(&key[b]));
+        let middle = indices.len() / 2;
+        let (a, b) = indices.split_at_mut(middle);
+        Self::Branch {
+            bounds,
+            left: Box::new(Self::build_cached(hull_bounds, keys, a)),
+            right: Box::new(Self::build_cached(hull_bounds, keys, b)),
         }
     }
     fn visit(&self, query: &SweepBounds, callback: &mut impl FnMut(usize)) {
@@ -2203,37 +2224,6 @@ fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: V
 // A thin, two-sided triangular prism. Face and edge/axis bevels describe the
 // Minkowski expansion for a box. Tessellation is an approximation of curved patches.
 fn triangle_hull(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
-    let (n, points) = triangle_prism(a, b, c)?;
-    let mut normals = vec![n, -n];
-    triangle_bevels(a, b, c, n, |normal| normals.push(normal));
-    let mut planes = Vec::new();
-    for normal in normals {
-        if let Some(plane) = triangle_plane(&planes, &points, normal) {
-            planes.push(plane);
-        }
-    }
-    Some(Hull { planes, bounds: triangle_bounds(&points) })
-}
-
-fn triangle_hull_fast(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
-    let (n, points) = triangle_prism(a, b, c)?;
-    // Two faces, six axial normals, and at most seven bevels for each of four edges.
-    const MAX_PLANES: usize = 2 + 6 + 4 * 7;
-    let mut planes = [Plane { normal: Vec3::ZERO, distance: 0. }; MAX_PLANES];
-    let mut kept = 0;
-    let mut push = |normal| {
-        if let Some(plane) = triangle_plane(&planes[..kept], &points, normal) {
-            planes[kept] = plane;
-            kept += 1;
-        }
-    };
-    push(n);
-    push(-n);
-    triangle_bevels(a, b, c, n, push);
-    Some(Hull { planes: planes[..kept].to_vec(), bounds: triangle_bounds(&points) })
-}
-
-fn triangle_prism(a: Vec3, b: Vec3, c: Vec3) -> Option<(Vec3, [Vec3; 6])> {
     crate::sim_maps::count("triangle_hulls_built", 1);
     let cross = (b - a).cross(c - a);
     if cross.length_squared() < 1e-6 {
@@ -2249,10 +2239,78 @@ fn triangle_prism(a: Vec3, b: Vec3, c: Vec3) -> Option<(Vec3, [Vec3; 6])> {
         b - n * thickness,
         c - n * thickness,
     ];
-    Some((n, points))
+    let mut normals = vec![n, -n];
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    for axis in axes {
+        normals.push(axis);
+        normals.push(-axis);
+    }
+    for edge in [b - a, c - b, a - c, n] {
+        let edge = edge.normalize();
+        let side = edge.cross(n);
+        if side.length_squared() > 1e-6 {
+            normals.push(side.normalize());
+        }
+        for axis in axes {
+            let bevel = edge.cross(axis);
+            if bevel.length_squared() > 1e-6 {
+                normals.push(bevel.normalize());
+                normals.push(-bevel.normalize());
+            }
+        }
+    }
+    let mut planes: Vec<Plane> = Vec::new();
+    for normal in normals {
+        if planes.iter().any(|p| p.normal.dot(normal) > 0.99999) {
+            continue;
+        }
+        let distance = points
+            .iter()
+            .map(|p| normal.dot(*p))
+            .fold(f32::NEG_INFINITY, f32::max);
+        planes.push(Plane { normal, distance });
+    }
+    let min = points.iter().copied().reduce(Vec3::min)?;
+    let max = points.iter().copied().reduce(Vec3::max)?;
+    Some(Hull {
+        planes,
+        bounds: Bounds { min, max },
+    })
 }
 
-fn triangle_bevels(a: Vec3, b: Vec3, c: Vec3, n: Vec3, mut push: impl FnMut(Vec3)) {
+fn triangle_hull_fast(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
+    crate::sim_maps::count("triangle_hulls_built", 1);
+    let cross = (b - a).cross(c - a);
+    if cross.length_squared() < 1e-6 {
+        return None;
+    }
+    let n = cross.normalize();
+    let thickness = 0.125;
+    let points = [
+        a + n * thickness,
+        b + n * thickness,
+        c + n * thickness,
+        a - n * thickness,
+        b - n * thickness,
+        c - n * thickness,
+    ];
+    // Two faces, six axial normals, and at most seven bevels for each of four edges.
+    const MAX_PLANES: usize = 2 + 6 + 4 * 7;
+    let mut planes = [Plane { normal: Vec3::ZERO, distance: 0. }; MAX_PLANES];
+    let mut kept = 0;
+    let mut push = |normal| {
+        if planes[..kept].iter().any(|p| p.normal.dot(normal) > 0.99999) {
+            return;
+        }
+        let distance = points
+            .iter()
+            .map(|p| normal.dot(*p))
+            .fold(f32::NEG_INFINITY, f32::max);
+        planes[kept] = Plane { normal, distance };
+        kept += 1;
+    };
+    push(n);
+    push(-n);
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     for axis in axes {
         push(axis);
@@ -2267,28 +2325,18 @@ fn triangle_bevels(a: Vec3, b: Vec3, c: Vec3, n: Vec3, mut push: impl FnMut(Vec3
         for axis in axes {
             let bevel = edge.cross(axis);
             if bevel.length_squared() > 1e-6 {
-                push(bevel.normalize());
-                push(-bevel.normalize());
+                let unit = bevel.normalize();
+                push(unit);
+                push(-unit);
             }
         }
     }
-}
-
-fn triangle_plane(planes: &[Plane], points: &[Vec3; 6], normal: Vec3) -> Option<Plane> {
-    if planes.iter().any(|p| p.normal.dot(normal) > 0.99999) {
-        return None;
-    }
-    let distance = points
-        .iter()
-        .map(|p| normal.dot(*p))
-        .fold(f32::NEG_INFINITY, f32::max);
-    Some(Plane { normal, distance })
-}
-
-fn triangle_bounds(points: &[Vec3; 6]) -> Bounds {
-    let min = points.iter().copied().reduce(Vec3::min).unwrap();
-    let max = points.iter().copied().reduce(Vec3::max).unwrap();
-    Bounds { min, max }
+    let min = points.iter().copied().reduce(Vec3::min)?;
+    let max = points.iter().copied().reduce(Vec3::max)?;
+    Some(Hull {
+        planes: planes[..kept].to_vec(),
+        bounds: Bounds { min, max },
+    })
 }
 
 #[cfg(test)]
