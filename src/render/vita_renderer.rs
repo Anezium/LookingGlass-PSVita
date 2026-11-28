@@ -568,6 +568,10 @@ pub struct Config {
     /// Buffer stamped simulation and presentation timings until viewer teardown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub diag_sim_timing: bool,
+    /// Start with the unlisted-map skin worker masks and create the sim worker on the first
+    /// listed map install. Requires sim_overlap_normal. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sim_overlap_lazy_layout: bool,
     /// Replay this tape file instead of the pad. Empty: off.
     pub replay_play: String,
     /// Where a recording or opted-in live diagnostic starts: "save:<slot>" or "chapter:<map>[$<entrance>][@<difficulty>]".
@@ -835,6 +839,7 @@ impl Default for Config {
             sim_overlap_live: false,
             sim_overlap_cap_30: false,
             diag_sim_timing: false,
+            sim_overlap_lazy_layout: false,
             replay_play: String::new(),
             replay_start: String::new(),
             replay_check_every: 30,
@@ -917,6 +922,8 @@ impl Config {
             "phase_census_window requires replay_play, explicit positive spike frame bounds, and phase_census off");
         ensure!(!self.sim_overlap || self.replay_record.is_empty(), "replay_record and sim_overlap are exclusive");
         ensure!(!self.sim_overlap || self.renderer == "vita", "sim_overlap requires renderer=vita");
+        ensure!(!self.sim_overlap_lazy_layout || self.sim_overlap_normal,
+            "sim_overlap_lazy_layout requires sim_overlap_normal");
         ensure!(!self.sim_overlap_normal || (
             self.sim_overlap && !self.sim_overlap_maps.is_empty()
                 && !self.diag_overlap && !self.sim_overlap_live

@@ -1560,14 +1560,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     let mut snapshots_were_enabled = false;
     let mut acoustic_view = None;
     #[cfg(feature = "vita_renderer")]
-    let sim_overlap = crate::render::vita_renderer::config().sim_overlap;
-    #[cfg(not(feature = "vita_renderer"))]
-    let sim_overlap = false;
-    let mut sim_audit = sim_audit::Audit::new();
-    let mut sim_worker = sim_overlap.then(|| blocked_step::Worker::new(&sim_audit)).transpose()?;
-    let mut pending: Option<lag_frame::Frame> = None;
-    #[cfg(feature = "vita_renderer")]
     let layout_config = crate::render::vita_renderer::config();
+    #[cfg(feature = "vita_renderer")]
+    let (sim_overlap, lazy_sim_layout) = (layout_config.sim_overlap, layout_config.sim_overlap_lazy_layout);
+    #[cfg(not(feature = "vita_renderer"))]
+    let (sim_overlap, lazy_sim_layout) = (false, false);
+    let mut sim_audit = sim_audit::Audit::new();
+    let mut sim_worker = start_sim_worker(sim_overlap, lazy_sim_layout, &sim_audit)?;
+    let mut pending: Option<lag_frame::Frame> = None;
     #[cfg(feature = "vita_renderer")]
     let mut reserved_visit = None;
     macro_rules! commit_sim_layout {
@@ -1575,10 +1575,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             #[cfg(feature = "vita_renderer")]
             if layout_config.sim_overlap_normal {
                 assert!(pending.is_none(), "layout switch before retained presentation drained");
-                assert!(sim_worker.as_ref().is_some_and(blocked_step::Worker::idle));
                 let map = $map;
                 let visit = $visit.id();
                 let reserved = layout_config.sim_overlap_maps.iter().any(|name| name == map);
+                if prepare_sim_layout_worker(&mut sim_worker, lazy_sim_layout, reserved, &sim_audit)? {
+                    eprintln!("[lg/sim-worker] map={map} visit={visit} spawned=lazy");
+                }
                 let ([skin0, skin1], repinned) = crate::character::skinning::overlap::park_cpu1(reserved);
                 reserved_visit = reserved.then_some(visit);
                 let workers = if reserved { 1 } else { 2 };
@@ -6608,6 +6610,32 @@ mod snapshot_dispatch_tests {
     }
 }
 
+fn start_sim_worker(
+    overlap: bool,
+    lazy_layout: bool,
+    audit: &sim_audit::Audit,
+) -> Result<Option<blocked_step::Worker>> {
+    (overlap && !lazy_layout).then(|| blocked_step::Worker::new(audit)).transpose()
+}
+
+#[cfg(feature = "vita_renderer")]
+fn prepare_sim_layout_worker(
+    worker: &mut Option<blocked_step::Worker>,
+    lazy_layout: bool,
+    listed: bool,
+    audit: &sim_audit::Audit,
+) -> Result<bool> {
+    if let Some(worker) = worker {
+        assert!(worker.idle());
+        return Ok(false);
+    }
+    assert!(lazy_layout, "lag layout without its sim worker");
+    if listed {
+        *worker = Some(blocked_step::Worker::new(audit)?);
+    }
+    Ok(listed)
+}
+
 #[cfg(feature = "vita_renderer")]
 fn assert_unload_ready(pending_retained: bool, sim_worker: Option<&blocked_step::Worker>) {
     assert!(!pending_retained, "scene unload before retained presentation drained");
@@ -6620,6 +6648,37 @@ fn assert_unload_ready(pending_retained: bool, sim_worker: Option<&blocked_step:
 #[cfg(all(test, feature = "vita_renderer"))]
 mod unload_ready_tests {
     use super::*;
+
+    #[test]
+    fn lazy_layout_quit_before_any_listed_install_has_no_worker() {
+        let audit = sim_audit::Audit::default();
+        let mut worker = start_sim_worker(true, true, &audit).unwrap();
+        assert!(worker.is_none());
+        assert!(!prepare_sim_layout_worker(&mut worker, true, false, &audit).unwrap());
+        assert!(worker.is_none());
+        assert_unload_ready(false, worker.as_ref());
+        drop(worker.take());
+        assert!(worker.is_none());
+    }
+
+    #[test]
+    fn lazy_layout_spawns_once_and_joins_on_quit() {
+        let audit = sim_audit::Audit::default();
+        let mut worker = start_sim_worker(true, true, &audit).unwrap();
+        for (listed, spawned, present) in [
+            (false, false, false),
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            assert_eq!(prepare_sim_layout_worker(&mut worker, true, listed, &audit).unwrap(), spawned);
+            assert_eq!(worker.is_some(), present);
+            assert_unload_ready(false, worker.as_ref());
+        }
+        drop(worker.take());
+        assert!(worker.is_none());
+    }
 
     #[test]
     fn scene_unload_accepts_idle_worker_and_exit_after_drop() {
