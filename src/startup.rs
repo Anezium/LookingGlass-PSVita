@@ -41,6 +41,8 @@ impl Phase {
     pub fn new(scope: &'static str) -> Self {
         // A load is starting: write the spike lines buffered during play before its own time is taken.
         crate::spike_log::flush(scope);
+        #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+        crate::log_card::flush();
         let previous = STATE.with(|s| { let mut s = s.borrow_mut(); s.0 += 1; s.1 });
         let now = Instant::now();
         eprintln!("[lg/startup] {scope} begin elapsed_ms=0");
@@ -66,6 +68,8 @@ impl Phase {
 impl Drop for Phase {
     fn drop(&mut self) {
         self.mark("end");
+        #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+        crate::log_card::flush();
         STATE.with(|s| s.borrow_mut().0 -= 1);
     }
 }
