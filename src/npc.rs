@@ -1119,8 +1119,14 @@ impl Puppet {
         self.reset_effects();
         self.model.skin_identity = Default::default();
         self.model.current_skin = None;
-        self.model.live_skin_current = false;
+        self.model.live_skin_current = true;
         self.model.visible.fill(false);
+        for layer in &self.model._material_layers {
+            layer.reset_actor_cache();
+        }
+        if let Some(frozen) = &self.model.frozen {
+            frozen.reset_render_cache();
+        }
         self.model.electric_attachments = Vec::new();
         self.model.electric_props = Vec::new();
         self.model.blink.apply(&mut self.model.meshes, 0., false);

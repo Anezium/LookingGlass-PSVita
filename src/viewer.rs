@@ -2210,7 +2210,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         Ok(())
                     }
                     Err(error) => {
-                        let character = rollback_resources!(checkpoint, outgoing, particles, audio_checkpoint, !reuse_alice, $guards);
+                        if reuse_alice {
+                            // The recovery path restores the outgoing checkpoint with
+                            // the original fresh character, including its audio clocks.
+                            drop(outgoing_alice.take());
+                        }
+                        let character = rollback_resources!(checkpoint, outgoing, particles, audio_checkpoint, true, $guards);
                         alice = if let Some(alice) = outgoing_alice { alice } else {
                             character.expect("successful outgoing rebuild includes Alice")
                         };

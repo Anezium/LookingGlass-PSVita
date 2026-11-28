@@ -905,6 +905,12 @@ pub struct Surface {
     #[cfg(feature="vita_renderer")]
     actors:RefCell<std::collections::HashMap<usize,actor_cache::State>>,
 }
+impl Surface {
+    pub(crate) fn reset_actor_cache(&self) {
+        #[cfg(feature = "vita_renderer")]
+        { *self.actors.borrow_mut() = Default::default(); }
+    }
+}
 pub fn register(
     assets: &mut Assets,
     base: &Texture2D,

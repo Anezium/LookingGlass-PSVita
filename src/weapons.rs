@@ -1081,6 +1081,9 @@ impl Prop {
     pub(crate) fn reset_render_cache(&mut self) {
         self.occurrences = PropOccurrences::default();
         self.culled = false;
+        for layer in &self._material_layers {
+            layer.reset_actor_cache();
+        }
         // Every draw that uses the scratch meshes animates them first.
     }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
@@ -2483,6 +2486,7 @@ impl VisualArt {
         self.ice_art.reset_for_restore();
         self.bomb_art.reset_for_restore();
         self.dice_art.reset_for_restore();
+        self._swipe_surface.reset_actor_cache();
         for prop in &mut self.props {
             prop.reset_render_cache();
         }

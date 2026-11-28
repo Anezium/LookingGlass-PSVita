@@ -1507,7 +1507,9 @@ impl Character {
 
         art.body_input = None;
         art.snapshot_visit = Default::default();
-        art.skin_identity = Default::default();
+        for layer in &art._material_layers {
+            layer.reset_actor_cache();
+        }
         #[cfg(any(debug_assertions, not(target_os = "vita")))]
         { art.require_body_input = false; }
         art.power_art.reset_render_cache(&mut art.meshes);
@@ -1515,6 +1517,7 @@ impl Character {
         art.water_art.reset_for_restore();
         art.visual_art.reset_for_restore();
         art.acting.reset_render_cache();
+        art.skin_identity = Default::default();
         art.atmosphere(&Default::default(), Vec3::ZERO);
         Self { sim, art }
     }

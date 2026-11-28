@@ -143,6 +143,7 @@ impl Art {
     pub(super) fn reset_for_restore(&mut self) {
         self.clear();
         self.wand.reset_render_cache();
+        self.frozen.reset_render_cache();
         for prop in self.walls.iter_mut().chain(&mut self.jacks).chain(&mut self.shell) {
             prop.reset_render_cache();
         }

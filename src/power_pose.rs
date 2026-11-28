@@ -422,6 +422,9 @@ impl Art {
     }
     pub(crate) fn reset_render_cache(&mut self, meshes: &mut [Option<Mesh>]) {
         self.skin(meshes, &State::fresh());
+        for layer in &self._layers {
+            layer.reset_actor_cache();
+        }
         self.aura.remaining.set(0.);
         self.cup.1.reset_render_cache();
         for attachment in &mut self.props {
