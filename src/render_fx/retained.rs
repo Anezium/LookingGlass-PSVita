@@ -850,7 +850,8 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn draw(&mut self, p: &Pass, slot: usize, u: &[f32; UNIFORM_FLOATS], depth_write: bool,
         ant_dead: Option<bool>, zero_glow: bool, culled_to_zero: bool,
-        previous_lean: Option<Route>, subset: Option<&zero_glow::Subset>) -> Option<Route> {
+        previous_lean: Option<Route>, subset: Option<&zero_glow::Subset>,
+        fog: Option<actor_lean::FogEnvironment>) -> Option<Route> {
         let _owner = crate::render_tail::owner(if p.effect { crate::light_profile::RenderPhase::Fx } else { crate::light_profile::RenderPhase::Actors });
         let started = crate::render::vita_renderer::config().render_draw_timing
             .then(MetricInstant::now);
@@ -913,12 +914,12 @@ impl Gpu {
         }
         // A glow optimization needs the base layer's linked program. When the
         // base used the twin, certify the glow payload for that twin as well.
-        let drawn = if c.actor_fogfree_route && p.gpu_skin.is_none()
-            && ((!zero_glow && subset.is_none()) || previous_lean == Some(Route::ActorLeanFogFree)) {
+        let drawn = if let Some(fog) = fog.filter(|_| p.gpu_skin.is_none()
+            && ((!zero_glow && subset.is_none()) || previous_lean == Some(Route::ActorLeanFogFree))) {
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             let test_started = std::time::Instant::now();
             let drawn = fog_free_route(actual, [lean[4], lean[5]], || {
-                let (admitted, scanned) = actor_lean::fog_free(p, u);
+                let (admitted, scanned) = actor_lean::fog_free(p, u, fog);
                 if scanned != 0 {
                     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
                     count("vita_actor_fog_free_vertices", scanned as u64);
@@ -1922,6 +1923,15 @@ pub(crate) fn finish_world(
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadBytes, gpu.stats.upload_bytes);
         count("vita_fx_upload_cpu_us", cpu_us);
     }
+    // All retained packets get the same eye and fog terms from Frame. Only
+    // FogMode and Gain are per pass, and light culling only edits Lights.
+    let fog = if c.actor_fogfree_route {
+        packets.first().map(|(_, _, _, u, _)| {
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _timer = crate::sim_maps::timer("vita_actor_fog_free_test_ns");
+            actor_lean::FogEnvironment::from_payload(u)
+        })
+    } else { None };
     count("vita_fx_capacity_samples", 1);
     count(
         "vita_fx_stream_capacity_bytes",
@@ -1978,7 +1988,7 @@ pub(crate) fn finish_world(
                     base_slot == b, groups[id].glow_cpu_bounded, previous.is_lean_lit())
             });
             previous_lean = gpu.draw(p, *b, u, !groups[id].transparent, groups[id].ant_dead,
-                zero_glow, *culled_to_zero, previous_lean, subset);
+                zero_glow, *culled_to_zero, previous_lean, subset, fog);
         }
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if crate::character::skinning::census::active() && groups[id].passes.iter().any(|p|!p.effect) {

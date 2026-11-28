@@ -208,6 +208,33 @@ fn distance2(position: Vec3, eye: Vec3) -> f32 {
     d.dot(d)
 }
 
+fn bounded(values: &[f32]) -> bool {
+    values.iter().all(|x| x.abs() <= FOG_LIMIT)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FogEnvironment {
+    Blocked,
+    Off,
+    Distance { eye: Vec3, limit2: f32 },
+}
+
+impl FogEnvironment {
+    pub(super) fn from_payload(u: &[f32; UNIFORM_FLOATS]) -> Self {
+        if u[LIQUID_W] > 0. || u[FOG_A_W] > 0. || u[FOG_B_W] > 0. { return Self::Blocked; }
+        let w = u[DISTANCE + 3];
+        if !(w > 0.) { return Self::Off; }
+        if !(w >= 1. && w <= 65504. && bounded(&u[DISTANCE..DISTANCE + 3]) && bounded(&u[EYE..EYE + 3])) {
+            return Self::Blocked;
+        }
+        let eye = Vec3::from_slice(&u[EYE..EYE + 3]);
+        let radius = 0.35f32 * w;
+        let limit = radius - 2. - (eye.abs().max_element() + radius) / 4096.;
+        if !(limit > 0.) { return Self::Blocked; }
+        Self::Distance { eye, limit2: limit * limit }
+    }
+}
+
 /// The extreme component differences bound the rounded f32 differences used
 /// by distance2. Squaring and summing nonnegative components preserve the
 /// bounds, including at the strict cutoff. Only finite vertex boxes enter here.
@@ -217,6 +244,25 @@ fn classify_box(lo: Vec3, hi: Vec3, eye: Vec3, limit2: f32) -> Option<bool> {
     let near = (lo - eye).max(eye - hi).max(Vec3::ZERO);
     if near.dot(near) >= limit2 { return Some(false); }
     None
+}
+
+fn scan_distances(vertices: &[Vertex], eye: Vec3, limit2: f32) -> (Option<usize>, usize) {
+    // A non-finite position fails the comparison. Keep the fast first-vertex
+    // rejection, then test independent distances with one branch per group.
+    let inside = |v: &Vertex| distance2(v.position, eye) < limit2;
+    let Some((first, tail)) = vertices.split_first() else { return (None, 0); };
+    if !inside(first) { return (Some(0), 1); }
+    let mut blocks = tail.chunks_exact(4);
+    for (i, block) in blocks.by_ref().enumerate() {
+        let [a, b, c, d] = [inside(&block[0]), inside(&block[1]), inside(&block[2]), inside(&block[3])];
+        if !(a & b & c & d) {
+            let offset = [a, b, c, d].into_iter().position(|inside| !inside).unwrap();
+            return (Some(1 + 4 * i + offset), 1 + 4 * (i + 1));
+        }
+    }
+    let tail = blocks.remainder();
+    let far = tail.iter().position(|v| !inside(v)).map(|i| vertices.len() - tail.len() + i);
+    (far, far.map_or(vertices.len(), |i| i + 1))
 }
 
 fn distance_test(p: &Pass, eye: Vec3, limit2: f32) -> (bool, usize) {
@@ -260,12 +306,11 @@ fn distance_test(p: &Pass, eye: Vec3, limit2: f32) -> (bool, usize) {
             }
         }
     }
-    // A non-finite position fails the comparison.
-    let far = vertices.iter().position(|v| !(distance2(v.position, eye) < limit2));
+    let (far, tested) = scan_distances(vertices, eye, limit2);
     if let Some(g) = cache {
         g.fog.test.set(Some(FogTest { vertices: g.version.vertices, eye, limit2, far }));
     }
-    (!vertices.is_empty() && far.is_none(), scanned + far.map_or(vertices.len(), |i| i + 1))
+    (!vertices.is_empty() && far.is_none(), scanned + tested)
 }
 
 /// `actor_fogfree_route`: `fogged(rgb,FogMode)` returns `rgb` for every fragment of this
@@ -294,22 +339,16 @@ fn distance_test(p: &Pass, eye: Vec3, limit2: f32) -> (bool, usize) {
 /// cutoff up to about `w = 6000`. The Vita shader compiler uses f32 here.
 /// `s = |eye| + 0.35w` (largest coordinate) bounds every coordinate of a vertex that passes.
 /// The CPU test compares squared f32 distances: its own rounding is below 0.01 unit here.
-pub(super) fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> (bool, usize) {
+pub(super) fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS], fog: FogEnvironment) -> (bool, usize) {
     if p.gpu_skin.is_some() || u[..16] != Mat4::IDENTITY.to_cols_array() { return (false, 0); }
     if !(u[FOG_MODE] >= 0.) { return (true, 0); }
-    if u[LIQUID_W] > 0. || u[FOG_A_W] > 0. || u[FOG_B_W] > 0. { return (false, 0); }
-    let w = u[DISTANCE + 3];
-    if !(w > 0.) { return (true, 0); }
-    let bounded = |values: &[f32]| values.iter().all(|x| x.abs() <= FOG_LIMIT);
-    if !(w >= 1. && w <= 65504. && u[FOG_MODE] <= 3.5 && bounded(&u[DISTANCE..DISTANCE + 3])
-        && bounded(&u[GAIN..GAIN + 4]) && bounded(&u[EYE..EYE + 3])) {
-        return (false, 0);
+    match fog {
+        FogEnvironment::Off => (true, 0),
+        FogEnvironment::Distance { eye, limit2 } if u[FOG_MODE] <= 3.5 && bounded(&u[GAIN..GAIN + 4]) => {
+            distance_test(p, eye, limit2)
+        }
+        _ => (false, 0),
     }
-    let eye = Vec3::from_slice(&u[EYE..EYE + 3]);
-    let radius = 0.35f32 * w;
-    let limit = radius - 2. - (eye.abs().max_element() + radius) / 4096.;
-    if !(limit > 0.) { return (false, 0); }
-    distance_test(p, eye, limit * limit)
 }
 
 /// Host census line for one actor draw: the payload facts the selector reads and the route.
@@ -338,7 +377,9 @@ pub(super) fn census(p: &Pass, u: &[f32; UNIFORM_FLOATS], depth_write: bool, rou
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool { super::fog_free(p, u).0 }
+    fn fog_free(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool {
+        super::fog_free(p, u, FogEnvironment::from_payload(u)).0
+    }
     fn pass() -> Pass {
         Pass {
             gpu_skin: None,
