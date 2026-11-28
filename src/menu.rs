@@ -259,6 +259,7 @@ pub struct Menu {
     save_selected: usize,
     save_film: save_screen::Film,
     save_keys: MenuKeys,
+    delete_enabled: bool,
     /// Save-screen page, 0-based; stays 0 without `save_pages`.
     save_page: usize,
     delete_opened: f64,
@@ -425,6 +426,7 @@ impl Menu {
             save_selected: 0,
             save_film: save_screen::Film::load(assets)?,
             save_keys,
+            delete_enabled: false,
             save_page: 0,
             delete_opened: 0.,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -468,6 +470,7 @@ impl Menu {
     }
     pub fn close(&mut self) {
         self.page = None;
+        self.save_page = 0;
         self.save_film.stop();
     }
     fn art(&self, canvas: Canvas, name: &str, rect: Rect, alpha: f32) {
@@ -595,7 +598,7 @@ impl Menu {
                     buttons.push(self.button_named("loadsave", "PrevButton", Click::SavePage(-1)));
                     buttons.push(self.button_named("loadsave", "NextButton", Click::SavePage(1)));
                 }
-                if self.save_keys.delete {
+                if self.delete_enabled {
                     buttons.push(self.button_named("loadsave", "DeleteButton", Click::DeleteSelection));
                 }
                 buttons.push(back());
@@ -1135,7 +1138,7 @@ impl Menu {
             }
         }
         if page.layout() == "loadsave" {
-            self.draw_save_details(canvas, page);
+            self.draw_save_details(canvas, page, buttons);
         }
         if let Page::ConfirmDelete(_) = page {
             self.draw_delete_confirm(canvas, get_time());
@@ -1373,11 +1376,13 @@ impl Menu {
         prefs: &mut Preferences,
         audio: &mut audio::Audio,
         store: &Store,
+        deletion_allowed: bool,
         listener: Vec3,
         yaw: f32,
         input: &mut crate::input::Input,
     ) -> Action {
         show_mouse(false);
+        self.delete_enabled = self.save_keys.delete && deletion_allowed && store.accepts_writes();
         self.refresh_saves(store);
         loop {
             let page = self.page.unwrap_or(Page::Main);
@@ -1448,6 +1453,13 @@ impl Menu {
                     if input.ui(KeyCode::Up) {
                         self.selected = (self.selected + buttons.len() - 1) % buttons.len();
                     }
+                    if matches!(page, Page::ConfirmDelete(_)) {
+                        if input.ui(KeyCode::Left) {
+                            self.selected = 0;
+                        } else if input.ui(KeyCode::Right) {
+                            self.selected = 1;
+                        }
+                    }
                     let click = if page == Page::Main && input.ui(KeyCode::Tab) {
                         Some(Click::Action(Action::Chapters))
                     } else if input.ui(KeyCode::Escape) {
@@ -1501,7 +1513,13 @@ impl Menu {
                             Click::Back | Click::Cancel => {
                                 action = self.back(page, prefs, audio.settings)
                             }
-                            Click::Page(p) => self.open(p, prefs, audio.settings),
+                            Click::Page(p) => {
+                                if p == Page::LoadSave && self.save_page != 0 {
+                                    self.save_page = 0;
+                                    self.refresh_saves(store);
+                                }
+                                self.open(p, prefs, audio.settings);
+                            }
                             Click::Action(a) => {
                                 if a == Action::Chapters {
                                     // Keep the main menu underneath the modal chapter chooser.
@@ -1595,14 +1613,19 @@ impl Menu {
                                     self.message.clear();
                                 }
                             }
-                            Click::DeleteSelection => {
+                            Click::DeleteSelection if self.delete_enabled => {
                                 let slot = self.selected_slot();
                                 match save_screen::delete_request(slot, store.exists(slot)) {
-                                    Ok(()) => self.open(Page::ConfirmDelete(slot), prefs, audio.settings),
+                                    Ok(()) => {
+                                        self.open(Page::ConfirmDelete(slot), prefs, audio.settings);
+                                        if !self.save_usable[self.save_selected] {
+                                            self.message = format!("Unreadable save in {}", slot.title());
+                                        }
+                                    }
                                     Err(message) => self.message = message.into(),
                                 }
                             }
-                            Click::DeleteConfirmed => {
+                            Click::DeleteConfirmed if self.delete_enabled => {
                                 if let Page::ConfirmDelete(slot) = page {
                                     let result = store.delete(slot);
                                     self.refresh_saves(store);
@@ -1613,6 +1636,7 @@ impl Menu {
                                     };
                                 }
                             }
+                            Click::DeleteSelection | Click::DeleteConfirmed => (),
                             Click::CreditScroll(delta) => {
                                 self.credit_offset = (self.credit_offset as i32 + delta * 14)
                                     .clamp(0, self.credits.len().saturating_sub(15) as i32)

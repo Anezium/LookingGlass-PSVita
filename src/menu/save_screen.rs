@@ -251,7 +251,7 @@ impl Menu {
         self.shutter_art(canvas, "bigcover_left", -190. * open, rect);
         self.shutter_art(canvas, "bigcover_right", 190. * open, rect);
     }
-    pub(super) fn draw_save_details(&self, canvas: Canvas, page: Page) {
+    pub(super) fn draw_save_details(&self, canvas: Canvas, page: Page, buttons: &[Button]) {
         for (index, slot) in (0..6).map(|i| (i, Slot::on_page(self.save_page, i))) {
             let b = self.save_widget(&format!("LoadButton{}", index + 1));
             let lit =
@@ -288,7 +288,7 @@ impl Menu {
         for (name, wired) in [
             ("PrevButton", self.save_keys.pages),
             ("NextButton", self.save_keys.pages),
-            ("DeleteButton", self.save_keys.delete),
+            ("DeleteButton", self.delete_enabled),
         ] {
             if !wired {
                 let w = self.save_widget(name);
@@ -298,7 +298,7 @@ impl Menu {
         let page_num = self.save_widget("PageNum").rect;
         self.ui.font.draw(
             canvas,
-            &(self.save_page + 1).to_string(),
+            ["1", "2", "3", "4", "5"][self.save_page],
             page_num,
             18.,
             crate::ui::PAPER_TEXT,
@@ -319,7 +319,7 @@ impl Menu {
             }
         } else {
             // The keys add buttons: name the selected button by its action (urc mouseEnterCmd).
-            match self.buttons(Page::LoadSave).get(self.selected).map(|b| b.click) {
+            match buttons.get(self.selected).map(|b| b.click) {
                 Some(Click::LoadSelection) => "Load Game",
                 Some(Click::SaveSelection) if self.selected_slot() == Slot::Auto => "Automatic save",
                 Some(Click::SaveSelection) => "Save Game",

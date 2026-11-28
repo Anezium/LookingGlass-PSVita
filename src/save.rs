@@ -297,6 +297,9 @@ impl Store {
         self.discard_writes = true;
         self
     }
+    pub(crate) fn accepts_writes(&self) -> bool {
+        !self.discard_writes
+    }
     pub fn for_replay(self, options: &crate::Options) -> Self {
         #[cfg(not(target_os = "vita"))]
         if let Some(directory) = isolated_replay_directory(
@@ -576,6 +579,8 @@ impl Store {
     }
     /// Delete one slot's save and its backup (`save_delete`). The automatic save is refused.
     pub fn delete(&self, slot: Slot) -> Result<()> {
+        #[cfg(feature="native_timing")]
+        crate::native_timing::operations::attempt();
         ensure!(slot.deletable(), "The automatic save cannot be deleted");
         if self.discard_writes {
             println!("[lg/replay] save not deleted slot={}", slot.name());
@@ -1653,7 +1658,11 @@ pub(crate) mod tests {
             every_slot(&scratch);
             files(&scratch.0)
         };
-        scratch.store().discarding_writes().delete(Slot::Four).unwrap();
+        let store = scratch.store();
+        assert!(store.accepts_writes());
+        let store = store.discarding_writes();
+        assert!(!store.accepts_writes());
+        store.delete(Slot::Four).unwrap();
         assert_eq!(files(&scratch.0), before);
     }
     #[test]
