@@ -40,7 +40,7 @@ impl CardFile {
 
 fn status(code: i32) -> io::Result<()> {
     if code < 0 {
-        return Err(io::Error::other(format!("Vita I/O error {:#010x}", code as u32)));
+        return Err(io::Error::from_raw_os_error(code));
     }
     Ok(())
 }
