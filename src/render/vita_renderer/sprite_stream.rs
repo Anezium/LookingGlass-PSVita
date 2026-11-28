@@ -263,6 +263,7 @@ mod tests {
             layers: Vec::new(),
             center: Vec3::ZERO,
             model: None,
+            model_shader: None,
         }
     }
     #[test]
