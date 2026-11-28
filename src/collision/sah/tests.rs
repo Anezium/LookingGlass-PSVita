@@ -367,3 +367,97 @@ fn every_campaign_visit_releases_and_restores_all_controller_static_worlds() {
     }
     assert!(holders >= 10, "only {holders} visits hold controller worlds");
 }
+
+
+#[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+#[test]
+fn fast_collision_matches_every_map() -> anyhow::Result<()> {
+    use crate::render::vita_renderer::with_config;
+
+    let Some(data) = std::env::var_os("LOOKING_GLASS_TEST_DATA").map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir())
+    else {
+        println!("SKIP fast collision proof: set LOOKING_GLASS_TEST_DATA to the game data directory");
+        return Ok(());
+    };
+    let mut assets = crate::assets::Assets::open(&data)?;
+    let maps = assets.maps();
+    assert_eq!(maps.len(), 36, "expected the full set of maps");
+
+    fn bounds_bits(bounds: Bounds) -> ([u32; 3], [u32; 3]) {
+        (bounds.min.to_array().map(f32::to_bits), bounds.max.to_array().map(f32::to_bits))
+    }
+
+    fn assert_tree(base: &Node, fast: &Node) {
+        match (base, fast) {
+            (Node::Leaf { bounds: a, hulls: x }, Node::Leaf { bounds: b, hulls: y }) => {
+                assert_eq!(bounds_bits(*a), bounds_bits(*b));
+                assert_eq!(x, y);
+            }
+            (Node::Branch { bounds: a, left: x, right: y }, Node::Branch { bounds: b, left, right }) => {
+                assert_eq!(bounds_bits(*a), bounds_bits(*b));
+                assert_tree(x, left);
+                assert_tree(y, right);
+            }
+            _ => panic!("collision tree shape differs"),
+        }
+    }
+
+    for name in maps {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        for mask in [PLAYER_MASK, 1 | 0x20000] {
+            // Both worlds must actually build all fields, including the accelerators.
+            let build = |fast| with_config(|c| {
+                c.collision_build_fast = fast;
+                c.collision_geometry_share = false;
+                c.collision_sah = true;
+                c.sim_flight_memo = true;
+            }, || World::from_bsp_mask(&map, mask, true));
+            let base = build(false)?;
+            let fast = build(true)?;
+            println!("Comparing {name} mask={mask:#x}");
+            assert_eq!(base.brush_count, fast.brush_count);
+            assert_eq!(base.patch_count, fast.patch_count);
+            assert_eq!(bounds_bits(Bounds { min: base.min, max: base.max }),
+                       bounds_bits(Bounds { min: fast.min, max: fast.max }));
+            assert_eq!(base.liquids.len(), fast.liquids.len());
+            for ((kind, a), (other_kind, b)) in base.liquids.iter().zip(&fast.liquids) {
+                assert_eq!(kind, other_kind);
+                assert!(same_bits(std::slice::from_ref(a), std::slice::from_ref(b)));
+            }
+
+            let a = &base.static_geometry;
+            let b = &fast.static_geometry;
+            assert!(same_bits(&a.hulls, &b.hulls), "hull planes, order or bounds differ");
+            match (&a.tree, &b.tree) {
+                (Some(a), Some(b)) => assert_tree(a, b),
+                (None, None) => {}
+                _ => panic!("collision tree presence differs"),
+            }
+            assert_eq!(a.flight_grid, b.flight_grid);
+            match (&a.sah, &b.sah) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.finite, b.finite);
+                    assert_eq!(a.indices, b.indices);
+                    assert_eq!(a.nodes.len(), b.nodes.len());
+                    for (a, b) in a.nodes.iter().zip(&b.nodes) {
+                        assert_eq!((bounds_bits(a.bounds), a.first, a.second),
+                                   (bounds_bits(b.bounds), b.first, b.second));
+                    }
+                    assert_eq!(a.legacy.len(), b.legacy.len());
+                    for (a, b) in a.legacy.iter().zip(&b.legacy) {
+                        assert_eq!((bounds_bits(a.bounds), a.parent), (bounds_bits(b.bounds), b.parent));
+                    }
+                    assert_eq!(a.order.len(), b.order.len());
+                    for (a, b) in a.order.iter().zip(&b.order) {
+                        assert_eq!((a.hull, a.leaf), (b.hull, b.leaf));
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("SAH presence differs"),
+            }
+            println!("PASS fast collision {name} mask={mask:#x} hulls={}", a.hulls.len());
+        }
+    }
+    Ok(())
+}

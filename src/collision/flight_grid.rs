@@ -2,6 +2,7 @@
 //! Occupied cells never imply collision. Only an entirely empty cell range proves a static miss.
 use super::*;
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct FlightGrid { origin: [i32;3], dims: [usize;3], bits: Vec<u64> }
 impl FlightGrid {
     const CELL: f64 = 64.;

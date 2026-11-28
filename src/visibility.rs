@@ -179,6 +179,28 @@ impl Visibility {
         }
         Some(visible)
     }
+    /// Transpose up to 64 PVS rows. Bit `k` in each target column indicates that
+    /// viewer `first + k` can see that target, including its own cluster.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn seen_by_block(&self, first: usize, out: &mut [u64]) {
+        out.fill(0);
+        for k in 0..64.min(self.clusters.saturating_sub(first)) {
+            let from = first + k;
+            let start = from * self.stride;
+            let row = &self.rows[start..start + self.clusters.div_ceil(8)];
+            for (byte, &bits) in row.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let to = byte * 8 + bits.trailing_zeros() as usize;
+                    if to < self.clusters {
+                        out[to] |= 1 << k;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+            out[from] |= 1 << k;
+        }
+    }
     fn sees(&self, from: usize, to: usize) -> bool {
         from == to || self.rows[from * self.stride + to / 8] & (1 << (to % 8)) != 0
     }

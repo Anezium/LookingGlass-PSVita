@@ -139,6 +139,8 @@ pub struct Config {
     pub sim_dynamic_buckets: bool,
     /// Load an ordered static SAH hierarchy. Default on since RC1, as the console measured it.
     pub collision_sah: bool,
+    /// Build identical patch hulls and spatial trees with less allocation and repeated work.
+    pub collision_build_fast: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
     /// Keep certified unchanged source ranges in a partially changing merge.
@@ -583,6 +585,8 @@ pub struct Config {
     /// Filename tag for those PNGs (lowercase letters, digits and '-'). Empty with capture_frames: off.
     pub capture_tag: String,
     pub pvs_cache: bool,
+    /// Compile source-cluster visibility in blocks while preserving every ordered draw list.
+    pub pvs_compile_fast: bool,
     pub pvs_method: String,
     pub pvs_verify: bool,
     pub gpu_experiment: String,
@@ -696,6 +700,7 @@ impl Default for Config {
             lights_static_cache: true,
             sim_dynamic_buckets: false,
             collision_sah: true,
+            collision_build_fast: false,
             fx_merge_local_reuse: true,
             fx_merge_ranges: false,
             fx_cpu_inline: false,
@@ -843,6 +848,7 @@ impl Default for Config {
             capture_frames: String::new(),
             capture_tag: String::new(),
             pvs_cache: false,
+            pvs_compile_fast: false,
             pvs_method: "sources".into(),
             pvs_verify: false,
             gpu_experiment: "gpu222".into(),
@@ -1433,9 +1439,10 @@ struct Pvs {
 impl Pvs {
     fn new(groups: &[Group], visibility: &crate::visibility::Visibility) -> Self {
         if config().pvs_method=="legacy" {return Self::legacy(groups,visibility);}
-        Self::sources(groups,visibility)
+        Self::sources(groups, visibility, config().pvs_compile_fast)
     }
-    fn sources(groups:&[Group],visibility:&crate::visibility::Visibility)->Self {
+
+    fn sources(groups: &[Group], visibility: &crate::visibility::Visibility, fast: bool) -> Self {
         let source_start=std::time::Instant::now();
         let faces=visibility.face_clusters();
         let faces_ms=source_start.elapsed().as_secs_f64()*1000.;
@@ -1456,16 +1463,59 @@ impl Pvs {
         let mut opaque_order=(0..groups.len()).filter(|&id|groups[id].recipe.opaque).collect::<Vec<_>>();
         opaque_order.sort_by_key(|&id|(groups[id].recipe.rank,groups[id].recipe.blend,groups[id].recipe.cull,id));
         let alpha_order=(0..groups.len()).filter(|&id|!groups[id].recipe.opaque).collect::<Vec<_>>();
-        let result=Self::compile(visibility.cluster_count(),|cluster| {
-            let mut out=Lists::default();
-            let visible=|id:usize| cluster.is_none() || sources[id].as_ref().is_none_or(|s|visibility.sees_clusters(cluster.unwrap(),s));
-            out.opaque.extend(opaque_order.iter().copied().filter(|&id|visible(id)));
-            out.alpha.extend(alpha_order.iter().copied().filter(|&id|visible(id)));
-            out
-        });
+        let result = if fast {
+            Self::compile_blocks(visibility, &sources, &opaque_order, &alpha_order)
+        } else {
+            Self::compile(visibility.cluster_count(),|cluster| {
+                let mut out=Lists::default();
+                let visible=|id:usize| cluster.is_none() || sources[id].as_ref().is_none_or(|s|visibility.sees_clusters(cluster.unwrap(),s));
+                out.opaque.extend(opaque_order.iter().copied().filter(|&id|visible(id)));
+                out.alpha.extend(alpha_order.iter().copied().filter(|&id|visible(id)));
+                out
+            })
+        };
         println!("[lg/vita-renderer] PVS phases face_sources={faces_ms:.3} ms sources_total={sources_ms:.3} ms lists={:.3} ms",lists_start.elapsed().as_secs_f64()*1000.);
         result
     }
+    fn compile_blocks(
+        visibility: &crate::visibility::Visibility,
+        sources: &[Option<Vec<usize>>],
+        opaque_order: &[usize],
+        alpha_order: &[usize],
+    ) -> Self {
+        let count = visibility.cluster_count();
+        let unknown = Arc::new(Lists {
+            opaque: opaque_order.to_vec(),
+            alpha: alpha_order.to_vec(),
+        });
+        let mut viewers = vec![0; count];
+        let mut group_viewers = vec![0; sources.len()];
+        let mut candidate = Lists::default();
+        let mut intern = std::collections::BTreeSet::new();
+        let mut clusters = Vec::with_capacity(count);
+        for first in (0..count).step_by(64) {
+            visibility.seen_by_block(first, &mut viewers);
+            for (word, source) in group_viewers.iter_mut().zip(sources) {
+                *word = source.as_ref().map_or(u64::MAX, |source| {
+                    source.iter().fold(0, |word, &to| word | viewers[to])
+                });
+            }
+            for bit in 0..64.min(count - first) {
+                let visible = |id: &usize| group_viewers[*id] & (1 << bit) != 0;
+                candidate.opaque.clear();
+                candidate.alpha.clear();
+                candidate.opaque.extend(opaque_order.iter().copied().filter(visible));
+                candidate.alpha.extend(alpha_order.iter().copied().filter(visible));
+                clusters.push(Self::intern(&mut intern, &candidate));
+            }
+        }
+        Self { clusters, unknown }
+    }
+
+    fn same_lists(&self, other: &Self) -> bool {
+        self.unknown == other.unknown && self.clusters == other.clusters
+    }
+
     fn legacy(groups: &[Group], visibility: &crate::visibility::Visibility) -> Self {
         let list = |cluster| {
             let mask = visibility.faces(cluster);
@@ -1507,16 +1557,21 @@ impl Pvs {
         // Interned by the shared list itself, so each distinct list is held once, not also as a key.
         let mut intern: std::collections::BTreeSet<Arc<Lists>> = std::collections::BTreeSet::new();
         let clusters = (0..count)
-            .map(|c| {
-                let l = list(Some(c));
-                if let Some(shared) = intern.get(&l) { return shared.clone(); }
-                let shared = Arc::new(Lists { opaque: l.opaque.clone(), alpha: l.alpha.clone() });
-                intern.insert(shared.clone());
-                shared
-            })
+            .map(|c| Self::intern(&mut intern, &list(Some(c))))
             .collect();
         Self { clusters, unknown }
     }
+
+    fn intern(intern: &mut std::collections::BTreeSet<Arc<Lists>>, list: &Lists) -> Arc<Lists> {
+        if let Some(shared) = intern.get(list) {
+            return shared.clone();
+        }
+        // Persist only the used entries, leaving the growing scratch vectors behind.
+        let shared = Arc::new(Lists { opaque: list.opaque.clone(), alpha: list.alpha.clone() });
+        intern.insert(shared.clone());
+        shared
+    }
+
     fn get(&self, cluster: Option<usize>) -> &Lists {
         cluster
             .and_then(|c| self.clusters.get(c))
@@ -2198,8 +2253,14 @@ impl Renderer {
         let (pvs,cache_status)=pvs_cache::load_or_build(&groups,&scene.map.visibility,corpus);
         if c.pvs_verify {
             let original=Pvs::legacy(&groups,&scene.map.visibility);
-            ensure!(original.unknown.as_ref()==pvs.unknown.as_ref() && original.clusters.iter().zip(&pvs.clusters).all(|(a,b)|a.as_ref()==b.as_ref()),"retained PVS differs from legacy compilation");
-            println!("PASS retained PVS matches legacy compiler for None and all {} clusters",pvs.clusters.len());
+            ensure!(pvs.same_lists(&original), "retained PVS differs from legacy compilation");
+            println!("PASS retained PVS matches legacy compiler for None and all {} clusters", pvs.clusters.len());
+            #[cfg(not(target_os = "vita"))]
+            if c.pvs_compile_fast && c.pvs_method != "legacy" {
+                let reference = Pvs::sources(&groups, &scene.map.visibility, false);
+                ensure!(pvs.same_lists(&reference), "retained PVS differs from sources compilation");
+                println!("PASS fast PVS matches sources compiler for None and all {} clusters", pvs.clusters.len());
+            }
         }
         let pvs_ms=pvs_start.elapsed().as_secs_f64()*1000.;
         println!("[lg/vita-renderer] load PVS {:.3} ms method={} cache={cache_status}",pvs_ms,c.pvs_method);
