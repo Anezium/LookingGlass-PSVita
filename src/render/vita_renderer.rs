@@ -140,6 +140,7 @@ pub struct Config {
     /// Load an ordered static SAH hierarchy. Default on since RC1, as the console measured it.
     pub collision_sah: bool,
     /// Build identical patch hulls and spatial trees with less allocation and repeated work.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub collision_build_fast: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
@@ -586,6 +587,7 @@ pub struct Config {
     pub capture_tag: String,
     pub pvs_cache: bool,
     /// Compile source-cluster visibility in blocks while preserving every ordered draw list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pvs_compile_fast: bool,
     pub pvs_method: String,
     pub pvs_verify: bool,
