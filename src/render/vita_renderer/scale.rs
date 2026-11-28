@@ -3,6 +3,8 @@ use super::*;
 use macroquad::camera::Camera;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
+mod gamma;
+
 struct Target {
     rt: RenderTarget,
     depth: Option<TextureId>,
@@ -120,7 +122,7 @@ pub(super) fn prewarm() {
             #[cfg(target_os = "vita")]
             let depth: Option<TextureId> = None;
             // The Vita copy inverts V; `direct_flip` inverts that choice.
-            let invert = cfg!(target_os = "vita") != (config().scaled_target == "direct_flip");
+            let invert = invert_copy_v();
             let upscale = crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: UPSCALE_VERTEX,
@@ -206,7 +208,7 @@ pub(super) fn camera(camera: &Camera3D) {
         set_camera(camera);
     }
 }
-pub(super) fn present() {
+pub(super) fn present(gamma: f32) {
     let _census = crate::phase_census::span(crate::phase_census::Region::Present);
     crate::render_tail::begin();
     let _timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Present);
@@ -216,7 +218,9 @@ pub(super) fn present() {
             let texture = &target.rt.texture;
             // The bridge has finished all 3D packets; queue a single upscale before HUD.
             set_default_camera();
-            gl_use_material(&target.upscale);
+            gamma::with_material(gamma, |material| {
+                gl_use_material(material.unwrap_or(&target.upscale));
+            });
             draw_texture_ex(
                 texture,
                 0.,
@@ -233,6 +237,16 @@ pub(super) fn present() {
         }
     });
 }
+fn invert_copy_v() -> bool {
+    cfg!(target_os = "vita") != (config().scaled_target == "direct_flip")
+}
+
+pub(super) fn prepare_gamma(value: f32) {
+    if value != 1. && gamma_available() {
+        gamma::prepare(invert_copy_v());
+    }
+}
+
 fn log_framebuffer() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(||{
@@ -242,10 +256,18 @@ fn log_framebuffer() {
     });
 }
 
-const UPSCALE_VERTEX: &str = r#"#version 100
+macro_rules! upscale_vertex {
+    ($suffix:literal) => {
+        concat!(r#"#version 100
 attribute vec3 position; attribute vec2 texcoord; attribute vec4 color0; attribute vec4 normal;
 varying mediump vec2 uv; uniform mat4 Model; uniform mat4 Projection;
-void main(){gl_Position=Projection*Model*vec4(position,1.);uv=texcoord;}"#;
+void main(){gl_Position=Projection*Model*vec4(position,1.);uv=texcoord;}"#, $suffix)
+    };
+}
+#[cfg(target_os = "vita")]
+use upscale_vertex;
+
+const UPSCALE_VERTEX: &str = upscale_vertex!("");
 const UPSCALE_FRAGMENT: &str = r#"#version 100
 varying mediump vec2 uv; uniform sampler2D Texture;
 void main(){gl_FragColor=vec4(texture2D(Texture,uv).rgb,1.);}"#;
