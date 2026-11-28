@@ -498,7 +498,7 @@ def run_ui(args, out):
                                           and e['generation'] == 0 for e in events), 'no frozen serial frame'
     order = [states[n]['first_frame'] for n in ('paused', 'inventory', 'menu', 'escape', 'dead', 'muted')]
     assert order == sorted(order), states
-    assert states['dead']['first_frame'] >= UI_DIE_FRAME
+    assert states['dead']['first_frame'] >= die_frame
     retry = [line for line in stderr if '"kind":"death-retry"' in line and '"event":"end"' in line]
     assert len(retry) == 1 and '"success":true' in retry[0], 'no death retry from the death screen'
     rows, counts = visits(stdout, stderr)
@@ -507,7 +507,7 @@ def run_ui(args, out):
     skip_heads = [h for h in heads if h['t'] - heads[0]['t'] < 5.0]
     summary = dict(states=states, visits=rows, overlap=counts, heads=len(heads),
                    dispatch=len(dispatch), pending=len(pending), scripted_heads=sum(h['scripted'] for h in heads),
-                   skip_held_heads=len(skip_heads), elapsed_s=elapsed, keys=UI_KEYS, die_frame=UI_DIE_FRAME)
+                   skip_held_heads=len(skip_heads), elapsed_s=elapsed, keys=keys, die_frame=die_frame)
     print('ui_states_live', json.dumps(summary), flush=True)
     return dict(ui_states_live=summary)
 
