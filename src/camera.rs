@@ -15,6 +15,31 @@ pub struct Follow {
     arm: f32,
     release: f32,
     visible: bool,
+    solved: bool,
+    #[cfg(not(target_os = "vita"))]
+    last: Solve,
+}
+
+/// `camera_start_visible`: the first solve after `reset()` uses the lower visibility threshold.
+fn start_visible() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    {
+        crate::render::vita_renderer::config().camera_start_visible
+    }
+    #[cfg(not(feature = "vita_renderer"))]
+    {
+        false
+    }
+}
+
+/// The last arm solve, kept for host diagnostics.
+#[cfg(not(target_os = "vita"))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Solve {
+    pub length: f32,
+    pub limit: f32,
+    pub normal: Vec3,
+    pub start_solid: bool,
 }
 
 impl Follow {
@@ -103,6 +128,15 @@ impl Follow {
         let length = offset.length();
         let hit = world.camera_sweep(target, target + offset, HALF);
         let limit = length * if hit.start_solid { 0. } else { hit.fraction };
+        #[cfg(not(target_os = "vita"))]
+        {
+            self.last = Solve {
+                length,
+                limit,
+                normal: hit.normal,
+                start_solid: hit.start_solid,
+            };
+        }
         let preferred = limit.min(anticipated);
         if fresh {
             self.arm = preferred;
@@ -121,8 +155,14 @@ impl Follow {
             self.arm += (preferred - self.arm) * (1. - (-8. * ease_dt).exp());
         }
         let eye = target + offset * (self.arm / length.max(0.001));
+        let first = !std::mem::replace(&mut self.solved, true);
         // Hysteresis avoids flickering Alice on/off as the camera grazes an edge.
-        self.visible = self.arm > if self.visible { 30. } else { 42. };
+        self.visible = self.arm
+            > if self.visible || (first && start_visible()) {
+                30.
+            } else {
+                42.
+            };
         let look_at = if self.arm < 0.1 {
             eye - offset.normalize_or_zero()
         } else {
@@ -130,6 +170,125 @@ impl Follow {
         };
         (eye, look_at, self.visible)
     }
+}
+
+#[cfg(not(target_os = "vita"))]
+impl Follow {
+    pub fn arm(&self) -> f32 {
+        self.arm
+    }
+    pub fn last_solve(&self) -> Solve {
+        self.last
+    }
+}
+
+/// Diagnostic camera log, silent unless `LOOKING_GLASS_CAMERA_LOG` is set.
+/// One `[lg/camera]` line per gameplay step; it never changes the camera.
+#[cfg(not(target_os = "vita"))]
+pub fn log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_CAMERA_LOG").is_some())
+}
+
+#[cfg(not(target_os = "vita"))]
+#[allow(clippy::too_many_arguments)]
+pub fn log_step(
+    map: &str,
+    follow: &Follow,
+    feet: Vec3,
+    direction: Vec3,
+    eye: Vec3,
+    target: Vec3,
+    gameplay_alice: bool,
+    show_alice: bool,
+    scripted: bool,
+) {
+    static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let s = follow.last;
+    let v = |v: Vec3| format!("{:.3},{:.3},{:.3}", v.x, v.y, v.z);
+    println!(
+        "[lg/camera] step={step} map={map} feet={} dir={} eye={} target={} arm={:.3} length={:.3} limit={:.3} normal={} start_solid={} gameplay_alice={gameplay_alice} show_alice={show_alice} scripted={scripted}",
+        v(feet), v(direction), v(eye), v(target), follow.arm, s.length, s.limit, v(s.normal), s.start_solid
+    );
+}
+
+/// Host diagnostic (`--camera-entry-probe MAP [--entry NAME]`): solve the follow camera at the
+/// map entrance for 60 steps at the spawn yaw and every 15 degrees, and name the world brush
+/// that stops the arm. Reads game data only; it changes no game state.
+#[cfg(not(target_os = "vita"))]
+pub fn entry_probe(
+    assets: &mut crate::assets::Assets,
+    name: &str,
+    entry: Option<&str>,
+) -> anyhow::Result<()> {
+    use crate::{bsp::Bsp, interaction, movement::Player};
+    let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+    let mut world = World::from_bsp(&map)?;
+    let mut interactions = interaction::Interactions::load(&map)?;
+    interactions.set_entry(assets, &map, name, entry)?;
+    interactions.sync(&mut world);
+    let (eye, yaw) = interaction::spawn(&map, entry);
+    let player = Player::spawn(&world, eye).ok_or_else(|| anyhow::anyhow!("no clear spawn"))?;
+    let distance = crate::preferences::Preferences::default().camera_distance;
+    println!(
+        "[lg/camera-probe] map={name} entry={entry:?} spawn_eye={:.3},{:.3},{:.3} feet={:.3},{:.3},{:.3} spawn_yaw_deg={:.3} distance={distance}",
+        eye.x, eye.y, eye.z, player.feet.x, player.feet.y, player.feet.z, yaw.to_degrees()
+    );
+    let mut yaws = vec![yaw.to_degrees()];
+    yaws.extend((0..24).map(|i| i as f32 * 15.));
+    for (row, deg) in yaws.into_iter().enumerate() {
+        let r = deg.to_radians();
+        let direction = vec3(r.cos(), r.sin(), 0.);
+        let mut camera = Follow::default();
+        let mut first = None;
+        let mut out = (Vec3::ZERO, Vec3::ZERO, false);
+        for step in 0..60 {
+            out = camera.update(&world, player.feet, direction, distance, 1. / 30.);
+            if step == 0 {
+                first = Some((camera.arm, out.2));
+            }
+        }
+        let (eye, target, visible) = out;
+        let s = camera.last;
+        let show = visible && eye.distance(player.feet + Vec3::Z * 32.) > 30.;
+        // The world brush whose 4-unit expansion contains the stop point.
+        let stop = target + (eye - target).normalize_or_zero() * (s.limit + 0.05);
+        let mut brushes = Vec::new();
+        for b in map.world_brushes.clone() {
+            let brush = &map.brushes[b];
+            if map.shaders.get(brush.shader).is_none_or(|sh| sh.contents & 1 == 0) {
+                continue;
+            }
+            let mut worst = (f32::NEG_INFINITY, 0usize);
+            for side in brush.sides.clone() {
+                let plane = map.planes[map.side_planes[side]];
+                let reach = HALF.dot(plane.normal.abs());
+                let d = plane.normal.dot(stop) - plane.distance - reach;
+                if d > worst.0 {
+                    worst = (d, map.side_planes[side]);
+                }
+            }
+            if worst.0 <= 0.5 {
+                let plane = map.planes[worst.1];
+                brushes.push(format!(
+                    "brush{b}/plane{}({:.3},{:.3},{:.3} d={:.1})/{}",
+                    worst.1,
+                    plane.normal.x,
+                    plane.normal.y,
+                    plane.normal.z,
+                    plane.distance,
+                    map.shaders[brush.shader].name
+                ));
+            }
+        }
+        println!(
+            "[lg/camera-probe] row={row} yaw_deg={deg:.3} first_arm={:.3} first_visible={} arm={:.3} length={:.3} limit={:.3} fraction={:.6} normal={:.3},{:.3},{:.3} start_solid={} visible={visible} show_alice={show} eye={:.3},{:.3},{:.3} stop_brushes=[{}]",
+            first.unwrap().0, first.unwrap().1, camera.arm, s.length, s.limit, s.limit / s.length.max(0.001),
+            s.normal.x, s.normal.y, s.normal.z, s.start_solid, eye.x, eye.y, eye.z, brushes.join(" ")
+        );
+    }
+    Ok(())
 }
 
 /// Exercise real map corners, doorways and moving-model collision from supported feet.
@@ -217,6 +376,55 @@ mod tests {
             "A close wall must not swing the camera overhead"
         );
         assert!(eye.x > -18.);
+    }
+
+    #[cfg(feature = "vita_renderer")]
+    fn start(on: bool, run: impl FnOnce()) {
+        crate::render::vita_renderer::with_config(|c| c.camera_start_visible = on, run)
+    }
+
+    #[cfg(feature = "vita_renderer")]
+    #[test]
+    fn a_fresh_start_between_the_thresholds_shows_alice_only_with_the_key() {
+        // Arm about 39.8, between the 30 and 42 thresholds (the fortress2 start is 40.786).
+        let near = wall(-43.);
+        for on in [false, true] {
+            start(on, || {
+                let mut camera = Follow::default();
+                let (eye, target, visible) = camera.update(&near, Vec3::ZERO, Vec3::X, 132., 1. / 60.);
+                safe(&near, eye, target);
+                assert!(camera.arm > 30. && camera.arm < 42., "arm {}", camera.arm);
+                assert_eq!(visible, on);
+                for _ in 0..30 {
+                    assert_eq!(camera.update(&near, Vec3::ZERO, Vec3::X, 132., 1. / 60.).2, on);
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "vita_renderer")]
+    #[test]
+    fn only_the_first_solve_after_a_reset_uses_the_lower_threshold() {
+        start(true, || {
+            let (tight, near) = (wall(-26.), wall(-43.));
+            let mut camera = Follow::default();
+            // Under the 30 floor: hidden even on the first solve.
+            assert!(!camera.update(&tight, Vec3::ZERO, Vec3::X, 132., 1. / 60.).2);
+            assert!(camera.arm < 30.);
+            // Later solves easing out to arm 39.8 keep the 42 rule.
+            for _ in 0..120 {
+                assert!(!camera.update(&near, Vec3::ZERO, Vec3::X, 132., 1. / 60.).2);
+            }
+            assert!(camera.arm > 30. && camera.arm < 42., "arm {}", camera.arm);
+            // A teleport is fresh for the arm but is not a reset.
+            let far = vec3(400., 0., 0.);
+            let moved = World::fixture(&[(vec3(far.x - 53., -200., -100.), vec3(far.x - 43., 200., 200.))]);
+            camera.update(&tight, Vec3::ZERO, Vec3::X, 132., 1. / 60.);
+            assert!(!camera.update(&moved, far, Vec3::X, 132., 1. / 60.).2);
+            assert!(camera.arm > 30. && camera.arm < 42., "arm {}", camera.arm);
+            camera.reset();
+            assert!(camera.update(&near, Vec3::ZERO, Vec3::X, 132., 1. / 60.).2);
+        });
     }
 
     #[test]
