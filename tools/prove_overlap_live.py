@@ -431,9 +431,10 @@ UI_LINE = re.compile(r'^LIVE_UI frame=(\d+) t=([0-9.]+) map=(\S+) paused=(\w+) m
 UI_STATES = ('paused', 'inventory', 'menu', 'escape', 'dead', 'muted')
 # Seconds after the first live capture. Enter and E (Cross and Triangle on the Vita) are held as
 # skip keys at entry; Escape is Start, Tab is Select, I is the inventory, P pauses, M mutes.
-UI_KEYS = ','.join(['0:Enter:3', '3.5:E:1.5', '6:P:0.1', '8:P:0.1', '10:I:0.1', '12:I:0.1',
-                    '14:Tab:0.1', '16:Tab:0.1', '18:Escape:0.1', '21:Escape:0.1']
-                   + [f'{t}:Enter:0.1' for t in range(24, 35)] + ['37:M:0.1', '40:M:0.1'])
+UI_START_KEYS = ['0:Enter:3', '3.5:E:1.5', '6:P:0.1', '8:P:0.1', '10:I:0.1', '12:I:0.1',
+                 '14:Tab:0.1', '16:Tab:0.1', '18:Escape:0.1', '21:Escape:0.1']
+UI_KEYS = ','.join(UI_START_KEYS + [f'{t}:Enter:0.1' for t in range(24, 35)]
+                   + ['37:M:0.1', '40:M:0.1'])
 UI_DIE_FRAME = 2600
 
 
@@ -443,7 +444,7 @@ def run_ui(args, out):
     assert config['save_preview'] == 'throttled', 'the frozen preview frame needs save_preview throttled'
     keys, die_frame = UI_KEYS, UI_DIE_FRAME
     if args.tower_pacing:
-        keys = ','.join(UI_KEYS.split(',')[:11] + [f'{t}:Enter:0.1' for t in range(33, 51)]
+        keys = ','.join(UI_START_KEYS + [f'{t}:Enter:0.1' for t in range(33, 51)]
                         + ['55:M:0.25', '59:M:0.25'])
         die_frame = 410
     stdout, stderr, elapsed = launch(
