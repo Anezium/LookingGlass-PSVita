@@ -79,20 +79,27 @@ struct Flight {
     _owner: crate::character::skinning::identity::OwnerStep,
 }
 
-#[derive(Default)]
-struct StackReport(Option<Stamp>);
+struct StackReport {
+    stamp: Option<Stamp>,
+    #[cfg(all(test, feature = "vita_renderer"))]
+    exit_probe: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl StackReport {
     fn sampled(&mut self, stamp: Stamp) {
-        self.0 = Some(stamp);
+        self.stamp = Some(stamp);
     }
 }
 
 impl Drop for StackReport {
     fn drop(&mut self) {
         #[cfg(target_os = "vita")]
-        if let Some(stamp) = self.0 {
+        if let Some(stamp) = self.stamp {
             sim_audit::stack_sample(stamp);
+        }
+        #[cfg(all(test, feature = "vita_renderer"))]
+        if let Some(probe) = self.exit_probe.take() {
+            probe();
         }
     }
 }
@@ -122,6 +129,17 @@ impl Worker {
     }
 
     pub(super) fn new(audit: &Audit) -> Result<Self> {
+        Self::new_with_exit_probe(
+            audit,
+            #[cfg(all(test, feature = "vita_renderer"))]
+            None,
+        )
+    }
+
+    pub(super) fn new_with_exit_probe(
+        audit: &Audit,
+        #[cfg(all(test, feature = "vita_renderer"))] exit_probe: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<Self> {
         // The V2 24 MiB budget covers both slots' retained bytes, skin-held
         // backing and this sim stack. The other thread stacks are separate.
         #[cfg(target_os = "vita")]
@@ -156,7 +174,11 @@ impl Worker {
         let report_slots = audit.depth;
         let mut initialized = false;
         let events = audit.diagnose();
-        let mut stack_report = StackReport::default();
+        let mut stack_report = StackReport {
+            stamp: None,
+            #[cfg(all(test, feature = "vita_renderer"))]
+            exit_probe,
+        };
         let worker = Pipeline::new_with_reply_stamp(
             (),
             [None, None],

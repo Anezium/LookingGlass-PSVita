@@ -5350,6 +5350,31 @@ mod tests {
     }
 
     #[test]
+    fn lazy_sim_layout_requires_normal_overlap_and_starts_with_unreserved_masks() {
+        let default = Config::default();
+        assert!(!default.sim_overlap_lazy_layout);
+        assert!(serde_json::to_value(default).unwrap().get("sim_overlap_lazy_layout").is_none());
+        let error = parse_runtime_config(br#"{"sim_overlap_lazy_layout":true}"#)
+            .err().expect("lazy layout was accepted without normal overlap");
+        assert_eq!(error.to_string(), "sim_overlap_lazy_layout requires sim_overlap_normal");
+
+        let release = include_bytes!("../../configs/PL-release.json");
+        assert!(!parse_runtime_config(release).unwrap().0.sim_overlap_lazy_layout);
+        let mut profile: serde_json::Value = serde_json::from_slice(release).unwrap();
+        assert!(profile.get("sim_overlap_lazy_layout").is_none());
+        profile["sim_overlap_lazy_layout"] = true.into();
+        let (lazy, _) = parse_runtime_config(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(lazy.sim_overlap_lazy_layout);
+
+        for (enabled, expected) in [(false, [0x40000, 0x20000]), (true, [0x20000, 0x40000])] {
+            with_config(|config| {
+                config.sim_overlap_normal = true;
+                config.sim_overlap_lazy_layout = enabled;
+            }, || assert_eq!([crate::skin_worker::mask(0), crate::skin_worker::mask(1)], expected));
+        }
+    }
+
+    #[test]
     fn lag_one_requires_an_explicit_supported_map_and_input_mode() {
         let mut config = Config {
             sim_overlap: true,
