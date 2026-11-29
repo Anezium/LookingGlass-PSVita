@@ -3503,15 +3503,15 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::world_order(p.group,true);
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            crate::sim_maps::probe::draw_query::mark("world_alpha",if lite_draw {"world_lite"} else {"world_full"},
-                g.recipe.blend, Some(p.group), g.recipe.stage.alpha_test,
-                g.recipe.stage.images.first().map(String::as_str));
-            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::world_packet(p.group, g.base_element, g.indices, &p.texture, u.bits_ref(), false, world_list::pipeline_class(g.recipe.blend, g.recipe.cull));
             let probe_gpu_draw = if liquid { water_probe::tick() } else { None };
             if !(self.skip_dial_extra && g.dial_extra)
                 && !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_ALPHA)
             {
+                #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+                crate::sim_maps::probe::draw_query::mark("world_alpha",if lite_draw {"world_lite"} else {"world_full"},
+                    g.recipe.blend, Some(p.group), g.recipe.stage.alpha_test,
+                    g.recipe.stage.images.first().map(String::as_str));
                 ctx.draw(g.base_element, g.indices, 1);
             }
             water_probe::add(|f| &mut f.water_draw_time, probe_gpu_draw);
