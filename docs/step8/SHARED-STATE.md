@@ -184,6 +184,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/display_timing.rs:92` | `WAITS` | counter | Gate waits on the swapping thread, reported at teardown. |
 | `src/display_timing.rs:93` | `TIMEOUTS` | counter | Total and consecutive gate waits that reached the 100 ms bound. The swapping thread updates both; three consecutive timeouts turn the gate off. The total is reported at teardown. |
 | `src/display_timing.rs:95` | `MAX_WAIT_US` | counter | Longest gate wait on the swapping thread, reported at teardown. |
+| `src/display_timing.rs:103` | `AUTO_CONFIGURED` | diagnostic | Owner records `cap_queue_depth: 3` before vitaGL starts; teardown reads it for the `SIM_W0_CAP_QUEUE` depth. |
+| `src/display_timing.rs:104` | `AUTO` | diagnostic | Depth-3 trip window (`display_gate::AutoTrip`). Only the swapping thread touches it, under AddEntry (`gate_wait`, `log_off`); the display thread never does. |
 | `src/display_timing.rs:100` | `vsync_interval` | diagnostic | Foreign vitaGL global (`vgl.c:112`), written by `vglWaitVblankStart` on the game thread. The gate reads it before each gated swap and fails open unless it is 1. |
 | `src/hud.rs:544` | `ENABLED` | cache | Owner HUD tracing reads the cached host switch. Share its immutable value. See line 545. |
 | `src/input.rs:134` | `KEYS` | cache | No free-step poll. Owner capture resolves scripted binding fixtures into StepInput. See line 135. |
