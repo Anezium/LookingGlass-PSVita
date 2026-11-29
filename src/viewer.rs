@@ -2450,6 +2450,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 crate::frame_profile::begin_viewer_frame();
                 crate::frame_phases::begin();
                 crate::spike_log::begin_frame();
+                #[cfg(feature = "vita_renderer")]
+                crate::render_fx::retained::gpu_gate::frame();
                 crate::light_profile::cpu_begin();
             }
         };
@@ -2684,6 +2686,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             crate::frame_profile::begin_viewer_frame();
             crate::frame_phases::begin();
             crate::spike_log::begin_frame();
+            #[cfg(feature = "vita_renderer")]
+            crate::render_fx::retained::gpu_gate::frame();
         }
         #[cfg(feature="vita_renderer")]
         let route_running=route_session.is_some();

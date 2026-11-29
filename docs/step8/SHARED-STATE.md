@@ -737,3 +737,6 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/log_card/vita.rs:65` | `CAPTURING` | diagnostic | Vita log mirror admission flag. Disabled stdout/stderr writes skip the capture lock. |
 | `src/log_card/vita.rs:66` | `CAPTURE` | diagnostic | Pending Vita log buffer. Stdout and stderr writers release this mutex after appending. Flushers stage bytes under the mutex and release it before card I/O. |
 | `src/log_card/vita.rs:75` | `CARD_IO` | diagnostic | Serializes Vita card drains, syncs and close. Owns the open descriptor and the reusable staging buffer. Only flushers acquire it, before acquiring CAPTURE. |
+| `src/render_fx/retained/gpu_gate.rs:52` | `thread_local!` | state | TLS block. The `actor_fogfree_gpu_gate` state lives on the game thread that runs the viewer frame and the retained draw. |
+| `src/render_fx/retained/gpu_gate.rs:52` | `STATE` | state | Gate hysteresis and the previous EndScene total, set once per viewer frame and read by the retained draw on the same thread. Routes only, never pixels. No simulation state. |
+| `src/render_fx/retained/gpu_gate.rs:69` | `FORCED` | diagnostic | Host-only override of the gate, read once from `LOOKING_GLASS_FOGFREE_GATE`. Absent from Vita builds. No simulation state. |
