@@ -32,6 +32,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/allocation_census.rs:169` | `LOWER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:170` | `UPPER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:171` | `FALLBACKS` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 174. |
+| `src/assets/pk3.rs:421` | `PLANS` | state | No. Test fixture or override: per-path fault plans for the PK3 reopen tests. Keep scoped to its test thread or harness. |
 | `src/audio/block.rs:31` | `TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 33. |
 | `src/audio/block.rs:99` | `COST` | diagnostic | Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. See line 101. |
 | `src/audio/block.rs:99` | `thread_local!` | diagnostic | TLS block. Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. |
@@ -736,4 +737,4 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/frame_profile.rs:599` | `WORKER_RECORDING` | diagnostic | Lets hot counters skip TLS access unless the owner or worker is recording. Counter ownership still follows the calling thread. |
 | `src/log_card/vita.rs:65` | `CAPTURING` | diagnostic | Vita log mirror admission flag. Disabled stdout/stderr writes skip the capture lock. |
 | `src/log_card/vita.rs:66` | `CAPTURE` | diagnostic | Pending Vita log buffer. Stdout and stderr writers release this mutex after appending. Flushers stage bytes under the mutex and release it before card I/O. |
-| `src/log_card/vita.rs:75` | `CARD_IO` | diagnostic | Serializes Vita card drains, syncs and close. Owns the open descriptor and the reusable staging buffer. Only flushers acquire it, before acquiring CAPTURE. |
+| `src/log_card/vita.rs:75` | `CARD_IO` | diagnostic | Serializes Vita card drains, syncs and close. Owns the reserved file path and the reusable staging buffer; each drain opens the file for append and closes it. Only flushers acquire it, before acquiring CAPTURE. |
