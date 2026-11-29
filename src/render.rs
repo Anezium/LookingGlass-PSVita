@@ -2274,7 +2274,7 @@ impl Scene {
             let release = authored_sky::kept(c.authored_sky || cube, c.sky, has_origin,
                 &scene.batches, &scene.sky_props, |b| (b.sky, b.model.is_none()))
                 .into_iter().map(|kept| !kept).collect::<Vec<_>>();
-            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, &corpus, &release));
+            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release));
             match retained {
                 Ok(renderer) => scene.retained = Some(Box::new(renderer)),
                 Err(error) => {

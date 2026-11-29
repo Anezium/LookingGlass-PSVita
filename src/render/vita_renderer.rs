@@ -348,6 +348,12 @@ pub struct Config {
     /// serialized when empty, so an unlisted config reads and publishes the same bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_layer_shaders: Vec<String>,
+    /// Use the lean fragment program for the extra additive clock dial stage.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub extra_layer_lite: bool,
+    /// Suppress the rank-2 world dial draw on hatter2 while keeping its draw setup.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub diag_skip_hatter2_dial_extra: bool,
     /// Draw the authored sky from a cube map captured once from the sky camera, instead of the
     /// gradient: the sky room (portal maps) and the sky shader layers are drawn by the legacy path
     /// into six faces of one render target on the first frame, and the map's sky surfaces sample it
@@ -774,6 +780,8 @@ impl Default for Config {
             exact_blends: false,
             detail_layers: false,
             extra_layer_shaders: Vec::new(),
+            extra_layer_lite: false,
+            diag_skip_hatter2_dial_extra: false,
             sky_cube: false,
             sky_cube_size: 256,
             sky_cube_refresh: 0,
@@ -1417,6 +1425,8 @@ struct Pending {
     recipe: Recipe,
     /// (batch, chunk of that batch's layer) per append, recorded only for `water_stage_merge`.
     origin: Vec<(u32, u32)>,
+    /// Every appended part belongs to the extra static clock dial stage.
+    dial_extra: bool,
     /// The part's shader carries a liquid contents bit, as `diag_skip_water` tests it.
     liquid: bool,
 }
@@ -1431,6 +1441,7 @@ struct Group {
     center: Vec3,
     recipe: Recipe,
     faces: Vec<usize>,
+    dial_extra: bool,
     liquid: bool,
 }
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1603,6 +1614,7 @@ pub struct Renderer {
     prepared: Vec<Prepared>,
     /// Some group draws a stage past `max_layers` (`extra_layer_shaders`).
     extra_stages: bool,
+    skip_dial_extra: bool,
     /// Boxed: `finish_fx` trades this field through a take/put-back pair every
     /// frame, and the box keeps those moves one pointer wide.
     fx_gpu: Option<Box<crate::render_fx::retained::Gpu>>,
@@ -1623,6 +1635,12 @@ const WORLD_BLEND_CLASSES: usize = 5;
 /// Stages kept by a batch whose shader is listed in `extra_layer_shaders`. The deepest stage
 /// list among the shaders the list is for is four (`textures/effects/starshootertube`).
 const EXTRA_LAYER_CAP: usize = 4;
+const CLOCK_DIAL_SHADER: &str = "textures/detail/clockface4_1sh";
+
+fn dial_extra_recipe(c: &Config, r: &Recipe) -> bool {
+    r.rank == 2 && r.rank >= c.max_layers && r.model.is_none() && r.motion.is_none()
+        && r.stage.blend == Blend::Add && alpha_fill::lite_recipe(r)
+}
 /// The stage cap of one world batch, from the BSP shader names of its faces: `max_layers`, or
 /// `EXTRA_LAYER_CAP` when one of them is listed in `extra_layer_shaders`.
 fn layer_cap<'a>(c: &Config, mut shaders: impl Iterator<Item = &'a str>) -> usize {
@@ -1740,10 +1758,12 @@ fn diagnostic_batch_skip(b: &super::Batch, scene: &Scene, c: &Config) -> bool {
 impl Renderer {
     /// `release[i]`: batch `i` is dropped after construction (`authored_sky::kept`), so its CPU
     /// geometry is freed here as soon as its last reader is done. Only placement changes.
-    pub(super) fn new(scene: &mut Scene, corpus: &str, release: &[bool]) -> Result<Self> {
+    pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool]) -> Result<Self> {
         crate::render_tail::install();
         let started=std::time::Instant::now();
         let c = config();
+        let skip_dial_extra = c.diag_skip_hatter2_dial_extra && map == "hatter2";
+        let track_dial_extra = c.extra_layer_lite || skip_dial_extra;
         assert_eq!(release.len(), scene.batches.len());
         // Buffer payload accounting, not allocator/driver/process high-water RAM. Taken before
         // any release, so the reported bound keeps its meaning.
@@ -1849,6 +1869,7 @@ impl Renderer {
                     deform,
                     wave_normal,
                 };
+                let dial_stage = track_dial_extra && dial_extra_recipe(c, &recipe);
                 let texture_keys = layer
                     .textures
                     .iter()
@@ -1889,6 +1910,10 @@ impl Renderer {
                     let liquid = face.map_or(batch_liquid, |face| {
                         scene.map.shaders[scene.map.surfaces[face].shader].contents & crate::collision::LIQUID_MASK != 0
                     });
+                    let dial_extra = dial_stage && !liquid && face.is_some_and(|face| {
+                        let shader = scene.map.surfaces[face].shader;
+                        scene.map.shaders[shader].name.eq_ignore_ascii_case(CLOCK_DIAL_SHADER)
+                    });
                     // Split unusually large parts on triangle boundaries as well as between faces.
                     for source in source.chunks(59997) {
                         source_chunks+=1;
@@ -1904,11 +1929,14 @@ impl Renderer {
                                     geometry: Geometry::default(),
                                     recipe: recipe.clone(),
                                     origin: Vec::new(),
+                                    dial_extra,
                                     liquid,
                                 });
                                 candidates.push(id);
                                 id
                             });
+                        // Groups may coalesce matching recipes from different BSP shaders.
+                        pending[id].dial_extra &= dial_extra;
                         pending[id].geometry.append(bi, b, source, face);
                         touched.push(id);
                         if c.water_stage_merge != "off" { pending[id].origin.push((bi as u32, chunk)); }
@@ -2050,19 +2078,29 @@ impl Renderer {
         } else { None };
         // A key whose program does not build is turned off with a warning; the frame stays whole.
         let mut alpha_fill = alpha_fill::State::off();
-        let lite = c.world_alpha_lite.then(|| {
+        let dial_groups = if track_dial_extra {
+            pending.iter().filter(|p| p.dial_extra).count()
+        } else { 0 };
+        if track_dial_extra {
+            println!("[lg/vita-renderer] extra_layer_lite={} diag_skip_hatter2_dial_extra={skip_dial_extra} dial_groups={dial_groups}", c.extra_layer_lite);
+        }
+        let scoped_lite = c.extra_layer_lite && dial_groups != 0;
+        let lite = (c.world_alpha_lite || scoped_lite).then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite");
             // The world's vertex shader, so a stage with a wave normal ripples here too.
             ctx.new_shader(ShaderSource::Glsl { vertex: &shader::vertex(c.water_normals),
                 fragment: &crate::environment::fragment(alpha_fill::ALPHA_LITE_FRAGMENT) }, shader::meta())
-                .map_err(|e| eprintln!("[lg/vita-renderer] warning world_alpha_lite program failed, key off: {e:?}")).ok()
+                .map_err(|e| eprintln!("[lg/vita-renderer] warning world alpha lite program failed: {e:?}")).ok()
         }).flatten();
         if let Some(lite) = lite {
             resources.shaders.push(lite);
-            // Same blend classes as the world pipelines, in the same order.
+            // The scoped program needs just the additive blend class.
+            let states = if c.world_alpha_lite { &blend_states[..] } else {
+                &blend_states[blend_class(Blend::Add)..=blend_class(Blend::Add)]
+            };
             let mut lite_pipelines = Vec::new();
-            for &state in &blend_states {
+            for &state in states {
                 lite_pipelines.extend(alpha_fill::pipelines(ctx, lite, &attributes, state, state));
             }
             resources.pipelines.extend(lite_pipelines.iter().copied());
@@ -2175,6 +2213,7 @@ impl Renderer {
                 center: (p.geometry.min + p.geometry.max) * 0.5,
                 recipe: p.recipe,
                 faces: p.geometry.faces,
+                dial_extra: p.dial_extra,
                 liquid: p.liquid,
             });
         }
@@ -2318,6 +2357,7 @@ impl Renderer {
             alpha_order: Vec::with_capacity(groups.len()),
             prepared: Vec::with_capacity(groups.len()),
             extra_stages: extra_groups > 0,
+            skip_dial_extra,
             fx_gpu: None,
             visibility_key: None, visibility_generation: 0,
             visibility: vec![(0, None); groups.len()],
@@ -2356,7 +2396,7 @@ impl Renderer {
                     let g = &self.groups[group];
                     let fence = if !g.liquid { Some(water_join::Fence::NonLiquid) }
                         else if state.indices[group].is_none() { Some(water_join::Fence::NoIndices) }
-                        else if self.alpha_fill.lite.is_some() && alpha_fill::lite_recipe(&g.recipe) {
+                        else if config().world_alpha_lite && self.alpha_fill.lite.is_some() && alpha_fill::lite_recipe(&g.recipe) {
                             Some(water_join::Fence::AlphaLite)
                         } else { None };
                     match fence {
@@ -3326,6 +3366,7 @@ impl Renderer {
         let totals = std::cell::RefCell::new(crate::frame_profile::Totals::<3>::profile_only());
         let mut adjacent_state = state_cache::Cache::new();
         let adjacent = config().world_adjacent_batch;
+        let global_lite = config().world_alpha_lite;
         let result = crate::render_fx::retained::finish_world(&mut gpu, &world, interop_flush, |event| {
             use crate::render_fx::retained::WorldEvent;
             let WorldEvent::Draw(id, continuation) = event else {
@@ -3402,12 +3443,16 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             let census_started = crate::sim_maps::probe::draw_query::armed().then(std::time::Instant::now);
             let start = totals.start();
-            // world_alpha_lite: the same draw through the lean program when its stage allows.
-            let lite = self.alpha_fill.lite.as_mut().filter(|_| alpha_fill::lite_recipe(&g.recipe));
+            let lite = self.alpha_fill.lite.as_mut().filter(|_| {
+                if global_lite { alpha_fill::lite_recipe(&g.recipe) } else { g.dial_extra }
+            });
             let lite_draw = lite.is_some();
             if lite_draw { count("vita_world_alpha_lite_draws", 1); }
             let (pipeline, fields) = match lite {
-                Some((_, pipelines, fields)) => (&pipelines[g.recipe.blend * 3 + g.recipe.cull], fields),
+                Some((_, pipelines, fields)) => {
+                    let blend = if global_lite { g.recipe.blend } else { 0 };
+                    (&pipelines[blend * 3 + g.recipe.cull], fields)
+                }
                 None => (&self.pipelines[g.recipe.blend * 3 + g.recipe.cull], &mut self.field_uniforms[0]),
             };
             let mut plan = if adjacent {
@@ -3461,7 +3506,11 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::world_packet(p.group, g.base_element, g.indices, &p.texture, u.bits_ref(), false, world_list::pipeline_class(g.recipe.blend, g.recipe.cull));
             let probe_gpu_draw = if liquid { water_probe::tick() } else { None };
-            if !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_ALPHA) { ctx.draw(g.base_element, g.indices, 1); }
+            if !(self.skip_dial_extra && g.dial_extra)
+                && !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_ALPHA)
+            {
+                ctx.draw(g.base_element, g.indices, 1);
+            }
             water_probe::add(|f| &mut f.water_draw_time, probe_gpu_draw);
             if liquid {
                 water_probe::add_n(|f| &mut f.water_draw_calls, 1);
