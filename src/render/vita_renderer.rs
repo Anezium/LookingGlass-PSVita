@@ -5404,6 +5404,8 @@ mod tests {
         assert!(config.validate().is_ok());
         assert_eq!(serde_json::to_value(&config).unwrap()["cap_queue_depth"], 1);
         config.cap_queue_depth = 3;
+        assert!(config.validate().is_ok());
+        config.cap_queue_depth = 4;
         assert!(config.validate().is_err());
         config.cap_queue_depth = 0;
         assert!(config.validate().is_err());
