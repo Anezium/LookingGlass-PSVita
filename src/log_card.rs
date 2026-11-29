@@ -83,6 +83,37 @@ impl Buffer {
     }
 }
 
+/// The card calls one flush needs. The Vita implementation is `vita::Sce`; tests record calls.
+trait CardSystem {
+    type File;
+    /// Open the reserved file for appending. Never creates it: a missing file is an error.
+    fn open_append(&mut self, path: &std::ffi::CStr) -> std::io::Result<Self::File>;
+    fn write(&mut self, file: &mut Self::File, bytes: &[u8]) -> std::io::Result<usize>;
+    fn sync(&mut self, file: &mut Self::File) -> std::io::Result<()>;
+    fn close(&mut self, file: Self::File) -> std::io::Result<()>;
+}
+
+/// Write one staged flush through a descriptor that lives only for this flush, so no card
+/// descriptor is held across a PS-button suspend between flushes. The staged bytes are offered
+/// once: on any error the caller stops capturing instead of replaying a partly written buffer.
+fn append_flush<S: CardSystem>(system: &mut S, path: &std::ffi::CStr, bytes: &[u8], sync: bool)
+    -> std::io::Result<()> {
+    let mut file = system.open_append(path)?;
+    let mut rest = bytes;
+    let mut write = Ok(());
+    while !rest.is_empty() {
+        match system.write(&mut file, rest) {
+            Ok(0) => { write = Err(std::io::ErrorKind::WriteZero.into()); break; }
+            Ok(n) => rest = &rest[n.min(rest.len())..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => { write = Err(error); break; }
+        }
+    }
+    let sync = if sync { system.sync(&mut file) } else { Ok(()) };
+    let close = system.close(file);
+    write.and(sync).and(close)
+}
+
 #[cfg(target_os = "vita")]
 mod vita;
 
@@ -156,5 +187,67 @@ mod tests {
         drain(&mut buffer, &mut out, true);
         assert_eq!(out, b"first\n[lg/log-card] truncated\n");
         assert!(committed + out.len() <= FILE_LIMIT);
+    }
+
+    /// A card file model: `exists` is the reserved file, `stale` fails the next calls.
+    #[derive(Default)]
+    struct Card { exists: bool, data: Vec<u8>, calls: Vec<&'static str>, open: usize,
+                  short_writes: bool, fail_open: Option<i32>, fail_write: Option<i32> }
+    impl CardSystem for Card {
+        type File = ();
+        fn open_append(&mut self, _: &std::ffi::CStr) -> std::io::Result<()> {
+            self.calls.push("open");
+            if let Some(code) = self.fail_open { return Err(std::io::Error::from_raw_os_error(code)); }
+            if !self.exists { return Err(std::io::ErrorKind::NotFound.into()); }
+            self.open += 1;
+            Ok(())
+        }
+        fn write(&mut self, _: &mut (), bytes: &[u8]) -> std::io::Result<usize> {
+            self.calls.push("write");
+            if let Some(code) = self.fail_write.take() { return Err(std::io::Error::from_raw_os_error(code)); }
+            let n = if self.short_writes { bytes.len().min(3) } else { bytes.len() };
+            self.data.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn sync(&mut self, _: &mut ()) -> std::io::Result<()> { self.calls.push("sync"); Ok(()) }
+        fn close(&mut self, _: ()) -> std::io::Result<()> {
+            self.calls.push("close");
+            self.open -= 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_card_flush_opens_appends_and_closes_each_time() {
+        let path = c"ux0:/data/alice/private/lg-log-t.txt";
+        let mut card = Card { exists: true, short_writes: true, ..Card::default() };
+        append_flush(&mut card, path, b"first\n", false).unwrap();
+        assert_eq!(card.open, 0, "no descriptor survives a flush");
+        append_flush(&mut card, path, b"second\n", true).unwrap();
+        assert_eq!(card.data, b"first\nsecond\n");
+        assert_eq!(card.open, 0);
+        assert_eq!(card.calls.iter().filter(|&&c| c == "open").count(), 2);
+        assert_eq!(card.calls.iter().filter(|&&c| c == "sync").count(), 1);
+        assert_eq!(card.calls.last(), Some(&"close"));
+    }
+
+    #[test]
+    fn log_card_flush_never_creates_or_replays() {
+        let path = c"ux0:/data/alice/private/lg-log-t.txt";
+        let mut missing = Card::default();
+        assert_eq!(append_flush(&mut missing, path, b"line\n", false).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound);
+        assert!(!missing.exists && missing.data.is_empty() && missing.calls == ["open"]);
+
+        let mut stale = Card { exists: true, fail_open: Some(-2147418093), ..Card::default() };
+        assert_eq!(append_flush(&mut stale, path, b"line\n", true).unwrap_err().raw_os_error(),
+            Some(-2147418093));
+        assert_eq!(stale.calls, ["open"]);
+
+        // A failed write is reported once and still closes; the caller then stops capturing.
+        let mut failed = Card { exists: true, short_writes: true, fail_write: Some(19), ..Card::default() };
+        assert_eq!(append_flush(&mut failed, path, b"abcdef\n", true).unwrap_err().raw_os_error(), Some(19));
+        assert_eq!(failed.calls, ["open", "write", "sync", "close"]);
+        assert!(failed.data.is_empty() && failed.open == 0);
     }
 }
