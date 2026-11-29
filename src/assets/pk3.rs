@@ -175,12 +175,18 @@ impl PackReader {
         self.file_pos = u64::MAX;
         let path = self.reopen.clone().unwrap();
         let offset = self.pos;
+        let started = std::time::Instant::now();
         let result = self.reopen_same_pack(&path)
             .and_then(|()| self.physical_read(output).map_err(|(_, e)| e));
+        // The reopen rereads the pack's tail and central directory: `ms` prices the hitch and
+        // `thread` tells the mounted readers from the film stream worker.
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let current = std::thread::current();
+        let thread = current.name().unwrap_or("unnamed");
         match &result {
-            Ok(bytes) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes}",
+            Ok(bytes) => eprintln!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes} ms={ms:.1}",
                 path.display()),
-            Err(e) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} errno={ENODEV} outcome=failed error={e}",
+            Err(e) => eprintln!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=failed error={e} ms={ms:.1}",
                 path.display()),
         }
         #[cfg(test)]
