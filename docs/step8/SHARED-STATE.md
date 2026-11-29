@@ -715,3 +715,6 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/viewer/sim_audit.rs:199` | `STACK_ARMED` | diagnostic | Set once when a worker arms stack sampling; unarmed builds return before the thread-local lookup. No simulation state. |
 | `src/frame_profile.rs:586` | `WORKER_PROFILE_ARMED` | diagnostic | Latches when a sim worker initializes. Worker-local profile state and hot counts are harvested separately from the owner arrays. |
 | `src/frame_profile.rs:599` | `WORKER_RECORDING` | diagnostic | Lets hot counters skip TLS access unless the owner or worker is recording. Counter ownership still follows the calling thread. |
+| `src/render_fx/retained/i19_state.rs:8` | `thread_local!` | diagnostic | TLS block. I19 retained GL-state counters stay on the graphics owner. |
+| `src/render_fx/retained/i19_state.rs:12` | `LAST_BLEND` | diagnostic | Models vitaGL's per-program blend for the I19 counters. Owner-local, read and written only in the retained draw. |
+| `src/render_fx/retained/i19_state.rs:20` | `ON` | diagnostic | Host-only switch for the I19 counters, read once from `LOOKING_GLASS_I19_STATE`. No simulation state. |

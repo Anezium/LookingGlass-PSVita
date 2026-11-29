@@ -11,6 +11,7 @@ mod packet_cull;
 mod fill_cuts;
 mod add_program;
 mod actor_lean;
+mod i19_state;
 pub(super) use actor_lean::FogCache;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
@@ -929,6 +930,11 @@ impl Gpu {
                 }
                 admitted
             });
+            // Diagnostic (I19): keep the admission work, draw the lean program.
+            let drawn = if c.actor_fogfree_scan_only {
+                if drawn != actual { count("i19_scan_only_admitted", 1); }
+                actual
+            } else { drawn };
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             if matches!(actual, Route::ActorLean | Route::ActorLeanOpaque) {
                 count("vita_actor_fog_free_tests", 1);
@@ -1004,6 +1010,8 @@ impl Gpu {
         let b = &self.buffers[slot].bindings;
         let (index, index_count) = subset.map_or((b.index_buffer, p.geometry().indices.len() as i32),
             |subset| subset.draw_count(b.index_buffer));
+        // Diagnostic (I19): the submit key the cache held before this draw.
+        let i19_previous = self.submit_cache.last_pipeline().copied();
         let apply = if c.fx_submit_state_cache {
             // The lean program's pipelines are other state: offset its key past every blend.
             self.submit_cache.observe(submit_key(key, drawn, depth_write),
@@ -1045,9 +1053,11 @@ impl Gpu {
         }
         let skip = if c.fx_submit_state_cache { !apply[2] } else { c.gpu_uniform_dedupe && same };
         let mut traffic = crate::render::uniform_fields::Traffic::default();
+        let mut i19_cold = false;
         if skip { self.stats.uniform_skips += 1; }
         else {
             let fields = match program_bank(&mut self.lite, &mut self.corpse_opaque, &mut self.fx_add, &mut self.actor_lean, bank) { Some(l) => &mut l.fields, None => &mut self.field_uniforms };
+            i19_cold = !fields.is_valid();
             traffic = fields.apply(ctx, u, c.uniform_field_cache);
             self.stats.uniform_bytes += traffic.bytes;
         }
@@ -1055,6 +1065,10 @@ impl Gpu {
         drop(actor_leaf);
         drop(skin_clock);
         if p.effect { crate::render::vita_renderer::log_world_fx_depth(); }
+        if c.spike_log_ms > 0. || i19_state::host_enabled() {
+            i19_state::observe(i19_previous, submit_key(key, drawn, depth_write), bank, key.0,
+                apply, i19_cold, traffic, drawn != actual, p.effect);
+        }
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         {
             let (prop, name) = p.mesh.surface.as_ref().map(|s| s.label.clone()).unwrap_or_else(||

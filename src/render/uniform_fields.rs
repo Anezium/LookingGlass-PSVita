@@ -32,6 +32,8 @@ impl Cache {
         Self { fields, previous: vec![0; length], resolved: false, valid: false }
     }
     pub(crate) fn interrupt(&mut self) { self.valid = false; }
+    /// Diagnostic (I19): false when the next apply uploads every field.
+    pub(crate) fn is_valid(&self) -> bool { self.valid }
     /// The caller has applied this cache's private pipeline/program. No program,
     /// sampler, buffer, texture, depth or blend state changes here.
     pub(crate) fn apply(&mut self, ctx: &mut dyn RenderingBackend, values: &[f32], enabled: bool) -> Traffic {

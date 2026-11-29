@@ -73,6 +73,9 @@ struct Frame {
     actor_routes: [u32; 3],
     #[cfg(feature = "vita_renderer")]
     actor_fog_free_vertices: u64,
+    /// Diagnostic (I19): retained pipeline applies, twin<->base switches, cold field uploads, modeled fragment re-patches.
+    #[cfg(feature = "vita_renderer")]
+    actor_state: [u32; 4],
     /// The open simulation block and when it started.
     block: Option<(usize, Instant)>,
     sim_ms: [f64; SIM.len()],
@@ -231,6 +234,8 @@ impl Frame {
             let _ = write!(out, " actor_lights_culled_to_zero={culled} actor_lean_lit={lean_lit} actor_full={full}");
             if crate::render::vita_renderer::config().actor_fogfree_route {
                 let _ = write!(out, " actor_fog_free_vertices={}", self.actor_fog_free_vertices);
+                let [applies, twin, cold, repatch] = self.actor_state;
+                let _ = write!(out, " actor_state={applies}/{twin}/{cold}/{repatch}");
             }
         }
         if self.flight_work[0] > 0 {
@@ -405,6 +410,13 @@ pub(crate) fn actor_routes(culled: bool, lean_lit: bool, full: bool) {
         f.actor_routes[0] += u32::from(culled);
         f.actor_routes[1] += u32::from(lean_lit);
         f.actor_routes[2] += u32::from(full);
+    });
+}
+#[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+pub(crate) fn actor_state(values: [u32; 4]) {
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        for (a, b) in f.actor_state.iter_mut().zip(values) { *a += b; }
     });
 }
 #[cfg(feature = "vita_renderer")]

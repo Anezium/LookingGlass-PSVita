@@ -51,6 +51,8 @@ impl<P: PartialEq, B: PartialEq, const N: usize> SubmitCache<P, B, N> {
         self.bindings = Some(bindings);
         [state, binding, uniform]
     }
+    /// Diagnostic (I19): the pipeline key of the last observed submit, if any.
+    pub fn last_pipeline(&self) -> Option<&P> { self.pipeline.as_ref() }
     pub fn interrupt(&mut self) {
         self.pipeline = None;
         self.bindings = None;
