@@ -348,7 +348,7 @@ pub struct Config {
     /// serialized when empty, so an unlisted config reads and publishes the same bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_layer_shaders: Vec<String>,
-    /// Use the lean fragment program for the extra additive clock dial stage.
+    /// Use the lean fragment program for the extra additive world clock dial stage on hatter2.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub extra_layer_lite: bool,
     /// Suppress the rank-2 world dial draw on hatter2 while keeping its draw setup.
@@ -1762,8 +1762,11 @@ impl Renderer {
         crate::render_tail::install();
         let started=std::time::Instant::now();
         let c = config();
-        let skip_dial_extra = c.diag_skip_hatter2_dial_extra && map == "hatter2";
-        let track_dial_extra = c.extra_layer_lite || skip_dial_extra;
+        // The discard-free fragment differs by one channel step on the funhouse dial.
+        let hatter2 = map == "hatter2";
+        let dial_lite = c.extra_layer_lite && hatter2;
+        let skip_dial_extra = c.diag_skip_hatter2_dial_extra && hatter2;
+        let track_dial_extra = dial_lite || skip_dial_extra;
         assert_eq!(release.len(), scene.batches.len());
         // Buffer payload accounting, not allocator/driver/process high-water RAM. Taken before
         // any release, so the reported bound keeps its meaning.
@@ -2082,9 +2085,9 @@ impl Renderer {
             pending.iter().filter(|p| p.dial_extra).count()
         } else { 0 };
         if track_dial_extra {
-            println!("[lg/vita-renderer] extra_layer_lite={} diag_skip_hatter2_dial_extra={skip_dial_extra} dial_groups={dial_groups}", c.extra_layer_lite);
+            println!("[lg/vita-renderer] extra_layer_lite={dial_lite} diag_skip_hatter2_dial_extra={skip_dial_extra} dial_groups={dial_groups}");
         }
-        let scoped_lite = c.extra_layer_lite && dial_groups != 0;
+        let scoped_lite = dial_lite && dial_groups != 0;
         let lite = (c.world_alpha_lite || scoped_lite).then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite");
