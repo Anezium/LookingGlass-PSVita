@@ -1,14 +1,61 @@
 //! Cache the ZIP directory, not the pack's contents. zip remains the authority
 //! for validation and decompression; ordinary ZIP32 metadata needs no local I/O.
 use anyhow::{ensure, Result};
-use std::{fs::File, io::{self, Read, Seek, SeekFrom}};
+use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}};
 use zip::ZipArchive;
 
 const TAIL: u64 = 22 + u16::MAX as u64;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
+/// Newlib (Vita), Linux and macOS all number ENODEV 19. The Vita reports it for a
+/// descriptor opened before a PS-button suspend (D5 receiver logs, "os error 19").
+const ENODEV: i32 = 19;
+
+/// The pack's OS descriptor. Unit tests route its calls through a fault plan keyed by path.
+pub(super) struct Handle {
+    file: File,
+    #[cfg(test)]
+    fault: Option<(std::sync::Arc<faults::Plan>, u64)>,
+}
+impl Handle {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        let fault = faults::find(path);
+        #[cfg(test)]
+        if let Some(plan) = &fault { plan.on_open()?; }
+        let file = File::open(path)?;
+        Ok(Self {
+            file,
+            #[cfg(test)]
+            fault: fault.map(|plan| { let generation = plan.generation(); (plan, generation) }),
+        })
+    }
+    #[cfg(test)]
+    fn plain(file: File) -> Self {
+        Self { file, #[cfg(test)] fault: None }
+    }
+    fn len(&self) -> io::Result<u64> { Ok(self.file.metadata()?.len()) }
+    fn seek(&mut self, pos: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some((plan, generation)) = &self.fault { plan.check(faults::Op::Seek, *generation, pos)?; }
+        self.file.seek(SeekFrom::Start(pos)).map(drop)
+    }
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some((plan, generation)) = &self.fault {
+            let at = self.file.stream_position()?;
+            plan.check(faults::Op::Read, *generation, at)?;
+        }
+        let count = self.file.read(bytes)?;
+        #[cfg(test)]
+        if let Some((plan, _)) = &self.fault { plan.after_read(); }
+        Ok(count)
+    }
+}
 
 pub(super) struct PackReader {
-    file: File,
+    file: Handle,
+    /// The pack to reopen after ENODEV (`pk3_reopen_on_enodev`). None keeps the original I/O path.
+    reopen: Option<PathBuf>,
     len: u64,
     pos: u64,
     file_pos: u64,
@@ -20,10 +67,18 @@ pub(super) struct PackReader {
     pub reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 impl PackReader {
+    #[cfg(test)]
     pub fn new(file: File) -> io::Result<Self> {
-        let len = file.metadata()?.len();
+        Self::with(Handle::plain(file), None)
+    }
+    /// Open `path` for a streamed entry; `reopen` arms the ENODEV recovery.
+    pub fn open(path: &Path, reopen: bool) -> io::Result<Self> {
+        Self::with(Handle::open(path)?, reopen.then(|| path.to_path_buf()))
+    }
+    pub fn with(file: Handle, reopen: Option<PathBuf>) -> io::Result<Self> {
+        let len = file.len()?;
         let mut reader = Self {
-            file, len, pos: 0, file_pos: u64::MAX, tail_start: len.saturating_sub(TAIL),
+            file, reopen, len, pos: 0, file_pos: u64::MAX, tail_start: len.saturating_sub(TAIL),
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
             #[cfg(test)]
             reads: Default::default(),
@@ -60,7 +115,7 @@ impl PackReader {
     }
     fn seek_file(&mut self, pos: u64) -> io::Result<()> {
         if self.file_pos != pos {
-            self.file.seek(SeekFrom::Start(pos))?;
+            self.file.seek(pos)?;
             self.file_pos = pos;
         }
         Ok(())
@@ -94,12 +149,75 @@ impl Read for PackReader {
             output[..count].copy_from_slice(&bytes[offset..offset + count]);
             count
         } else {
-            self.seek_file(self.pos)?;
-            self.file_read(output)?
+            match self.physical_read(output) {
+                Ok(count) => count,
+                Err((op, error)) => self.reopen_and_retry(output, op, error)?,
+            }
         };
         self.pos += count as u64;
         Ok(count)
     }
+}
+impl PackReader {
+    fn physical_read(&mut self, output: &mut [u8]) -> Result<usize, (&'static str, io::Error)> {
+        self.seek_file(self.pos).map_err(|e| ("seek", e))?;
+        self.file_read(output).map_err(|e| ("read", e))
+    }
+    /// One recovery per failing read: a stale descriptor (ENODEV) is replaced by a fresh one on
+    /// the same, unchanged pack, then the seek and read are repeated once at the same offset.
+    /// Any other error, a second failure or a changed pack is returned to the caller.
+    fn reopen_and_retry(&mut self, output: &mut [u8], op: &'static str, error: io::Error)
+        -> io::Result<usize> {
+        if self.reopen.is_none() || error.raw_os_error() != Some(ENODEV) {
+            return Err(error);
+        }
+        // The kernel cursor of the failed descriptor is unknown: force the next seek.
+        self.file_pos = u64::MAX;
+        let path = self.reopen.clone().unwrap();
+        let offset = self.pos;
+        let result = self.reopen_same_pack(&path)
+            .and_then(|()| self.physical_read(output).map_err(|(_, e)| e));
+        match &result {
+            Ok(_) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} outcome=ok", path.display()),
+            Err(e) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} outcome=failed error={e}",
+                path.display()),
+        }
+        #[cfg(test)]
+        if let Some((plan, _)) = &self.file.fault { plan.record_reopen(op, offset, result.is_ok()); }
+        result
+    }
+    /// Replace the descriptor only if the file still has the mounted length, ZIP footer and
+    /// cached central directory. The ZIP index and entry offsets stay valid only then.
+    fn reopen_same_pack(&mut self, path: &Path) -> io::Result<()> {
+        let mut fresh = Handle::open(path)?;
+        let changed = || io::Error::new(io::ErrorKind::InvalidData,
+            "PK3 changed on disk since it was mounted; relaunch to use it");
+        if fresh.len()? != self.len { return Err(changed()); }
+        if !same_bytes(&mut fresh, self.tail_start, &self.tail)?
+            || !same_bytes(&mut fresh, self.directory_start, &self.directory)? {
+            return Err(changed());
+        }
+        self.file = fresh;
+        self.file_pos = u64::MAX;
+        Ok(())
+    }
+}
+fn same_bytes(file: &mut Handle, start: u64, expected: &[u8]) -> io::Result<bool> {
+    if expected.is_empty() { return Ok(true); }
+    file.seek(start)?;
+    let mut chunk = vec![0; expected.len().min(64 * 1024)];
+    let mut done = 0;
+    while done < expected.len() {
+        let want = (expected.len() - done).min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => return Ok(false),
+            Ok(n) if chunk[..n] != expected[done..done + n] => return Ok(false),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 impl Seek for PackReader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
@@ -167,8 +285,14 @@ fn metadata(reader: &PackReader) -> Option<Vec<Metadata>> {
     }
     Some(entries)
 }
+#[cfg(test)]
 pub(super) fn open(file: File) -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
     open_reader(PackReader::new(file)?)
+}
+/// Mount `path` from its already opened descriptor; `reopen` arms the ENODEV recovery.
+pub(super) fn open_mounted(file: Handle, path: &Path, reopen: bool)
+    -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
+    open_reader(PackReader::with(file, reopen.then(|| path.to_path_buf()))?)
 }
 #[cfg(test)]
 pub(super) fn open_counted(file: File) -> Result<(ZipArchive<PackReader>, Vec<Metadata>, usize)> {
@@ -265,5 +389,83 @@ mod tests {
         assert!(open(File::open(&path)?).is_err());
         std::fs::remove_file(path)?;
         Ok(())
+    }
+}
+
+/// Test-only fault plan: simulated PS-button suspends make every descriptor opened before them
+/// fail at the chosen calls, the way the Vita reports ENODEV for pre-suspend descriptors.
+#[cfg(test)]
+pub(super) mod faults {
+    use std::{io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize,
+        Ordering::SeqCst}, Arc, Mutex}};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Op { Seek, Read }
+    pub struct Plan {
+        generation: AtomicU64,
+        /// errno a stale descriptor returns (ENODEV by default).
+        pub errno: AtomicI32,
+        pub stale_seek: AtomicBool,
+        pub stale_read: AtomicBool,
+        /// Every open and every call fails with `errno`: the mount itself is gone.
+        pub persistent: AtomicBool,
+        /// Suspend after this many more successful reads; 0 disarms.
+        pub suspend_after_reads: AtomicUsize,
+        pub opens: AtomicUsize,
+        pub seeks: AtomicUsize,
+        pub reads: AtomicUsize,
+        pub failures: Mutex<Vec<(Op, u64)>>,
+        pub reopens: Mutex<Vec<(&'static str, u64, bool)>>,
+    }
+    static PLANS: Mutex<Vec<(PathBuf, Arc<Plan>)>> = Mutex::new(Vec::new());
+    pub fn install(path: &Path) -> Arc<Plan> {
+        let plan = Arc::new(Plan {
+            generation: AtomicU64::new(0), errno: AtomicI32::new(super::ENODEV),
+            stale_seek: AtomicBool::new(true), stale_read: AtomicBool::new(true),
+            persistent: AtomicBool::new(false), suspend_after_reads: AtomicUsize::new(0),
+            opens: AtomicUsize::new(0), seeks: AtomicUsize::new(0), reads: AtomicUsize::new(0),
+            failures: Mutex::new(Vec::new()), reopens: Mutex::new(Vec::new()),
+        });
+        let mut plans = PLANS.lock().unwrap();
+        plans.retain(|(p, _)| p != path);
+        plans.push((path.to_path_buf(), plan.clone()));
+        plan
+    }
+    pub(super) fn find(path: &Path) -> Option<Arc<Plan>> {
+        PLANS.lock().unwrap().iter().find(|(p, _)| p == path).map(|(_, plan)| plan.clone())
+    }
+    impl Plan {
+        pub fn suspend(&self) { self.generation.fetch_add(1, SeqCst); }
+        pub fn generation(&self) -> u64 { self.generation.load(SeqCst) }
+        fn error(&self) -> io::Error { io::Error::from_raw_os_error(self.errno.load(SeqCst)) }
+        pub(super) fn on_open(&self) -> io::Result<()> {
+            if self.persistent.load(SeqCst) { return Err(self.error()); }
+            self.opens.fetch_add(1, SeqCst);
+            Ok(())
+        }
+        pub(super) fn check(&self, op: Op, opened: u64, at: u64) -> io::Result<()> {
+            let stale = opened < self.generation() && match op {
+                Op::Seek => self.stale_seek.load(SeqCst),
+                Op::Read => self.stale_read.load(SeqCst),
+            };
+            if stale || self.persistent.load(SeqCst) {
+                self.failures.lock().unwrap().push((op, at));
+                return Err(self.error());
+            }
+            match op { Op::Seek => &self.seeks, Op::Read => &self.reads }.fetch_add(1, SeqCst);
+            Ok(())
+        }
+        pub(super) fn after_read(&self) {
+            let mut left = self.suspend_after_reads.load(SeqCst);
+            while left > 0 {
+                match self.suspend_after_reads.compare_exchange(left, left - 1, SeqCst, SeqCst) {
+                    Ok(_) => { if left == 1 { self.suspend(); } break; }
+                    Err(actual) => left = actual,
+                }
+            }
+        }
+        pub(super) fn record_reopen(&self, op: &'static str, offset: u64, ok: bool) {
+            self.reopens.lock().unwrap().push((op, offset, ok));
+        }
     }
 }

@@ -703,6 +703,11 @@ pub struct Config {
     #[cfg(target_os = "vita")]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub log_to_card_path: String,
+    /// Vita: when a PK3 read or seek fails with ENODEV (a descriptor opened before a PS-button
+    /// suspend), reopen the same pack, check it is unchanged and retry that read once at the same
+    /// offset. Healthy reads make no extra file calls. Read before the mount. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pk3_reopen_on_enodev: bool,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -972,6 +977,7 @@ impl Default for Config {
             log_to_card: false,
             #[cfg(target_os = "vita")]
             log_to_card_path: String::new(),
+            pk3_reopen_on_enodev: false,
         }
     }
 }

@@ -741,7 +741,11 @@ fn run() -> Result<()> {
     #[cfg(target_os = "vita")]
     first_start::check_or_exit(&o.data);
     vita_sim::initialize(&o.save_dir);
-    let mut assets = Assets::open(&o.data)?;
+    #[cfg(feature = "vita_renderer")]
+    let reopen = render::vita_renderer::config().pk3_reopen_on_enodev;
+    #[cfg(not(feature = "vita_renderer"))]
+    let reopen = false;
+    let mut assets = Assets::open_with(&o.data, reopen)?;
     #[cfg(feature = "vita_renderer")]
     render::vita_renderer::config().warn_unknown_maps(&assets);
     eprintln!("[lg/startup] assets ready mode={mode}");
