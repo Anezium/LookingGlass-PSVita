@@ -715,3 +715,6 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/viewer/sim_audit.rs:199` | `STACK_ARMED` | diagnostic | Set once when a worker arms stack sampling; unarmed builds return before the thread-local lookup. No simulation state. |
 | `src/frame_profile.rs:586` | `WORKER_PROFILE_ARMED` | diagnostic | Latches when a sim worker initializes. Worker-local profile state and hot counts are harvested separately from the owner arrays. |
 | `src/frame_profile.rs:599` | `WORKER_RECORDING` | diagnostic | Lets hot counters skip TLS access unless the owner or worker is recording. Counter ownership still follows the calling thread. |
+| `src/render_fx/retained/gpu_gate.rs:52` | `thread_local!` | state | TLS block. The `actor_fogfree_gpu_gate` state lives on the game thread that runs the viewer frame and the retained draw. |
+| `src/render_fx/retained/gpu_gate.rs:52` | `STATE` | state | Gate hysteresis and the previous EndScene total, set once per viewer frame and read by the retained draw on the same thread. Routes only, never pixels. No simulation state. |
+| `src/render_fx/retained/gpu_gate.rs:69` | `FORCED` | diagnostic | Host-only override of the gate, read once from `LOOKING_GLASS_FOGFREE_GATE`. Absent from Vita builds. No simulation state. |

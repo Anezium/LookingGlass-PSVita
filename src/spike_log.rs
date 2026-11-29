@@ -73,6 +73,9 @@ struct Frame {
     actor_routes: [u32; 3],
     #[cfg(feature = "vita_renderer")]
     actor_fog_free_vertices: u64,
+    /// `actor_fogfree_gpu_gate`: 0 not decided this frame, 1 closed, 2 open.
+    #[cfg(feature = "vita_renderer")]
+    actor_fog_free_gate: u8,
     /// The open simulation block and when it started.
     block: Option<(usize, Instant)>,
     sim_ms: [f64; SIM.len()],
@@ -231,6 +234,9 @@ impl Frame {
             let _ = write!(out, " actor_lights_culled_to_zero={culled} actor_lean_lit={lean_lit} actor_full={full}");
             if crate::render::vita_renderer::config().actor_fogfree_route {
                 let _ = write!(out, " actor_fog_free_vertices={}", self.actor_fog_free_vertices);
+            }
+            if self.actor_fog_free_gate != 0 {
+                let _ = write!(out, " actor_fog_free_gate={}", self.actor_fog_free_gate - 1);
             }
         }
         if self.flight_work[0] > 0 {
@@ -410,6 +416,11 @@ pub(crate) fn actor_routes(culled: bool, lean_lit: bool, full: bool) {
 #[cfg(feature = "vita_renderer")]
 pub(crate) fn actor_fog_free_vertices(vertices: u64) {
     FRAME.with(|f| f.borrow_mut().actor_fog_free_vertices += vertices);
+}
+/// The `actor_fogfree_gpu_gate` state the current frame routes with.
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn actor_fog_free_gate(open: bool) {
+    FRAME.with(|f| f.borrow_mut().actor_fog_free_gate = 1 + u8::from(open));
 }
 /// One NPC kind's update this frame, from `npc::profile`: actors updated and milliseconds in think,
 /// movement, animation and combat.

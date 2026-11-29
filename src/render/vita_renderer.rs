@@ -29,6 +29,15 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+/// `actor_fogfree_gpu_gate` defaults. Device spike logs (D2, D3): garden3 before its hot window
+/// and qlair wait 0.3-0.8 ms in EndScene per frame; the garden3 hot window waits 1-40 ms from frame 546.
+const GATE_ENTER_MS: f32 = 2.0;
+const GATE_EXIT_MS: f32 = 1.0;
+const GATE_HOLD_FRAMES: u32 = 30;
+fn gate_enter_is_default(v: &f32) -> bool { v.to_bits() == GATE_ENTER_MS.to_bits() }
+fn gate_exit_is_default(v: &f32) -> bool { v.to_bits() == GATE_EXIT_MS.to_bits() }
+fn gate_hold_is_default(v: &u32) -> bool { *v == GATE_HOLD_FRAMES }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Clocks {
@@ -115,6 +124,19 @@ pub struct Config {
     /// Draw an unlit lean actor packet with a twin program whose fog is the identity when a
     /// conservative bound proves its fog factor is exactly zero. Needs `actor_lean_shader`. Default off.
     pub actor_fogfree_route: bool,
+    /// With `actor_fogfree_route`, admit fog-free draws only on frames that follow a GPU-bound
+    /// frame (`render_fx/retained/gpu_gate.rs`): the gate opens when the previous frame's
+    /// `sceGxmEndScene` time reaches `actor_fogfree_gate_enter_ms` and closes after
+    /// `actor_fogfree_gate_hold_frames` frames in a row at or under `actor_fogfree_gate_exit_ms`.
+    /// A closed gate draws every packet on its base lean program. Same pixels. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_fogfree_gpu_gate: bool,
+    #[serde(skip_serializing_if = "gate_enter_is_default")]
+    pub actor_fogfree_gate_enter_ms: f32,
+    #[serde(skip_serializing_if = "gate_exit_is_default")]
+    pub actor_fogfree_gate_exit_ms: f32,
+    #[serde(skip_serializing_if = "gate_hold_is_default")]
+    pub actor_fogfree_gate_hold_frames: u32,
     /// Skip fully certified zero-RGB actor glow following opaque, depth-writing skin.
     pub actor_zero_glow: bool,
     pub actor_glow_subset: bool,
@@ -676,6 +698,10 @@ impl Default for Config {
             actor_light_cull: false,
             actor_lean_lights: false,
             actor_fogfree_route: false,
+            actor_fogfree_gpu_gate: false,
+            actor_fogfree_gate_enter_ms: GATE_ENTER_MS,
+            actor_fogfree_gate_exit_ms: GATE_EXIT_MS,
+            actor_fogfree_gate_hold_frames: GATE_HOLD_FRAMES,
             actor_zero_glow: false,
             actor_glow_subset: false,
             actor_glow_subset_maps: None,
@@ -1024,6 +1050,12 @@ impl Config {
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
         ensure!(!self.fx_add_fog_free || self.fx_add_lean,"fx_add_fog_free requires fx_add_lean");
         ensure!(!self.actor_fogfree_route || (self.actor_lean_shader && self.msaa_samples==1),"actor_fogfree_route requires actor_lean_shader and msaa_samples=1");
+        ensure!(!self.actor_fogfree_gpu_gate || self.actor_fogfree_route,"actor_fogfree_gpu_gate requires actor_fogfree_route");
+        ensure!(self.actor_fogfree_gate_exit_ms.is_finite() && self.actor_fogfree_gate_enter_ms.is_finite()
+            && 0. <= self.actor_fogfree_gate_exit_ms && self.actor_fogfree_gate_exit_ms <= self.actor_fogfree_gate_enter_ms
+            && 0. < self.actor_fogfree_gate_enter_ms && self.actor_fogfree_gate_enter_ms <= 1000.,
+            "actor_fogfree_gate_enter_ms must be above 0 and at most 1000, and actor_fogfree_gate_exit_ms from 0 to the enter value");
+        ensure!(self.actor_fogfree_gate_hold_frames <= 100_000,"actor_fogfree_gate_hold_frames must be at most 100000");
         ensure!(!self.skin_stream || (self.skin_overlap && self.actor_single_prepare && !self.actor_layer_reuse),"skin_stream requires skin_overlap and actor_single_prepare, and excludes actor_layer_reuse");
         ensure!(self.spike_log_ms.is_finite() && (0. ..=10000.).contains(&self.spike_log_ms),"spike_log_ms must be 0 (off) to 10000");
         ensure!(self.actor_near_cull.is_finite() && (0. ..=1000.).contains(&self.actor_near_cull),"actor_near_cull must be 0 (off) to 1000");
@@ -4081,6 +4113,38 @@ mod tests {
         assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_route":true}"#).unwrap().validate().is_err());
         assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_route":true,"actor_lean_shader":true}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_route":true,"actor_lean_shader":true,"msaa_samples":2,"render_scale":1.0}"#).unwrap().validate().is_err());
+    }
+    #[test]
+    fn actor_fogfree_gpu_gate_defaults_off_is_omitted_and_needs_the_route() {
+        let route = r#""actor_fogfree_route":true,"actor_lean_shader":true"#;
+        let off = serde_json::to_value(Config::default()).unwrap();
+        for key in ["actor_fogfree_gpu_gate", "actor_fogfree_gate_enter_ms", "actor_fogfree_gate_exit_ms",
+                    "actor_fogfree_gate_hold_frames"] {
+            assert!(off.get(key).is_none(), "{key} must not appear in a default record");
+        }
+        let c = Config::default();
+        assert!(!c.actor_fogfree_gpu_gate);
+        assert_eq!((c.actor_fogfree_gate_enter_ms, c.actor_fogfree_gate_exit_ms, c.actor_fogfree_gate_hold_frames), (2.0, 1.0, 30));
+        assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_gpu_gate":1}"#).is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_gpu_gate":true}"#).unwrap().validate().is_err());
+        let on: Config = serde_json::from_str(&format!(r#"{{{route},"actor_fogfree_gpu_gate":true}}"#)).unwrap();
+        on.validate().unwrap();
+        let record = serde_json::to_value(&on).unwrap();
+        assert_eq!(record["actor_fogfree_gpu_gate"], true);
+        assert!(record.get("actor_fogfree_gate_enter_ms").is_none());
+        let tuned: Config = serde_json::from_str(&format!(
+            r#"{{{route},"actor_fogfree_gpu_gate":true,"actor_fogfree_gate_enter_ms":4,"actor_fogfree_gate_exit_ms":0.5,"actor_fogfree_gate_hold_frames":10}}"#)).unwrap();
+        tuned.validate().unwrap();
+        let record = serde_json::to_value(&tuned).unwrap();
+        assert_eq!((record["actor_fogfree_gate_enter_ms"].as_f64(), record["actor_fogfree_gate_exit_ms"].as_f64(),
+            record["actor_fogfree_gate_hold_frames"].as_u64()), (Some(4.0), Some(0.5), Some(10)));
+        for bad in [r#""actor_fogfree_gate_enter_ms":0"#, r#""actor_fogfree_gate_exit_ms":3"#,
+                    r#""actor_fogfree_gate_exit_ms":-1"#, r#""actor_fogfree_gate_enter_ms":1001"#,
+                    r#""actor_fogfree_gate_hold_frames":100001"#] {
+            let c: Config = serde_json::from_str(&format!(r#"{{{route},"actor_fogfree_gpu_gate":true,{bad}}}"#)).unwrap();
+            assert!(c.validate().is_err(), "{bad} must be rejected");
+        }
+        assert!(serde_json::from_str::<Config>(r#"{"actor_fogfree_gate_hold_frames":-1}"#).is_err());
     }
     #[test]
     fn nav_sweep_cache_defaults_off_and_requires_a_boolean() {

@@ -11,6 +11,7 @@ mod packet_cull;
 mod fill_cuts;
 mod add_program;
 mod actor_lean;
+pub(crate) mod gpu_gate;
 pub(super) use actor_lean::FogCache;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
@@ -938,7 +939,8 @@ impl Gpu {
         } else { actual };
         let same_lean_program = previous_lean == Some(drawn);
         let subset = subset.filter(|_| same_lean_program);
-        let zero_glow = zero_glow && (!c.actor_fogfree_route || same_lean_program);
+        // Without a fog environment (route off, or a closed `actor_fogfree_gpu_gate`) no draw takes a twin.
+        let zero_glow = zero_glow && (fog.is_none() || same_lean_program);
         if drawn != actual { count("vita_actor_lean_fog_free_draws", 1); }
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         actor_lean::census(p, u, depth_write, drawn, culled_to_zero);
@@ -1925,7 +1927,7 @@ pub(crate) fn finish_world(
     }
     // All retained packets get the same eye and fog terms from Frame. Only
     // FogMode and Gain are per pass, and light culling only edits Lights.
-    let fog = if c.actor_fogfree_route {
+    let fog = if c.actor_fogfree_route && gpu_gate::open() {
         packets.first().map(|(_, _, _, u, _)| {
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             let _timer = crate::sim_maps::timer("vita_actor_fog_free_test_ns");
