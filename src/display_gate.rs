@@ -245,12 +245,9 @@ mod tests {
     fn device_display_windows() {
         // The captured rows give gate_pending and callback times, so the callback gap
         // stands in for the gate release-to-arrival gap. Missing rows are not filled.
-        for line in include_str!("display_gate_traces.txt").lines().filter(|l| !l.starts_with('#')) {
-            let mut columns = line.split_whitespace();
-            let name = columns.next().unwrap();
-            let first_frame: usize = columns.next().unwrap().parse().unwrap();
-            let expected = columns.next().unwrap().parse::<usize>().ok();
-            let swaps = columns.next().unwrap().bytes().map(|flag| match flag {
+        let traces: &[(&str, usize, Option<usize>, &str)] = include!("display_gate_traces.rs");
+        for &(name, first_frame, expected, flags) in traces {
+            let swaps = flags.bytes().map(|flag| match flag {
                 b'W' => WAITED,
                 b'L' => LATE,
                 b'-' => NEUTRAL,
