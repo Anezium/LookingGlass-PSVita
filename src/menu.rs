@@ -233,6 +233,111 @@ fn gamma_available() -> bool {
     { false }
 }
 
+// Settings > Video action IDs. They stay fixed when rows are hidden, so the adjust,
+// slider and drag handlers keep routing Brightness to gamma.
+const VIDEO_RESOLUTION: usize = 0;
+const VIDEO_DISPLAY_MODE: usize = 1;
+const VIDEO_BRIGHTNESS: usize = 2;
+/// Brightness row y with the PC rows hidden: the stock `Brightness` label in controls.urc.
+const VIDEO_BRIGHTNESS_FIRST_Y: f32 = 188.;
+
+/// What Settings > Video shows. `hide_pc` drops Window Resolution and Display Mode,
+/// which the Vita backend ignores; `gamma` adds the Brightness slider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VideoPolicy {
+    hide_pc: bool,
+    gamma: bool,
+}
+impl VideoPolicy {
+    fn current() -> Self {
+        Self { hide_pc: hide_pc_video_options(), gamma: gamma_available() }
+    }
+}
+
+/// `hide_pc_video_options` acts on the Vita only. Host probe builds can opt into the
+/// Vita policy with `LOOKING_GLASS_PROBE_VITA_VIDEO` to capture the menu.
+fn hide_pc_video_options() -> bool {
+    #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+    { crate::render::vita_renderer::config().hide_pc_video_options }
+    #[cfg(all(feature = "vita_renderer", feature = "sim_maps_probe", not(target_os = "vita")))]
+    {
+        std::env::var_os("LOOKING_GLASS_PROBE_VITA_VIDEO").is_some()
+            && crate::render::vita_renderer::config().hide_pc_video_options
+    }
+    #[cfg(not(any(
+        all(feature = "vita_renderer", target_os = "vita"),
+        all(feature = "vita_renderer", feature = "sim_maps_probe", not(target_os = "vita"))
+    )))]
+    { false }
+}
+
+/// Video rows as (action ID, text, y). Key off keeps the historical rows and positions.
+fn video_rows(policy: VideoPolicy, draft: &Preferences, brightness: &str) -> Vec<(usize, String, f32)> {
+    let mut rows = Vec::new();
+    if !policy.hide_pc {
+        let (w, h) = SIZES[draft.resolution];
+        rows.push((VIDEO_RESOLUTION, format!("{w} x {h}"), 112.));
+        let mode = if draft.fullscreen { "Fullscreen" } else { "Windowed" };
+        rows.push((VIDEO_DISPLAY_MODE, mode.into(), 210.));
+    }
+    if policy.gamma {
+        let y = if policy.hide_pc { VIDEO_BRIGHTNESS_FIRST_Y } else { 252. };
+        rows.push((VIDEO_BRIGHTNESS, format!("{brightness}  {:.1}", draft.gamma), y));
+    }
+    rows
+}
+
+/// Settings > Video buttons in focus order. With every row hidden, one Back button
+/// takes the Cancel position so the page still has a way out.
+fn video_buttons(policy: VideoPolicy, draft: &Preferences, brightness: &str) -> Vec<Button> {
+    let mut buttons = video_rows(policy, draft, brightness)
+        .into_iter()
+        .map(|(id, text, y)| Button {
+            rect: Rect::new(65., y, 226., if video_slider(draft, id).is_some() { 40. } else { 26. }),
+            text,
+            art: String::new(),
+            hover: String::new(),
+            click: Click::Row(id),
+        })
+        .collect::<Vec<_>>();
+    if buttons.is_empty() {
+        buttons.push(Button::text(Rect::new(200., 400., 100., 35.), "Back", Click::Back));
+    } else {
+        buttons.push(Button::text(Rect::new(50., 400., 100., 35.), "Apply", Click::Apply));
+        buttons.push(Button::text(Rect::new(200., 400., 100., 35.), "Cancel", Click::Cancel));
+    }
+    buttons
+}
+
+/// Left/Right or Cross on a Video row, by action ID.
+fn adjust_video(draft: &mut Preferences, id: usize, delta: f32) {
+    match id {
+        VIDEO_RESOLUTION => {
+            draft.resolution = (draft.resolution as i32 + if delta < 0. { -1 } else { 1 })
+                .rem_euclid(SIZES.len() as i32) as usize
+        }
+        VIDEO_DISPLAY_MODE => draft.fullscreen = !draft.fullscreen,
+        VIDEO_BRIGHTNESS => {
+            let tenths = (draft.gamma * 10.).round() + delta;
+            draft.gamma = (tenths / 10.).clamp(GAMMA_MIN, GAMMA_MAX);
+        }
+        _ => (),
+    }
+}
+fn video_slider(draft: &Preferences, id: usize) -> Option<f32> {
+    (id == VIDEO_BRIGHTNESS).then(|| (draft.gamma - GAMMA_MIN) / (GAMMA_MAX - GAMMA_MIN))
+}
+/// Touch drag on a Video slider; `v` is already clamped to 0..=1.
+fn drag_video(draft: &mut Preferences, id: usize, v: f32) {
+    if id == VIDEO_BRIGHTNESS {
+        draft.gamma = ((GAMMA_MIN + v * (GAMMA_MAX - GAMMA_MIN)) * 10.).round() / 10.;
+    }
+}
+/// Apply calls `Preferences::display` only when a display field changed.
+fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
+    committed.resolution != draft.resolution || committed.fullscreen != draft.fullscreen
+}
+
 fn game_rows(vita: bool) -> Vec<(String, f32)> {
     if vita {
         [("Stick Sensitivity", 60.), ("Invert Look", 104.),
@@ -685,26 +790,17 @@ impl Menu {
                     Click::CreditScroll(1),
                 ),
             ],
+            Page::Video => {
+                let label = self.layouts["controls"]
+                    .iter()
+                    .find(|widget| widget.value("name") == "Brightness")
+                    .map(|widget| widget.value("title"))
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or("Brightness");
+                video_buttons(VideoPolicy::current(), &self.draft, label)
+            }
             _ => {
-                let mut rows: Vec<(String, f32)> = match page {
-                    Page::Video => vec![
-                        (
-                            format!(
-                                "{} x {}",
-                                SIZES[self.draft.resolution].0, SIZES[self.draft.resolution].1
-                            ),
-                            112.,
-                        ),
-                        (
-                            if self.draft.fullscreen {
-                                "Fullscreen"
-                            } else {
-                                "Windowed"
-                            }
-                            .into(),
-                            210.,
-                        ),
-                    ],
+                let rows: Vec<(String, f32)> = match page {
                     Page::Audio => vec![
                         ("Music Volume".into(), 168.),
                         ("Effects Volume".into(), 208.),
@@ -713,15 +809,6 @@ impl Menu {
                     Page::Game => game_rows(cfg!(target_os = "vita")),
                     _ => Vec::new(),
                 };
-                if page == Page::Video && gamma_available() {
-                    let label = self.layouts["controls"]
-                        .iter()
-                        .find(|widget| widget.value("name") == "Brightness")
-                        .map(|widget| widget.value("title"))
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or("Brightness");
-                    rows.push((format!("{label}  {:.1}", self.draft.gamma), 252.));
-                }
                 let mut buttons = rows
                     .into_iter()
                     .enumerate()
@@ -765,16 +852,7 @@ impl Menu {
     }
     fn adjust(&mut self, page: Page, row: usize, delta: f32) {
         match (page, row) {
-            (Page::Video, 0) => {
-                self.draft.resolution = (self.draft.resolution as i32
-                    + if delta < 0. { -1 } else { 1 })
-                .rem_euclid(SIZES.len() as i32) as usize
-            }
-            (Page::Video, 1) => self.draft.fullscreen = !self.draft.fullscreen,
-            (Page::Video, 2) => {
-                let tenths = (self.draft.gamma * 10.).round() + delta;
-                self.draft.gamma = (tenths / 10.).clamp(GAMMA_MIN, GAMMA_MAX);
-            }
+            (Page::Video, row) => adjust_video(&mut self.draft, row, delta),
             (Page::Audio, 0) => {
                 self.draft_audio.music = (self.draft_audio.music + delta * 0.05).clamp(0., 1.)
             }
@@ -832,7 +910,7 @@ impl Menu {
     }
     fn slider(&self, page: Page, row: usize) -> Option<f32> {
         match (page, row) {
-            (Page::Video, 2) => Some((self.draft.gamma - GAMMA_MIN) / (GAMMA_MAX - GAMMA_MIN)),
+            (Page::Video, row) => video_slider(&self.draft, row),
             (Page::Audio, 0) => Some(self.draft_audio.music),
             (Page::Audio, 1) => Some(self.draft_audio.effects),
             (Page::Game, 0) if cfg!(target_os = "vita") => Some((self.draft.pad_sensitivity - 0.2) / 2.8),
@@ -851,9 +929,7 @@ impl Menu {
     fn drag_slider(&mut self, page: Page, row: usize, value: f32) {
         let v = value.clamp(0., 1.);
         match (page, row) {
-            (Page::Video, 2) => {
-                self.draft.gamma = ((GAMMA_MIN + v * (GAMMA_MAX - GAMMA_MIN)) * 10.).round() / 10.;
-            }
+            (Page::Video, row) => drag_video(&mut self.draft, row, v),
             (Page::Audio, 0) => self.draft_audio.music = v,
             (Page::Audio, 1) => self.draft_audio.effects = v,
             (Page::Game, 0) if cfg!(target_os = "vita") => self.draft.pad_sensitivity = 0.2 + v * 2.8,
@@ -1045,6 +1121,33 @@ impl Menu {
         gl_use_default_material();
         set_default_camera();
     }
+    /// Desktop display titles, resolution preset caption and help text for Settings > Video.
+    fn draw_pc_video_text(&self, canvas: Canvas, ink: Color, gamma: bool) {
+        for (title, y) in [("Window Resolution", 80.), ("Display Mode", 178.)] {
+            self.ui
+                .font
+                .draw(canvas, title, Rect::new(65., y, 226., 26.), 24., ink);
+        }
+        let preset = match SIZES[self.draft.resolution] {
+            (1920, 1080) => "Full HD / 1080p",
+            (2560, 1440) => "QHD / 1440p (2K)",
+            (3840, 2160) => "Ultra HD / 4K",
+            _ => "",
+        };
+        self.ui
+            .font
+            .draw(canvas, preset, Rect::new(65., 141., 226., 21.), 18., ink);
+        if !gamma {
+            for (text, y) in [
+                ("Fullscreen fits your desktop.", 257.),
+                ("Windowed uses the size above.", 281.),
+            ] {
+                self.ui
+                    .font
+                    .draw(canvas, text, Rect::new(65., y, 226., 21.), 17., ink);
+            }
+        }
+    }
     fn draw(&mut self, page: Page, buttons: &[Button]) {
         let canvas = Canvas::new(screen_width(), screen_height());
         if page.layout() == "controls" {
@@ -1109,29 +1212,9 @@ impl Menu {
                 Rect::new(48., 319., 256., 64.),
                 1.,
             );
-            for (title, y) in [("Window Resolution", 80.), ("Display Mode", 178.)] {
-                self.ui
-                    .font
-                    .draw(canvas, title, Rect::new(65., y, 226., 26.), 24., ink);
-            }
-            let preset = match SIZES[self.draft.resolution] {
-                (1920, 1080) => "Full HD / 1080p",
-                (2560, 1440) => "QHD / 1440p (2K)",
-                (3840, 2160) => "Ultra HD / 4K",
-                _ => "",
-            };
-            self.ui
-                .font
-                .draw(canvas, preset, Rect::new(65., 141., 226., 21.), 18., ink);
-            if !gamma_available() {
-                for (text, y) in [
-                    ("Fullscreen fits your desktop.", 257.),
-                    ("Windowed uses the size above.", 281.),
-                ] {
-                    self.ui
-                        .font
-                        .draw(canvas, text, Rect::new(65., y, 226., 21.), 17., ink);
-                }
+            let policy = VideoPolicy::current();
+            if !policy.hide_pc {
+                self.draw_pc_video_text(canvas, ink, policy.gamma);
             }
         }
         if matches!(page, Page::Audio | Page::Game) {
@@ -1669,8 +1752,7 @@ impl Menu {
                                     as usize
                             }
                             Click::Apply => {
-                                let display_changed = prefs.resolution != self.draft.resolution
-                                    || prefs.fullscreen != self.draft.fullscreen;
+                                let display_changed = display_changed(prefs, &self.draft);
                                 match self.draft.save().and_then(|_| self.draft_audio.save()) {
                                     Ok(()) => {
                                         *prefs = self.draft.clone();
@@ -1745,6 +1827,166 @@ mod tests {
             let height = if matches!(i, 0 | 2 | 5) { 40. } else { 26. };
             let next_y = vita.get(i + 1).map_or(319., |next| next.1);
             assert!(row.1 + height <= next_y, "overlapping Game row {i}");
+        }
+    }
+    const OFF: VideoPolicy = VideoPolicy { hide_pc: false, gamma: false };
+    const OFF_GAMMA: VideoPolicy = VideoPolicy { hide_pc: false, gamma: true };
+    const ON: VideoPolicy = VideoPolicy { hide_pc: true, gamma: false };
+    const ON_GAMMA: VideoPolicy = VideoPolicy { hide_pc: true, gamma: true };
+    fn video(policy: VideoPolicy, draft: &Preferences) -> Vec<(String, Rect, String)> {
+        video_buttons(policy, draft, "Brightness")
+            .into_iter()
+            .map(|b| {
+                let click = match b.click {
+                    Click::Row(id) => format!("row{id}"),
+                    Click::Apply => "apply".into(),
+                    Click::Cancel => "cancel".into(),
+                    Click::Back => "back".into(),
+                    _ => "other".into(),
+                };
+                (click, b.rect, b.text)
+            })
+            .collect()
+    }
+    /// One menu-loop input on a Video page, as `Menu::run` routes it.
+    enum Key { Up, Down, Left, Right, Cross, Drag(f32) }
+    fn press(policy: VideoPolicy, draft: &mut Preferences, selected: &mut usize, key: Key) -> Option<&'static str> {
+        let buttons = video_buttons(policy, draft, "Brightness");
+        let n = buttons.len();
+        match (key, buttons[*selected].click) {
+            (Key::Down, _) => *selected = (*selected + 1) % n,
+            (Key::Up, _) => *selected = (*selected + n - 1) % n,
+            (Key::Left, Click::Row(id)) => adjust_video(draft, id, -1.),
+            (Key::Right | Key::Cross, Click::Row(id)) => adjust_video(draft, id, 1.),
+            (Key::Drag(v), Click::Row(id)) if video_slider(draft, id).is_some() => drag_video(draft, id, v.clamp(0., 1.)),
+            (Key::Cross, Click::Apply) => return Some("apply"),
+            (Key::Cross, Click::Cancel) => return Some("cancel"),
+            (Key::Cross, Click::Back) => return Some("back"),
+            _ => (),
+        }
+        None
+    }
+    #[test]
+    fn video_key_off_keeps_the_historical_rows_ids_and_rects() {
+        let draft = Preferences::default();
+        let (w, h) = SIZES[draft.resolution];
+        let off = video(OFF, &draft);
+        assert_eq!(off, vec![
+            ("row0".into(), Rect::new(65., 112., 226., 26.), format!("{w} x {h}")),
+            ("row1".into(), Rect::new(65., 210., 226., 26.), "Windowed".into()),
+            ("apply".into(), Rect::new(50., 400., 100., 35.), "Apply".into()),
+            ("cancel".into(), Rect::new(200., 400., 100., 35.), "Cancel".into()),
+        ]);
+        let gamma = video(OFF_GAMMA, &draft);
+        assert_eq!(gamma.len(), 5);
+        assert_eq!(gamma[..2], off[..2]);
+        assert_eq!(gamma[2], ("row2".into(), Rect::new(65., 252., 226., 40.), "Brightness  1.0".into()));
+        assert_eq!(gamma[3..], off[2..]);
+        // The policy read on a host build, probe override absent: always the historical menu.
+        assert!(!VideoPolicy::current().hide_pc);
+    }
+    #[test]
+    fn video_key_on_shows_brightness_first_or_back_only() {
+        let mut draft = Preferences::default();
+        draft.resolution = 5;
+        draft.fullscreen = true;
+        let on = video(ON_GAMMA, &draft);
+        assert_eq!(on, vec![
+            ("row2".into(), Rect::new(65., 188., 226., 40.), "Brightness  1.0".into()),
+            ("apply".into(), Rect::new(50., 400., 100., 35.), "Apply".into()),
+            ("cancel".into(), Rect::new(200., 400., 100., 35.), "Cancel".into()),
+        ]);
+        // About 73 px up at 960 x 544 (the 640 x 480 canvas fits 544 px tall).
+        let canvas = Canvas::new(960., 544.);
+        let moved = canvas.rect(Rect::new(65., 252., 226., 40.)).y - canvas.rect(on[0].1).y;
+        assert!((moved - 64. * 544. / 480.).abs() < 0.01, "{moved}");
+        // The slider and its drag band sit inside the row, above the footer art.
+        assert!(on[0].1.y + 30. + 8. <= on[0].1.bottom() && on[0].1.bottom() <= 319.);
+        let back = video(ON, &draft);
+        assert_eq!(back, vec![("back".into(), Rect::new(200., 400., 100., 35.), "Back".into())]);
+        for policy in [ON, ON_GAMMA] {
+            let rows = video(policy, &draft);
+            assert!(!rows.iter().any(|(c, _, _)| c == "row0" || c == "row1"), "no removed-row hit target");
+            assert!(rows.iter().all(|(_, r, _)| r.x >= 0. && r.y >= 0. && r.right() <= 640. && r.bottom() <= 480.));
+            for (i, a) in rows.iter().enumerate() {
+                for b in &rows[i + 1..] {
+                    assert!(!a.1.overlaps(&b.1), "{a:?} overlaps {b:?}");
+                }
+            }
+        }
+        for policy in [OFF, OFF_GAMMA, ON, ON_GAMMA] {
+            for (_, r, _) in video(policy, &draft) {
+                assert!(r.w > 0. && r.h > 0.);
+            }
+        }
+    }
+    #[test]
+    fn video_brightness_keeps_its_handler_with_the_pc_rows_hidden() {
+        let committed = Preferences { resolution: 5, fullscreen: true, ..Preferences::default() };
+        let mut draft = committed.clone();
+        let mut selected = 0;
+        // Focus starts on Brightness; Down cycles Brightness, Apply, Cancel.
+        for (key, expect) in [(Key::Down, 1), (Key::Down, 2), (Key::Down, 0), (Key::Up, 2), (Key::Up, 1), (Key::Up, 0)] {
+            press(ON_GAMMA, &mut draft, &mut selected, key);
+            assert_eq!(selected, expect);
+        }
+        for _ in 0..8 { press(ON_GAMMA, &mut draft, &mut selected, Key::Right); }
+        assert_eq!(draft.gamma, 1.5);
+        for _ in 0..12 { press(ON_GAMMA, &mut draft, &mut selected, Key::Left); }
+        assert_eq!(draft.gamma, 0.5);
+        for (step, gamma) in [(Key::Cross, 0.6), (Key::Right, 0.7), (Key::Left, 0.6)] {
+            press(ON_GAMMA, &mut draft, &mut selected, step);
+            assert!((draft.gamma - gamma).abs() < 1e-6, "{}", draft.gamma);
+        }
+        for (v, gamma) in [(0., 0.5), (0.5, 1.0), (1., 1.5), (-3., 0.5), (0.27, 0.8), (7., 1.5)] {
+            press(ON_GAMMA, &mut draft, &mut selected, Key::Drag(v));
+            assert!((draft.gamma - gamma).abs() < 1e-6, "{v} -> {}", draft.gamma);
+        }
+        assert_eq!(video_slider(&draft, VIDEO_BRIGHTNESS), Some(1.));
+        assert_eq!(video(ON_GAMMA, &draft)[0].2, "Brightness  1.5");
+        // Resolution and mode are unreachable: Apply saves them unchanged and skips display().
+        assert_eq!((draft.resolution, draft.fullscreen), (committed.resolution, committed.fullscreen));
+        assert!(!display_changed(&committed, &draft));
+        assert_eq!(Preferences { gamma: committed.gamma, ..draft.clone() }, committed);
+        press(ON_GAMMA, &mut draft, &mut selected, Key::Down);
+        assert_eq!(press(ON_GAMMA, &mut draft, &mut selected, Key::Cross), Some("apply"));
+        press(ON_GAMMA, &mut draft, &mut selected, Key::Down);
+        assert_eq!(press(ON_GAMMA, &mut draft, &mut selected, Key::Cross), Some("cancel"));
+        // With gamma unavailable the page is Back only: every key leaves the draft alone.
+        let mut back = committed.clone();
+        let mut selected = 0;
+        for key in [Key::Left, Key::Right, Key::Drag(0.), Key::Down, Key::Up] {
+            assert_eq!(press(ON, &mut back, &mut selected, key), None);
+            assert_eq!(selected, 0);
+        }
+        assert_eq!(press(ON, &mut back, &mut selected, Key::Cross), Some("back"));
+        assert_eq!(back, committed);
+        assert!(!display_changed(&committed, &back));
+    }
+    #[test]
+    fn video_key_off_still_edits_resolution_mode_and_brightness() {
+        let mut draft = Preferences::default();
+        let mut selected = 0;
+        let start = draft.resolution;
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Left);
+        assert_eq!(draft.resolution, (start + SIZES.len() - 1) % SIZES.len());
+        for _ in 0..SIZES.len() { press(OFF_GAMMA, &mut draft, &mut selected, Key::Right); }
+        assert_eq!(draft.resolution, (start + SIZES.len() - 1) % SIZES.len());
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Down);
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Cross);
+        assert!(draft.fullscreen);
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Down);
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Right);
+        assert!((draft.gamma - 1.1).abs() < 1e-6);
+        assert!(display_changed(&Preferences::default(), &draft));
+        // A drag on a row without a slider does nothing.
+        let before = draft.clone();
+        selected = 0;
+        press(OFF_GAMMA, &mut draft, &mut selected, Key::Drag(0.));
+        assert_eq!(draft.resolution, before.resolution);
+        assert_eq!(draft.gamma, before.gamma);
+        for (_, id) in [(0, VIDEO_RESOLUTION), (1, VIDEO_DISPLAY_MODE)] {
+            assert_eq!(video_slider(&draft, id), None);
         }
     }
     #[test]
