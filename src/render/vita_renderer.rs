@@ -571,7 +571,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "is_default_cap_queue_depth")]
     pub cap_queue_depth: u8,
     /// With `cap_queue_depth: 3`, the waited/unwaited alternations the 120-swap window must also
-    /// hold before the gate trips (default 12; 0 trips on the counts alone). Read only at depth 3.
+    /// hold before the gate trips (default 12). The last 16 swaps need four flips, capped by
+    /// this setting. 0 uses the counts alone. Read only at depth 3.
     #[serde(skip_serializing_if = "is_default_cap_queue_auto_flips")]
     pub cap_queue_auto_flips: u32,
     /// Buffer stamped simulation and presentation timings until viewer teardown.

@@ -10,6 +10,8 @@ const AUTO_TRIP_ABOVE: u16 = 30;
 const AUTO_LATE_MAX_US: u32 = 100_000;
 /// `cap_queue_auto_flips` default: waited/unwaited alternations the window must also hold.
 pub(crate) const AUTO_FLIPS_DEFAULT: u32 = 12;
+const AUTO_RECENT_WINDOW: usize = 16;
+const AUTO_RECENT_FLIPS: u32 = 4;
 const AUTO_WAITED: u8 = 1;
 const AUTO_LATE: u8 = 2;
 /// This swap's waited flag differs from the previous swap's.
@@ -22,6 +24,7 @@ pub(super) struct Trip {
     pub waited: u16,
     pub late: u16,
     pub flips: u16,
+    pub recent_flips: u16,
 }
 
 /// The one-way trip rule of `cap_queue_depth: 3`, fed by the swapping thread only.
@@ -35,14 +38,17 @@ pub(super) struct Trip {
 /// The counts alone (more than 30 waited and more than 30 late in the window) also fire on a phase
 /// change: a block of waited swaps followed by a block of late ones, as on skool1 (D2 arm 49: 89 late
 /// then 31 waited, 1 flip, while depth 1 gained there). `min_flips` (`cap_queue_auto_flips`) also
-/// requires that many waited/unwaited alternations in the window, so only an interleaved mix trips.
-/// 0 drops that term. The trip is one-way: once per run.
+/// requires that many waited/unwaited alternations in the window. The latest 16 swaps must also
+/// hold four of those alternations (or the configured minimum if it is lower). This rejects a
+/// window that still holds older flips after the producer has settled into unwaited swaps.
+/// 0 uses the counts alone. The trip is one-way: once per run.
 pub(super) struct AutoTrip {
     ring: [u8; AUTO_WINDOW],
     next: usize,
     waited: u16,
     late: u16,
     flips: u16,
+    recent_flips: u16,
     min_flips: u32,
     last_waited: Option<bool>,
     swaps: u32,
@@ -53,7 +59,8 @@ pub(super) struct AutoTrip {
 impl AutoTrip {
     pub(super) const fn new(min_flips: u32) -> Self {
         Self {
-            ring: [0; AUTO_WINDOW], next: 0, waited: 0, late: 0, flips: 0, min_flips, last_waited: None,
+            ring: [0; AUTO_WINDOW], next: 0, waited: 0, late: 0, flips: 0, recent_flips: 0,
+            min_flips, last_waited: None,
             swaps: 0, last_release: 0, trip: None,
         }
     }
@@ -80,15 +87,24 @@ impl AutoTrip {
             flags |= AUTO_FLIP;
         }
         // `next` is always below the length; the modulo lets the compiler drop the bounds check.
+        let old_recent = self.ring[(self.next + AUTO_WINDOW - AUTO_RECENT_WINDOW) % AUTO_WINDOW];
         let old = core::mem::replace(&mut self.ring[self.next % AUTO_WINDOW], flags);
         self.next = (self.next + 1) % AUTO_WINDOW;
         let count = |flags: u8, bit: u8| u16::from(flags & bit != 0);
         self.waited = self.waited + count(flags, AUTO_WAITED) - count(old, AUTO_WAITED);
         self.late = self.late + count(flags, AUTO_LATE) - count(old, AUTO_LATE);
         self.flips = self.flips + count(flags, AUTO_FLIP) - count(old, AUTO_FLIP);
+        self.recent_flips = self.recent_flips + count(flags, AUTO_FLIP) - count(old_recent, AUTO_FLIP);
         self.swaps = self.swaps.wrapping_add(1);
-        if self.waited > AUTO_TRIP_ABOVE && self.late > AUTO_TRIP_ABOVE && u32::from(self.flips) >= self.min_flips {
-            self.trip = Some(Trip { swaps: self.swaps, waited: self.waited, late: self.late, flips: self.flips });
+        if self.waited > AUTO_TRIP_ABOVE
+            && self.late > AUTO_TRIP_ABOVE
+            && u32::from(self.flips) >= self.min_flips
+            && u32::from(self.recent_flips) >= self.min_flips.min(AUTO_RECENT_FLIPS)
+        {
+            self.trip = Some(Trip {
+                swaps: self.swaps, waited: self.waited, late: self.late, flips: self.flips,
+                recent_flips: self.recent_flips,
+            });
         }
         self.trip
     }
@@ -195,7 +211,7 @@ mod tests {
         // 89 waited then 31 late: the counts pass, with a single flip.
         let trace = run(&[(WAITED, 89), (LATE, 31)]);
         let mut auto = AutoTrip::new(0);
-        assert_eq!(feed(&mut auto, trace.clone()), Some((119, Trip { swaps: 120, waited: 89, late: 31, flips: 1 })));
+        assert_eq!(feed(&mut auto, trace.clone()), Some((119, Trip { swaps: 120, waited: 89, late: 31, flips: 1, recent_flips: 0 })));
         let mut auto = AutoTrip::new(AUTO_FLIPS_DEFAULT);
         assert_eq!(feed(&mut auto, trace.into_iter().chain(run(&[(LATE, 200)]))), None);
     }
@@ -226,6 +242,26 @@ mod tests {
     }
 
     #[test]
+    fn device_display_windows() {
+        // The captured rows give gate_pending and callback times, so the callback gap
+        // stands in for the gate release-to-arrival gap. Missing rows are not filled.
+        for line in include_str!("display_gate_traces.txt").lines().filter(|l| !l.starts_with('#')) {
+            let mut columns = line.split_whitespace();
+            let name = columns.next().unwrap();
+            let first_frame: usize = columns.next().unwrap().parse().unwrap();
+            let expected = columns.next().unwrap().parse::<usize>().ok();
+            let swaps = columns.next().unwrap().bytes().map(|flag| match flag {
+                b'W' => WAITED,
+                b'L' => LATE,
+                b'-' => NEUTRAL,
+                _ => panic!("invalid display fixture flag for {name}"),
+            });
+            let result = feed(&mut AutoTrip::new(AUTO_FLIPS_DEFAULT), swaps);
+            assert_eq!(result.map(|(index, _)| first_frame + index), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn producer_bound_trace_without_waits_never_trips() {
         // centipede1 B-like timing with no wait at the gate: nothing to give back.
         let mut auto = AutoTrip::new(0);
@@ -239,7 +275,7 @@ mod tests {
             let mut auto = AutoTrip::new(flips);
             let trace = (0..600u32).map(|i| if i % 3 == 0 { (25_000, 8_000) } else { (38_000, 0) });
             let (index, trip) = feed(&mut auto, trace).expect("mixed trace tripped");
-            assert_eq!((index, trip), (90, Trip { swaps: 91, waited: 31, late: 60, flips: 60 }));
+            assert_eq!((index, trip), (90, Trip { swaps: 91, waited: 31, late: 60, flips: 60, recent_flips: 10 }));
             // One way: the rule stays tripped and returns nothing more.
             assert_eq!(auto.record(1, 2, true), None);
             assert_eq!(auto.trip(), Some(trip));
@@ -255,11 +291,11 @@ mod tests {
         // 30 waited and 31 late, then the 31st wait trips.
         let mut auto = AutoTrip::new(0);
         let (index, trip) = feed(&mut auto, run(&[(WAITED, 30), (LATE, 31), (WAITED, 1)])).expect("tripped");
-        assert_eq!((index, trip), (61, Trip { swaps: 62, waited: 31, late: 31, flips: 2 }));
-        // The flips term is `>=`: 2 flips pass a minimum of 2, not of 3.
+        assert_eq!((index, trip), (61, Trip { swaps: 62, waited: 31, late: 31, flips: 2, recent_flips: 1 }));
+        // One recent flip passes a minimum of 1. The other flip is too old for a minimum of 2.
         let trace = run(&[(WAITED, 30), (LATE, 31), (WAITED, 1)]);
-        assert!(feed(&mut AutoTrip::new(2), trace.clone()).is_some());
-        assert!(feed(&mut AutoTrip::new(3), trace).is_none());
+        assert!(feed(&mut AutoTrip::new(1), trace.clone()).is_some());
+        assert!(feed(&mut AutoTrip::new(2), trace).is_none());
 
         // Waits that left the 120-swap window no longer count.
         let mut auto = AutoTrip::new(0);

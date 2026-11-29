@@ -171,8 +171,8 @@ fn log_off() {
             // Swapping thread only, like gate_wait. One println keeps the record whole.
             let trip = (code == Off::Auto as u32).then(|| unsafe { (*AUTO.0.get()).trip() }).flatten();
             let counts = trip.map_or(String::new(), |trip| format!(
-                " window={AUTO_WINDOW} swaps={} waited={} late={} flips={} waits={} max_wait_us={}",
-                trip.swaps, trip.waited, trip.late, trip.flips, WAITS.load(Relaxed), MAX_WAIT_US.load(Relaxed)));
+                " window={AUTO_WINDOW} swaps={} waited={} late={} flips={} recent_flips={} waits={} max_wait_us={}",
+                trip.swaps, trip.waited, trip.late, trip.flips, trip.recent_flips, WAITS.load(Relaxed), MAX_WAIT_US.load(Relaxed)));
             println!("[lg/display] cap_queue_gate off reason={reason} submitted={} completed={}{counts}",
                 GATE_SUBMITTED.load(Relaxed), COMPLETED.load(Relaxed));
         }
