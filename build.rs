@@ -37,13 +37,13 @@ fn main() {
         }
         println!("cargo:rustc-link-arg=-Wl,--undefined=sceUserMainThreadStackSize");
         println!("cargo:rustc-link-arg=-Wl,--undefined=_newlib_heap_size_user");
-        // Startup tracing and actor diagnostics grow code/exception metadata, and the
-        // snapshot/overlap track adds more: the RW start moved from 0x82080000 to
-        // 0x82180000 when the merge of both no longer fitted (RX ended 49 KB past it).
-        // Reserve SCE metadata slack (>=3348 bytes),
-        // and verify the final program headers for every packaged build.
-        // The integrated v1.1 code grew past 0x82080000.
-        println!("cargo:rustc-link-arg=-Wl,--section-start=.init_array=0x82180000");
+        // RW placement. A fixed `.init_array` start (0x82080000, later 0x82180000) gave the
+        // code segment a hard ceiling, and ThinLTO inlining drift moves .text by ~100 KB
+        // between merges. Let VitaSDK's armvita.x place RW after RX instead, with 64 KiB of
+        // explicit headroom (`__sce_headroom`) before its 64 KiB alignment: that covers the
+        // SCE module metadata vita-elf-create appends to the entry segment (3,712 B on int10).
+        // The release check still verifies the final program headers of every package.
+        println!("cargo:rustc-link-arg=-Wl,--defsym=__sce_headroom=0x10000");
         if std::env::var_os("CARGO_FEATURE_VITA_RENDERER").is_some() {
             println!("cargo:rustc-link-arg=-Wl,--wrap=invoke_splashscreen");
             println!("cargo:rustc-link-arg=-Wl,--wrap=_write_r");
