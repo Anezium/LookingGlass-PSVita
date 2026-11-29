@@ -570,6 +570,10 @@ pub struct Config {
     /// returns to 2 once per run when the gate costs cadence (`display_gate::AutoTrip`). Vita only.
     #[serde(skip_serializing_if = "is_default_cap_queue_depth")]
     pub cap_queue_depth: u8,
+    /// With `cap_queue_depth: 3`, the waited/unwaited alternations the 120-swap window must also
+    /// hold before the gate trips (default 12; 0 trips on the counts alone). Read only at depth 3.
+    #[serde(skip_serializing_if = "is_default_cap_queue_auto_flips")]
+    pub cap_queue_auto_flips: u32,
     /// Buffer stamped simulation and presentation timings until viewer teardown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub diag_sim_timing: bool,
@@ -840,6 +844,7 @@ impl Default for Config {
             sim_overlap_live: false,
             sim_overlap_cap_30: false,
             cap_queue_depth: 2,
+            cap_queue_auto_flips: 12,
             diag_sim_timing: false,
             replay_play: String::new(),
             replay_start: String::new(),
@@ -1056,6 +1061,7 @@ fn sky_gradient(bg: Color, flat: bool) -> [[f32; 4]; 2] {
     [[bg.r, bg.g, bg.b, 1.], [bg.r * top, bg.g * top, bg.b * top, 1.]]
 }
 fn is_default_cap_queue_depth(depth: &u8) -> bool { *depth == 2 }
+fn is_default_cap_queue_auto_flips(flips: &u32) -> bool { *flips == 12 }
 /// The effective miniquad report cadence, as printed: `off` or a frame count.
 fn report_cadence(c: &Config) -> String {
     c.log_frame_time_every.filter(|&n| n > 0).map_or_else(|| "off".into(), |n| n.to_string())
@@ -5373,6 +5379,20 @@ mod tests {
         assert_eq!(serde_json::to_value(&three).unwrap()["cap_queue_depth"], 3);
         three.cap_queue_depth = 2;
         assert!(serde_json::to_value(&three).unwrap().get("cap_queue_depth").is_none());
+
+        // cap_queue_auto_flips: default 12 and omitted at 12; any u32; ignored unless the depth is 3.
+        let flips = |extra: &str| parse_runtime_config(config(extra).as_bytes()).map(|(config, _)| config.cap_queue_auto_flips);
+        assert_eq!(flips(r#","cap_queue_depth":3"#).unwrap(), 12);
+        for value in [0, 12, 30, 120] {
+            assert_eq!(flips(&format!(r#","cap_queue_depth":3,"cap_queue_auto_flips":{value}"#)).unwrap(), value);
+        }
+        assert_eq!(flips(r#","cap_queue_auto_flips":0"#).unwrap(), 0); // accepted, not read at depth 2
+        for invalid in ["-1", "4294967296", "1.5", r#""12""#, "null", "true"] {
+            assert!(flips(&format!(r#","cap_queue_depth":3,"cap_queue_auto_flips":{invalid}"#)).is_err(), "accepted {invalid}");
+        }
+        assert!(serde_json::to_value(Config::default()).unwrap().get("cap_queue_auto_flips").is_none());
+        three.cap_queue_auto_flips = 0;
+        assert_eq!(serde_json::to_value(&three).unwrap()["cap_queue_auto_flips"], 0);
     }
 
     #[test]

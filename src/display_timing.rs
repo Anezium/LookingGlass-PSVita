@@ -10,7 +10,7 @@
 //!
 //! `cap_queue_depth: 3` starts at depth 1 and trips to depth 2 once per run through the same
 //! fail-open path (reason `auto`) when `AutoTrip` sees the producer straddle the capped period.
-use crate::display_gate::{wait_for_callbacks, AutoTrip, Timeouts, AUTO_WINDOW};
+use crate::display_gate::{wait_for_callbacks, AutoTrip, Timeouts, AUTO_FLIPS_DEFAULT, AUTO_WINDOW};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 const SLOT_COUNT: usize = 16;
@@ -101,7 +101,7 @@ static WAITS: AtomicU32 = AtomicU32::new(0);
 static TIMEOUTS: Timeouts = Timeouts::new();
 static MAX_WAIT_US: AtomicU32 = AtomicU32::new(0);
 static AUTO_CONFIGURED: AtomicBool = AtomicBool::new(false);
-static AUTO: SwapThread<AutoTrip> = SwapThread(core::cell::UnsafeCell::new(AutoTrip::new()));
+static AUTO: SwapThread<AutoTrip> = SwapThread(core::cell::UnsafeCell::new(AutoTrip::new(AUTO_FLIPS_DEFAULT)));
 
 /// State only the swapping thread touches (`gate_wait` and `log_off`, both under AddEntry).
 struct SwapThread<T>(core::cell::UnsafeCell<T>);
@@ -131,10 +131,15 @@ pub(crate) fn enable() {
 }
 
 /// Before vglInit, so the counts start with the first display entry. Fails open without a semaphore.
-/// `auto` selects depth 3.
-pub(crate) fn enable_gate(auto: bool) -> i32 {
+/// `auto_flips` selects depth 3 with that `cap_queue_auto_flips`; None is depth 1.
+pub(crate) fn enable_gate(auto_flips: Option<u32>) -> i32 {
     let id = unsafe { sceKernelCreateSema(b"lg-cap-queue\0".as_ptr(), 0, 0, 1, core::ptr::null()) };
+    let auto = auto_flips.is_some();
     AUTO_CONFIGURED.store(auto, Relaxed);
+    if let Some(flips) = auto_flips {
+        // On the game thread before vglInit: no swap has reached the gate yet.
+        unsafe { (*AUTO.0.get()).set_min_flips(flips) };
+    }
     if id >= 0 {
         GATE_SEMA.store(id, Relaxed);
         GATE.store(if auto { GATE_AUTO } else { GATE_ON }, Release);
@@ -166,8 +171,8 @@ fn log_off() {
             // Swapping thread only, like gate_wait. One println keeps the record whole.
             let trip = (code == Off::Auto as u32).then(|| unsafe { (*AUTO.0.get()).trip() }).flatten();
             let counts = trip.map_or(String::new(), |trip| format!(
-                " window={AUTO_WINDOW} swaps={} waited={} late={} waits={} max_wait_us={}",
-                trip.swaps, trip.waited, trip.late, WAITS.load(Relaxed), MAX_WAIT_US.load(Relaxed)));
+                " window={AUTO_WINDOW} swaps={} waited={} late={} flips={} waits={} max_wait_us={}",
+                trip.swaps, trip.waited, trip.late, trip.flips, WAITS.load(Relaxed), MAX_WAIT_US.load(Relaxed)));
             println!("[lg/display] cap_queue_gate off reason={reason} submitted={} completed={}{counts}",
                 GATE_SUBMITTED.load(Relaxed), COMPLETED.load(Relaxed));
         }

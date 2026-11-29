@@ -171,22 +171,22 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/gpu_timing.rs:242` | `gxm_render_target` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 283. |
 | `src/gpu_timing.rs:268` | `VERTEX` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 302. |
 | `src/gpu_timing.rs:313` | `CAP_30` | diagnostic | The game thread sets the optional display queue interval before vitaGL starts. The Vita display callback reads it atomically. Simulation never accesses it. |
-| `src/display_timing.rs:72` | `ENABLED` | diagnostic | Owner enables the optional trace before vitaGL starts. Both queue hooks acquire it. |
-| `src/display_timing.rs:73` | `FAILED` | diagnostic | The queue hooks invalidate the trace on an API failure. The owner rejects the resulting measurements. |
-| `src/display_timing.rs:74` | `SUBMITTED` | diagnostic | Queue submissions assign FIFO tickets before entering GXM, including unmeasured swaps. |
-| `src/display_timing.rs:75` | `DISPLAYED` | diagnostic | The display callback advances one FIFO ticket per NEXTFRAME handoff. |
-| `src/display_timing.rs:76` | `STAMPS` | diagnostic | Owner arms and frees slots. The display callback publishes each matching timestamp with release ordering. |
-| `src/display_timing.rs:85` | `GATE` | diagnostic | Owner enables the optional `cap_queue_depth: 1` gate before vitaGL starts. A single atomic transition publishes the first fail-open reason, and the swapping thread marks it logged. The queue hooks and vblank wrapper read the state; simulation never accesses it. |
-| `src/display_timing.rs:86` | `GATE_SEMA` | diagnostic | Owner stores the gate semaphore before vitaGL starts. The display callback signals it, the swapping thread waits on it with a bounded timeout. |
-| `src/display_timing.rs:87` | `DISPLAY_THREAD` | diagnostic | The display callback stores its thread id at each NEXTFRAME handoff so the vblank wrapper counts only callback returns. |
-| `src/display_timing.rs:90` | `GATE_SUBMITTED` | diagnostic | The swapping thread numbers each entry it offers to GXM while the gate is on, before the real AddEntry. |
-| `src/display_timing.rs:91` | `COMPLETED` | diagnostic | The display callback counts its returns with release ordering before it signals; the gate passes once it reaches `GATE_SUBMITTED - 1`. |
-| `src/display_timing.rs:92` | `WAITS` | counter | Gate waits on the swapping thread, reported at teardown. |
-| `src/display_timing.rs:93` | `TIMEOUTS` | counter | Total and consecutive gate waits that reached the 100 ms bound. The swapping thread updates both; three consecutive timeouts turn the gate off. The total is reported at teardown. |
-| `src/display_timing.rs:95` | `MAX_WAIT_US` | counter | Longest gate wait on the swapping thread, reported at teardown. |
+| `src/display_timing.rs:76` | `ENABLED` | diagnostic | Owner enables the optional trace before vitaGL starts. Both queue hooks acquire it. |
+| `src/display_timing.rs:77` | `FAILED` | diagnostic | The queue hooks invalidate the trace on an API failure. The owner rejects the resulting measurements. |
+| `src/display_timing.rs:78` | `SUBMITTED` | diagnostic | Queue submissions assign FIFO tickets before entering GXM, including unmeasured swaps. |
+| `src/display_timing.rs:79` | `DISPLAYED` | diagnostic | The display callback advances one FIFO ticket per NEXTFRAME handoff. |
+| `src/display_timing.rs:80` | `STAMPS` | diagnostic | Owner arms and frees slots. The display callback publishes each matching timestamp with release ordering. |
+| `src/display_timing.rs:93` | `GATE` | diagnostic | Owner enables the optional `cap_queue_depth: 1` or `3` gate before vitaGL starts. A single atomic transition publishes the first fail-open reason, and the swapping thread marks it logged. The queue hooks and vblank wrapper read the state; simulation never accesses it. |
+| `src/display_timing.rs:94` | `GATE_SEMA` | diagnostic | Owner stores the gate semaphore before vitaGL starts. The display callback signals it, the swapping thread waits on it with a bounded timeout. |
+| `src/display_timing.rs:95` | `DISPLAY_THREAD` | diagnostic | The display callback stores its thread id at each NEXTFRAME handoff so the vblank wrapper counts only callback returns. |
+| `src/display_timing.rs:98` | `GATE_SUBMITTED` | diagnostic | The swapping thread numbers each entry it offers to GXM while the gate is on, before the real AddEntry. |
+| `src/display_timing.rs:99` | `COMPLETED` | diagnostic | The display callback counts its returns with release ordering before it signals; the gate passes once it reaches `GATE_SUBMITTED - 1`. |
+| `src/display_timing.rs:100` | `WAITS` | counter | Gate waits on the swapping thread, reported at teardown. |
+| `src/display_timing.rs:101` | `TIMEOUTS` | counter | Total and consecutive gate waits that reached the 100 ms bound. The swapping thread updates both; three consecutive timeouts turn the gate off. The total is reported at teardown. |
+| `src/display_timing.rs:102` | `MAX_WAIT_US` | counter | Longest gate wait on the swapping thread, reported at teardown. |
 | `src/display_timing.rs:103` | `AUTO_CONFIGURED` | diagnostic | Owner records `cap_queue_depth: 3` before vitaGL starts; teardown reads it for the `SIM_W0_CAP_QUEUE` depth. |
-| `src/display_timing.rs:104` | `AUTO` | diagnostic | Depth-3 trip window (`display_gate::AutoTrip`). Only the swapping thread touches it, under AddEntry (`gate_wait`, `log_off`); the display thread never does. |
-| `src/display_timing.rs:100` | `vsync_interval` | diagnostic | Foreign vitaGL global (`vgl.c:112`), written by `vglWaitVblankStart` on the game thread. The gate reads it before each gated swap and fails open unless it is 1. |
+| `src/display_timing.rs:104` | `AUTO` | diagnostic | Depth-3 trip window (`display_gate::AutoTrip`). The game thread sets its `cap_queue_auto_flips` minimum before vitaGL starts; after that only the swapping thread (the same game thread) touches it, under AddEntry (`gate_wait`, `log_off`). The display thread never does. |
+| `src/display_timing.rs:118` | `vsync_interval` | diagnostic | Foreign vitaGL global (`vgl.c:112`), written by `vglWaitVblankStart` on the game thread. The gate reads it before each gated swap and fails open unless it is 1. |
 | `src/hud.rs:544` | `ENABLED` | cache | Owner HUD tracing reads the cached host switch. Share its immutable value. See line 545. |
 | `src/input.rs:134` | `KEYS` | cache | No free-step poll. Owner capture resolves scripted binding fixtures into StepInput. See line 135. |
 | `src/interaction/hooks.rs:681` | `REG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 696. |
