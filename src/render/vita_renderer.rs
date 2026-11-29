@@ -7028,6 +7028,49 @@ mod tests {
         rest.as_object_mut().unwrap().remove("extra_layer_shaders");
         assert_eq!(rest, serde_json::to_value(&four).unwrap(), "only the list differs from PL-v11-4-cand");
     }
+    // v1.2 ship profiles (int11): the compiled release fallback plus the accepted v1.2 keys, and a
+    // variant with the 30 fps cap for the owner's play test. cap_queue_depth 1 is valid only under
+    // the cap, so only the cap variant sets it. The compiled fallback itself is unchanged.
+    #[test]
+    fn v12_ship_profiles_are_the_release_fallback_plus_the_v12_keys() {
+        let parse = |bytes: &[u8]| {
+            let (c, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            c.validate().unwrap();
+            serde_json::to_value(c).unwrap()
+        };
+        let release = parse(include_bytes!("../../configs/PL-release.json"));
+        let extra = parse(include_bytes!("../../configs/PL-v12-4-extra.json"));
+        let ship = parse(include_bytes!("../../configs/PL-v12-ship.json"));
+        let cap30 = parse(include_bytes!("../../configs/PL-v12-ship-cap30.json"));
+        let mut expected = release.clone();
+        assert!(release.get("extra_layer_shaders").is_none());
+        expected["extra_layer_shaders"] = extra["extra_layer_shaders"].clone();
+        for key in ["play_log_buffer", "voice_wav_cap_1_25", "wav_direct_decode", "mover_hull_cache",
+                    "emitter_fast", "sim_overlap_lazy_layout", "alice_asset_reuse", "collision_build_fast",
+                    "pvs_compile_fast", "finale_checkpoint_background", "pk3_reopen_on_enodev",
+                    "actor_fogfree_route", "actor_fogfree_gpu_gate", "camera_start_visible",
+                    "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade",
+                    "save_delete", "save_pages", "gamma_option", "hide_pc_video_options"] {
+            assert!(release.get(key).is_none_or(|v| v == false), "the fallback leaves {key} off");
+            expected[key] = true.into();
+        }
+        assert_eq!(ship, expected, "PL-v12-ship is PL-release plus exactly the v1.2 keys");
+        for key in ["sim_overlap_cap_30", "cap_queue_depth", "diag_sim_timing", "sim_overlap_live",
+                    "fortress1_sky_fade_pixel", "logo_films", "diag_skip_hatter2_dial_extra",
+                    "actor_fogfree_gate_enter_ms", "actor_fogfree_gate_exit_ms", "actor_fogfree_gate_hold_frames"] {
+            assert!(ship.get(key).is_none_or(|v| v == false), "the ship profile leaves {key} off or at its default");
+        }
+        let mut with_cap = ship.clone();
+        with_cap["sim_overlap_cap_30"] = true.into();
+        with_cap["cap_queue_depth"] = 1.into();
+        assert_eq!(cap30, with_cap, "the cap variant is the ship profile plus the cap at queue depth 1");
+        let mut depth_without_cap: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../configs/PL-v12-ship.json")).unwrap();
+        depth_without_cap["cap_queue_depth"] = 1.into();
+        assert!(parse_runtime_config(&serde_json::to_vec(&depth_without_cap).unwrap()).is_err(),
+                "queue depth 1 needs the cap");
+    }
     #[test]
     fn detail_layers_defaults_off_and_parses_as_a_bool() {
         assert!(!Config::default().detail_layers, "detail_layers defaults off");

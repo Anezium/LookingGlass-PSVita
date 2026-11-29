@@ -170,6 +170,8 @@ PINNED_FILES = {
     "configs/PL-v11-3-lag.json": "b67d427a07a059e87d75a3f672c5c176f2be95bf0cae6289dac6042cdb3f46a2",
     "configs/PL-v11-4-cand.json": "0639186ef1510c830e4204a60aad75821246bf05fbc257a0b5949c0c1261d42d",
     "configs/PL-v12-4-extra.json": "c6089d3e79b78efbee03640d11b726616d6e840883099cff765dffed326c9461",
+    "configs/PL-v12-ship.json": "0ebd5495ead76246a7ff681d6dc7e8e782db161c300eb82702597629b8b19de1",
+    "configs/PL-v12-ship-cap30.json": "8bb502a0459c89c5555896f0e365d76a601500bebe3fc6533bef0b071581c3f7",
     # Tooling, licence texts and test fixtures.
     "tools/config_record/fixtures/host-bad.json": "0baa0c4b95907662865e70a9946f546c486fca6e3808dc64bab650a16b2b5912",
     "tools/config_record/fixtures/host-bad.txt": "9744a970a2ce54da3cfc3de774339a1989d6b1e4207fafe0b5686329089d0da5",
