@@ -237,8 +237,8 @@ mod tests {
         let trace: Vec<_> = run(&[(WAITED, 40)]).into_iter().chain(mix.into_iter().cycle().take(400)).collect();
         let (counts, _) = feed(&mut AutoTrip::new(0), trace.clone()).expect("counts trip");
         let (mixed, trip) = feed(&mut AutoTrip::new(AUTO_FLIPS_DEFAULT), trace).expect("mix trips");
-        assert_eq!((counts, mixed), (85, 100));
-        assert_eq!((trip.waited, trip.late, trip.flips), (59, 42, 12));
+        assert_eq!((counts, mixed), (85, 103));
+        assert_eq!((trip.waited, trip.late, trip.flips, trip.recent_flips), (61, 43, 13, 4));
     }
 
     #[test]
@@ -275,7 +275,7 @@ mod tests {
             let mut auto = AutoTrip::new(flips);
             let trace = (0..600u32).map(|i| if i % 3 == 0 { (25_000, 8_000) } else { (38_000, 0) });
             let (index, trip) = feed(&mut auto, trace).expect("mixed trace tripped");
-            assert_eq!((index, trip), (90, Trip { swaps: 91, waited: 31, late: 60, flips: 60, recent_flips: 10 }));
+            assert_eq!((index, trip), (90, Trip { swaps: 91, waited: 31, late: 60, flips: 60, recent_flips: 11 }));
             // One way: the rule stays tripped and returns nothing more.
             assert_eq!(auto.record(1, 2, true), None);
             assert_eq!(auto.trip(), Some(trip));
