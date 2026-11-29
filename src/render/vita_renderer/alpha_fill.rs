@@ -112,6 +112,12 @@ pub(super) fn lite_recipe(r: &Recipe) -> bool {
     !r.opaque && !r.lit && !r.stage.clamp && r.stage.alpha_test == 0
 }
 
+/// Scoped dial selection mirrors the four positive-weight guards in fogged().
+pub(super) fn dial_fogfree(dial: bool, u: &shader::Uniforms) -> bool {
+    dial && [u.distance_fog[3], u.liquid_fog[3], u.fog_a[3], u.fog_b[3]]
+        .into_iter().all(|weight| weight <= 0.)
+}
+
 /// Shared conditions for both stages of a merged pair: unlit, unclamped, untested, plain
 /// texture coordinates and no dot alpha.
 fn merge_stage(r: &Recipe) -> bool {
@@ -174,6 +180,8 @@ pub(super) fn merge_payload(filter: &shader::Uniforms, alpha: &shader::Uniforms,
 pub(super) struct State {
     /// `world_alpha_lite`: program, pipelines indexed like the world's (blend * 3 + cull), cache.
     pub lite: Option<(ShaderId, Vec<Pipeline>, super::super::uniform_fields::Cache)>,
+    /// Fog-free twin of the scoped additive program, indexed by cull.
+    pub dial_fogfree: Option<(ShaderId, Vec<Pipeline>, super::super::uniform_fields::Cache)>,
     /// `water_stage_merge` = "merge": program, one pipeline per cull, cache.
     pub merge: Option<(ShaderId, Vec<Pipeline>, super::super::uniform_fields::Cache)>,
     /// `water_stage_merge` other than "off": the alpha-stage partner of each filter group.
@@ -184,16 +192,17 @@ pub(super) struct State {
 }
 impl State {
     pub fn off() -> Self {
-        Self { lite: None, merge: None, partner: Vec::new(), drop_filter: false, pairs: Vec::new(),
+        Self { lite: None, dial_fogfree: None, merge: None, partner: Vec::new(), drop_filter: false, pairs: Vec::new(),
             payload: Box::new([0.; MERGE_FLOATS]) }
     }
     pub fn active(&self) -> bool { self.lite.is_some() || !self.partner.is_empty() }
     pub fn interrupt(&mut self) {
         if let Some(l) = &mut self.lite { l.2.interrupt(); }
+        if let Some(l) = &mut self.dial_fogfree { l.2.interrupt(); }
         if let Some(m) = &mut self.merge { m.2.interrupt(); }
     }
     pub fn delete(&mut self, ctx: &mut dyn RenderingBackend) {
-        for (shader, pipelines, _) in self.lite.take().into_iter().chain(self.merge.take()) {
+        for (shader, pipelines, _) in self.lite.take().into_iter().chain(self.dial_fogfree.take()).chain(self.merge.take()) {
             for p in pipelines { ctx.delete_pipeline(p); }
             ctx.delete_shader(shader);
         }
@@ -223,6 +232,37 @@ mod tests {
         Recipe { stage: Stage { blend, ..Default::default() }, textures: Vec::new(), lit: false, rank,
             blend: blend_class(blend), opaque: false, cull: 0, model: None, motion: None, deform: None, wave_normal: None }
     }
+    #[test]
+    fn dial_extra_and_fogfree_truth_tables() {
+        let c = Config::default();
+        for bits in 0..256 {
+            let mut r = recipe(if bits & 1 == 0 { Blend::Add } else { Blend::Alpha },
+                if bits & 2 == 0 { 2 } else { 1 });
+            r.model = (bits & 4 != 0).then_some(1);
+            r.opaque = bits & 8 != 0;
+            r.lit = bits & 16 != 0;
+            r.stage.clamp = bits & 32 != 0;
+            r.stage.alpha_test = u8::from(bits & 64 != 0);
+            r.motion = (bits & 128 != 0).then(crate::sky_sequence::Motion::default);
+            assert_eq!(dial_extra_recipe(&c, &r), bits == 0, "{bits}");
+        }
+
+        for bits in 0..32 {
+            let mut u = uniforms(&recipe(Blend::Add, 2), 0., Vec3::ZERO,
+                Mat4::IDENTITY, Mat4::IDENTITY, false, Vec2::ONE);
+            for (i, fog) in [&mut u.distance_fog, &mut u.liquid_fog, &mut u.fog_a, &mut u.fog_b]
+                .into_iter().enumerate() {
+                fog[3] = if bits & (1 << i) != 0 { 1. } else { -(i as f32) };
+            }
+            assert_eq!(dial_fogfree(bits & 16 == 0, &u), bits == 0, "{bits}");
+        }
+        assert!(serde_json::to_value(&c).unwrap().get("extra_layer_lite_fogfree").is_none());
+        let mut c = Config { extra_layer_lite_fogfree: true, ..c };
+        assert!(c.validate().is_err());
+        c.extra_layer_lite = true;
+        assert!(c.validate().is_ok());
+    }
+
     #[test]
     fn partners_pair_only_a_filter_then_alpha_over_the_same_faces() {
         let f = recipe(Blend::Filter, 0); let a = recipe(Blend::Alpha, 1);

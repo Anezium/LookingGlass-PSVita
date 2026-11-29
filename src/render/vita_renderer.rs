@@ -351,6 +351,9 @@ pub struct Config {
     /// Use the lean fragment program for the extra additive world clock dial stage on hatter2.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub extra_layer_lite: bool,
+    /// Use the fog-free dial program when every fog coefficient is nonpositive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub extra_layer_lite_fogfree: bool,
     /// Suppress the rank-2 world dial draw on hatter2 while keeping its draw setup.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub diag_skip_hatter2_dial_extra: bool,
@@ -781,6 +784,7 @@ impl Default for Config {
             detail_layers: false,
             extra_layer_shaders: Vec::new(),
             extra_layer_lite: false,
+            extra_layer_lite_fogfree: false,
             diag_skip_hatter2_dial_extra: false,
             sky_cube: false,
             sky_cube_size: 256,
@@ -995,6 +999,8 @@ impl Config {
             (1..=2).contains(&self.max_layers),
             "max_layers must be 1 or 2"
         );
+        ensure!(!self.extra_layer_lite_fogfree || self.extra_layer_lite,
+            "extra_layer_lite_fogfree requires extra_layer_lite");
         ensure!(
             self.extra_layer_shaders.len() <= 32
                 && self.extra_layer_shaders.iter().all(|s| (1..64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())),
@@ -2108,6 +2114,22 @@ impl Renderer {
             }
             resources.pipelines.extend(lite_pipelines.iter().copied());
             alpha_fill.lite = Some((lite, lite_pipelines, super::uniform_fields::Cache::new(shader::meta())));
+        }
+        if scoped_lite && c.extra_layer_lite_fogfree && !c.world_alpha_lite && alpha_fill.lite.is_some() {
+            crate::frame_profile::shader_creation();
+            let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite-fog-free");
+            let fragment = alpha_fill::ALPHA_LITE_FRAGMENT.replace("fogged(rgb,Alpha.z)", "rgb");
+            match ctx.new_shader(ShaderSource::Glsl { vertex: &shader::vertex(c.water_normals),
+                fragment: &fragment }, shader::meta()) {
+                Ok(shader) => {
+                    resources.shaders.push(shader);
+                    let state = blend_states[blend_class(Blend::Add)];
+                    let pipelines = alpha_fill::pipelines(ctx, shader, &attributes, state, state);
+                    resources.pipelines.extend(pipelines.iter().copied());
+                    alpha_fill.dial_fogfree = Some((shader, pipelines, super::uniform_fields::Cache::new(shader::meta())));
+                }
+                Err(e) => eprintln!("[lg/vita-renderer] warning fog-free dial program failed: {e:?}"),
+            }
         }
         if c.water_stage_merge == "merge" {
             crate::frame_profile::shader_creation();
@@ -3446,9 +3468,15 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             let census_started = crate::sim_maps::probe::draw_query::armed().then(std::time::Instant::now);
             let start = totals.start();
-            let lite = self.alpha_fill.lite.as_mut().filter(|_| {
-                if global_lite { alpha_fill::lite_recipe(&g.recipe) } else { g.dial_extra }
-            });
+            let fogfree_draw = self.alpha_fill.dial_fogfree.is_some()
+                && alpha_fill::dial_fogfree(g.dial_extra, u);
+            let lite = if fogfree_draw {
+                self.alpha_fill.dial_fogfree.as_mut()
+            } else {
+                self.alpha_fill.lite.as_mut().filter(|_| {
+                    if global_lite { alpha_fill::lite_recipe(&g.recipe) } else { g.dial_extra }
+                })
+            };
             let lite_draw = lite.is_some();
             if lite_draw { count("vita_world_alpha_lite_draws", 1); }
             let (pipeline, fields) = match lite {
@@ -3459,7 +3487,7 @@ impl Renderer {
                 None => (&self.pipelines[g.recipe.blend * 3 + g.recipe.cull], &mut self.field_uniforms[0]),
             };
             let mut plan = if adjacent {
-                adjacent_state.observe(*pipeline, usize::from(lite_draw), false,
+                adjacent_state.observe(*pipeline, usize::from(lite_draw) + usize::from(fogfree_draw), false,
                     (g.bindings.vertex_buffers[0], g.bindings.index_buffer, p.texture, g.bindings.images[1]), u.bits())
             } else { state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true } };
             // Conservatively treat every pipeline transition as a program transition, including
@@ -3509,7 +3537,7 @@ impl Renderer {
                 && !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_ALPHA)
             {
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-                crate::sim_maps::probe::draw_query::mark("world_alpha",if lite_draw {"world_lite"} else {"world_full"},
+                crate::sim_maps::probe::draw_query::mark("world_alpha",if fogfree_draw {"world_dial_fogfree"} else if lite_draw {"world_lite"} else {"world_full"},
                     g.recipe.blend, Some(p.group), g.recipe.stage.alpha_test,
                     g.recipe.stage.images.first().map(String::as_str));
                 ctx.draw(g.base_element, g.indices, 1);
