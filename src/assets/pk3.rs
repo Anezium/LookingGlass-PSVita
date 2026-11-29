@@ -178,8 +178,9 @@ impl PackReader {
         let result = self.reopen_same_pack(&path)
             .and_then(|()| self.physical_read(output).map_err(|(_, e)| e));
         match &result {
-            Ok(_) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} outcome=ok", path.display()),
-            Err(e) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} outcome=failed error={e}",
+            Ok(bytes) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes}",
+                path.display()),
+            Err(e) => eprintln!("[lg/pk3] reopen pack={} op={op} offset={offset} errno={ENODEV} outcome=failed error={e}",
                 path.display()),
         }
         #[cfg(test)]
