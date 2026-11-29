@@ -21,6 +21,19 @@ void main(){
  gl_FragColor=vec4(fogged(rgb,Alpha.z),a);
 }"#;
 
+/// The dial has Surface.z=0. Keep a never-taken discard to preserve the raster
+/// path that produced the full program's pixel values on the host.
+pub(super) fn dial_fragment(fog: bool) -> String {
+    let source = ALPHA_LITE_FRAGMENT
+        .replace("vec4 Gain, Alpha;", "vec4 Surface, Gain, Alpha;")
+        .replace(" vec3 rgb=", " if(Surface.z>0.5)discard;\n vec3 rgb=");
+    if fog {
+        crate::environment::fragment(&source)
+    } else {
+        source.replace("fogged(rgb,Alpha.z)", "rgb")
+    }
+}
+
 /// VERTEX for a merged pair: the same deformation and texture coordinates, once per stage.
 /// Neither stage uses environment or vector coordinates or a dot alpha (see `merge_stage`).
 pub(super) const MERGE_VERTEX: &str = r#"#version 100

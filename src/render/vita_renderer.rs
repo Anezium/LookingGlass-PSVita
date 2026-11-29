@@ -2098,8 +2098,13 @@ impl Renderer {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite");
             // The world's vertex shader, so a stage with a wave normal ripples here too.
+            let fragment = if c.world_alpha_lite {
+                crate::environment::fragment(alpha_fill::ALPHA_LITE_FRAGMENT)
+            } else {
+                alpha_fill::dial_fragment(true)
+            };
             ctx.new_shader(ShaderSource::Glsl { vertex: &shader::vertex(c.water_normals),
-                fragment: &crate::environment::fragment(alpha_fill::ALPHA_LITE_FRAGMENT) }, shader::meta())
+                fragment: &fragment }, shader::meta())
                 .map_err(|e| eprintln!("[lg/vita-renderer] warning world alpha lite program failed: {e:?}")).ok()
         }).flatten();
         if let Some(lite) = lite {
@@ -2118,7 +2123,7 @@ impl Renderer {
         if scoped_lite && c.extra_layer_lite_fogfree && !c.world_alpha_lite && alpha_fill.lite.is_some() {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite-fog-free");
-            let fragment = alpha_fill::ALPHA_LITE_FRAGMENT.replace("fogged(rgb,Alpha.z)", "rgb");
+            let fragment = alpha_fill::dial_fragment(false);
             match ctx.new_shader(ShaderSource::Glsl { vertex: &shader::vertex(c.water_normals),
                 fragment: &fragment }, shader::meta()) {
                 Ok(shader) => {
