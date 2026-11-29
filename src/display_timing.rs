@@ -7,7 +7,10 @@
 //! `GATE_TIMEOUT_US`. The gate fails open, off for the rest of the run, on a vsync interval
 //! other than 1 (no wait, so no signal), any kernel or GXM error, counts out of step, or three
 //! timeouts in a row.
-use crate::display_gate::{wait_for_callbacks, Timeouts};
+//!
+//! `cap_queue_depth: 3` starts at depth 1 and trips to depth 2 once per run through the same
+//! fail-open path (reason `auto`) when `AutoTrip` sees the producer straddle the capped period.
+use crate::display_gate::{wait_for_callbacks, AutoTrip, Timeouts, AUTO_WINDOW};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 const SLOT_COUNT: usize = 16;
@@ -28,12 +31,13 @@ enum Off {
     Signal,
     Counts,
     Timeouts,
+    Auto,
 }
 
 fn off_name(code: u32) -> Option<&'static str> {
     Some(match code {
         1 => "vsync_interval", 2 => "sema", 3 => "add_entry", 4 => "wait_error", 5 => "signal_error",
-        6 => "counts", 7 => "timeouts", _ => return None,
+        6 => "counts", 7 => "timeouts", 8 => "auto", _ => return None,
     })
 }
 
@@ -59,6 +63,8 @@ pub(crate) struct Displayed {
 
 /// Whole-run gate counters, menus and loading included.
 pub(crate) struct GateStats {
+    /// The configured depth: 1, or 3 for the adaptive gate.
+    pub depth: u8,
     pub submitted: u32,
     pub completed: u32,
     pub waits: u32,
@@ -81,6 +87,8 @@ static STAMPS: [Slot; SLOT_COUNT] = [const {
 // Zero means unused. A bare Off reason has already been logged. Only active and
 // unlogged states are >= GATE_ON, so depth 2 can bypass the gate with one load.
 const GATE_ON: u32 = 0x100;
+/// Depth 3: on, and the swapping thread feeds the trip rule.
+const GATE_AUTO: u32 = 0x101;
 const GATE_OFF_UNLOGGED: u32 = 0x200;
 static GATE: AtomicU32 = AtomicU32::new(0);
 static GATE_SEMA: AtomicI32 = AtomicI32::new(-1);
@@ -92,6 +100,17 @@ static COMPLETED: AtomicU32 = AtomicU32::new(0);
 static WAITS: AtomicU32 = AtomicU32::new(0);
 static TIMEOUTS: Timeouts = Timeouts::new();
 static MAX_WAIT_US: AtomicU32 = AtomicU32::new(0);
+static AUTO_CONFIGURED: AtomicBool = AtomicBool::new(false);
+static AUTO: SwapThread<AutoTrip> = SwapThread(core::cell::UnsafeCell::new(AutoTrip::new()));
+
+/// State only the swapping thread touches (`gate_wait` and `log_off`, both under AddEntry).
+struct SwapThread<T>(core::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for SwapThread<T> {}
+
+#[inline]
+fn is_on(gate: u32) -> bool {
+    gate == GATE_ON || gate == GATE_AUTO
+}
 
 type Void = core::ffi::c_void;
 extern "C" {
@@ -112,11 +131,13 @@ pub(crate) fn enable() {
 }
 
 /// Before vglInit, so the counts start with the first display entry. Fails open without a semaphore.
-pub(crate) fn enable_gate() -> i32 {
+/// `auto` selects depth 3.
+pub(crate) fn enable_gate(auto: bool) -> i32 {
     let id = unsafe { sceKernelCreateSema(b"lg-cap-queue\0".as_ptr(), 0, 0, 1, core::ptr::null()) };
+    AUTO_CONFIGURED.store(auto, Relaxed);
     if id >= 0 {
         GATE_SEMA.store(id, Relaxed);
-        GATE.store(GATE_ON, Release);
+        GATE.store(if auto { GATE_AUTO } else { GATE_ON }, Release);
     } else {
         // No callbacks can run yet. Publish the failure even though the gate never came on.
         GATE.store(GATE_OFF_UNLOGGED | Off::Sema as u32, Release);
@@ -128,7 +149,10 @@ pub(crate) fn enable_gate() -> i32 {
 /// Fail open: the queue keeps vitaGL's two pending entries from here on. Any thread.
 fn disable(reason: Off) {
     // Publish the first reason in the same transition that turns the gate off.
-    let _ = GATE.compare_exchange(GATE_ON, GATE_OFF_UNLOGGED | reason as u32, Release, Relaxed);
+    let off = GATE_OFF_UNLOGGED | reason as u32;
+    if GATE.compare_exchange(GATE_ON, off, Release, Relaxed).is_err() {
+        let _ = GATE.compare_exchange(GATE_AUTO, off, Release, Relaxed);
+    }
 }
 
 /// The first time the swapping thread sees the gate off, it logs why (never the display thread).
@@ -136,10 +160,15 @@ fn log_off() {
     let gate = GATE.load(Acquire);
     if gate & GATE_OFF_UNLOGGED != 0 {
         let code = gate & !GATE_OFF_UNLOGGED;
-        // Only the swapping thread logs, and disable() can only replace GATE_ON.
+        // Only the swapping thread logs, and disable() can only replace GATE_ON or GATE_AUTO.
         GATE.store(code, Release);
         if let Some(reason) = off_name(code) {
-            println!("[lg/display] cap_queue_gate off reason={reason} submitted={} completed={}",
+            // Swapping thread only, like gate_wait. One println keeps the record whole.
+            let trip = (code == Off::Auto as u32).then(|| unsafe { (*AUTO.0.get()).trip() }).flatten();
+            let counts = trip.map_or(String::new(), |trip| format!(
+                " window={AUTO_WINDOW} swaps={} waited={} late={} waits={} max_wait_us={}",
+                trip.swaps, trip.waited, trip.late, WAITS.load(Relaxed), MAX_WAIT_US.load(Relaxed)));
+            println!("[lg/display] cap_queue_gate off reason={reason} submitted={} completed={}{counts}",
                 GATE_SUBMITTED.load(Relaxed), COMPLETED.load(Relaxed));
         }
     }
@@ -149,6 +178,7 @@ pub(crate) fn gate_stats() -> Option<GateStats> {
     let gate = GATE.load(Acquire);
     let off = off_name(gate & !GATE_OFF_UNLOGGED);
     (gate != 0).then(|| GateStats {
+        depth: if AUTO_CONFIGURED.load(Relaxed) { 3 } else { 1 },
         submitted: GATE_SUBMITTED.load(Relaxed),
         completed: COMPLETED.load(Relaxed),
         waits: WAITS.load(Relaxed),
@@ -161,7 +191,7 @@ pub(crate) fn gate_stats() -> Option<GateStats> {
 /// From the capped vblank wait wrapper, after the real wait: the display callback is returning.
 #[inline]
 pub(crate) fn callback_returned() {
-    if GATE.load(Relaxed) != GATE_ON || unsafe { sceKernelGetThreadId() } != DISPLAY_THREAD.load(Relaxed) {
+    if !is_on(GATE.load(Relaxed)) || unsafe { sceKernelGetThreadId() } != DISPLAY_THREAD.load(Relaxed) {
         return;
     }
     // Count first, then signal: a waiter woken by this signal, or by its own timeout, sees the count.
@@ -178,16 +208,28 @@ fn pending(submitted: u32) -> u32 {
     submitted.wrapping_sub(1).wrapping_sub(COMPLETED.load(Acquire))
 }
 
+/// Depth 3 only: feed the trip rule and turn the gate off on a trip. Swapping thread only.
+unsafe fn auto_record(arrival: u32, release: u32, waited: bool) {
+    if (*AUTO.0.get()).record(arrival, release, waited).is_some() {
+        disable(Off::Auto);
+    }
+}
+
 /// Number this entry, then wait until `completed >= submitted - 1`. Returns (waited us, pending, timed out).
-unsafe fn gate_wait() -> (u32, u32, bool) {
+/// `AUTO` is a const so that depth 1 compiles to the same code as before depth 3 existed.
+unsafe fn gate_wait<const AUTO: bool>() -> (u32, u32, bool) {
     let submitted = GATE_SUBMITTED.fetch_add(1, Relaxed).wrapping_add(1);
     if core::ptr::read_volatile(core::ptr::addr_of!(vsync_interval)) != 1 {
         disable(Off::Vsync);
         return (0, pending(submitted), false);
     }
+    let arrival = if AUTO { now() } else { 0 };
     let before = pending(submitted);
     if before == 0 {
         TIMEOUTS.record(false);
+        if AUTO {
+            auto_record(arrival, arrival, false);
+        }
         return (0, 0, false);
     }
     if before > 2 {
@@ -195,7 +237,7 @@ unsafe fn gate_wait() -> (u32, u32, bool) {
         disable(Off::Counts);
         return (0, before, false);
     }
-    let start = now();
+    let start = if AUTO { arrival } else { now() };
     let sema = GATE_SEMA.load(Relaxed);
     let timed_out = wait_for_callbacks(
         || pending(submitted),
@@ -210,6 +252,9 @@ unsafe fn gate_wait() -> (u32, u32, bool) {
     MAX_WAIT_US.fetch_max(waited, Relaxed);
     if TIMEOUTS.record(timed_out) {
         disable(Off::Timeouts);
+    }
+    if AUTO {
+        auto_record(arrival, start.wrapping_add(waited), true);
     }
     (waited, before, timed_out)
 }
@@ -280,9 +325,13 @@ pub unsafe extern "C" fn __wrap_sceGxmDisplayQueueAddEntry(
     if !enabled && gate < GATE_ON {
         return __real_sceGxmDisplayQueueAddEntry(old, new, data);
     }
-    let gated = gate == GATE_ON;
+    let gated = is_on(gate);
     // Gate before the real AddEntry, which then finds at most one entry pending.
-    let (wait_us, pending, timed_out) = if gated { gate_wait() } else { (0, 0, false) };
+    let (wait_us, pending, timed_out) = match gate {
+        GATE_ON => gate_wait::<false>(),
+        GATE_AUTO => gate_wait::<true>(),
+        _ => (0, 0, false),
+    };
     // Include swaps outside the viewer's measurement window, including loading.
     let ticket = if enabled { SUBMITTED.fetch_add(1, Relaxed).wrapping_add(1) } else { 0 };
     let enter = if enabled { now() } else { 0 };
@@ -312,7 +361,7 @@ pub unsafe extern "C" fn __wrap_sceGxmDisplayQueueAddEntry(
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_sceDisplaySetFrameBuf(buf: *const Void, sync: i32) -> i32 {
     let result = __real_sceDisplaySetFrameBuf(buf, sync);
-    if sync == NEXT_FRAME && GATE.load(Relaxed) == GATE_ON {
+    if sync == NEXT_FRAME && is_on(GATE.load(Relaxed)) {
         DISPLAY_THREAD.store(sceKernelGetThreadId(), Relaxed);
     }
     // vitaGL calls NEXTFRAME once per display queue entry, before waiting.

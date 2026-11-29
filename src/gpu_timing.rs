@@ -384,9 +384,10 @@ pub(crate) fn before_gl_init() {
         if config.sim_overlap_cap_30 {
             vita::CAP_30.store(true, Relaxed);
             println!("[lg/display] cap_vblanks=2");
-            if config.cap_queue_depth == 1 {
-                let sema = crate::display_timing::enable_gate();
-                println!("[lg/display] cap_queue_depth=1 sema={sema:#x}");
+            if config.cap_queue_depth != 2 {
+                let depth = config.cap_queue_depth;
+                let sema = crate::display_timing::enable_gate(depth == 3);
+                println!("[lg/display] cap_queue_depth={depth} sema={sema:#x}");
             }
         }
         #[cfg(target_os = "vita")]

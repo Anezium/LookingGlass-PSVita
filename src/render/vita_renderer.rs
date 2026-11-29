@@ -566,7 +566,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sim_overlap_cap_30: bool,
     /// Display queue entries a finished frame may wait behind under the cap: 2 (vitaGL's default)
-    /// or 1 (the swap waits until the previous entry's display callback has returned). Vita only.
+    /// or 1 (the swap waits until the previous entry's display callback has returned). 3 starts at 1 and
+    /// returns to 2 once per run when the gate costs cadence (`display_gate::AutoTrip`). Vita only.
     #[serde(skip_serializing_if = "is_default_cap_queue_depth")]
     pub cap_queue_depth: u8,
     /// Buffer stamped simulation and presentation timings until viewer teardown.
@@ -950,9 +951,9 @@ impl Config {
             "lag-one overlap is available on potears2, skool1 and centipede1");
         ensure!(!self.sim_overlap_cap_30 || !self.sim_overlap_maps.is_empty(),
             "sim_overlap_cap_30 requires an explicit lag-one map allowlist");
-        ensure!(matches!(self.cap_queue_depth, 1 | 2), "cap_queue_depth must be 1 or 2");
+        ensure!(matches!(self.cap_queue_depth, 1..=3), "cap_queue_depth must be 1, 2 or 3");
         ensure!(self.cap_queue_depth == 2 || (self.sim_overlap_cap_30 && !self.startup_splash),
-            "cap_queue_depth 1 requires sim_overlap_cap_30 and no startup_splash");
+            "cap_queue_depth 1 or 3 requires sim_overlap_cap_30 and no startup_splash");
         crate::replay::validate_settings(&crate::replay::Settings { record: self.replay_record.clone(),
             play: self.replay_play.clone(), start: self.replay_start.clone(), check_every: self.replay_check_every,
             state_every: self.replay_state_every, stop_after: self.replay_stop_after })?;
@@ -5349,6 +5350,29 @@ mod tests {
         let both = br#"{"replay_record":"play.lgtape","replay_start":"chapter:potears2","sim_overlap":true}"#;
         let error = parse_runtime_config(both).err().expect("recording with overlap was accepted");
         assert_eq!(error.to_string(), "replay_record and sim_overlap are exclusive");
+    }
+
+    #[test]
+    fn cap_queue_depth_parses_1_2_3_and_refuses_the_rest() {
+        let config = |depth: &str| format!(r#"{{"sim_overlap":true,"skin_overlap":true,"skin_workers":1,
+            "audio_pcm_worker":true,"sim_overlap_maps":["potears2"],"replay_play":"a2-04.lgtape",
+            "sim_overlap_cap_30":true{depth}}}"#);
+        let depth = |extra: &str| parse_runtime_config(config(extra).as_bytes()).map(|(config, _)| config.cap_queue_depth);
+        assert_eq!(depth("").unwrap(), 2);
+        for value in [1, 2, 3] {
+            assert_eq!(depth(&format!(r#","cap_queue_depth":{value}"#)).unwrap(), value);
+        }
+        for invalid in ["0", "4", "-1", "256", "1.5", r#""3""#, "null", "true"] {
+            assert!(depth(&format!(r#","cap_queue_depth":{invalid}"#)).is_err(), "accepted {invalid}");
+        }
+        // 3 has the requirements of 1: the cap, and no splash thread adding display entries.
+        assert!(depth(r#","cap_queue_depth":3,"startup_splash":true"#).is_err());
+        let no_cap = config(r#","cap_queue_depth":3"#).replace(r#""sim_overlap_cap_30":true"#, r#""sim_overlap_cap_30":false"#);
+        assert!(parse_runtime_config(no_cap.as_bytes()).is_err());
+        let mut three = Config { cap_queue_depth: 3, ..Config::default() };
+        assert_eq!(serde_json::to_value(&three).unwrap()["cap_queue_depth"], 3);
+        three.cap_queue_depth = 2;
+        assert!(serde_json::to_value(&three).unwrap().get("cap_queue_depth").is_none());
     }
 
     #[test]
