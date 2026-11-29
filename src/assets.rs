@@ -49,6 +49,8 @@ impl Assets {
         eprintln!("[lg/startup] corpus_identity done elapsed_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
         Ok(value)
     }
+    /// The original mount, used by tests and tools; the game mounts through `open_with`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(base: &Path) -> Result<Self> {
         Self::open_with(base, false)
     }
