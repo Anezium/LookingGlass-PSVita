@@ -1301,7 +1301,7 @@ fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::Mis
     let start = std::time::Instant::now();
     eprintln!("[lg/startup] renderer_config read begin path={}", path.display());
     let release = include_bytes!("../../configs/PL-release.json");
-    let fallback = include_bytes!("../../configs/PL-v12-ship.json");
+    let fallback = include_bytes!("../../configs/PL-v12-ship-cap30.json");
     let Some(bytes) = crate::config_input::read(path, missing, fallback)?
         else { return Ok(Config::default()) };
     if matches!(bytes, std::borrow::Cow::Borrowed(_)) {
@@ -4517,7 +4517,7 @@ mod tests {
         let dir = TestDir::new("renderer");
         let missing = dir.0.join("absent-parent/vita_renderer.json");
         let value = |config: Config| serde_json::to_value(config).unwrap();
-        let release = include_bytes!("../../configs/PL-v12-ship.json");
+        let release = include_bytes!("../../configs/PL-v12-ship-cap30.json");
         let (expected, rejected) = parse_runtime_config(release).unwrap();
         assert!(rejected.is_none());
         let fallback = read_runtime_config(&missing, MissingFile::CompiledRelease).unwrap();
