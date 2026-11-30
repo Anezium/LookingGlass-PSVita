@@ -1,5 +1,7 @@
 //! The archive camera's layers and shutter timing, independent of save actions.
 use super::*;
+
+const CONFIRM_FADE: f64 = 0.5;
 use macroquad::miniquad::{
     BlendFactor, BlendState, BlendValue, Equation, PipelineParams, ShaderSource,
 };
@@ -38,6 +40,19 @@ impl Shutter {
             };
             (if t < 0.35 { self.from } else { self.to }, open)
         }
+    }
+    fn open_confirmation(
+        &mut self, page: Page, save_page: usize, keys: MenuKeys, now: f64,
+    ) -> Option<f64> {
+        let slot = match page {
+            Page::ConfirmDelete(slot) => slot,
+            Page::ConfirmLoad(slot) | Page::ConfirmSave(slot) if keys != MenuKeys::default() => slot,
+            _ => return None,
+        };
+        let index = (0..6).find(|&index| Slot::on_page(save_page, index) == slot)
+            .expect("confirmation slot on the current save page");
+        *self = Self { from: index, to: index, start: now - 1., opening: true };
+        Some(now)
     }
     fn select(&mut self, index: usize, now: f64) {
         self.from = self.sample(now).0;
@@ -102,6 +117,11 @@ impl Film {
     pub fn select(&mut self, index: usize, now: f64) {
         self.shutter.select(index, now);
     }
+    pub(super) fn open_confirmation(
+        &mut self, page: Page, save_page: usize, keys: MenuKeys, now: f64,
+    ) -> Option<f64> {
+        self.shutter.open_confirmation(page, save_page, keys, now)
+    }
     pub fn sound(&mut self, audio: &audio::Audio, index: usize) {
         match audio.menu_sound(self.sounds[index].clone()) {
             Ok(Some(sink)) => self.playing.push(sink),
@@ -148,6 +168,12 @@ impl Film {
         );
         gl_use_default_material();
     }
+}
+
+/// Both pointer and button activation reach this gate. Back remains available during the fade.
+pub(super) fn confirmation_accepts(opened: Option<f64>, click: Click, now: f64) -> bool {
+    !matches!(click, Click::DeleteConfirmed | Click::Action(Action::Load(_) | Action::Save(_)))
+        || opened.is_none_or(|start| now >= start + CONFIRM_FADE)
 }
 
 /// The page Prev/Next lead to. Pages stop at both ends (no wrap); without `save_pages` there is
@@ -348,7 +374,9 @@ impl Menu {
                 self.art(canvas, &b.art, b.rect, 1.);
             }
         }
-        let fade = ((now - self.delete_opened) / 0.5).clamp(0., 1.) as f32;
+        let fade = self.save_confirm_opened.map_or(1., |start| {
+            ((now - start) / CONFIRM_FADE).clamp(0., 1.) as f32
+        });
         let w = self.save_widget("DeleteConfirm");
         self.art(canvas, w.art(), w.rect, fade);
         let choice = self.save_widget(if self.selected == 0 { "DeleteYES" } else { "DeleteNO" }).rect;
@@ -463,6 +491,58 @@ mod tests {
         // The menu opens ConfirmDelete(Two); No returns to LoadSave without touching the store.
         assert_eq!(snapshot(), before);
     }
+    #[test]
+    fn delete_confirmation_snaps_to_its_slot_and_blocks_early_yes() {
+        let scratch = crate::save::format12::Scratch::new("delete-confirm");
+        let store = scratch.store();
+        let game = crate::save::tests::jlair2_game();
+        let (a, b) = (Slot::Extra(5), Slot::Extra(6));
+        for slot in [a, b] {
+            store.write(slot, &game).unwrap();
+            store.write(slot, &game).unwrap();
+        }
+
+        let mut shutter = Shutter { opening: true, ..Shutter::default() };
+        shutter.select(1, 1.);
+        assert_eq!(shutter.sample(1.1).0, 0);
+        let confirmed = Page::ConfirmDelete(b);
+        let opened = shutter.open_confirmation(confirmed, 1, MenuKeys { delete: true, pages: true }, 1.1);
+        assert_eq!(shutter.sample(1.1), (1, 1.));
+        let yes = |now, pointer| {
+            let index = activation_index(pointer, pointer, Some(0), !pointer, 0).unwrap();
+            let click = [Click::DeleteConfirmed, Click::Back][index];
+            if confirmation_accepts(opened, click, now) {
+                if let Page::ConfirmDelete(slot) = confirmed {
+                    store.delete(slot).unwrap();
+                }
+            }
+        };
+        yes(1.2, true);
+        yes(1.2, false);
+        assert!(store.exists(a) && store.exists(b));
+        assert!(confirmation_accepts(opened, Click::Back, 1.2));
+        yes(1.6, true);
+        assert!(store.exists(a) && !store.exists(b));
+    }
+
+    #[test]
+    fn load_and_save_confirmations_snap_and_wait_with_the_save_menu_keys() {
+        for (page, action) in [
+            (Page::ConfirmLoad(Slot::Two), Action::Load(Slot::Two)),
+            (Page::ConfirmSave(Slot::Two), Action::Save(Slot::Two)),
+        ] {
+            let mut shutter = Shutter::default();
+            shutter.select(1, 1.);
+            let off = shutter.open_confirmation(page, 0, MenuKeys::default(), 1.);
+            assert_eq!(shutter.sample(1.).0, 0);
+            assert!(confirmation_accepts(off, Click::Action(action), 1.));
+            let on = shutter.open_confirmation(page, 0, MenuKeys { delete: false, pages: true }, 1.);
+            assert_eq!(shutter.sample(1.), (1, 1.));
+            assert!(!confirmation_accepts(on, Click::Action(action), 1.49));
+            assert!(confirmation_accepts(on, Click::Action(action), 1.5));
+        }
+    }
+
     #[test]
     fn selection_changes_behind_closed_shutters_and_rapid_clicks_settle() {
         let mut s = Shutter {

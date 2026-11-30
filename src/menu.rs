@@ -374,7 +374,7 @@ pub struct Menu {
     delete_enabled: bool,
     /// Save-screen page, 0-based; stays 0 without `save_pages`.
     save_page: usize,
-    delete_opened: f64,
+    save_confirm_opened: Option<f64>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     probe: save_screen::Probe,
     controls_pad: bool,
@@ -540,7 +540,7 @@ impl Menu {
             save_keys,
             delete_enabled: false,
             save_page: 0,
-            delete_opened: 0.,
+            save_confirm_opened: None,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             probe: Default::default(),
             controls_pad: false,
@@ -574,10 +574,12 @@ impl Menu {
             self.selected = self.save_selected;
             self.save_film.open(self.save_selected, get_time());
         }
+        self.save_confirm_opened = self.save_film.open_confirmation(
+            page, self.save_page, self.save_keys, get_time(),
+        );
         if let Page::ConfirmDelete(_) = page {
             // No is the safe default for a destructive choice.
             self.selected = 1;
-            self.delete_opened = get_time();
         }
     }
     pub fn close(&mut self) {
@@ -1612,7 +1614,9 @@ impl Menu {
                     if page == Page::LoadSave && self.selected != previous_selected {
                         self.save_film.sound(audio, 1);
                     }
-                    if let Some(click) = click {
+                    if let Some(click) = click.filter(|&click| {
+                        save_screen::confirmation_accepts(self.save_confirm_opened, click, get_time())
+                    }) {
                         if page.layout() == "loadsave"
                             && !matches!(click, Click::Slot(_) | Click::SavePage(_))
                         {
