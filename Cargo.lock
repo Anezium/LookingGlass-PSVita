@@ -600,7 +600,7 @@ dependencies = [
 [[package]]
 name = "macroquad"
 version = "0.4.14"
-source = "git+https://github.com/Anezium/macroquad?rev=90f0fe456c40f0b9751c30307feca066ae177db7#90f0fe456c40f0b9751c30307feca066ae177db7"
+source = "git+https://github.com/Anezium/macroquad?rev=7133e53d00240d2bb4b1f718fa02f9327085590f#7133e53d00240d2bb4b1f718fa02f9327085590f"
 dependencies = [
  "fontdue",
  "glam",
