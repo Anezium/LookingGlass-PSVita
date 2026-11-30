@@ -1,7 +1,7 @@
 //! Cache the ZIP directory, not the pack's contents. zip remains the authority
 //! for validation and decompression; ordinary ZIP32 metadata needs no local I/O.
 use anyhow::{ensure, Result};
-use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}};
+use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}, time::SystemTime};
 use zip::ZipArchive;
 
 const TAIL: u64 = 22 + u16::MAX as u64;
@@ -33,7 +33,6 @@ impl Handle {
     fn plain(file: File) -> Self {
         Self { file, #[cfg(test)] fault: None }
     }
-    fn len(&self) -> io::Result<u64> { Ok(self.file.metadata()?.len()) }
     fn seek(&mut self, pos: u64) -> io::Result<()> {
         #[cfg(test)]
         if let Some((plan, generation)) = &self.fault { plan.check(faults::Op::Seek, *generation, pos)?; }
@@ -56,6 +55,7 @@ pub(super) struct PackReader {
     file: Handle,
     /// The pack to reopen after ENODEV (`pk3_reopen_on_enodev`). None keeps the original I/O path.
     reopen: Option<PathBuf>,
+    mounted_mtime: Option<SystemTime>,
     len: u64,
     pos: u64,
     file_pos: u64,
@@ -76,9 +76,12 @@ impl PackReader {
         Self::with(Handle::open(path)?, reopen.then(|| path.to_path_buf()))
     }
     pub fn with(file: Handle, reopen: Option<PathBuf>) -> io::Result<Self> {
-        let len = file.len()?;
+        let stat = file.file.metadata()?;
+        let len = stat.len();
+        let mounted_mtime = reopen.as_ref().and_then(|_| stat.modified().ok());
         let mut reader = Self {
-            file, reopen, len, pos: 0, file_pos: u64::MAX, tail_start: len.saturating_sub(TAIL),
+            file, reopen, mounted_mtime, len, pos: 0, file_pos: u64::MAX,
+            tail_start: len.saturating_sub(TAIL),
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
             #[cfg(test)]
             reads: Default::default(),
@@ -183,23 +186,29 @@ impl PackReader {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let current = std::thread::current();
         let thread = current.name().unwrap_or("unnamed");
-        match &result {
-            Ok(bytes) => eprintln!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes} ms={ms:.1}",
+        let line = match &result {
+            Ok(bytes) => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes} ms={ms:.1}\n",
                 path.display()),
-            Err(e) => eprintln!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=failed error={e} ms={ms:.1}",
+            Err(e) => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=failed error={e} ms={ms:.1}\n",
                 path.display()),
-        }
+        };
+        crate::logging::write_record(crate::logging::Stream::Err, line.as_bytes());
         #[cfg(test)]
         if let Some((plan, _)) = &self.file.fault { plan.record_reopen(op, offset, result.is_ok()); }
         result
     }
-    /// Replace the descriptor only if the file still has the mounted length, ZIP footer and
-    /// cached central directory. The ZIP index and entry offsets stay valid only then.
+    /// Retain the mounted length, footer, cached directory and modification time.
+    /// Without a cached directory, matching modification times are required.
     fn reopen_same_pack(&mut self, path: &Path) -> io::Result<()> {
         let mut fresh = Handle::open(path)?;
         let changed = || io::Error::new(io::ErrorKind::InvalidData,
             "PK3 changed on disk since it was mounted; relaunch to use it");
-        if fresh.len()? != self.len { return Err(changed()); }
+        let stat = fresh.file.metadata()?;
+        let mtime = stat.modified().ok();
+        if stat.len() != self.len || mtime != self.mounted_mtime
+            || (self.directory.is_empty() && mtime.is_none()) {
+            return Err(changed());
+        }
         if !same_bytes(&mut fresh, self.tail_start, &self.tail)?
             || !same_bytes(&mut fresh, self.directory_start, &self.directory)? {
             return Err(changed());
@@ -336,6 +345,49 @@ fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metada
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zip64_reopen_requires_unchanged_stat_even_with_identical_tail() -> Result<()> {
+        use std::{fs, time::{Duration, UNIX_EPOCH}};
+
+        let temp = crate::config_input::TestDir::new("reopen-zip64");
+        let path = temp.0.join("zip64.pk3");
+        let mut writer = zip::ZipWriter::new(File::create(&path)?);
+        writer.start_file("payload.bin", zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored))?;
+        writer.write_all(&vec![b'a'; 100_000])?;
+        for index in 0..u16::MAX as usize {
+            writer.add_directory(format!("dir{index}/"), zip::write::FileOptions::default())?;
+        }
+        let file = writer.finish()?;
+        let mounted_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        file.set_modified(mounted_at)?;
+        drop(file);
+
+        let original = fs::read(&path)?;
+        let plan = faults::install(&path);
+        let mut reader = PackReader::open(&path, true)?;
+        assert!(reader.directory.is_empty());
+        let mut payload = [0; 1];
+        reader.seek(SeekFrom::Start(10_000))?;
+        plan.suspend();
+        reader.read_exact(&mut payload)?;
+        assert_eq!(payload, [b'a']);
+
+        let mut replacement = original.clone();
+        replacement[10_001] = b'b';
+        assert_eq!(original.len(), replacement.len());
+        assert_eq!(original[reader.tail_start as usize..], replacement[reader.tail_start as usize..]);
+        let next = temp.0.join("replacement.pk3");
+        fs::write(&next, replacement)?;
+        File::open(&next)?.set_modified(mounted_at + Duration::from_secs(60))?;
+        fs::rename(next, &path)?;
+        plan.suspend();
+        let error = reader.read_exact(&mut payload).unwrap_err();
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+        assert_eq!(payload, [b'a']);
+        Ok(())
+    }
 
     #[test]
     fn cp437_metadata_uses_zip_fallback_and_corrupt_directories_still_fail() -> Result<()> {
