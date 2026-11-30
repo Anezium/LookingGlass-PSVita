@@ -89,13 +89,14 @@ The PS Vita port changed the files below (A added, M modified, D deleted). Each 
 The fork also declares four SceAudio import records in src/host/vita/mod.rs: sceAudioOutOpenPort, sceAudioOutOutput, sceAudioOutReleasePort, sceAudioOutSetVolume.
 rustc bundles the VitaSDK SceAudio_stub archive into the cpal rlib; the release link map shows these four import objects inside libcpal-*.rlib, not as a separate archive. The declarations follow VitaSDK's psp2/audioout.h, whose repository text is covered by vita-headers-LICENSE.md.
 
-macroquad 0.4.14: fork https://github.com/Anezium/macroquad?rev=90f0fe456c40f0b9751c30307feca066ae177db7 at 90f0fe4
+macroquad 0.4.14: fork https://github.com/Anezium/macroquad?rev=7133e53d00240d2bb4b1f718fa02f9327085590f at 7133e53
 Based on not-fl3/macroquad 0.4.14 (commit 2c60f75). Declared license: MIT OR Apache-2.0.
 The PS Vita port changed the files below (A added, M modified, D deleted). Each changed file is in the fork at the revision above; its history records every change.
   M Cargo.toml
   M src/lib.rs
   M src/material.rs
   M src/quad_gl.rs
+  M src/text/atlas.rs
   M src/texture.rs
 
 miniquad 0.4.8: fork https://github.com/Anezium/miniquad?rev=b753b73c6030e6a39943342587d7efe97aef300d at b753b73
@@ -11333,7 +11334,7 @@ DEALINGS IN THE SOFTWARE.
 
 macroquad-0.4.14
 Declared license: MIT OR Apache-2.0
-Source: https://github.com/Anezium/macroquad?rev=90f0fe456c40f0b9751c30307feca066ae177db7
+Source: https://github.com/Anezium/macroquad?rev=7133e53d00240d2bb4b1f718fa02f9327085590f
 
 --- licenses/macroquad-0.4.14/LICENSE-APACHE ---
                               Apache License
