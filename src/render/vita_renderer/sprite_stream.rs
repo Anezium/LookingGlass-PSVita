@@ -260,6 +260,7 @@ mod tests {
             deforms: vec![crate::materials::Deform::Sprite(false)],
             sky: false,
             portal: false,
+            cloud_height: 0.,
             layers: Vec::new(),
             center: Vec3::ZERO,
             model: None,
