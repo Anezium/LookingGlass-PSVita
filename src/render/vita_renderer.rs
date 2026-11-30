@@ -460,6 +460,9 @@ pub struct Config {
     /// moves stay live. Keeps no legacy geometry. A map with neither a sky camera nor a sky
     /// shader keeps the gradient. Excludes `authored_sky` and `sky_cube`. Default off.
     pub sky_live: bool,
+    /// Draw visible sky shaders inside a portal sky room. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sky_room_sky: bool,
     /// With `sky_live`: draw the translucent sky room layers too. Off is a cost diagnostic that
     /// leaves only the opaque room. Default on.
     pub sky_live_alpha: bool,
@@ -932,6 +935,7 @@ impl Default for Config {
             sky_cube_clear_only: false,
             sky_depth: false,
             sky_live: false,
+            sky_room_sky: false,
             sky_live_alpha: true,
             sky_live_scale: 1.,
             sky_live_lite: true,

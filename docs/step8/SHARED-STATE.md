@@ -317,6 +317,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/r13_survey.rs:3` | `CENSUS` | diagnostic | Survey census reads the armed switch. Force the survey path serial. See line 4. |
 | `src/registry_check.rs:211` | `SKIPS` | diagnostic | No. Offline registry-check probe is absent from runtime registrations. Keep in checker. See line 224. |
 | `src/registry_check.rs:238` | `PROBE` | diagnostic | No. Offline registry-check probe is absent from runtime registrations. Keep in checker. See line 253. |
+| `src/render/room_sky.rs:11` | `ENABLED` | cache | Standalone desktop renderer configuration, initialized once on the render path and read as an immutable flag. Retained builds use the existing runtime configuration. |
 | `src/render/sky_stats.rs:12` | `thread_local!` | state | TLS block. World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. |
 | `src/render/sky_stats.rs:13` | `QUERY` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 27. |
 | `src/render/sky_stats.rs:14` | `FRAME` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 43. |

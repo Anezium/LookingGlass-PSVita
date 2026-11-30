@@ -51,6 +51,7 @@ pub use fog_view::capture as capture_fog_views;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod fidelity_view;
 mod camera_portal;
+mod room_sky;
 #[cfg(feature = "vita_renderer")]
 pub(crate) mod vita_renderer;
 pub use billboard_check::check as check_billboards;
@@ -147,6 +148,7 @@ struct Batch {
     deforms: Vec<crate::materials::Deform>,
     sky: bool,
     portal: bool,
+    cloud_height: f32,
     layers: Vec<Layer>,
     center: Vec3,
     model: Option<usize>,
@@ -848,6 +850,11 @@ impl Batch {
     fn indices_read_only(&self, queue_active: bool) -> bool {
         self.face_side == crate::materials::FaceSide::Both && (!self.transparent() || queue_active)
     }
+    fn room_sky(&self) -> bool {
+        self.sky && !self.portal && self.model.is_none()
+            && self.layers.iter().any(|layer| layer.spec.blend != Blend::Invisible)
+    }
+
     fn transparent(&self) -> bool {
         let s = &self.layers[0].spec;
         !self.sky && s.blend != Blend::Opaque && !(s.depth_write && s.alpha_test > 0)
@@ -1253,7 +1260,9 @@ fn draw_batch(
             }
             let n = batch.motion.as_ref().map_or(n, |m| m.normal(n, time));
             let normal = transform.map_or(n, |(_, _, r)| *r * n);
-            let uv = if batch.sky && !batch.portal {
+            let uv = if backdrop && batch.sky {
+                room_sky::uv(base.position - (camera - offset), base.uv, batch.cloud_height)
+            } else if batch.sky && !batch.portal {
                 let ray = (v.position - camera).normalize_or_zero();
                 // Infinite, curved cloud projection; no translation with player motion.
                 ray.truncate() / (ray.z.abs() + 0.25) * 0.25 + Vec2::splat(0.5)
@@ -1982,6 +1991,7 @@ impl Scene {
                         deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
                         sky,
                         portal,
+                        cloud_height: spec.map_or(0., |s| s.cloud_height),
                         layers,
                         center: Vec3::ZERO,
                         model: if model == 0 { None } else { Some(model) },
@@ -2066,6 +2076,7 @@ impl Scene {
                 deforms: Vec::new(),
                 sky: false,
                 portal: false,
+                cloud_height: 0.,
                 layers: vec![Layer {
                     spec: Stage::default(),
                     textures: vec![image],
@@ -2184,6 +2195,7 @@ impl Scene {
                     deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
                     sky: false,
                     portal: false,
+                    cloud_height: 0.,
                     model: placement.parent,
                     #[cfg(feature = "vita_renderer")]
                     model_shader: None,
@@ -2366,6 +2378,40 @@ impl Scene {
         transforms: &[(usize, Vec3, Quat)]) -> DrawStats {
         self.draw_legacy_sky(camera, time, transforms, None, &|| clear_view_depth())
     }
+    /// Submit the portal's sky stages before the room, with depth at the far plane.
+    fn draw_room_sky(
+        batches: &mut [Batch],
+        materials: &[Rc<Material>],
+        camera: Vec3,
+        time: f32,
+        transform: &(usize, Vec3, Quat),
+        offset: Vec3,
+        context: &mut DrawContext<'_>,
+    ) {
+        if !room_sky::enabled() {
+            return;
+        }
+        let faces = context.faces.clone();
+        let visible = |b: &&mut Batch| b.room_sky() && b.parts.iter().any(|p| {
+            faces.as_ref().is_none_or(|faces| faces.get(p.face).copied().unwrap_or(true))
+        });
+        let mut batches = batches.iter_mut().filter(visible).peekable();
+        if batches.peek().is_none() {
+            return;
+        }
+        unsafe { get_internal_gl().flush(); }
+        // Selection reads the regular view frustum. The far-plane projection
+        // applies only when Macroquad submits these queued sky draws.
+        for b in batches {
+            draw_batch(b, materials, camera, time, Some(transform), offset, true, context);
+        }
+        unsafe {
+            let gl = get_internal_gl();
+            let projection = room_sky::far_projection(gl.quad_gl.get_projection_matrix());
+            gl.quad_gl.draw(gl.quad_context, projection);
+        }
+    }
+
     /// The legacy sky as `authored_sky` draws it. `capture` (`sky_cube`): no sky rotation, so the
     /// picture is in the sky room's own frame; then for `Set::Room` nothing more, for
     /// `Set::Layers` the dome in the map's sky shader instead of the sky faces. `clear_depth`
@@ -2396,6 +2442,7 @@ impl Scene {
             for m in &self.bound_materials {
                 plain.apply(m, camera);m.set_uniform("Fullbright", 1_f32);m.set_uniform("SkyFade", 0_f32);
             }
+            Self::draw_room_sky(&mut self.batches, &self.materials, camera, time, &sky_transform, offset, &mut context);
             for b in self.batches.iter_mut().filter(|b| !b.sky && b.model.is_none() && !b.transparent()) {
                 draw_batch(b, &self.materials, camera, time, Some(&sky_transform), offset, true, &mut context);
             }
@@ -2678,6 +2725,7 @@ impl Scene {
                     m.set_uniform("Fullbright", 1_f32);
                     m.set_uniform("SkyFade", 0_f32);
                 }
+                Self::draw_room_sky(&mut self.batches, &self.materials, camera, time, &sky_transform, offset, &mut context);
                 for b in self
                     .batches
                     .iter_mut()
@@ -2947,6 +2995,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
             deforms: Vec::new(),
             sky,
             portal: sky,
+            cloud_height: 0.,
             center: Vec3::ZERO,
             model: None,
             #[cfg(feature = "vita_renderer")]
