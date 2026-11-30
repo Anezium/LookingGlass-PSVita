@@ -568,17 +568,27 @@ impl Store {
     /// first, the one it loads from goes last. Until the last unlink the slot still loads exactly
     /// what the screen showed, so a crash between the two never exposes an older backup in place
     /// of the deleted save, and never leaves a save half removed.
-    fn delete_order(&self, slot: Slot) -> [PathBuf; 2] {
+    fn delete_order(
+        &self, slot: Slot, read_primary: impl FnOnce(File) -> Result<Vec<u8>>,
+    ) -> Result<[PathBuf; 2]> {
         let primary = self.path(slot, false);
         let backup = self.path(slot, true);
-        if read_limited(&primary).and_then(|b| self.decode(&b)).is_ok() {
-            [backup, primary]
-        } else {
-            [primary, backup]
-        }
+        let usable = match File::open(&primary) {
+            Ok(file) => {
+                let bytes = read_primary(file)
+                    .with_context(|| format!("Could not read {}", primary.display()))?;
+                self.decode(&bytes).is_ok()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("Could not open {}", primary.display())),
+        };
+        Ok(if usable { [backup, primary] } else { [primary, backup] })
     }
     /// Delete one slot's save and its backup (`save_delete`). The automatic save is refused.
     pub fn delete(&self, slot: Slot) -> Result<()> {
+        self.delete_with(slot, read_limited_file)
+    }
+    fn delete_with(&self, slot: Slot, read_primary: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<()> {
         #[cfg(feature="native_timing")]
         crate::native_timing::operations::attempt();
         ensure!(slot.deletable(), "The automatic save cannot be deleted");
@@ -586,7 +596,7 @@ impl Store {
             println!("[lg/replay] save not deleted slot={}", slot.name());
             return Ok(());
         }
-        for path in self.delete_order(slot) {
+        for path in self.delete_order(slot, read_primary)? {
             match fs::remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -1009,6 +1019,9 @@ pub fn bench_scene(validated: bool) -> BenchScene {
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
     let file =
         File::open(path).with_context(|| format!("No readable save at {}", path.display()))?;
+    read_limited_file(file)
+}
+fn read_limited_file(file: File) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.len() <= LIMIT, "Save file is too large");
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
@@ -1649,7 +1662,7 @@ pub(crate) mod tests {
         // Usable primary: the backup (older save) goes first.
         let shown = store.read(Slot::Three).unwrap();
         assert!(!shown.backup);
-        let [first, last] = store.delete_order(Slot::Three);
+        let [first, last] = store.delete_order(Slot::Three, read_limited_file).unwrap();
         assert_eq!((first.clone(), last.clone()), (store.path(Slot::Three, true), store.path(Slot::Three, false)));
         fs::remove_file(&first).unwrap();
         let mid = store.read(Slot::Three).unwrap();
@@ -1658,11 +1671,29 @@ pub(crate) mod tests {
         fs::write(store.path(Slot::Extra(11), false), b"{damaged").unwrap();
         let shown = store.read(Slot::Extra(11)).unwrap();
         assert!(shown.backup);
-        let [first, _] = store.delete_order(Slot::Extra(11));
+        let [first, _] = store.delete_order(Slot::Extra(11), read_limited_file).unwrap();
         assert_eq!(first, store.path(Slot::Extra(11), false));
         fs::remove_file(&first).unwrap();
         let mid = store.read(Slot::Extra(11)).unwrap();
         assert_eq!((mid.saved_at, mid.backup), (shown.saved_at, true));
+    }
+    #[test]
+    fn a_failed_primary_read_keeps_both_files() {
+        let scratch = format12::Scratch::new("delete-read-failure");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        let before = files(&scratch.0);
+        assert_eq!(before.len(), 2);
+        let err = store.delete_with(Slot::One, |_| {
+            Err(std::io::Error::from_raw_os_error(19).into())
+        }).unwrap_err();
+        assert!(format!("{err:#}").contains("Could not read"));
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(19));
+        assert_eq!(files(&scratch.0), before);
+        assert_eq!(store.read(Slot::One).unwrap().saved_at, 8_000);
     }
     #[test]
     fn a_failed_unlink_leaves_the_slot_as_it_was() {
