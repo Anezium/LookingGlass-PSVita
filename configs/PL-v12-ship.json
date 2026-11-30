@@ -213,6 +213,7 @@
   "fx_add_lean": true,
   "fx_add_fog_free": true,
   "sky_live": true,
+  "sky_room_sky": true,
   "actor_lean_shader": true,
   "audio_level_cues_extra": true,
   "gpu_skin_actors": true,

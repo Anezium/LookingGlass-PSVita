@@ -168,6 +168,13 @@ lag one on potears2 only (`sim_overlap`, `sim_overlap_normal`,
 30 fps cap applies. `PL-rc23-release.json` keeps the RC23 fallback bytes for
 comparison, and the RC23 tests now read it. The profile files are unchanged.
 
+Both v1.2 ship profiles (`PL-v12-ship.json` and `PL-v12-ship-cap30.json`)
+enable `sky_room_sky` to draw the fire-cloud stages visible through the portal
+sky rooms in grounds1 and keep. The retained path uses the live sky room with
+`sky_live` and `sky` enabled and `authored_sky` disabled, as already set in
+both profiles. `Config::validate` imposes no additional constraints for this key.
+The compiled `PL-release.json` fallback leaves it off.
+
 The 20 renderer keys added after the played RC3 input are explicit neutral
 values: `world_adjacent_batch`, `exact_blends`, `sky_cube_finish`, `fog_sky`,
 `low_fog`, `sky_cube_clear_only`, `sim_sweep_blocked`, `sky_cube_retain`,

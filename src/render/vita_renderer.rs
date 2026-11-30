@@ -7038,7 +7038,7 @@ mod tests {
         rest.as_object_mut().unwrap().remove("extra_layer_shaders");
         assert_eq!(rest, serde_json::to_value(&four).unwrap(), "only the list differs from PL-v11-4-cand");
     }
-    // v1.2 ship profiles (int11): the compiled release fallback plus the accepted v1.2 keys, and a
+    // v1.2 ship profiles: the compiled release fallback plus the accepted v1.2 keys, and a
     // variant with the 30 fps cap for the owner's play test. cap_queue_depth 1 is valid only under
     // the cap, so only the cap variant sets it. The compiled fallback itself is unchanged.
     #[test]
@@ -7060,7 +7060,7 @@ mod tests {
                     "emitter_fast", "sim_overlap_lazy_layout", "alice_asset_reuse", "collision_build_fast",
                     "pvs_compile_fast", "finale_checkpoint_background", "pk3_reopen_on_enodev",
                     "actor_fogfree_route", "actor_fogfree_gpu_gate", "camera_start_visible",
-                    "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade",
+                    "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade", "sky_room_sky",
                     "save_delete", "save_pages", "gamma_option", "hide_pc_video_options"] {
             assert!(release.get(key).is_none_or(|v| v == false), "the fallback leaves {key} off");
             expected[key] = true.into();
