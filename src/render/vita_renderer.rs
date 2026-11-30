@@ -1296,7 +1296,7 @@ fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
     let start = std::time::Instant::now();
     eprintln!("[lg/startup] renderer_config read begin path={}", path.display());
-    let Some(bytes) = crate::config_input::read(path, missing, include_bytes!("../../configs/PL-release.json"))?
+    let Some(bytes) = crate::config_input::read(path, missing, include_bytes!("../../configs/PL-v12-ship.json"))?
         else { return Ok(Config::default()) };
     if matches!(bytes, std::borrow::Cow::Borrowed(_)) {
         eprintln!("[lg/vita-renderer] missing config {}; source=compiled-release", path.display());
@@ -4505,9 +4505,17 @@ mod tests {
         let dir = TestDir::new("renderer");
         let missing = dir.0.join("absent-parent/vita_renderer.json");
         let value = |config: Config| serde_json::to_value(config).unwrap();
-        let release = include_bytes!("../../configs/PL-release.json");
-        let expected = value(parse_runtime_config(release).unwrap().0);
-        assert_eq!(value(read_runtime_config(&missing, MissingFile::CompiledRelease).unwrap()), expected);
+        let release = include_bytes!("../../configs/PL-v12-ship.json");
+        let (expected, rejected) = parse_runtime_config(release).unwrap();
+        assert!(rejected.is_none());
+        let fallback = read_runtime_config(&missing, MissingFile::CompiledRelease).unwrap();
+        assert_eq!(report_cadence(&fallback), "off");
+        let [config, cadence] = config_log_lines(&fallback);
+        println!("{config}");
+        println!("{cadence}");
+        let expected = value(expected);
+        println!("expected profile {expected}");
+        assert_eq!(value(fallback), expected);
         assert_eq!(value(read_runtime_config(&missing, MissingFile::OriginalDefaults).unwrap()), value(Config::default()));
         #[cfg(not(target_os = "vita"))]
         assert_eq!(value(read_runtime_config(&missing, MissingFile::for_platform()).unwrap()), value(Config::default()));
@@ -4542,7 +4550,7 @@ mod tests {
         }
     }
     #[test]
-    fn release_fallback_renderer_is_explicit_played_baseline_without_recording() {
+    fn rc23_release_is_explicit_played_baseline_without_recording() {
         use sha2::{Digest, Sha256};
         let played_bytes = include_bytes!("../../configs/PL-played-rc3.json");
         assert_eq!(format!("{:x}", Sha256::digest(played_bytes)), "def605c0bd92a38281cb86fd9c20e36a794946999569e3a1f4131e1d0bba7c33");
@@ -4569,8 +4577,7 @@ mod tests {
         played["log_frame_time_every"] = 0.into();
         // RC8, RC9 and RC10 deliberately enable the defaults measured on 2026-11-14 and 2026-11-15;
         // RC12 enables the shared upload. RC13 keeps the model alpha PVS cull off. RC15 turns
-        // the three potears1 levers on and the periodic audio statistics off (the release
-        // fallback is what a fresh install without a private config runs).
+        // the three potears1 levers on and the periodic audio statistics off.
         for key in ["sim_flight_memo", "ant_corpse_triangle_cull", "ant_corpse_opaque_shader", "water_draw_join",
                     "actor_consumer_frustum_cull", "fx_unlit_exact", "load_texture_share",
                     "sim_snark_move_skip", "sim_snark_sight_blocked", "sim_pool_name_match",
@@ -4854,11 +4861,11 @@ mod tests {
         assert_eq!(serde_json::to_value(rc16).unwrap(), expected,
                    "RC16 is RC15 with the three exact fight fixes and the cull explicitly off");
     }
-    // v1.1 ships PL-v11-4-cand as the compiled fallback: the RC23 fallback plus the v1.1 keys
+    // PL-release.json preserves the v1.1 fallback: the RC23 fallback plus the v1.1 keys
     // (the 2c ship keys and lag one on potears2 only, no 30 fps cap), with the frame report
     // off as every release fallback since RC3. PL-rc23-release.json keeps the RC23 bytes.
     #[test]
-    fn v11_release_fallback_is_the_4_cand_profile_without_the_frame_report() {
+    fn v11_release_is_the_4_cand_profile_without_the_frame_report() {
         let parse = |bytes: &[u8]| {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
@@ -4963,7 +4970,7 @@ mod tests {
                                 ("low_fog_skip", false),
                                 ("low_fog_cheaper", false)] {
             assert_eq!(release_value[key], expected,
-                       "a fresh install runs the compiled fallback, which must ship {key}={expected}");
+                       "the RC23 release profile ships {key}={expected}");
             assert_eq!(play_value[key], expected, "{key} in the play config");
         }
         let mut expected = release_value;
@@ -5166,7 +5173,7 @@ mod tests {
             assert!(rejected.is_none());
             assert!(!c.audio_loop_resident && !c.audio_cue_prefetch);
         }
-        // RC16 ships both measured audio fixes on in the fallback and the play config.
+        // Both the v1.1 release profile and the RC16 play config enable the measured audio fixes.
         for bytes in [&include_bytes!("../../configs/PL-release.json")[..],
                       &include_bytes!("../../configs/PL-rc16-release-play.json")[..]] {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
@@ -5280,7 +5287,7 @@ mod tests {
             }
             let (release, rejected) = parse_runtime_config(include_bytes!("../../configs/PL-release.json")).unwrap();
             assert!(rejected.is_none());
-            assert!(serde_json::to_value(release).unwrap().get(key).is_none(), "the fallback predates {key}");
+            assert!(serde_json::to_value(release).unwrap().get(key).is_none(), "the v1.1 release profile predates {key}");
         }
     }
     // Historical console configs must stay usable by their original SELF. Their omitted
@@ -5467,7 +5474,7 @@ mod tests {
         }
         // The key arrived after every frozen era file: those stay valid unchanged
         // and their omitted opt-in reads as an explicit off. v1.1 ships it (see
-        // v11_release_fallback_is_the_4_cand_profile_without_the_frame_report).
+        // v11_release_is_the_4_cand_profile_without_the_frame_report).
         for bytes in [&include_bytes!("../../configs/PL-rc20-release-play.json")[..],
                       &include_bytes!("../../configs/PL-rc17-release-play.json")[..],
                       &include_bytes!("../../configs/PL-rc23-release.json")[..]] {
@@ -7028,11 +7035,10 @@ mod tests {
         rest.as_object_mut().unwrap().remove("extra_layer_shaders");
         assert_eq!(rest, serde_json::to_value(&four).unwrap(), "only the list differs from PL-v11-4-cand");
     }
-    // v1.2 ship profiles (int11): the compiled release fallback plus the accepted v1.2 keys, and a
-    // variant with the 30 fps cap for the owner's play test. cap_queue_depth 1 is valid only under
-    // the cap, so only the cap variant sets it. The compiled fallback itself is unchanged.
+    // The v1.2 ship profiles extend the v1.1 release profile with the accepted v1.2 keys.
+    // Only the variant with the 30 fps cap can set cap_queue_depth to 1.
     #[test]
-    fn v12_ship_profiles_are_the_release_fallback_plus_the_v12_keys() {
+    fn v12_ship_profiles_are_the_v11_release_plus_the_v12_keys() {
         let parse = |bytes: &[u8]| {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
@@ -7052,7 +7058,7 @@ mod tests {
                     "actor_fogfree_route", "actor_fogfree_gpu_gate", "camera_start_visible",
                     "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade",
                     "save_delete", "save_pages", "gamma_option", "hide_pc_video_options"] {
-            assert!(release.get(key).is_none_or(|v| v == false), "the fallback leaves {key} off");
+            assert!(release.get(key).is_none_or(|v| v == false), "the v1.1 release profile leaves {key} off");
             expected[key] = true.into();
         }
         assert_eq!(ship, expected, "PL-v12-ship is PL-release plus exactly the v1.2 keys");
