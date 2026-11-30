@@ -1,6 +1,6 @@
 # Compiled release inputs
 
-`PL-v12-ship.json` and `vita-sim/vita-sim-release.json` are the inputs
+`PL-v12-ship-cap30.json` and `vita-sim/vita-sim-release.json` are the inputs
 compiled into the production readers. They are selected only when the
 corresponding private file is absent (`NotFound`) on Vita. No file is created.
 Host missing-file defaults, supplied full/partial files, and invalid/read-error
