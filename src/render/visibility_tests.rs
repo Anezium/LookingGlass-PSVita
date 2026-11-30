@@ -63,6 +63,7 @@ fn batch(faces: &[usize]) -> Batch {
         deforms: Vec::new(),
         sky: false,
         portal: false,
+        cloud_height: 0.,
         center: Vec3::ZERO,
         model: None,
         #[cfg(feature = "vita_renderer")]

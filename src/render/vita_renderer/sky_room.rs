@@ -44,6 +44,7 @@
 //! Not reproduced: autosprite deforms (the quads keep their authored facing) and wave-normal
 //! ripples. The fortress1 `SkyFade` backdrop is this room itself under `fortress1_sky_fade`.
 use super::*;
+use crate::render::room_sky;
 
 /// The most sky cameras one map gets a set for.
 const MAX_SETS: usize = 12;
@@ -91,6 +92,7 @@ struct Set {
     /// `autosprite_live`: the set's re-faced sprite quads, riding the same stream as the
     /// vertex-animated props.
     sprite_quads: Vec<sprite_stream::Quad>,
+    sky: Vec<Batch>,
     opaque: Vec<Batch>,
     alpha: Vec<Batch>,
     layers: Vec<Layer>,
@@ -231,14 +233,23 @@ struct Packing {
 impl Packing {
     /// Append the triangles of `ranges`, with only the vertices they use. Returns the buffer,
     /// the first index, the index count and the bounds, or `None` for nothing to draw.
-    fn append(&mut self, b: &crate::render::Batch, ranges: &[std::ops::Range<usize>]) -> Option<(u32, i32, i32, Vec3, Vec3)> {
+    fn append(&mut self, b: &crate::render::Batch, ranges: &[std::ops::Range<usize>], sky_origin: Option<Vec3>)
+        -> Option<(u32, i32, i32, Vec3, Vec3)> {
         let count: usize = ranges.iter().map(|r| r.len()).sum();
         if count == 0 || b.base.len() > u16::MAX as usize { return None; }
         if self.buffers.last().is_none_or(|(v, _)| v.len() + b.base.len() > u16::MAX as usize) {
             self.buffers.push((Vec::new(), Vec::new()));
         }
         let slot = self.buffers.len() - 1;
-        let (base_element, count, min, max, _) = pack(self.buffers.last_mut().unwrap(), b, ranges)?;
+        let data = &mut self.buffers[slot];
+        let first = data.0.len();
+        let (base_element, count, min, max, _) = pack(data, b, ranges)?;
+        if let Some(origin) = sky_origin {
+            for vertex in &mut data.0[first..] {
+                vertex.uv = room_sky::uv(Vec3::from_array(vertex.position) - origin,
+                    Vec2::from_array(vertex.uv), b.cloud_height).to_array();
+            }
+        }
         Some((slot as u32, base_element, count, min, max))
     }
 }
@@ -371,8 +382,9 @@ impl SkyRoom {
             let mut packing = Packing::default();
             let mut moving = (Vec::new(), Vec::new());
             let mut set = Set { origin, cluster, buffers: Vec::new(), stream: None, clips: Vec::new(),
-                sprite_quads: Vec::new(), opaque: Vec::new(), alpha: Vec::new(), layers: Vec::new(), logged: false };
-            let room = scene.batches.iter().filter(|b| !b.sky && b.model.is_none()).map(|b| (b, false));
+                sprite_quads: Vec::new(), sky: Vec::new(), opaque: Vec::new(), alpha: Vec::new(), layers: Vec::new(), logged: false };
+            let room = scene.batches.iter().filter(|b| b.model.is_none()
+                && (!b.sky || (c.sky_room_sky && b.room_sky()))).map(|b| (b, false));
             for (b, prop) in room.chain(scene.sky_props.iter().map(|b| (b, true))) {
                 let whole = b.deforms.iter().any(Deform::moves_vertices) || b.motion.is_some();
                 let ranges = if prop || (everything && (whole || b.parts.is_empty())) { vec![0..b.full_indices.len()] } else {
@@ -409,7 +421,7 @@ impl SkyRoom {
                     sprites_streamed += 1;
                     (STREAM, base_element, indices, min, max)
                 } else {
-                    let Some(packed) = packing.append(b, &ranges) else { continue };
+                    let Some(packed) = packing.append(b, &ranges, b.sky.then_some(origin)) else { continue };
                     packed
                 };
                 sprites += usize::from(b.deforms.iter().any(|d| matches!(d, Deform::Sprite(_))));
@@ -448,7 +460,9 @@ impl SkyRoom {
                 }
                 let batch = Batch { slot, base_element, indices, min: min - extent, max: max + extent,
                     layers: first..set.layers.len() as u32 };
-                if b.transparent() { set.alpha.push(batch); } else { set.opaque.push(batch); }
+                if b.sky { set.sky.push(batch); }
+                else if b.transparent() { set.alpha.push(batch); }
+                else { set.opaque.push(batch); }
             }
             for (v, i) in &packing.buffers {
                 let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(v));
@@ -462,7 +476,7 @@ impl SkyRoom {
             gpu_bytes += moving.0.len() * std::mem::size_of::<WorldVertex>() + moving.1.len() * 2;
             set.stream = stream(ctx, resources, moving);
             println!("[lg/sky-live] set={} origin={:?} cluster={:?} opaque_batches={} alpha_batches={} layers={} buffers={} animated_props={} stream_vertices={}",
-                sets.len(), origin.to_array(), cluster, set.opaque.len(), set.alpha.len(), set.layers.len(), set.buffers.len(),
+                sets.len(), origin.to_array(), cluster, set.sky.len() + set.opaque.len(), set.alpha.len(), set.layers.len(), set.buffers.len(),
                 set.clips.len(), set.stream.as_ref().map_or(0, |s| s.template.len()));
             if c.autosprite_live {
                 println!("[lg/sky-live] set={} autosprite_quads={}", sets.len(), set.sprite_quads.len());
@@ -667,7 +681,10 @@ impl Renderer {
             }
             let mut previous_pipeline: Option<Pipeline> = None;
             let mut previous_binding: Option<(BufferId, BufferId, TextureId)> = None;
-            for (alpha, batches) in [(false, &set.opaque), (true, &set.alpha)] {
+            for (nested, alpha, batches) in [(true, false, &set.sky),
+                (false, false, &set.opaque), (false, true, &set.alpha)] {
+                if nested && batches.is_empty() { continue; }
+                let draw_projection = if nested { room_sky::far_projection(projection) } else { projection };
                 if alpha && !c.sky_live_alpha { break; }
                 unsafe { macroquad::miniquad::gl::glDepthMask(if alpha { 0 } else { 1 }); }
                 for b in batches {
@@ -682,14 +699,14 @@ impl Renderer {
                         (slot, _) => set.buffers[slot as usize],
                     };
                     for layer in layers {
-                        let u = uniforms(&layer.recipe, time, eye, model, projection, true, scene.atlas_grid);
+                        let u = uniforms(&layer.recipe, time, eye, model, draw_projection, true, scene.atlas_grid);
                         let texture = layer.recipe.textures[layer.recipe.stage.frame(time)].raw_miniquad_id();
                         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
                         crate::sim_maps::probe::draw_query::mark("sky_room",
-                            match (layer.program, alpha) {
+                            if nested { "sky_room_sky" } else { match (layer.program, alpha) {
                                 (Program::Lite, false) => "sky_room_lite", (Program::Lite, true) => "sky_room_lite_alpha",
                                 (Program::LiteCut, false) => "sky_room_cut", (Program::LiteCut, true) => "sky_room_cut_alpha",
-                                (Program::World, false) => "sky_room_full", (Program::World, true) => "sky_room_full_alpha" },
+                                (Program::World, false) => "sky_room_full", (Program::World, true) => "sky_room_full_alpha" } },
                             0, None, layer.recipe.stage.alpha_test,
                             layer.recipe.stage.images.get(layer.recipe.stage.frame(time)).map(String::as_str));
                         if previous_pipeline != Some(layer.pipeline) {
@@ -715,7 +732,7 @@ impl Renderer {
             if !set.logged {
                 set.logged = true;
                 println!("[lg/sky-live] {} set={index} cluster={:?} batches={} tested={} opaque_draws={} alpha_draws={} lite_draws={} triangles={}",
-                    if first_set { "first_frame" } else { "later_set" }, set.cluster, set.opaque.len() + set.alpha.len(),
+                    if first_set { "first_frame" } else { "later_set" }, set.cluster, set.sky.len() + set.opaque.len() + set.alpha.len(),
                     counts.tested, counts.opaque, counts.alpha, counts.lite, counts.triangles);
             }
         }
