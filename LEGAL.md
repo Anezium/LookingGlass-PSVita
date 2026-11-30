@@ -143,7 +143,7 @@ one. The earlier audit's open items and measurements remain in the release
 record and in `tools/vita_licenses/newlib-vita-glue-NOTICE.txt`.
 
 Concerns about the port go to the maintainer of that fork through its
-[issue tracker](https://github.com/Anezium/LookingGlass/issues), not to the
+[issue tracker](https://github.com/Anezium/LookingGlass-PSVita/issues), not to the
 upstream project.
 
 ## Using game data and contributing
@@ -174,7 +174,7 @@ by themselves establish that every use or distribution is lawful.
 ## Rights-holder concerns
 
 Rights holders or their authorised representatives can report a concern through
-the [issue tracker](https://github.com/Anezium/LookingGlass/issues).
+the [issue tracker](https://github.com/Anezium/LookingGlass-PSVita/issues).
 Please identify the material, its project URL, the rights concerned and the
 requested action. Do not attach confidential information or original game data
 to a public report. Reports will be reviewed, and material may be restricted or

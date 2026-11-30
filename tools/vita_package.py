@@ -140,7 +140,7 @@ def source_offer(facts, cargo_checksums):
         "distributed, the maintainer will provide the same source and relink material",
         "to any third party on request through",
         "",
-        "  https://github.com/Anezium/LookingGlass/issues",
+        "  https://github.com/Anezium/LookingGlass-PSVita/issues",
         "",
         "at no charge beyond the cost of the physical medium and delivery. Identify",
         "the release by its build head or by the ELF SHA-256 above.",
