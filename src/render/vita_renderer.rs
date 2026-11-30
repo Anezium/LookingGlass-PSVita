@@ -1291,18 +1291,25 @@ fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
     config.validate()?;
     Ok((config, rejected))
 }
-/// The production read/parse path. Only NotFound may select the compiled release
-/// input; serde defaults for supplied partial files and error recovery stay original.
+/// The production read/parse path. Missing files follow the platform policy;
+/// rejected supplied files recover with the compiled release profile.
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
     let start = std::time::Instant::now();
     eprintln!("[lg/startup] renderer_config read begin path={}", path.display());
-    let Some(bytes) = crate::config_input::read(path, missing, include_bytes!("../../configs/PL-release.json"))?
+    let release = include_bytes!("../../configs/PL-release.json");
+    let Some(bytes) = crate::config_input::read(path, missing, release)?
         else { return Ok(Config::default()) };
     if matches!(bytes, std::borrow::Cow::Borrowed(_)) {
         eprintln!("[lg/vita-renderer] missing config {}; source=compiled-release", path.display());
     }
     eprintln!("[lg/startup] renderer_config read done bytes={} elapsed_ms={:.3}; parse begin", bytes.len(), start.elapsed().as_secs_f64()*1000.);
-    let (c, rejected) = parse_runtime_config(&bytes)?;
+    let (c, rejected) = match parse_runtime_config(&bytes) {
+        Err(e) if matches!(bytes, std::borrow::Cow::Owned(_)) => {
+            eprintln!("[lg/vita-renderer] invalid config {}: {e:#}; using compiled release", path.display());
+            parse_runtime_config(release)?
+        }
+        result => result?,
+    };
     if let Some(message) = rejected {
         eprintln!("[lg/vita-renderer] invalid config key {}: {message}", path.display());
     }
@@ -4500,7 +4507,7 @@ mod tests {
         }
     }
     #[test]
-    fn release_fallback_renderer_missing_only_and_read_only() {
+    fn release_fallback_renderer_for_missing_or_invalid_files_is_read_only() {
         use crate::config_input::{MissingFile, TestDir};
         let dir = TestDir::new("renderer");
         let missing = dir.0.join("absent-parent/vita_renderer.json");
@@ -4532,8 +4539,7 @@ mod tests {
         for bytes in [b"{".as_slice(), br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#] {
             std::fs::write(&supplied, bytes).unwrap();
             for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
-                assert!(read_runtime_config(&supplied, policy).is_err());
-                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap_or_default()), value(Config::default()));
+                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), expected);
                 assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
             }
         }
