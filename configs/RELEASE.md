@@ -1,13 +1,16 @@
 # Compiled release inputs
 
-`PL-release.json` and `vita-sim/vita-sim-release.json` are the fully explicit
-inputs compiled into the production readers. They are selected only when the
+`PL-v12-ship.json` and `vita-sim/vita-sim-release.json` are the inputs
+compiled into the production readers. They are selected only when the
 corresponding private file is absent (`NotFound`) on Vita. No file is created.
 Host missing-file defaults, supplied full/partial files, and invalid/read-error
 recovery retain their existing behavior. These inputs do not change serde's
 `Config::default()`.
 
-The renderer input preserves the immutable played RC3 settings, with
+The v1.2 renderer input keeps the frame report off, with
+`log_frame_time_every` at 0. `PL-release.json` preserves the v1.1 fallback.
+
+The first renderer input preserved the immutable played RC3 settings, with
 `log_frame_time_every` changed from 10 to 0. Profiler, frame/worker/GPU probes,
 spike capture, replay recording/playback/automatic start and the newer visual or
 performance opt-ins remain off. `replay_check_every=30` is inert without replay.
@@ -173,7 +176,8 @@ enable `sky_room_sky` to draw the fire-cloud stages visible through the portal
 sky rooms in grounds1 and keep. The retained path uses the live sky room with
 `sky_live` and `sky` enabled and `authored_sky` disabled, as already set in
 both profiles. `Config::validate` imposes no additional constraints for this key.
-The compiled `PL-release.json` fallback leaves it off.
+The v1.1 profile `PL-release.json`, used to recover from rejected supplied
+renderer files, leaves it off.
 
 The 20 renderer keys added after the played RC3 input are explicit neutral
 values: `world_adjacent_batch`, `exact_blends`, `sky_cube_finish`, `fog_sky`,
