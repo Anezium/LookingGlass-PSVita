@@ -197,16 +197,18 @@ impl PackReader {
         if let Some((plan, _)) = &self.file.fault { plan.record_reopen(op, offset, result.is_ok()); }
         result
     }
-    /// Retain the mounted length, footer, cached directory and modification time.
-    /// Without a cached directory, matching modification times are required.
+    /// Retain the mounted length, footer and cached directory. Only a pack without a
+    /// cached directory also needs a matching modification time: the cached bytes cover
+    /// the others, and a system clock or time zone change during a suspend must not
+    /// refuse an unchanged pack.
     fn reopen_same_pack(&mut self, path: &Path) -> io::Result<()> {
         let mut fresh = Handle::open(path)?;
         let changed = || io::Error::new(io::ErrorKind::InvalidData,
             "PK3 changed on disk since it was mounted; relaunch to use it");
         let stat = fresh.file.metadata()?;
         let mtime = stat.modified().ok();
-        if stat.len() != self.len || mtime != self.mounted_mtime
-            || (self.directory.is_empty() && mtime.is_none()) {
+        if stat.len() != self.len
+            || (self.directory.is_empty() && (mtime.is_none() || mtime != self.mounted_mtime)) {
             return Err(changed());
         }
         if !same_bytes(&mut fresh, self.tail_start, &self.tail)?
@@ -385,6 +387,35 @@ mod tests {
         plan.suspend();
         let error = reader.read_exact(&mut payload).unwrap_err();
         assert!(error.to_string().contains("changed on disk"), "{error}");
+        assert_eq!(payload, [b'a']);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_directory_pack_reopens_when_only_its_modification_time_moved() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // A clock or time zone change during a suspend can move the reported mtime of an
+        // unchanged pack; with a cached directory the bytes decide, not the time.
+        let temp = crate::config_input::TestDir::new("reopen-mtime");
+        let path = temp.0.join("small.pk3");
+        let mut writer = zip::ZipWriter::new(File::create(&path)?);
+        writer.start_file("payload.bin", zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored))?;
+        writer.write_all(&vec![b'a'; 100_000])?;
+        let file = writer.finish()?;
+        let mounted_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        file.set_modified(mounted_at)?;
+        drop(file);
+
+        let plan = faults::install(&path);
+        let mut reader = PackReader::open(&path, true)?;
+        assert!(!reader.directory.is_empty());
+        let mut payload = [0; 1];
+        reader.seek(SeekFrom::Start(10_000))?;
+        File::open(&path)?.set_modified(mounted_at + Duration::from_secs(3_600))?;
+        plan.suspend();
+        reader.read_exact(&mut payload)?;
         assert_eq!(payload, [b'a']);
         Ok(())
     }

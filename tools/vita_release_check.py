@@ -129,10 +129,11 @@ def conversion_matches(elf_loads, converted_loads, module_entry):
     start, size = rx[0]
     converted_start, converted_size = converted_rx[0]
     # vita-elf-create encodes the module-info segment index in the high bits and its
-    # segment-relative offset in the low 30 bits. The entry segment is RX here.
+    # segment-relative offset in the low 30 bits. The entry segment is RX here, and the
+    # module info starts at the RX size rounded up to 4 bytes.
     index, offset = divmod(module_entry, 1 << 30)
     return (converted_loads[index:index + 1] == [next(seg for seg in converted_loads if seg[2] & 7 == 5)]
-            and start == converted_start and size == offset < converted_size)
+            and start == converted_start and (size + 3) & ~3 == offset < converted_size)
 
 
 def parse_sfo(data):
