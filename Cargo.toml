@@ -56,7 +56,7 @@ lto = "thin"
 
 [patch.crates-io]
 # Material backend reclamation and single-owner render-target attachments.
-macroquad = { git = "https://github.com/Anezium/macroquad", rev = "90f0fe456c40f0b9751c30307feca066ae177db7" }
+macroquad = { git = "https://github.com/Anezium/macroquad", rev = "7133e53d00240d2bb4b1f718fa02f9327085590f" }
 cpal = { git = "https://github.com/Anezium/cpal", rev = "512acf2e66667059eda67b265ce9d80f68e02b3f" }
 # Texture metadata reclamation and idempotent managed deletion, based on 6f89180.
 miniquad = { git = "https://github.com/Anezium/miniquad", rev = "b753b73c6030e6a39943342587d7efe97aef300d" }

@@ -687,12 +687,14 @@ pub(crate) fn draw_transition_loading(name: &str) {
     set_default_camera();
     clear_background(BLACK);
     let text = "Loading";
-    let size = 32.;
-    let width = measure_text(text, None, size as u16, 1.).width;
-    draw_text(text, (screen_width()-width)*0.5, screen_height()*0.48, size, WHITE);
     let title = crate::campaign::level_title(name);
-    let width = measure_text(title, None, 20, 1.).width;
-    draw_text(title, (screen_width()-width)*0.5, screen_height()*0.58, 20., GRAY);
+    let size = 32.;
+    // Measuring caches glyphs and can grow the shared font atlas. Cache both
+    // lines before either draw queues a reference to the atlas texture.
+    let text_width = measure_text(text, None, size as u16, 1.).width;
+    let title_width = measure_text(title, None, 20, 1.).width;
+    draw_text(text, (screen_width()-text_width)*0.5, screen_height()*0.48, size, WHITE);
+    draw_text(title, (screen_width()-title_width)*0.5, screen_height()*0.58, 20., GRAY);
 }
 async fn present_transition_loading(name: &str) {
     crate::frame_profile::exclude_transition_frame();
