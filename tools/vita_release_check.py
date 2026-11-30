@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Static checks on a Vita release build. Standard library only.
 
-Checks the linked ELF (process parameters, metadata margin, absence of a given path
-prefix), the SFO fields, and that the VPK holds the SELF byte for byte. Prints one line per
+Checks the linked ELF (process parameters, metadata margin, LOAD layout, absence of a
+given path prefix), the SFO fields, and that the VPK holds the SELF byte for byte. Prints one line per
 check and exits non-zero if any fails.
 
 Usage: vita_release_check.py --elf F --self F --sfo F --vpk F --heap BYTES --forbid PREFIX
@@ -14,7 +14,12 @@ import struct
 import sys
 import zipfile
 
-ELF_MARGIN = 3348  # SCE metadata slack between the RX end and the RW start
+# Slack between the RX end and the RW start. vita-elf-create appends SCE module metadata to
+# the RX segment (3,348 B on the 2026-11 profiling ELF, 3,712 B on v1.2 int10); 20,000 B is the
+# project's integration floor. With RW placed by the SDK script (__sce_headroom), this check is
+# the only guard against a layout that leaves the converter no room.
+ELF_MARGIN = 20000
+RW_ALIGN = 0x10000
 
 
 def elf_sections(data):
@@ -102,6 +107,15 @@ def main():
     report(stack > 0, f"sceUserMainThreadStackSize={stack}")
     gap = elf_margin(loads, named)
     report(gap >= ELF_MARGIN, f"RX-to-RW margin={gap} bytes (minimum {ELF_MARGIN})")
+    rx = [(a, s) for a, s, f in loads if f & 7 == 5]
+    rw = [(a, s) for a, s, f in loads if f & 7 == 6]
+    rwx = [a for a, _, f in loads if f & 7 == 7]
+    report(len(rx) == 1 and rw and not rwx,
+           f"LOAD segments: {len(rx)} RX, {len(rw)} RW, {len(rwx)} RWX (expected 1 RX, >=1 RW, 0 RWX)")
+    if rx and rw:
+        rx_end, rw_start = rx[0][0] + rx[0][1], min(a for a, _ in rw)
+        report(rw_start % RW_ALIGN == 0,
+               f"RX end={rx_end:#x} RW start={rw_start:#x} (RW aligned to {RW_ALIGN:#x})")
     for prefix in a.forbid:
         hits = elf.count(prefix.encode())
         report(hits == 0, f"occurrences of the forbidden path prefix in the ELF={hits}")

@@ -42,7 +42,14 @@ fn main() {
         // between merges. Let VitaSDK's armvita.x place RW after RX instead, with 64 KiB of
         // explicit headroom (`__sce_headroom`) before its 64 KiB alignment: that covers the
         // SCE module metadata vita-elf-create appends to the entry segment (3,712 B on int10).
-        // The release check still verifies the final program headers of every package.
+        // `tools/vita_release_check.py` checks the linked ELF's gap and LOAD layout on every package.
+        // The symbol only works with an armvita.x that reads it: fail the build on an SDK without it.
+        let script = std::path::Path::new(&sdk).join("arm-vita-eabi/lib/ldscripts/armvita.x");
+        let alt = std::path::Path::new(&sdk).join("arm-vita-eabi/lib/armvita.x");
+        let script = if script.is_file() { script } else { alt };
+        println!("cargo:rerun-if-changed={}", script.display());
+        let text = std::fs::read_to_string(&script).expect("read the VitaSDK armvita.x linker script");
+        assert!(text.contains("__sce_headroom"), "{} has no __sce_headroom: the RW placement needs it", script.display());
         println!("cargo:rustc-link-arg=-Wl,--defsym=__sce_headroom=0x10000");
         if std::env::var_os("CARGO_FEATURE_VITA_RENDERER").is_some() {
             println!("cargo:rustc-link-arg=-Wl,--wrap=invoke_splashscreen");
