@@ -31,7 +31,8 @@ pub(crate) struct Input { source: Arc<SkinSurface>, vertices: Vec<Vertex>, bones
 /// The bones of one actor draw, shared by all of its GPU surfaces and layers. A bone is
 /// computed the first time a surface references it; the arithmetic is the per-surface
 /// palette's, so every uploaded value is unchanged.
-pub(crate) struct Palette { bones: RefCell<Vec<Option<Bone>>>, origin: [f32;4], eye: Vec3 }
+pub(crate) struct Palette { bones: RefCell<Vec<Option<Bone>>>, origin: [f32;4], eye: Vec3,
+    counted_submit: Cell<bool> }
 /// Per actor draw (one skeleton, one pose): the lazily built shared palette.
 #[derive(Default)]
 pub(crate) struct Share(Option<Rc<Palette>>);
@@ -123,8 +124,12 @@ pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scal
     let _clock=Clock::new(0);
     // `bones` is sorted: the last one is the largest pose index this surface needs.
     if input.bones.last().is_some_and(|&b|b>=pose.len()) {return Err(Reason::Pose);}
-    let palette=share.0.get_or_insert_with(|| Rc::new(Palette {bones:RefCell::new(vec![None;pose.len()]),
-        origin:[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)],eye})).clone();
+    let palette=share.0.get_or_insert_with(|| {
+        sample(|row| row[10] += 1);
+        Rc::new(Palette {bones:RefCell::new(vec![None;pose.len()]),
+            origin:[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)],
+            eye, counted_submit:Cell::new(false)})
+    }).clone();
     // One share covers one actor draw: the same pose, model transform, light and eye.
     debug_assert!(palette.bones.borrow().len()==pose.len() && palette.eye==eye
         && palette.origin==[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)]);
@@ -187,9 +192,48 @@ struct Uniforms {
     /// pointer cannot be reused), and the SkinEye bits.
     occurrence: Option<Rc<Occurrence>>,
     eye: Option<[u32;4]>,
+    reuse: Option<Box<SkinUniforms>>,
 }
 impl Uniforms {
-    fn interrupt(&mut self) {self.fields.interrupt();self.occurrence=None;self.eye=None;}
+    fn interrupt(&mut self) {
+        self.fields.interrupt();
+        self.occurrence=None;
+        self.eye=None;
+        if let Some(reuse) = &mut self.reuse {
+            reuse.valid_words = 0;
+            reuse.origin = None;
+        }
+    }
+}
+struct SkinUniforms {
+    bones: [f32; BONES * 8],
+    valid_words: usize,
+    origin: Option<[u32; 4]>,
+}
+
+impl SkinUniforms {
+    fn new() -> Self {
+        Self { bones: [0.; BONES * 8], valid_words: 0, origin: None }
+    }
+
+    fn matches_bones(&self, words: &[f32]) -> bool {
+        words.len() <= self.valid_words && self.bones[..words.len()].iter()
+            .zip(words).all(|(old, new)| old.to_bits() == new.to_bits())
+    }
+}
+#[cfg(test)]
+#[test]
+fn cached_bones_require_bitwise_equality_in_a_valid_prefix() {
+    let mut cached = SkinUniforms::new();
+    assert!(!cached.matches_bones(&[0.]));
+    let nan = f32::from_bits(0x7fc0_0001);
+    cached.bones[..2].copy_from_slice(&[-0., nan]);
+    cached.valid_words = 2;
+    assert!(cached.matches_bones(&[-0.]));
+    assert!(cached.matches_bones(&[-0., nan]));
+    assert!(!cached.matches_bones(&[0., nan]));
+    assert!(!cached.matches_bones(&[-0., f32::NAN]));
+    assert!(!cached.matches_bones(&[-0., nan, 0.]));
 }
 /// Pipeline (variant, blend, depth equal, depth write) and bindings (stream, texture) the
 /// GL context holds from the last skin draw. Any other draw or GL user clears it.
@@ -222,7 +266,7 @@ impl Gpu {
         }
         if active { AVAILABLE.with(|v|v.set(v.get()+1)); }
         println!("[lg/gpu-skin] READY programs={}",shaders.iter().flatten().count());
-        let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None});
+        let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None,reuse:None});
         Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),active})
     }
     pub(super) fn activate(&mut self) {
@@ -283,13 +327,18 @@ impl Gpu {
         let state=!c.fx_submit_state_cache || self.state.pipeline!=Some(key);
         let binding_key = (id, texture, index);
         let binding=state || self.state.bindings!=Some(binding_key);
-        if state {ctx.apply_pipeline(pipeline);unsafe{gl::glDepthMask(u8::from(depth_write));}count("gpu_skin_pipeline_sets",1);}
+        if state {let _pipe=Clock::new(4);ctx.apply_pipeline(pipeline);unsafe{gl::glDepthMask(u8::from(depth_write));}count("gpu_skin_pipeline_sets",1);}
         if binding {
+            let _bind=Clock::new(5);
             ctx.apply_bindings_from_slice(&bindings.vertex_buffers, index, &bindings.images);
             count("gpu_skin_binding_sets",1);
         }
         self.state=State {pipeline:Some(key),bindings:Some(binding_key)};
-        let bytes={let _upload=Clock::new(2);self.uniforms(variant,skin,u,c.uniform_field_cache)};
+        let bytes={let _upload=Clock::new(2);self.uniforms(variant,skin,u,c.uniform_field_cache,c.gpu_skin_uniform_reuse)};
+        sample(|row| {
+            if !occurrence.palette.counted_submit.replace(true) { row[11] += 1; }
+            row[12] += bytes;
+        });
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         crate::sim_maps::probe::gpu_skin_packet(occurrence.input.vertices.len(),occurrence.input.source.indices.len(),u,
             &[p.effect as u32,p.blend_index as u32,p.depth_equal as u32,(!depth_write) as u32,p.lit as u32,p.clamp as u32,p.cutout.to_bits(),p.cutout_reference.to_bits(),p.fog.to_bits(),p.model as u32,p.filter_fade.to_bits()],p.mesh.texture.as_ref());
@@ -298,7 +347,7 @@ impl Gpu {
             unsafe { if cull { gl::glEnable(0x0B44); gl::glCullFace(0x0404); } }
             if emit_actor_geometry(zero_glow && subset.is_none() && variant == 2) {
                 if let Some(subset) = subset { subset.record(true); }
-                if index_count != 0 { ctx.draw(0, index_count, 1); }
+                if index_count != 0 { let _draw=Clock::new(6); ctx.draw(0, index_count, 1); }
             }
             unsafe { if cull { gl::glDisable(0x0B44); } }
         }
@@ -308,7 +357,7 @@ impl Gpu {
     /// `uniform_field_cache` the base payload goes per changed field, the bones only for a
     /// new occurrence and only the `2 x bones` vectors the surface references (the program
     /// reads no other bone); otherwise the whole table goes every draw, as before.
-    fn uniforms(&mut self,variant:usize,skin:&Skin,u:&[f32;UNIFORM_FLOATS],cache:bool)->u64 {
+    fn uniforms(&mut self,variant:usize,skin:&Skin,u:&[f32;UNIFORM_FLOATS],cache:bool,reuse:bool)->u64 {
         let ctx=unsafe{get_internal_gl()}.quad_context;
         let state=&mut self.uniforms[variant];
         let occurrence=&skin.occurrence;
@@ -328,11 +377,41 @@ impl Gpu {
         });
         if !state.occurrence.as_ref().is_some_and(|o|Rc::ptr_eq(o,occurrence)) {
             let n=occurrence.bones();let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
-            unsafe {
-                if bones!=-1 && n>0 {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
-                if origin!=-1 {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}
-            }
-            bytes+=(n*32+16) as u64;
+            let (bone_call, origin_call) = if reuse {
+                let reuse = state.reuse.get_or_insert_with(|| Box::new(SkinUniforms::new()));
+                let words = &words[..n * 8];
+                // Every index in this stream addresses this prefix. A shorter matching
+                // prefix leaves the longer cached prefix valid for the next stream.
+                let bone_call = bones != -1 && n > 0 && !reuse.matches_bones(words);
+                if bone_call {
+                    unsafe { gl::glUniform4fv(bones, (n * 2) as i32, words.as_ptr()); }
+                    reuse.bones[..words.len()].copy_from_slice(words);
+                    reuse.valid_words = words.len();
+                    bytes += (words.len() * 4) as u64;
+                }
+                let origin_bits = occurrence.palette.origin.map(f32::to_bits);
+                let origin_call = origin != -1 && reuse.origin != Some(origin_bits);
+                if origin_call {
+                    unsafe { gl::glUniform4fv(origin, 1, occurrence.palette.origin.as_ptr()); }
+                    reuse.origin = Some(origin_bits);
+                    bytes += 16;
+                }
+                (bone_call, origin_call)
+            } else {
+                state.reuse = None;
+                let bone_call = bones != -1 && n > 0;
+                let origin_call = origin != -1;
+                unsafe {
+                    if bone_call {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
+                    if origin_call {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}
+                }
+                bytes+=(n*32+16) as u64;
+                (bone_call, origin_call)
+            };
+            sample(|row| {
+                row[13] += u64::from(bone_call);
+                row[14] += u64::from(origin_call);
+            });
             state.occurrence=Some(occurrence.clone());
         }
         let e=occurrence.eye(skin.environment);
@@ -351,15 +430,33 @@ impl Drop for Gpu {fn drop(&mut self) {
     for shader in self.shaders.iter().flatten() {ctx.delete_shader(*shader);}
 }}
 
-thread_local! {static CENSUS:Cell<[u64;4]>=const {Cell::new([0;4])};}
+/// Spike-log clocks (only while the spike log is on): 0 palette, 1 submit, 2 uniform upload,
+/// 3 draws; diagnostic split of the submit: 4 pipeline apply, 5 bindings apply, 6 the draw
+/// call (vitaGL), with 7 pipeline and 8 binding counts; 9 the GPU-skin eligibility check.
+/// 10 actor preparations, 11 actor submissions, 12 uniform bytes, 13 bone calls,
+/// 14 origin calls, 15 pass construction and enqueue.
+thread_local! {static CENSUS:Cell<[u64;16]>=const {Cell::new([0;16])};}
+fn sample(f:impl FnOnce(&mut [u64;16])) {
+    if crate::spike_log::on() {
+        CENSUS.with(|c| { let mut row = c.get(); f(&mut row); c.set(row); });
+    }
+}
 struct Clock(Option<std::time::Instant>,usize);
 impl Clock {fn new(i:usize)->Self {Self(crate::spike_log::on().then(std::time::Instant::now),i)}}
-impl Drop for Clock {fn drop(&mut self) {if let Some(t)=self.0 {CENSUS.with(|c| {let mut row=c.get();row[self.1]+=t.elapsed().as_nanos() as u64;if self.1==1 {row[3]+=1;}c.set(row);});}}}
-pub(crate) fn census_begin() {CENSUS.with(|v|v.set([0;4]));}
+impl Drop for Clock {fn drop(&mut self) {if let Some(t)=self.0 {CENSUS.with(|c| {let mut row=c.get();row[self.1]+=t.elapsed().as_nanos() as u64;
+    match self.1 {1=>row[3]+=1,4=>row[7]+=1,5=>row[8]+=1,_=>{}}c.set(row);});}}}
+/// Times the per-surface GPU-skin eligibility check (spike log only).
+pub(crate) fn check_clock()->impl Drop {Clock::new(9)}
+pub(crate) fn packet_clock()->impl Drop {Clock::new(15)}
+pub(crate) fn census_begin() {CENSUS.with(|v|v.set([0;16]));}
 pub(crate) fn census_append(out:&mut String) {
     let c=crate::render::vita_renderer::config();if !(c.gpu_skin_ants || c.gpu_skin_actors) {return;}
-    use std::fmt::Write;let [palette,submit,upload,draws]=CENSUS.with(Cell::get);
+    use std::fmt::Write;
+    let [palette,submit,upload,draws,pipe,bind,draw,pipes,binds,check,prepared,submitted,bytes,bone_calls,origin_calls,packet]=CENSUS.with(Cell::get);
     let _=write!(out," gpu_skin={draws}/{:.6}/{:.6}/{:.6}",palette as f64/1e6,upload as f64/1e6,submit as f64/1e6);
+    // Separate field so parsers of `gpu_skin=` keep working: pipeline/bindings/draw ms, counts, check ms.
+    let _=write!(out," gpu_skin_split={:.6}/{:.6}/{:.6}/{pipes}/{binds}/{:.6}",pipe as f64/1e6,bind as f64/1e6,draw as f64/1e6,check as f64/1e6);
+    let _=write!(out," gpu_skin_work={prepared}/{submitted}/{bytes}/{bone_calls}/{origin_calls}/{:.6}",packet as f64/1e6);
 }
 /// Host-only coverage census (`LOOKING_GLASS_GPU_SKIN_CENSUS`): per actor family and
 /// reason, the skinned surface occurrences and vertices of each frame. Never on the Vita.

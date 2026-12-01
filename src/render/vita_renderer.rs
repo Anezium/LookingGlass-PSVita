@@ -510,6 +510,9 @@ pub struct Config {
     /// stream (<= 5 influences, <= 28 bones); everything else keeps CPU skinning.
     /// Picture-changing (stored normals instead of rebuilt face normals): opt in only.
     pub gpu_skin_actors: bool,
+    /// Skip exact repeats of the current skin program's bone and origin uniforms.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_skin_uniform_reuse: bool,
     /// Restrict actor GPU skinning to these exact map names when supplied.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_map_list")]
     pub gpu_skin_actor_maps: Option<Vec<String>>,
@@ -950,6 +953,7 @@ impl Default for Config {
             bone_palette: false,
             gpu_skin_ants: false,
             gpu_skin_actors: false,
+            gpu_skin_uniform_reuse: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
             skin_frustum_cull: true,

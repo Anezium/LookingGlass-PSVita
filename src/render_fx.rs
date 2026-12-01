@@ -1944,6 +1944,7 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
     let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha);
     retained::gpu_skin::census::note(verdict.as_ref().err().copied().unwrap_or(retained::gpu_skin::Reason::Gpu),mesh.vertices.len());
     let Ok((surface,payload))=verdict else {return false;};
+    let _packet = retained::gpu_skin::packet_clock();
     let (time,appearance)=FRAME.with(|f|{let f=f.borrow();(f.time,f.appearance)});
     // Layers over the cap are charged as the CPU layer paths charge them.
     if surface.layers.len()>actor_max_layers(c) {retained::count("vita_fx_dropped_layers",(surface.layers.len()-actor_max_layers(c)) as u64);}
@@ -1974,8 +1975,10 @@ fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skele
     let layer_ok=|s:&Stage| actor_cache::simple(s) || s.environment && s.vector_uv.is_none() && s.dot_alpha.is_none() && s.mods.is_empty();
     if surface.transparent || surface.layers.iter().take(actor_max_layers(c)).any(|l|!layer_ok(&l.stage)) {return Err(Reason::Material);}
     let input=retained::gpu_skin::input(source.cpu())?;
+    let check=retained::gpu_skin::check_clock();
     if source.vertices.len()!=mesh.vertices.len() || source.indices!=mesh.indices
         || source.vertices.iter().zip(&mesh.vertices).any(|(a,b)|a.uv.to_array().map(f32::to_bits)!=b.uv.to_array().map(f32::to_bits)) {return Err(Reason::Topology);}
+    drop(check);
     let eye=FRAME.with(|f|f.borrow().camera);
     let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye)?;
     Ok((surface.clone(),payload))
