@@ -510,6 +510,8 @@ pub struct Config {
     /// stream (<= 5 influences, <= 28 bones); everything else keeps CPU skinning.
     /// Picture-changing (stored normals instead of rebuilt face normals): opt in only.
     pub gpu_skin_actors: bool,
+    /// Pack immutable GPU skin geometry into shared buffers while keeping ordered draws.
+    pub gpu_skin_shared_streams: bool,
     /// Restrict actor GPU skinning to these exact map names when supplied.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_map_list")]
     pub gpu_skin_actor_maps: Option<Vec<String>>,
@@ -950,6 +952,7 @@ impl Default for Config {
             bone_palette: false,
             gpu_skin_ants: false,
             gpu_skin_actors: false,
+            gpu_skin_shared_streams: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
             skin_frustum_cull: true,
@@ -1906,6 +1909,16 @@ const WORLD_BLEND_CLASSES: usize = 5;
 /// list among the shaders the list is for is four (`textures/effects/starshootertube`).
 const EXTRA_LAYER_CAP: usize = 4;
 const CLOCK_DIAL_SHADER: &str = "textures/detail/clockface4_1sh";
+
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+fn world_visibility_probe() -> bool {
+    static WINDOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    WINDOW.get_or_init(|| {
+        let value = std::env::var("LOOKING_GLASS_WORLD_VISIBILITY_WINDOW").ok()?;
+        let (first, last) = value.split_once(':')?;
+        Some((first.parse().ok()?, last.parse().ok()?))
+    }).is_some_and(|(first, last)| (first..=last).contains(&crate::sim_maps::probe::frame()))
+}
 
 fn dial_extra_recipe(c: &Config, r: &Recipe) -> bool {
     r.rank == 2 && r.rank >= c.max_layers && r.model.is_none() && r.motion.is_none()
@@ -3048,6 +3061,19 @@ impl Renderer {
             self.schedule.apply(&mut self.alpha_order, &self.groups, projection, self.visibility_generation);
         }
         water_probe::add(|f| &mut f.sort_time, sort_started);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if world_visibility_probe() {
+            let forward = crate::render_fx::depth_view_bits()[3..].iter().copied()
+                .map(f32::from_bits).collect::<Vec<_>>();
+            println!("WORLD_VISIBILITY {}", serde_json::json!({
+                "frame": crate::sim_maps::probe::frame(), "alpha": alpha,
+                "cluster": cluster, "eye": eye.to_array(), "forward": forward,
+                "pvs": ids.len(), "unrestricted": if alpha { self.pvs.unknown.alpha.len() } else { self.pvs.unknown.opaque.len() },
+                "groups": self.alpha_order.len(),
+                "liquid": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].liquid).count(),
+                "models": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].recipe.model.is_some()).count(),
+            }));
+        }
         let probe_parameters = water_probe::tick();
         self.prepared.clear();
         {
