@@ -53,7 +53,8 @@ impl Handle {
 
 // Retain the local header and the start of its compressed payload across ZIP's
 // small reads and virtual seeks. Large reads still go straight to the descriptor.
-const READ_AHEAD: usize = 8192;
+const READ_AHEAD: usize = 1024;
+const SMALL_READ: usize = 512;
 struct ReadAhead {
     start: u64,
     len: usize,
@@ -171,6 +172,10 @@ impl Read for PackReader {
 }
 impl PackReader {
     fn read_payload(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        // A short hit must not split a large inflater refill into tiny reads.
+        if output.len() > SMALL_READ {
+            return self.read_physical(output);
+        }
         if let Some(mut buffer) = self.read_ahead.take() {
             if let Some(offset) = self.pos.checked_sub(buffer.start).filter(|&i| i < buffer.len as u64) {
                 let offset = offset as usize;
@@ -179,20 +184,17 @@ impl PackReader {
                 self.read_ahead = Some(buffer);
                 return Ok(count);
             }
-            if output.len() <= 512 {
-                buffer.start = self.pos;
-                buffer.len = 0;
-                let result = self.read_physical(&mut buffer.bytes);
-                let result = result.map(|available| {
-                    buffer.len = available;
-                    let count = output.len().min(available);
-                    output[..count].copy_from_slice(&buffer.bytes[..count]);
-                    count
-                });
-                self.read_ahead = Some(buffer);
-                return result;
-            }
+            buffer.start = self.pos;
+            buffer.len = 0;
+            let result = self.read_physical(&mut buffer.bytes);
+            let result = result.map(|available| {
+                buffer.len = available;
+                let count = output.len().min(available);
+                output[..count].copy_from_slice(&buffer.bytes[..count]);
+                count
+            });
             self.read_ahead = Some(buffer);
+            return result;
         }
         self.read_physical(output)
     }
