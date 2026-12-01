@@ -239,3 +239,55 @@ fn healthy_reads_make_the_same_file_calls_with_the_key_on() {
     }
     assert_eq!(counts[0], counts[1]);
 }
+
+#[test]
+fn buffered_mounted_reads_keep_entry_bytes_and_reduce_descriptor_calls() {
+    let mut counts = Vec::new();
+    for buffered in [false, true] {
+        let corpus = corpus(&format!("buffered-counts-{buffered}"));
+        let plan = faults::install(&corpus.pak0);
+        let mut assets = Assets::open_configured(&corpus.dir, true, buffered).unwrap();
+        let initial_reads = plan.reads.load(SeqCst);
+        let initial_seeks = plan.seeks.load(SeqCst);
+        for name in [STORED, DEFLATED, OTHER, SHARED, FILM, STORED] {
+            read_exact(&mut assets, &corpus, name);
+        }
+        counts.push((plan.reads.load(SeqCst) - initial_reads, plan.seeks.load(SeqCst) - initial_seeks));
+    }
+    println!("Mounted PK3 descriptor reads and seeks, off/on: {counts:?}");
+    assert!(counts[1].0 < counts[0].0);
+    assert!(counts[1].1 < counts[0].1);
+}
+
+#[test]
+fn buffered_mounted_refill_recovers_from_a_stale_descriptor() {
+    let corpus = corpus("buffered-resume");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_configured(&corpus.dir, true, true).unwrap();
+    // The local header read fills the buffer. The stored payload needs a
+    // refill well before its CRC, so a stale descriptor must reopen.
+    plan.suspend_after_reads.store(1, SeqCst);
+    read_exact(&mut assets, &corpus, STORED);
+    read_exact(&mut assets, &corpus, DEFLATED);
+    assert_eq!(reopens(&plan).iter().map(|r| r.2).collect::<Vec<_>>(), [true]);
+}
+
+#[test]
+fn art_read_cache_reuses_bytes_only_within_the_install() {
+    let corpus = corpus("art-read-cache");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_with(&corpus.dir, true).unwrap();
+    assets.with_art_read_cache(|assets| {
+        read_exact(assets, &corpus, OTHER);
+        let reads = plan.reads.load(SeqCst);
+        read_exact(assets, &corpus, OTHER);
+        assert_eq!(plan.reads.load(SeqCst), reads);
+        read_exact(assets, &corpus, SHARED);
+        assert!(assets.read("missing.tik").is_err());
+        Ok(())
+    }).unwrap();
+    assert!(assets.art_read_cache.is_none());
+    let reads = plan.reads.load(SeqCst);
+    read_exact(&mut assets, &corpus, OTHER);
+    assert!(plan.reads.load(SeqCst) > reads);
+}

@@ -745,7 +745,11 @@ fn run() -> Result<()> {
     let reopen = render::vita_renderer::config().pk3_reopen_on_enodev;
     #[cfg(not(feature = "vita_renderer"))]
     let reopen = false;
-    let mut assets = Assets::open_with(&o.data, reopen)?;
+    #[cfg(feature = "vita_renderer")]
+    let buffered = render::vita_renderer::config().load_pk3_buffer;
+    #[cfg(not(feature = "vita_renderer"))]
+    let buffered = false;
+    let mut assets = Assets::open_configured(&o.data, reopen, buffered)?;
     #[cfg(feature = "vita_renderer")]
     render::vita_renderer::config().warn_unknown_maps(&assets);
     eprintln!("[lg/startup] assets ready mode={mode}");

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{self, Cursor, Read},
     sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc},
@@ -16,6 +16,40 @@ mod reopen_tests;
 
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 
+/// A small FIFO of decoded ZIP payloads for a single art installation.
+#[derive(Default)]
+struct ArtReadCache {
+    entries: BTreeMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    bytes: usize,
+    hits: usize,
+}
+
+impl ArtReadCache {
+    const BYTE_LIMIT: usize = 1024 * 1024;
+    const FILE_LIMIT: usize = 64 * 1024;
+    const ENTRY_LIMIT: usize = 128;
+
+    fn get(&mut self, name: &str) -> Option<Vec<u8>> {
+        let saved = self.entries.get(name)?;
+        self.hits += 1;
+        Some(saved.clone())
+    }
+
+    fn insert(&mut self, name: &str, data: &[u8]) {
+        if data.len() > Self::FILE_LIMIT {
+            return;
+        }
+        while self.bytes + data.len() > Self::BYTE_LIMIT || self.order.len() >= Self::ENTRY_LIMIT {
+            let oldest = self.order.pop_front().unwrap();
+            self.bytes -= self.entries.remove(&oldest).unwrap().len();
+        }
+        self.entries.insert(name.to_owned(), data.to_vec());
+        self.order.push_back(name.to_owned());
+        self.bytes += data.len();
+    }
+}
+
 /// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
 pub struct Assets {
     packs: Vec<ZipArchive<pk3::PackReader>>,
@@ -25,6 +59,7 @@ pub struct Assets {
     entries: BTreeMap<String, (usize, usize, u64, u32)>,
     pub base: PathBuf,
     content_fingerprint: Option<String>,
+    art_read_cache: Option<ArtReadCache>,
     // One immutable, override-resolved shader library per mounted corpus.
     pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
 }
@@ -52,11 +87,16 @@ impl Assets {
     /// The original mount, used by tests and tools; the game mounts through `open_with`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(base: &Path) -> Result<Self> {
-        Self::open_with(base, false)
+        Self::open_configured(base, false, false)
     }
     /// Mount with `pk3_reopen_on_enodev`. The recovery exists on Vita (and in unit tests);
     /// elsewhere the key is accepted and the original I/O path is kept.
+    #[cfg(test)]
     pub fn open_with(base: &Path, reopen: bool) -> Result<Self> {
+        Self::open_configured(base, reopen, false)
+    }
+
+    pub fn open_configured(base: &Path, reopen: bool, buffered: bool) -> Result<Self> {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
         let mount_start=std::time::Instant::now();
         eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
@@ -82,7 +122,7 @@ impl Assets {
             eprintln!("[lg/startup] pk3_open begin file={}",path.display());
             let file=pk3::Handle::open(path)?;
             eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
-            let (pack, metadata) = pk3::open_mounted(file, path, reopen)
+            let (pack, metadata) = pk3::open_mounted_configured(file, path, reopen, buffered)
                 .with_context(|| format!("Invalid PK3: {}", path.display()))?;
             eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
             let p = packs.len();
@@ -107,6 +147,7 @@ impl Assets {
             entries,
             base: base.to_path_buf(),
             content_fingerprint: None,
+            art_read_cache: None,
             material_specs: None,
         })
     }
@@ -143,10 +184,29 @@ impl Assets {
             }),
         })
     }
+    pub(crate) fn with_art_read_cache<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        debug_assert!(self.art_read_cache.is_none());
+        self.art_read_cache = Some(ArtReadCache::default());
+        let result = load(self);
+        let cache = self.art_read_cache.take().unwrap();
+        println!("[lg/art-read-cache] hits={} retained_bytes={}", cache.hits, cache.bytes);
+        result
+    }
+
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
         let _timing = crate::startup::WorkTimer::new(crate::startup::Work::AssetRead);
         let late = (crate::spike_log::on() && !crate::startup::in_phase()).then(std::time::Instant::now);
-        let result = self.read_limited(name, MAX_ENTRY);
+        let hit = self.art_read_cache.as_mut().and_then(|cache| cache.get(name));
+        let result = match hit {
+            Some(data) => Ok(data),
+            None => {
+                let read = self.read_limited(name, MAX_ENTRY);
+                if let (Some(cache), Ok(data)) = (&mut self.art_read_cache, &read) {
+                    cache.insert(name, data);
+                }
+                read
+            }
+        };
         if let Some(start) = late {
             crate::spike_log::late(crate::startup::Work::AssetRead as usize, start.elapsed().as_secs_f64() * 1000.,
                 Some(name), result.as_ref().ok().map(Vec::len));

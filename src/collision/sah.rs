@@ -12,6 +12,14 @@ pub(super) struct Counts {
     pub nodes:u64, pub tested:u64, pub clipped:u64, pub planes:u64,
     pub certificates:u64, pub fallbacks:u64,
 }
+// All populated bins contain finite bounds. Keep operand order so ties use
+// the same operand, including bounds with signed zero.
+fn union_bins(left: Option<Bounds>, right: Option<Bounds>) -> Option<Bounds> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
 #[derive(Debug,Clone,Copy)]
 #[repr(C)]
 struct SpatialNode {bounds:Bounds,first:u32,second:u32}
@@ -62,8 +70,17 @@ impl Hierarchy {
             let centers: Vec<_> = bounds.iter()
                 .map(|&b| [0usize, 1, 2].map(|axis| Self::center(b, axis)))
                 .collect();
-            Self::split_fast(&bounds, &centers,
-                &mut ranks, &mut nodes, &mut indices, 0);
+            #[cfg(feature = "vita_renderer")]
+            let prefix = crate::render::vita_renderer::config().collision_sah_prefix;
+            #[cfg(not(feature = "vita_renderer"))]
+            let prefix = false;
+            if prefix {
+                Self::split_fast::<true>(&bounds, &centers,
+                    &mut ranks, &mut nodes, &mut indices, 0);
+            } else {
+                Self::split_fast::<false>(&bounds, &centers,
+                    &mut ranks, &mut nodes, &mut indices, 0);
+            }
         } else {
             Self::split(hulls,&order,&mut ranks,&mut nodes,&mut indices,0);
         }
@@ -122,7 +139,7 @@ impl Hierarchy {
         let right=Self::split(hulls,order,b,nodes,indices,depth+1);
         nodes[id as usize].first=left;nodes[id as usize].second=right;id
     }
-    fn split_fast(
+    fn split_fast<const PREFIX: bool>(
         rank_bounds: &[Bounds],
         centers: &[[f64; 3]],
         ranks: &mut [u32],
@@ -147,12 +164,32 @@ impl Hierarchy {
             let bin=|r|(((center(r,axis)-mn)/(mx-mn)*16.) as usize).min(15);
             let mut bs=[None::<Bounds>;16];let mut ns=[0usize;16];
             for &r in ranks.iter(){let i=bin(r);ns[i]+=1;bs[i]=Some(bs[i].map_or(bound(r),|a|a.union(bound(r))));}
-            for cut in 1..16 {
-                let nl:usize=ns[..cut].iter().sum();let nr=ranks.len()-nl;if nl==0||nr==0{continue;}
-                let a=bs[..cut].iter().flatten().copied().reduce(Bounds::union).unwrap();
-                let b=bs[cut..].iter().flatten().copied().reduce(Bounds::union).unwrap();
-                let cost=area(a)*nl as f64+area(b)*nr as f64;
-                if cost<best.0 {best=(cost,axis,cut,mn,mx);}
+            if PREFIX && bounds.min.is_finite() && bounds.max.is_finite() {
+                let mut suffix = [None; 16];
+                suffix[15] = bs[15];
+                for i in (0..15).rev() {
+                    suffix[i] = union_bins(bs[i], suffix[i + 1]);
+                }
+                let mut prefix = None;
+                let mut left = 0;
+                for cut in 1..16 {
+                    prefix = union_bins(prefix, bs[cut - 1]);
+                    left += ns[cut - 1];
+                    let (Some(a), Some(b)) = (prefix, suffix[cut]) else { continue };
+                    let right = ranks.len() - left;
+                    let cost = area(a) * left as f64 + area(b) * right as f64;
+                    if cost < best.0 {
+                        best = (cost, axis, cut, mn, mx);
+                    }
+                }
+            } else {
+                for cut in 1..16 {
+                    let nl:usize=ns[..cut].iter().sum();let nr=ranks.len()-nl;if nl==0||nr==0{continue;}
+                    let a=bs[..cut].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                    let b=bs[cut..].iter().flatten().copied().reduce(Bounds::union).unwrap();
+                    let cost=area(a)*nl as f64+area(b)*nr as f64;
+                    if cost<best.0 {best=(cost,axis,cut,mn,mx);}
+                }
             }
         }
         let mut middle=0;
@@ -164,8 +201,8 @@ impl Hierarchy {
         }
         if middle==0||middle==ranks.len(){middle=ranks.len()/2;}
         let (a,b)=ranks.split_at_mut(middle);
-        let left=Self::split_fast(rank_bounds,centers,a,nodes,indices,depth+1);
-        let right=Self::split_fast(rank_bounds,centers,b,nodes,indices,depth+1);
+        let left=Self::split_fast::<PREFIX>(rank_bounds,centers,a,nodes,indices,depth+1);
+        let right=Self::split_fast::<PREFIX>(rank_bounds,centers,b,nodes,indices,depth+1);
         nodes[id as usize].first=left;nodes[id as usize].second=right;id
     }
     fn gather(&self,id:u32,g:&StaticGeometry,q:&SweepBounds,out:&mut[u32;CANDIDATES],len:&mut usize,c:&mut Counts)->bool {

@@ -1932,6 +1932,10 @@ impl Audio {
         });
         let mut cache: BTreeMap<String, Option<Clip>> = BTreeMap::new();
         let mut cache_samples = 0;
+        #[cfg(feature = "vita_renderer")]
+        let summary_only = crate::render::vita_renderer::config().load_audio_summary_only;
+        #[cfg(not(feature = "vita_renderer"))]
+        let summary_only = false;
         let mut alice_sounds = events::Model::load(assets, "models/alice.tik")?;
         alice_sounds.retain(&crate::character::CLIPS.map(crate::character::sound_alias));
         let combat = if block::settings().combat_preload { combat_preload(map) } else { Vec::new() };
@@ -1963,8 +1967,10 @@ impl Audio {
                     "Level audio cache limit reached"
                 );
                 cache_samples += clip.samples.len();
-                audio_memory(&format!("preload:{path}"), cache_samples,
-                    self.player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
+                if !summary_only {
+                    audio_memory(&format!("preload:{path}"), cache_samples,
+                        self.player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
+                }
                 Ok(clip)
             });
             match result {
