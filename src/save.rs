@@ -1387,7 +1387,7 @@ impl Restored {
     }
     /// `build` with its stage boundaries open to a loading frame.
     pub async fn build_async(assets: &mut Assets, game: Game, install_voices: bool) -> Result<Self> {
-        Self::build_transition(assets, game, install_voices, None).await
+        Self::build_transition(assets, game, install_voices, None, None).await
     }
 
     pub(crate) async fn build_transition(
@@ -1395,12 +1395,14 @@ impl Restored {
         mut game: Game,
         install_voices: bool,
         reusable: Option<&mut Option<Character>>,
+        collision: Option<crate::collision::RetryCollision>,
     ) -> Result<Self> {
         let mut timing = crate::startup::Phase::new("save_restore");
         let (level, migrate) = prepare(assets, &mut game, true)?;
         timing.mark("prepare_migrate");
         crate::transition_memory::fault("prepare")?;
-        let crate::render::Loaded { mut scene, mut world } = Scene::load(assets, &level.map)?;
+        let crate::render::Loaded { mut scene, mut world } =
+            Scene::load_retry(assets, &level.map, Default::default(), collision)?;
         timing.mark("scene_ready");
         crate::loading_screen::between("scene_ready").await;
         crate::transition_memory::fault("scene")?;

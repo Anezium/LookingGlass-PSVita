@@ -51,6 +51,7 @@ pub use fog_view::capture as capture_fog_views;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod fidelity_view;
 mod camera_portal;
+mod texture_prep;
 mod room_sky;
 #[cfg(feature = "vita_renderer")]
 pub(crate) mod vita_renderer;
@@ -717,19 +718,15 @@ fn load_layers(
     fallback: &Texture2D,
     white: &Texture2D,
     missing: &mut Vec<String>,
+    prep: Option<&mut texture_prep::Prep>,
 ) -> Result<Vec<Layer>> {
     let lightmapped = spec.is_some_and(|s| {
         s.stages
             .iter()
             .any(|p| p.images.iter().any(|i| i == "$lightmap"))
     });
-    let mut stages = world_stages(spec);
-    if stages.is_empty() {
-        stages.push(Stage {
-            images: vec![name.to_owned()],
-            ..Default::default()
-        });
-    }
+    let stages = world_layer_stages(name, spec);
+    let mut prep = prep;
     let mut layers = Vec::new();
     for (index, mut stage) in stages.into_iter().enumerate() {
         if index == 0
@@ -745,21 +742,24 @@ fn load_layers(
                 textures.push(white.clone());
                 continue;
             }
-            // Stage names resolve directly, never recursively through their material.
-            let path = texture::resolve(assets, image, &BTreeMap::new()).or_else(|| {
-                if image == name {
-                    texture::resolve(assets, image, specs)
-                } else {
-                    None
-                }
-            });
+            let path = world_layer_path(assets, image, name, specs);
             let tex = if let Some(path) = path {
                 if let Some(tex) = cache.get(&path) {
                     tex.clone()
                 } else {
-                    match texture::decode(assets, &path) {
-                        Ok(img) => {
-                            let tex = upload(img);
+                    let result = if let Some(prep) = prep.as_deref_mut() {
+                        prep.upload(assets, &path)
+                    } else {
+                        texture::decode(assets, &path).map(|img| {
+                            #[cfg(not(target_os = "vita"))]
+                            if crate::startup::in_phase() {
+                                texture_prep::host_serial_dxt(&path, &img);
+                            }
+                            upload(img)
+                        })
+                    };
+                    match result {
+                        Ok(tex) => {
                             cache.insert(path, tex.clone());
                             tex
                         }
@@ -791,6 +791,30 @@ fn load_layers(
     }
     Ok(layers)
 }
+fn world_layer_stages(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
+    let mut stages = world_stages(spec);
+    if stages.is_empty() {
+        stages.push(Stage { images: vec![name.to_owned()], ..Default::default() });
+    }
+    stages
+}
+
+fn world_layer_path(
+    assets: &Assets, image: &str, name: &str, specs: &BTreeMap<String, texture::MaterialSpec>,
+) -> Option<String> {
+    // Stage names resolve directly, never recursively through their material.
+    texture::resolve(assets, image, &BTreeMap::new()).or_else(|| {
+        if image == name { texture::resolve(assets, image, specs) } else { None }
+    })
+}
+
+fn portal_layers(white: &Texture2D) -> Vec<Layer> {
+    vec![Layer {
+        spec: Stage { blend: Blend::Invisible, ..Default::default() },
+        textures: vec![white.clone()], material: 7, lit: false,
+    }]
+}
+
 fn world_stages(spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     let Some(spec) = spec else { return Vec::new() };
     let mut stages: Vec<_> = spec
@@ -1791,6 +1815,15 @@ impl Scene {
         name: &str,
         difficulty: crate::powerups::Difficulty,
     ) -> Result<Loaded> {
+        Self::load_retry(assets, name, difficulty, None)
+    }
+
+    pub(crate) fn load_retry(
+        assets: &mut Assets,
+        name: &str,
+        difficulty: crate::powerups::Difficulty,
+        collision: Option<crate::collision::RetryCollision>,
+    ) -> Result<Loaded> {
         let mut timing = crate::startup::Phase::new("map_load");
         let _r13_memory = crate::allocation_census::Scope::new(0);
         eprintln!("[lg/startup] map_load map={name}");
@@ -1802,7 +1835,7 @@ impl Scene {
         timing.mark("bsp_parse");
         map.difficulty = difficulty;
         let map = Arc::new(map);
-        let world = World::from_bsp(&map)?;
+        let world = World::from_bsp_retry(&map, collision)?;
         timing.mark("collision_world");
         Self::from_parts_selected(assets, name, map, world, true)
     }
@@ -1899,6 +1932,9 @@ impl Scene {
         } else { Vec::new() };
         let mut sky_motions = crate::sky_sequence::motions(assets, &map, name)?;
         timing.mark("inline_models_portals_sky");
+        let mut prep = texture_prep::Prep::begin();
+        let mut pending_layers = Vec::new();
+        let mut planned_shaders = std::collections::BTreeSet::new();
         for model in models {
             if world.traversal.ropes.iter().any(|r| r.model == model) {
                 continue;
@@ -1948,28 +1984,27 @@ impl Scene {
                 let bi = if let Some(i) = existing {
                     i
                 } else {
-                    let mut layers = load_layers(
-                        assets,
-                        &shader.name,
-                        spec,
-                        &specs,
-                        &mut cache,
-                        &fallback,
-                        &white,
-                        &mut missing,
-                    )?;
-                    if sky && portal && sky_origin.is_some() {
-                        layers = vec![Layer {
-                            spec: Stage {
-                                blend: Blend::Invisible,
-                                ..Default::default()
-                            },
-                            textures: vec![white.clone()],
-                            material: 7,
-                            lit: false,
-                        }];
-                    }
                     let i = batches.len();
+                    let hide_portal = sky && portal && sky_origin.is_some();
+                    let layers = if let Some(prep) = &mut prep {
+                        if planned_shaders.insert(surface.shader) {
+                            for stage in world_layer_stages(&shader.name, spec) {
+                                for image in stage.images {
+                                    if image == "$whiteimage" || image == "*white" { continue; }
+                                    if let Some(path) = world_layer_path(assets, &image, &shader.name, &specs) {
+                                        prep.add(assets, path);
+                                    }
+                                }
+                            }
+                            prep.prime(assets);
+                        }
+                        pending_layers.push((i, &shader.name, spec, hide_portal));
+                        Vec::new()
+                    } else {
+                        let layers = load_layers(assets, &shader.name, spec, &specs,
+                            &mut cache, &fallback, &white, &mut missing, None)?;
+                        if hide_portal { portal_layers(&white) } else { layers }
+                    };
                     batches.push(Batch {
                         #[cfg(target_os = "vita")]
                         static_offset: None,
@@ -2033,6 +2068,12 @@ impl Scene {
                     .extend(indices.iter().map(|i| i + offset));
             }
         }
+        for (i, shader, spec, hide_portal) in pending_layers {
+            let layers = load_layers(assets, shader, spec, &specs, &mut cache,
+                &fallback, &white, &mut missing, prep.as_mut())?;
+            batches[i].layers = if hide_portal { portal_layers(&white) } else { layers };
+        }
+        drop(prep);
         // The brush supplies the climbing bounds, never the rope's visible width.
         let rope_shapes: Vec<_> = world
             .traversal
@@ -2120,6 +2161,7 @@ impl Scene {
                     &fallback,
                     &white,
                     &mut missing,
+                    None,
                 )?;
                 let vertices = surface.frames[0]
                     .iter()

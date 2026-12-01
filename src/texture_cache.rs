@@ -62,11 +62,49 @@ fn eligible(target:u32,level:i32,internal:i32,width:i32,height:i32,border:i32,fo
     target==TEXTURE_2D && level==0 && internal==DXT5 && border==0 && format==RGBA && kind==UNSIGNED_BYTE && !data.is_null()
         && (4..=512).contains(&width) && (4..=512).contains(&height) && (width as u32).is_power_of_two() && (height as u32).is_power_of_two()
 }
+#[cfg(target_os = "vita")]
+thread_local! {
+    static PREPARED: std::cell::RefCell<Option<(i32, i32, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Only the single owner-thread upload in this scope can consume these bytes.
+#[cfg(target_os = "vita")]
+pub(crate) fn with_prepared<T>(width: u16, height: u16, bytes: Option<Vec<u8>>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { PREPARED.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+    PREPARED.with(|slot| slot.replace(bytes.map(|bytes| (width.into(), height.into(), bytes))));
+    let _reset = Reset;
+    f()
+}
+
+unsafe fn upload_preswizzled(width: i32, height: i32, bytes: &[u8]) -> bool {
+    api::upload(TEXTURE_2D, 0, DXT5, width, height, 0, RGBA, UNSIGNED_BYTE, std::ptr::null());
+    let destination = api::vglGetTexDataPointer(TEXTURE_2D);
+    if destination.is_null() { return false; }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.cast(), bytes.len());
+    true
+}
+
 /// Runs after Miniquad's immutable-upload shim chooses DXT5. Dynamic images,
 /// render targets, fonts, movies and NPOT inputs keep their existing upload path.
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_glTexImage2D(target:u32,level:i32,internal:i32,width:i32,height:i32,border:i32,format:u32,kind:u32,data:*const c_void) {
-    if !eligible(target,level,internal,width,height,border,format,kind,data) || !enabled() {
+    let eligible = eligible(target,level,internal,width,height,border,format,kind,data);
+    #[cfg(target_os = "vita")]
+    if eligible {
+        let prepared = PREPARED.with(|slot| slot.borrow_mut().take());
+        if let Some((w, h, bytes)) = prepared {
+            if (w, h) == (width, height) && bytes.len() == (w * h) as usize
+                && upload_preswizzled(w, h, &bytes)
+            {
+                return;
+            }
+        }
+    }
+    if !eligible || !enabled() {
         api::upload(target,level,internal,width,height,border,format,kind,data);return;
     }
     let start=Instant::now(); let size=width as usize*height as usize;
@@ -76,10 +114,7 @@ pub unsafe extern "C" fn __wrap_glTexImage2D(target:u32,level:i32,internal:i32,w
     if let Some(binary)=shader_cache::read(&file,&key).filter(|b|b.len()==size) {
         // Allocate with the same format and dimensions, but no compression work.
         // The public pointer addresses the initialized driver-owned GPU allocation.
-        api::upload(target,level,internal,width,height,border,format,kind,std::ptr::null());
-        let destination=api::vglGetTexDataPointer(target);
-        if !destination.is_null() {
-            std::ptr::copy_nonoverlapping(binary.as_ptr(),destination.cast(),size);
+        if upload_preswizzled(width, height, &binary) {
             eprintln!("[lg/texture-cache] key={} cache=disk bytes={size} elapsed_ms={:.3}",shader_cache::hex(&key),start.elapsed().as_secs_f64()*1000.);return;
         }
         eprintln!("[lg/texture-cache] key={} allocation_failed fallback=compress",shader_cache::hex(&key));

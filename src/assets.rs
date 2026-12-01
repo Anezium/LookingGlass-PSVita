@@ -184,6 +184,9 @@ impl Assets {
     pub fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(&normalize(name))
     }
+    pub(crate) fn entry_size(&self, name: &str) -> Option<u64> {
+        self.entries.get(&normalize(name)).map(|&(_, _, size, _)| size)
+    }
     pub fn pack_count(&self) -> usize {
         self.packs.len()
     }

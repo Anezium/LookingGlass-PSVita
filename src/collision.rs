@@ -1016,6 +1016,15 @@ pub struct World {
 #[derive(Clone, Copy, Debug)]
 struct StaticSource { mask: i32, accelerate: bool, released: bool }
 
+/// Only map-derived data crosses a restore. Traversal has live enable flags,
+/// and none of the dynamic geometry, counters or caches is carried over.
+pub(crate) struct RetryCollision {
+    geometry: std::sync::Arc<StaticGeometry>,
+    liquids: Vec<(i32, Hull)>,
+    brush_count: usize,
+    patch_count: usize,
+}
+
 /// Sight traces reused inside one `with_sight_reuse` scope. The scope holds a
 /// shared borrow of its World, so no geometry can be published while entries
 /// exist; they are cleared on exit and by every solid mutation. The capacity is
@@ -1542,6 +1551,25 @@ impl World {
     pub fn from_bsp(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, PLAYER_MASK, true)
     }
+
+    pub(crate) fn take_retry_collision(&mut self) -> Option<RetryCollision> {
+        self.static_source.filter(|source|
+            source.mask == PLAYER_MASK && source.accelerate && !source.released)?;
+        Some(RetryCollision {
+            geometry: self.static_geometry.clone(),
+            liquids: std::mem::take(&mut self.liquids),
+            brush_count: self.brush_count,
+            patch_count: self.patch_count,
+        })
+    }
+
+    pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
+        let Some(collision) = collision else { return Self::from_bsp(map); };
+        eprintln!("[lg/collision] retry_static=reused");
+        crate::phase_census::solid_publication();
+        Self::with_static(map, PLAYER_MASK, true, collision)
+    }
+
     /// Scripted actors use solid and monster-clip, not Alice's player-only clips.
     pub fn actor_world(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, 1 | 0x20000, true)
@@ -1653,7 +1681,12 @@ impl World {
         let _r13_memory = crate::allocation_census::Scope::new(3);
         let (hulls, liquids, brush_count) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
-        let static_geometry = StaticGeometry::shared_or_built(hulls, accelerate);
+        let geometry = StaticGeometry::shared_or_built(hulls, accelerate);
+        Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
+    }
+
+    fn with_static(map: &Bsp, mask: i32, accelerate: bool, data: RetryCollision) -> Result<Self> {
+        let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
             npc_sight_cache: std::cell::RefCell::default(),
