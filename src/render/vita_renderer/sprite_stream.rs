@@ -12,7 +12,7 @@
 //! Covered: retained world batches whose deforms carry a Sprite and nothing that would
 //! compose differently with the billboard - no wave/bulge/move deform (the shader applies
 //! those to the billboarded positions, the desktop applies them before the billboard), no
-//! scripted motion or model matrix, no vertex animation. A batch left out stays frozen and
+//! scripted motion or vertex animation. Model matrices need the mover_sprites option. A batch left out stays frozen and
 //! is counted in the load log. The jlair2 sky-room sprites take the same change inside
 //! the sky set's own stream: the corners are posed to world space, faced to the world
 //! camera, and posed back, which is what the desktop's per-batch portal transform did
@@ -33,8 +33,20 @@ pub(super) struct Quad {
 pub(super) struct PendingSprites {
     pub quads: Vec<Quad>,
 }
-/// The whole map's world autosprites: one stream buffer pair plus the quads that drive it.
+/// Consecutive quads attached to one inline model.
+struct MoverQuads {
+    model: usize,
+    range: std::ops::Range<usize>,
+    last_pose: Option<(Vec3, Quat)>,
+}
+impl MoverQuads {
+    fn pose(&self, transforms: &[(usize, Vec3, Quat)]) -> Option<(Vec3, Quat)> {
+        transforms.iter().find(|t| t.0 == self.model).map(|t| (t.1, t.2))
+    }
+}
+/// One stream buffer pair for the map's eligible world autosprites.
 pub(super) struct SpriteStream {
+    movers: Vec<MoverQuads>,
     vertex: BufferId,
     index: BufferId,
     pub(super) template: Vec<WorldVertex>,
@@ -58,7 +70,7 @@ impl SpriteStream {
         resources.buffers.extend([vertex, index]);
         let bytes = template.len() * std::mem::size_of::<WorldVertex>() + indices.len() * 2;
         Self {
-            vertex, index, template, quads, bytes, camera: None,
+            vertex, index, template, quads, bytes, camera: None, movers: Vec::new(),
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             indices,
         }
@@ -69,14 +81,26 @@ impl SpriteStream {
     pub(super) fn vertices(&self) -> usize { self.template.len() }
     /// Only the alpha pass can reference these buffers. An unchanged eye can reuse the
     /// previous upload even when the simulation clock advances or all groups go offscreen.
-    pub(super) fn needs_rewrite(&self, camera: Vec3, order: &[(f32, usize)], groups: &[Group]) -> bool {
-        self.camera != Some(camera.to_array().map(f32::to_bits))
+    pub(super) fn needs_rewrite(&self, camera: Vec3, order: &[(f32, usize)], groups: &[Group], transforms: &[(usize, Vec3, Quat)]) -> bool {
+        (self.camera != Some(camera.to_array().map(f32::to_bits))
+            || self.movers.iter().any(|m| m.last_pose != m.pose(transforms)))
             && order.iter().any(|&(_, id)| groups[id].bindings.index_buffer == self.index)
     }
-    pub(super) fn rewrite(&mut self, ctx: &mut dyn RenderingBackend, camera: Vec3) -> usize {
+    pub(super) fn rewrite(&mut self, ctx: &mut dyn RenderingBackend, camera: Vec3, transforms: &[(usize, Vec3, Quat)]) -> usize {
         for quad in &self.quads {
             for (id, position) in quad.ids.iter().zip(reface(quad, camera)) {
                 self.template[*id as usize].position = position.to_array();
+            }
+        }
+        for mover in &mut self.movers {
+            mover.last_pose = mover.pose(transforms);
+            let Some((origin, rotation)) = mover.last_pose else { continue };
+            let pose = Mat4::from_rotation_translation(rotation, origin);
+            let inverse = pose.inverse();
+            for quad in &self.quads[mover.range.clone()] {
+                for (id, position) in quad.ids.iter().zip(reface_through(quad, camera, pose, inverse)) {
+                    self.template[*id as usize].position = position.to_array();
+                }
             }
         }
         ctx.buffer_update(self.vertex, BufferSource::slice(&self.template));
@@ -91,8 +115,8 @@ impl SpriteStream {
 /// A batch with an opaque stage stays together in immutable storage. The opaque list
 /// can cache the backing address for direct GXM draws, and later stages may depth-test
 /// against that batch's opaque geometry.
-pub(super) fn world_sprite_lock(batch: &crate::render::Batch) -> Option<bool> {
-    if batch.animation.is_some() || batch.motion.is_some() || batch.model.is_some()
+pub(super) fn world_sprite_lock(batch: &crate::render::Batch, movers: bool) -> Option<bool> {
+    if batch.animation.is_some() || batch.motion.is_some() || (batch.model.is_some() && !movers)
         || batch.deforms.iter().any(|d| matches!(d, Deform::Wave(..) | Deform::Move(..) | Deform::Bulge(..)))
         || batch.layers.iter().any(|layer| opaque_stage(&layer.spec))
     {
@@ -209,6 +233,7 @@ pub(super) fn build(ctx: &mut dyn RenderingBackend, resources: &mut Construction
     let mut template: Vec<WorldVertex> = Vec::new();
     let mut indices: Vec<u16> = Vec::new();
     let mut quads: Vec<Quad> = Vec::new();
+    let mut movers = Vec::new();
     let mut ranges = vec![None; pending.len()];
     for (id, p) in pending.iter_mut().enumerate() {
         let Some(sprite) = p.sprite.as_mut() else { continue };
@@ -221,6 +246,9 @@ pub(super) fn build(ctx: &mut dyn RenderingBackend, resources: &mut Construction
         template.append(&mut p.geometry.vertices);
         let base = indices.len() as i32;
         indices.extend(p.geometry.indices.drain(..).map(|id| id + offset as u16));
+        if let Some(model) = p.recipe.model {
+            movers.push(MoverQuads { model, range: quads.len()..quads.len() + batch_quads.len(), last_pose: None });
+        }
         for quad in batch_quads {
             quads.push(Quad { ids: quad.ids.map(|id| (id as usize + offset) as u16), ..quad });
         }
@@ -229,7 +257,8 @@ pub(super) fn build(ctx: &mut dyn RenderingBackend, resources: &mut Construction
     if template.is_empty() || indices.is_empty() {
         return Ok((None, ranges));
     }
-    let stream = SpriteStream::new(ctx, resources, template, indices, quads);
+    let mut stream = SpriteStream::new(ctx, resources, template, indices, quads);
+    stream.movers = movers;
     Ok((Some(stream), ranges))
 }
 
@@ -272,19 +301,23 @@ mod tests {
         let mut batch = quad_batch([Vec3::ZERO; 4], &[]);
         let layer = |spec| crate::render::Layer { spec, textures: Vec::new(), material: 0, lit: false };
         batch.layers.push(layer(Stage { blend: Blend::Add, ..Stage::default() }));
-        assert_eq!(world_sprite_lock(&batch), Some(false));
+        assert_eq!(world_sprite_lock(&batch, false), Some(false));
 
+        batch.model = Some(7);
+        assert_eq!(world_sprite_lock(&batch, false), None);
+        assert_eq!(world_sprite_lock(&batch, true), Some(false));
+        batch.model = None;
         batch.layers.push(layer(Stage { blend: Blend::Opaque, ..Stage::default() }));
-        assert_eq!(world_sprite_lock(&batch), None);
+        assert_eq!(world_sprite_lock(&batch, false), None);
 
         let cutout = &mut batch.layers[1].spec;
         cutout.blend = Blend::Alpha;
         cutout.alpha_test = 2;
         cutout.depth_write = true;
-        assert_eq!(world_sprite_lock(&batch), None);
+        assert_eq!(world_sprite_lock(&batch, false), None);
 
         batch.layers[1].spec.depth_write = false;
-        assert_eq!(world_sprite_lock(&batch), Some(false));
+        assert_eq!(world_sprite_lock(&batch, false), Some(false));
     }
 
     #[test]

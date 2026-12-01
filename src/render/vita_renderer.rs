@@ -599,6 +599,9 @@ pub struct Config {
     /// Stream one small decorative clip on maps with exactly one animated world surface.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub single_ambient_clip: bool,
+    /// Re-face eligible transparent sprite quads attached to rigid inline models.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mover_sprites: bool,
     /// Expose Brightness when the single upscale pass is active.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gamma_option: bool,
@@ -971,6 +974,7 @@ impl Default for Config {
             logo_films: false,
             pack_language: None,
             single_ambient_clip: false,
+            mover_sprites: false,
             gamma_option: false,
             hide_pc_video_options: false,
             audio_pcm_worker: false,
@@ -2122,7 +2126,7 @@ impl Renderer {
                 .filter(|d| matches!(d, Deform::Sprite(_) | Deform::WaveNormal(..)))
                 .count()
                 + b.deforms.len().saturating_sub(1);
-            let sprite_locked = if c.autosprite_live { sprite_stream::world_sprite_lock(b) } else { None };
+            let sprite_locked = if c.autosprite_live { sprite_stream::world_sprite_lock(b, c.mover_sprites) } else { None };
             let sprite = sprite_locked.is_some();
             if c.autosprite_live && b.deforms.iter().any(|d| matches!(d, Deform::Sprite(_))) {
                 if sprite { autosprite_streamed += 1; } else { autosprite_frozen += 1; }
@@ -3250,11 +3254,11 @@ impl Renderer {
         // The alpha list has passed PVS, frustum and pixel-size culling. Upload before
         // either direct alpha draws or the later retained FX submission reads the stream.
         if let Some(sprites) = self.sprites.as_mut().filter(|sprites| {
-            alpha && sprites.needs_rewrite(eye, &self.alpha_order, &self.groups)
+            alpha && sprites.needs_rewrite(eye, &self.alpha_order, &self.groups, transforms)
         }) {
             let started = MetricInstant::now();
             let gl = unsafe { get_internal_gl() };
-            let bytes = sprites.rewrite(gl.quad_context, eye);
+            let bytes = sprites.rewrite(gl.quad_context, eye, transforms);
             count("vita_world_autosprite_rewrite_ns", started.elapsed().as_nanos() as u64);
             count("vita_world_autosprite_upload_bytes", bytes as u64);
         }
