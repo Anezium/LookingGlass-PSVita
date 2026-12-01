@@ -239,3 +239,21 @@ fn healthy_reads_make_the_same_file_calls_with_the_key_on() {
     }
     assert_eq!(counts[0], counts[1]);
 }
+
+#[test]
+fn language_pack_overrides_shared_entries_and_identifies_the_save_corpus() {
+    let corpus = corpus("language");
+    let mut english = Assets::open(&corpus.dir).unwrap();
+    let fingerprint = english.fingerprint().unwrap();
+    let loc = corpus.dir.join("loc");
+    fs::create_dir(&loc).unwrap();
+    write_pack(&loc.join("base_f.pk3"), &[(SHARED, b"fr", false)]);
+
+    let mut french = Assets::open_localized(&corpus.dir, false, Some(PackLanguage::French)).unwrap();
+    assert_eq!(french.read(SHARED).unwrap(), b"fr");
+    assert_eq!(french.read(OTHER).unwrap(), corpus.files[OTHER]);
+    assert_ne!(french.fingerprint().unwrap(), fingerprint);
+    let mut off = Assets::open_localized(&corpus.dir, false, None).unwrap();
+    assert_eq!(off.fingerprint().unwrap(), fingerprint);
+    assert!(Assets::open_localized(&corpus.dir, false, Some(PackLanguage::German)).is_err());
+}

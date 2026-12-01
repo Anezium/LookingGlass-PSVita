@@ -593,6 +593,9 @@ pub struct Config {
     /// Play publisher and developer films before the front end.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub logo_films: bool,
+    /// Optional original localization archive mounted after the base packs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_language: Option<crate::assets::PackLanguage>,
     /// Expose Brightness when the single upscale pass is active.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gamma_option: bool,
@@ -963,6 +966,7 @@ impl Default for Config {
             startup_splash:false,
             story_film_bypass: false,
             logo_films: false,
+            pack_language: None,
             gamma_option: false,
             hide_pc_video_options: false,
             audio_pcm_worker: false,

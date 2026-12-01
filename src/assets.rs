@@ -29,6 +29,24 @@ pub struct Assets {
     pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackLanguage {
+    French,
+    German,
+    Spanish,
+}
+
+impl PackLanguage {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::French => "base_f.pk3",
+            Self::German => "base_g.pk3",
+            Self::Spanish => "base_s.pk3",
+        }
+    }
+}
+
 impl Assets {
     /// Stable identity of the mounted, override-resolved corpus, independent of its folder.
     /// Central-directory CRC/size metadata avoids decoding every asset at startup.
@@ -57,6 +75,10 @@ impl Assets {
     /// Mount with `pk3_reopen_on_enodev`. The recovery exists on Vita (and in unit tests);
     /// elsewhere the key is accepted and the original I/O path is kept.
     pub fn open_with(base: &Path, reopen: bool) -> Result<Self> {
+        Self::open_localized(base, reopen, None)
+    }
+
+    pub fn open_localized(base: &Path, reopen: bool, language: Option<PackLanguage>) -> Result<Self> {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
         let mount_start=std::time::Instant::now();
         eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
@@ -74,6 +96,9 @@ impl Assets {
         eprintln!("[lg/startup] pk3_directory done packs={} elapsed_ms={:.3}",paths.len(),mount_start.elapsed().as_secs_f64()*1000.);
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
+        }
+        if let Some(language) = language {
+            paths.push(base.join("loc").join(language.filename()));
         }
         let mut entries = BTreeMap::new();
         let mut packs = Vec::new();

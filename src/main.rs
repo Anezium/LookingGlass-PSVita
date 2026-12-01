@@ -745,6 +745,9 @@ fn run() -> Result<()> {
     let reopen = render::vita_renderer::config().pk3_reopen_on_enodev;
     #[cfg(not(feature = "vita_renderer"))]
     let reopen = false;
+    #[cfg(feature = "vita_renderer")]
+    let mut assets = Assets::open_localized(&o.data, reopen, render::vita_renderer::config().pack_language)?;
+    #[cfg(not(feature = "vita_renderer"))]
     let mut assets = Assets::open_with(&o.data, reopen)?;
     #[cfg(feature = "vita_renderer")]
     render::vita_renderer::config().warn_unknown_maps(&assets);
