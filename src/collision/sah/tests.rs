@@ -303,6 +303,48 @@ fn probe(world: &World) -> Vec<[u32; 6]> {
         .collect()
 }
 #[test]
+fn retry_collision_reuses_only_static_data() {
+    let _reset = SwitchReset;
+    let Some(mut assets) = shipped_assets() else { return; };
+    crate::collision::set_sah_enabled_for_test(Some(true));
+    // Build an independent, cold geometry as the comparison arm.
+    crate::collision::set_geometry_share_for_test(Some(false));
+    for name in ["hedge3", "potears1", "gvillage"] {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp")).unwrap()).unwrap();
+        let fresh = World::from_bsp(&map).unwrap();
+        let mut live = World::from_bsp(&map).unwrap();
+        let geometry = live.static_geometry.clone();
+        let obstacle = Collider::box_bounds(Vec3::splat(-8.), Vec3::splat(8.));
+        live.set_dynamic(vec![obstacle.clone()]);
+        live.set_settled_supports(vec![obstacle.clone()]);
+        live.set_dynamic_liquids(vec![Liquid { contents: 8, volume: obstacle }]);
+        live.set_weapon_obstacles(vec![crate::combat::Target {
+            id: 7, center: Vec3::ZERO, half: Vec3::ONE,
+        }]);
+        live.query_cache_active.set(true);
+        live.flight_counts.set([1; 4]);
+        for rope in &mut live.traversal.ropes { rope.enabled = false; }
+        let reuse = live.take_retry_collision().expect("map player collision");
+        drop(live);
+        let retry = World::from_bsp_retry(&map, Some(reuse)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&geometry, &retry.static_geometry));
+        assert!(crate::collision::same_bits(&fresh.static_geometry.hulls, &retry.static_geometry.hulls));
+        assert_eq!((fresh.brush_count, fresh.patch_count), (retry.brush_count, retry.patch_count));
+        assert_eq!(fresh.liquids.len(), retry.liquids.len());
+        for ((contents, a), (other, b)) in fresh.liquids.iter().zip(&retry.liquids) {
+            assert_eq!(contents, other);
+            assert!(crate::collision::same_bits(std::slice::from_ref(a), std::slice::from_ref(b)));
+        }
+        assert_eq!(format!("{:?}", fresh.traversal), format!("{:?}", retry.traversal));
+        assert!(retry.dynamic.is_empty() && retry.settled_supports.is_empty());
+        assert!(retry.dynamic_liquids.is_empty() && retry.weapon_obstacles.is_empty());
+        assert!(retry.query_cache.borrow().is_empty() && !retry.query_cache_active.get());
+        assert_eq!(retry.flight_counts.get(), [0; 4]);
+        assert_eq!(probe(&fresh), probe(&retry), "{name}");
+        eprintln!("RETRY_COLLISION_FIELDS map={name} sweep_fields_exact=192");
+    }
+}
+#[test]
 fn transition_releases_pool_static_worlds_and_rollback_restores_them_bit_identical() {
     let _reset = SwitchReset;
     let Some(mut assets) = shipped_assets() else { return; };
