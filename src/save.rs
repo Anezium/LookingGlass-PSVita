@@ -575,9 +575,22 @@ impl Store {
         let backup = self.path(slot, true);
         let usable = match File::open(&primary) {
             Ok(file) => {
-                let bytes = read_primary(file)
-                    .with_context(|| format!("Could not read {}", primary.display()))?;
-                self.decode(&bytes).is_ok()
+                // A primary over the size limit can never load, so the slot reads its
+                // backup: treat it as not usable and delete it first. Any other read
+                // failure, a stale descriptor after suspend (ENODEV) included, still
+                // aborts the delete.
+                if file
+                    .metadata()
+                    .with_context(|| format!("Could not read {}", primary.display()))?
+                    .len()
+                    > LIMIT
+                {
+                    false
+                } else {
+                    let bytes = read_primary(file)
+                        .with_context(|| format!("Could not read {}", primary.display()))?;
+                    self.decode(&bytes).is_ok()
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e).with_context(|| format!("Could not open {}", primary.display())),
@@ -1694,6 +1707,47 @@ pub(crate) mod tests {
         assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(19));
         assert_eq!(files(&scratch.0), before);
         assert_eq!(store.read(Slot::One).unwrap().saved_at, 8_000);
+    }
+    #[test]
+    fn an_oversized_primary_is_not_usable_and_is_deleted_first() {
+        let scratch = format12::Scratch::new("delete-oversized");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        // Over the limit the slot loads from its backup, so the primary goes first.
+        fs::write(store.path(Slot::One, false), vec![b'x'; LIMIT as usize + 1]).unwrap();
+        let shown = store.read(Slot::One).unwrap();
+        assert!(shown.backup);
+        assert_eq!(shown.saved_at, 7_000);
+        let [first, last] = store.delete_order(Slot::One, read_limited_file).unwrap();
+        assert_eq!((first, last), (store.path(Slot::One, false), store.path(Slot::One, true)));
+        store.delete(Slot::One).unwrap();
+        assert!(!store.exists(Slot::One));
+        assert!(store.read(Slot::One).is_err());
+        assert!(files(&scratch.0).is_empty());
+    }
+    #[test]
+    fn an_enodev_primary_read_still_refuses_the_delete() {
+        let scratch = format12::Scratch::new("delete-enodev");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        let before = files(&scratch.0);
+        let err = store
+            .delete_order(Slot::One, |_| {
+                Err(std::io::Error::from_raw_os_error(19).into())
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Could not read"));
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(19));
+        assert_eq!(files(&scratch.0), before);
+        // With the fault cleared the same slot deletes normally.
+        store.delete(Slot::One).unwrap();
+        assert!(files(&scratch.0).is_empty());
     }
     #[test]
     fn a_failed_unlink_leaves_the_slot_as_it_was() {
