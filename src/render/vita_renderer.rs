@@ -1295,22 +1295,30 @@ fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
     config.validate()?;
     Ok((config, rejected))
 }
-/// The production read/parse path. Missing files follow the platform policy;
-/// rejected supplied files recover with the compiled release profile.
+/// Read a private renderer config, recovering rejected files with the release profile.
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
+    use std::borrow::Cow;
+
     let start = std::time::Instant::now();
     eprintln!("[lg/startup] renderer_config read begin path={}", path.display());
-    let release = include_bytes!("../../configs/PL-release.json");
-    let fallback = include_bytes!("../../configs/PL-v12-ship.json");
-    let Some(bytes) = crate::config_input::read(path, missing, fallback)?
-        else { return Ok(Config::default()) };
-    if matches!(bytes, std::borrow::Cow::Borrowed(_)) {
-        eprintln!("[lg/vita-renderer] missing config {}; source=compiled-release", path.display());
-    }
+    let release: &[u8] = include_bytes!("../../configs/PL-v12-ship.json");
+    let bytes = match crate::config_input::read(path, missing, release) {
+        Ok(Some(bytes)) => {
+            if matches!(bytes, Cow::Borrowed(_)) {
+                eprintln!("[lg/vita-renderer] missing config {}; source=compiled-release reason=missing", path.display());
+            }
+            bytes
+        }
+        Ok(None) => return Ok(Config::default()),
+        Err(error) => {
+            eprintln!("[lg/vita-renderer] unreadable config {}: {error}; source=compiled-release reason=unreadable", path.display());
+            Cow::Borrowed(release)
+        }
+    };
     eprintln!("[lg/startup] renderer_config read done bytes={} elapsed_ms={:.3}; parse begin", bytes.len(), start.elapsed().as_secs_f64()*1000.);
     let (c, rejected) = match parse_runtime_config(&bytes) {
-        Err(e) if matches!(bytes, std::borrow::Cow::Owned(_)) => {
-            eprintln!("[lg/vita-renderer] invalid config {}: {e:#}; using compiled release", path.display());
+        Err(error) if matches!(bytes, Cow::Owned(_)) => {
+            eprintln!("[lg/vita-renderer] invalid config {}: {error:#}; source=compiled-release reason=invalid", path.display());
             parse_runtime_config(release)?
         }
         result => result?,
@@ -4549,16 +4557,19 @@ mod tests {
         assert_eq!(recovered.log_frame_time_every, Config::default().log_frame_time_every);
         assert!(recovered.world_list_submit);
         assert_eq!(std::fs::read(&supplied).unwrap(), bad_cadence);
-        let recovery = value(parse_runtime_config(include_bytes!("../../configs/PL-release.json")).unwrap().0);
         for bytes in [b"{".as_slice(), br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#] {
             std::fs::write(&supplied, bytes).unwrap();
             for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
-                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), recovery);
+                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), expected);
                 assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
             }
         }
+        let unreadable = dir.0.join("directory-in-place-of-config.json");
+        std::fs::create_dir(&unreadable).unwrap();
         for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
-            assert!(read_runtime_config(&dir.0, policy).is_err(), "non-NotFound I/O errors must propagate");
+            assert_eq!(value(read_runtime_config(&unreadable, policy).unwrap()), expected);
+            assert!(unreadable.is_dir());
+            assert_eq!(std::fs::read_dir(&unreadable).unwrap().count(), 0);
         }
     }
     #[test]
