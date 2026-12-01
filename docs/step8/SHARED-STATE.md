@@ -684,6 +684,10 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/texture.rs:180` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 181. |
 | `src/texture.rs:180` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture.rs:402` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/render/texture_prep.rs:28` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
+| `src/render/texture_prep.rs:248` | `VERIFY` | diagnostic | Host probe only. Immutable verification toggle, read by the graphics owner during scene construction. |
+| `src/texture_cache.rs:66` | `thread_local!` | cache | Vita-only owner upload handoff. The CPU worker sends owned bytes through the scene-local channel and never accesses GL TLS. |
+| `src/texture_cache.rs:67` | `PREPARED` | cache | The graphics owner provides one precompressed payload for the scoped texture upload. The GL shim consumes it or the scope guard drops it. |
 | `src/texture_cache.rs:17` | `fast_texture_compression` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture_cache.rs:26` | `MOCK` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 29. |
 | `src/texture_cache.rs:26` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
