@@ -51,6 +51,15 @@ impl Handle {
     }
 }
 
+// Retain the local header and the start of its compressed payload across ZIP's
+// small reads and virtual seeks. Large reads still go straight to the descriptor.
+const READ_AHEAD: usize = 8192;
+struct ReadAhead {
+    start: u64,
+    len: usize,
+    bytes: Box<[u8]>,
+}
+
 pub(super) struct PackReader {
     file: Handle,
     /// The pack to reopen after ENODEV (`pk3_reopen_on_enodev`). None keeps the original I/O path.
@@ -63,6 +72,7 @@ pub(super) struct PackReader {
     tail: Vec<u8>,
     directory_start: u64,
     directory: Vec<u8>,
+    read_ahead: Option<ReadAhead>,
     #[cfg(test)]
     pub reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -83,6 +93,7 @@ impl PackReader {
             file, reopen, mounted_mtime, len, pos: 0, file_pos: u64::MAX,
             tail_start: len.saturating_sub(TAIL),
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
+            read_ahead: None,
             #[cfg(test)]
             reads: Default::default(),
         };
@@ -152,16 +163,47 @@ impl Read for PackReader {
             output[..count].copy_from_slice(&bytes[offset..offset + count]);
             count
         } else {
-            match self.physical_read(output) {
-                Ok(count) => count,
-                Err((op, error)) => self.reopen_and_retry(output, op, error)?,
-            }
+            self.read_payload(output)?
         };
         self.pos += count as u64;
         Ok(count)
     }
 }
 impl PackReader {
+    fn read_payload(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if let Some(mut buffer) = self.read_ahead.take() {
+            if let Some(offset) = self.pos.checked_sub(buffer.start).filter(|&i| i < buffer.len as u64) {
+                let offset = offset as usize;
+                let count = output.len().min(buffer.len - offset);
+                output[..count].copy_from_slice(&buffer.bytes[offset..offset + count]);
+                self.read_ahead = Some(buffer);
+                return Ok(count);
+            }
+            if output.len() <= 512 {
+                buffer.start = self.pos;
+                buffer.len = 0;
+                let result = self.read_physical(&mut buffer.bytes);
+                let result = result.map(|available| {
+                    buffer.len = available;
+                    let count = output.len().min(available);
+                    output[..count].copy_from_slice(&buffer.bytes[..count]);
+                    count
+                });
+                self.read_ahead = Some(buffer);
+                return result;
+            }
+            self.read_ahead = Some(buffer);
+        }
+        self.read_physical(output)
+    }
+
+    fn read_physical(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        match self.physical_read(output) {
+            Ok(count) => Ok(count),
+            Err((op, error)) => self.reopen_and_retry(output, op, error),
+        }
+    }
+
     fn physical_read(&mut self, output: &mut [u8]) -> Result<usize, (&'static str, io::Error)> {
         self.seek_file(self.pos).map_err(|e| ("seek", e))?;
         self.file_read(output).map_err(|e| ("read", e))
@@ -308,9 +350,19 @@ pub(super) fn open(file: File) -> Result<(ZipArchive<PackReader>, Vec<Metadata>)
     open_reader(PackReader::new(file)?)
 }
 /// Mount `path` from its already opened descriptor; `reopen` arms the ENODEV recovery.
+#[cfg(test)]
 pub(super) fn open_mounted(file: Handle, path: &Path, reopen: bool)
     -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
-    open_reader(PackReader::with(file, reopen.then(|| path.to_path_buf()))?)
+    open_mounted_configured(file, path, reopen, false)
+}
+
+pub(super) fn open_mounted_configured(file: Handle, path: &Path, reopen: bool, buffered: bool)
+    -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
+    let mut reader = PackReader::with(file, reopen.then(|| path.to_path_buf()))?;
+    if buffered {
+        reader.read_ahead = Some(ReadAhead { start: 0, len: 0, bytes: vec![0; READ_AHEAD].into_boxed_slice() });
+    }
+    open_reader(reader)
 }
 #[cfg(test)]
 pub(super) fn open_counted(file: File) -> Result<(ZipArchive<PackReader>, Vec<Metadata>, usize)> {

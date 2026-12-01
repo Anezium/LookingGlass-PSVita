@@ -52,11 +52,16 @@ impl Assets {
     /// The original mount, used by tests and tools; the game mounts through `open_with`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(base: &Path) -> Result<Self> {
-        Self::open_with(base, false)
+        Self::open_configured(base, false, false)
     }
     /// Mount with `pk3_reopen_on_enodev`. The recovery exists on Vita (and in unit tests);
     /// elsewhere the key is accepted and the original I/O path is kept.
+    #[cfg(test)]
     pub fn open_with(base: &Path, reopen: bool) -> Result<Self> {
+        Self::open_configured(base, reopen, false)
+    }
+
+    pub fn open_configured(base: &Path, reopen: bool, buffered: bool) -> Result<Self> {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
         let mount_start=std::time::Instant::now();
         eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
@@ -82,7 +87,7 @@ impl Assets {
             eprintln!("[lg/startup] pk3_open begin file={}",path.display());
             let file=pk3::Handle::open(path)?;
             eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
-            let (pack, metadata) = pk3::open_mounted(file, path, reopen)
+            let (pack, metadata) = pk3::open_mounted_configured(file, path, reopen, buffered)
                 .with_context(|| format!("Invalid PK3: {}", path.display()))?;
             eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
             let p = packs.len();

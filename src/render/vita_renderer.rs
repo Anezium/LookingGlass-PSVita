@@ -182,6 +182,9 @@ pub struct Config {
     /// Build identical patch hulls and spatial trees with less allocation and repeated work.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub collision_build_fast: bool,
+    /// Reuse SAH bin range counts and bounds during load.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub collision_sah_prefix: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
     /// Keep certified unchanged source ranges in a partially changing merge.
@@ -632,6 +635,9 @@ pub struct Config {
     /// rodio path. Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wav_direct_decode: bool,
+    /// Skip per-clip preload heap snapshots during level audio installation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_audio_summary_only: bool,
     pub audio_block_mix: bool,
     pub audio_preresample: bool,
     pub audio_block_parameters: bool,
@@ -746,6 +752,9 @@ pub struct Config {
     /// offset. Healthy reads make no extra file calls. Read before the mount. Default off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pk3_reopen_on_enodev: bool,
+    /// Read ahead for small reads from mounted PK3 files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_pk3_buffer: bool,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -847,6 +856,7 @@ impl Default for Config {
             sim_dynamic_buckets: false,
             collision_sah: true,
             collision_build_fast: false,
+            collision_sah_prefix: false,
             fx_merge_local_reuse: true,
             fx_merge_ranges: false,
             fx_cpu_inline: false,
@@ -976,6 +986,7 @@ impl Default for Config {
             audio_player_prefetch: false,
             voice_wav_cap_1_25: false,
             wav_direct_decode: false,
+            load_audio_summary_only: false,
             audio_block_mix: false,
             audio_preresample: false,
             audio_block_parameters: false,
@@ -1025,6 +1036,7 @@ impl Default for Config {
             #[cfg(target_os = "vita")]
             log_to_card_path: String::new(),
             pk3_reopen_on_enodev: false,
+            load_pk3_buffer: false,
         }
     }
 }

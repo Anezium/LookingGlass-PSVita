@@ -514,14 +514,15 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         for mask in [PLAYER_MASK, 1 | 0x20000] {
             // Both worlds must actually build all fields, including the accelerators.
-            let build = |fast| with_config(|c| {
+            let build = |fast, prefix| with_config(|c| {
                 c.collision_build_fast = fast;
+                c.collision_sah_prefix = prefix;
                 c.collision_geometry_share = false;
                 c.collision_sah = true;
                 c.sim_flight_memo = true;
             }, || World::from_bsp_mask(&map, mask, true));
-            let base = build(false)?;
-            let fast = build(true)?;
+            let base = build(false, false)?;
+            let fast = build(true, true)?;
             println!("Comparing {name} mask={mask:#x}");
             assert_eq!(base.brush_count, fast.brush_count);
             assert_eq!(base.patch_count, fast.patch_count);
