@@ -2573,7 +2573,10 @@ impl Scene {
         transforms: &[(usize, Vec3, Quat)],
     ) {
         #[cfg(feature = "vita_renderer")]
-        if self.retained.is_some() { return; }
+        if let Some(renderer) = self.retained.as_mut() {
+            renderer.update_rope(&mut self.rope_shapes, world, dt, hand, transforms);
+            return;
+        }
         for shape in &mut self.rope_shapes {
             shape.update(
                 dt,

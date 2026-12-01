@@ -742,14 +742,13 @@ fn run() -> Result<()> {
     first_start::check_or_exit(&o.data);
     vita_sim::initialize(&o.save_dir);
     #[cfg(feature = "vita_renderer")]
-    let reopen = render::vita_renderer::config().pk3_reopen_on_enodev;
+    let (reopen, buffered, language) = {
+        let config = render::vita_renderer::config();
+        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language)
+    };
     #[cfg(not(feature = "vita_renderer"))]
-    let reopen = false;
-    #[cfg(feature = "vita_renderer")]
-    let buffered = render::vita_renderer::config().load_pk3_buffer;
-    #[cfg(not(feature = "vita_renderer"))]
-    let buffered = false;
-    let mut assets = Assets::open_configured(&o.data, reopen, buffered)?;
+    let (reopen, buffered, language) = (false, false, None);
+    let mut assets = Assets::open_configured(&o.data, reopen, buffered, language)?;
     #[cfg(feature = "vita_renderer")]
     render::vita_renderer::config().warn_unknown_maps(&assets);
     eprintln!("[lg/startup] assets ready mode={mode}");

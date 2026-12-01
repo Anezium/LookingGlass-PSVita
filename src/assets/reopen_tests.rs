@@ -246,7 +246,7 @@ fn buffered_mounted_reads_keep_entry_bytes_and_reduce_descriptor_calls() {
     for buffered in [false, true] {
         let corpus = corpus(&format!("buffered-counts-{buffered}"));
         let plan = faults::install(&corpus.pak0);
-        let mut assets = Assets::open_configured(&corpus.dir, true, buffered).unwrap();
+        let mut assets = Assets::open_configured(&corpus.dir, true, buffered, None).unwrap();
         let initial_reads = plan.reads.load(SeqCst);
         let initial_seeks = plan.seeks.load(SeqCst);
         for name in [STORED, DEFLATED, OTHER, SHARED, FILM, STORED] {
@@ -263,7 +263,7 @@ fn buffered_mounted_reads_keep_entry_bytes_and_reduce_descriptor_calls() {
 fn buffered_mounted_refill_recovers_from_a_stale_descriptor() {
     let corpus = corpus("buffered-resume");
     let plan = faults::install(&corpus.pak0);
-    let mut assets = Assets::open_configured(&corpus.dir, true, true).unwrap();
+    let mut assets = Assets::open_configured(&corpus.dir, true, true, None).unwrap();
     // The local header read fills the buffer. The stored payload needs a
     // refill well before its CRC, so a stale descriptor must reopen.
     plan.suspend_after_reads.store(1, SeqCst);
@@ -290,4 +290,22 @@ fn art_read_cache_reuses_bytes_only_within_the_install() {
     let reads = plan.reads.load(SeqCst);
     read_exact(&mut assets, &corpus, OTHER);
     assert!(plan.reads.load(SeqCst) > reads);
+}
+
+#[test]
+fn language_pack_overrides_shared_entries_and_identifies_the_save_corpus() {
+    let corpus = corpus("language");
+    let mut english = Assets::open(&corpus.dir).unwrap();
+    let fingerprint = english.fingerprint().unwrap();
+    let loc = corpus.dir.join("loc");
+    fs::create_dir(&loc).unwrap();
+    write_pack(&loc.join("base_f.pk3"), &[(SHARED, b"fr", false)]);
+
+    let mut french = Assets::open_configured(&corpus.dir, false, false, Some(PackLanguage::French)).unwrap();
+    assert_eq!(french.read(SHARED).unwrap(), b"fr");
+    assert_eq!(french.read(OTHER).unwrap(), corpus.files[OTHER]);
+    assert_ne!(french.fingerprint().unwrap(), fingerprint);
+    let mut off = Assets::open_configured(&corpus.dir, false, false, None).unwrap();
+    assert_eq!(off.fingerprint().unwrap(), fingerprint);
+    assert!(Assets::open_configured(&corpus.dir, false, false, Some(PackLanguage::German)).is_err());
 }
