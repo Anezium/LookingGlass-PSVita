@@ -662,6 +662,12 @@ pub struct Config {
     /// Keep the active character's loaded resources across an in-game save restore.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub alice_asset_reuse: bool,
+    /// Reuse immutable player collision only across in-game restores of the same map.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retry_collision_reuse: bool,
+    /// Prepare eligible world textures while the owner builds the scene.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_texture_worker: bool,
     pub route_heading_lock:bool,
     /// Input-only diagnostic: recover recorded world wishes without camera waits.
     pub route_world_wish: bool,
@@ -993,6 +999,8 @@ impl Default for Config {
             texture_cache:"off".into(),
             load_texture_share: false,
             alice_asset_reuse: false,
+            retry_collision_reuse: false,
+            load_texture_worker: false,
             route_heading_lock:true,
             route_world_wish: false,
             replay_record: String::new(),

@@ -2291,6 +2291,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 // The destination build, its install and any rollback share one
                 // cache window; the guard clears it on success and every error.
                 let _share = crate::texture::load_scope();
+                // The live scene and restore both read the same override-resolved map
+                // from this read-only mount. A failed restore drops the payload before
+                // rebuilding the outgoing checkpoint from scratch.
+                #[cfg(feature = "vita_renderer")]
+                let collision = if layout_config.retry_collision_reuse
+                    && destination == maps[current] && !crate::transition_memory::legacy_overlap()
+                {
+                    world.take_retry_collision()
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "vita_renderer"))]
+                let collision = None;
                 let mut outgoing = unload_scene!();
                 #[cfg(feature = "vita_renderer")]
                 let reuse_alice = outgoing.is_none() && layout_config.alice_asset_reuse;
@@ -2305,7 +2318,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 owner_yield!($guards, crate::loading_screen::released());
                 memory.after_release();
                 let reusable = reuse_alice.then_some(&mut outgoing_alice);
-                let result = match owner_yield!($guards, Box::pin(save::Restored::build_transition(&mut assets, incoming, true, reusable))) {
+                let result = match owner_yield!($guards, Box::pin(save::Restored::build_transition(&mut assets, incoming, true, reusable, collision))) {
                     Ok(restored) => {
                         apply_loaded!(restored, $pause, $install, $guards);
                         Ok(())

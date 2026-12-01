@@ -513,10 +513,13 @@ pub fn resolve(
     None
 }
 
+pub(crate) fn read_bytes(assets: &mut Assets, name: &str) -> Result<Vec<u8>> {
+    let _timing = crate::startup::WorkTimer::new(crate::startup::Work::TextureRead);
+    assets.read(name)
+}
+
 pub fn decode(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
-    let read_timing = crate::startup::WorkTimer::new(crate::startup::Work::TextureRead);
-    let bytes = assets.read(name)?;
-    drop(read_timing);
+    let bytes = read_bytes(assets, name)?;
     let _decode_timing = crate::startup::WorkTimer::new(crate::startup::Work::TextureDecode);
     if name.ends_with(".ftx") {
         return decode_ftx(&bytes).with_context(|| name.to_owned());
