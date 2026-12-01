@@ -271,3 +271,23 @@ fn buffered_mounted_refill_recovers_from_a_stale_descriptor() {
     read_exact(&mut assets, &corpus, DEFLATED);
     assert_eq!(reopens(&plan).iter().map(|r| r.2).collect::<Vec<_>>(), [true]);
 }
+
+#[test]
+fn art_read_cache_reuses_bytes_only_within_the_install() {
+    let corpus = corpus("art-read-cache");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_with(&corpus.dir, true).unwrap();
+    assets.with_art_read_cache(|assets| {
+        read_exact(assets, &corpus, OTHER);
+        let reads = plan.reads.load(SeqCst);
+        read_exact(assets, &corpus, OTHER);
+        assert_eq!(plan.reads.load(SeqCst), reads);
+        read_exact(assets, &corpus, SHARED);
+        assert!(assets.read("missing.tik").is_err());
+        Ok(())
+    }).unwrap();
+    assert!(assets.art_read_cache.is_none());
+    let reads = plan.reads.load(SeqCst);
+    read_exact(&mut assets, &corpus, OTHER);
+    assert!(plan.reads.load(SeqCst) > reads);
+}

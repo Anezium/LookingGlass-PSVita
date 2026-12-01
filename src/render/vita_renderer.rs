@@ -755,6 +755,9 @@ pub struct Config {
     /// Read ahead for small reads from mounted PK3 files.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub load_pk3_buffer: bool,
+    /// Reuse small override-resolved asset bytes within one level-art install.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_art_read_cache: bool,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -1037,6 +1040,7 @@ impl Default for Config {
             log_to_card_path: String::new(),
             pk3_reopen_on_enodev: false,
             load_pk3_buffer: false,
+            load_art_read_cache: false,
         }
     }
 }
