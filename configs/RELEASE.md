@@ -1,11 +1,13 @@
 # Compiled release inputs
 
 `PL-v12-ship-cap30.json` and `vita-sim/vita-sim-release.json` are the inputs
-compiled into the production readers. They are selected only when the
-corresponding private file is absent (`NotFound`) on Vita. No file is created.
-Host missing-file defaults, supplied full/partial files, and invalid/read-error
-recovery retain their existing behavior. These inputs do not change serde's
-`Config::default()`.
+compiled into the production readers. On Vita each is selected when its private
+file is absent (`NotFound`). If the renderer file cannot be read or is rejected
+during parsing or validation, the renderer also recovers with `PL-v12-ship-cap30.json`.
+Valid supplied full and partial files use the supplied settings, including
+the existing per-key recovery where available. Host missing-file defaults and
+simulation recovery retain their existing behavior. The readers never write
+the private files. These inputs do not change serde's `Config::default()`.
 
 The v1.2 renderer input keeps the frame report off, with
 `log_frame_time_every` at 0. `PL-release.json` preserves the v1.1 fallback.
@@ -176,8 +178,7 @@ enable `sky_room_sky` to draw the fire-cloud stages visible through the portal
 sky rooms in grounds1 and keep. The retained path uses the live sky room with
 `sky_live` and `sky` enabled and `authored_sky` disabled, as already set in
 both profiles. `Config::validate` imposes no additional constraints for this key.
-The v1.1 profile `PL-release.json`, used to recover from rejected supplied
-renderer files, leaves it off.
+The historical v1.1 profile `PL-release.json` leaves it off.
 
 The 20 renderer keys added after the played RC3 input are explicit neutral
 values: `world_adjacent_batch`, `exact_blends`, `sky_cube_finish`, `fog_sky`,

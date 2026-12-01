@@ -151,7 +151,7 @@ PINNED_FILES = {
     "configs/PL-rc9-release.json": "9dbf482cf40ff440dd74ecc5c6be45aaf5c3cb0b06da3bfc0fe47a4b76466cac",
     "configs/PL-release.json": "0f0e7fd94a076114da5bbfbe6732ca17b4e8bebdaf881fc205cbd41a117f8a29",
     "configs/PL-rc23-release.json": "80321c1e6462a35d99282d775dab006b0616d5455bab1f19d496f4c95d179c27",
-    "configs/RELEASE.md": "3ae34d04c415190b37a20421d0f6fc0a8d4e82833f341b9c8804e20aa78da585",
+    "configs/RELEASE.md": "86d5e2881f828ba8676f48fad428388af6bb23350f47ad8bcc68169bd76592ff",
     "configs/vita-sim/vita-sim-release.json": "fa64b0c5b79c52d8e028f7fc9d0d3dd2eec57b7641dfc8f76b34212bdcb3334b",
     "configs/PL-rc15-release-play.json": "580f73ba3e3bd166fe2362e2e2a9ab229ad2080d0de8f1036b24d80975585c70",
     "configs/PL-rc16-release-play.json": "00b79a6797366e4aca9871883eef74a3aea64d6963f18bac8010c73d6d689677",
