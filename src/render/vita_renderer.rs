@@ -602,6 +602,9 @@ pub struct Config {
     /// Re-face eligible transparent sprite quads attached to rigid inline models.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mover_sprites: bool,
+    /// Stream the single Vale of Tears rope after the player first grabs it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub potears1_rope_strand: bool,
     /// Expose Brightness when the single upscale pass is active.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gamma_option: bool,
@@ -975,6 +978,7 @@ impl Default for Config {
             pack_language: None,
             single_ambient_clip: false,
             mover_sprites: false,
+            potears1_rope_strand: false,
             gamma_option: false,
             hide_pc_video_options: false,
             audio_pcm_worker: false,
@@ -1642,25 +1646,32 @@ struct Recipe {
     /// moves vertices and so decides culling, PVS sources and scheduling; a normal ripple does not.
     wave_normal: Option<Deform>,
 }
-struct AmbientStream {
-    clip: crate::ambient_animation::Frames,
+enum StreamMotion {
+    Ambient { clip: crate::ambient_animation::Frames, time: Option<u32> },
+    Rope { model: usize, active: bool },
+}
+struct SurfaceStream {
+    motion: StreamMotion,
     source_vertices: Vec<u16>,
     vertices: Vec<WorldVertex>,
     buffer: BufferId,
-    time: Option<u32>,
 }
-impl AmbientStream {
-    fn update(&mut self, time: f32, ctx: &mut dyn RenderingBackend) {
-        if self.time == Some(time.to_bits()) { return; }
+impl SurfaceStream {
+    fn upload(&self, counter: &'static str) {
+        let gl = unsafe { get_internal_gl() };
+        gl.quad_context.buffer_update(self.buffer, BufferSource::slice(&self.vertices));
+        count(counter, (self.vertices.len() * std::mem::size_of::<WorldVertex>()) as u64);
+    }
+    fn update_ambient(&mut self, time: f32) {
+        let StreamMotion::Ambient {clip, time: previous} = &mut self.motion else {return};
+        if *previous == Some(time.to_bits()) { return; }
         for (v, &source) in self.vertices.iter_mut().zip(&self.source_vertices) {
-            v.position = self.clip.position(source as usize, time).to_array();
+            v.position = clip.position(source as usize, time).to_array();
         }
-        ctx.buffer_update(self.buffer, BufferSource::slice(&self.vertices));
-        count("vita_world_ambient_upload_bytes", (self.vertices.len() * std::mem::size_of::<WorldVertex>()) as u64);
-        self.time = Some(time.to_bits());
+        *previous = Some(time.to_bits());
+        self.upload("vita_world_ambient_upload_bytes");
     }
 }
-
 struct Pending {
     parameter: usize,
     geometry: Geometry,
@@ -1898,7 +1909,7 @@ pub struct Renderer {
     water_join: Option<water_join::State>,
     /// `autosprite_live`: the map's world autosprite stream, source of its groups' vertices.
     sprites: Option<sprite_stream::SpriteStream>,
-    ambient_stream: Option<AmbientStream>,
+    surface_stream: Option<SurfaceStream>,
     pipelines: Vec<Pipeline>,
     shader: ShaderId,
     low_shader:Option<ShaderId>,
@@ -2058,6 +2069,23 @@ fn diagnostic_batch_skip(b: &super::Batch, scene: &Scene, c: &Config) -> bool {
     })
 }
 impl Renderer {
+    pub(super) fn update_rope(&mut self, shapes: &mut [crate::rope::Strand], world: &crate::collision::World,
+                              dt: f32, hand: Option<(usize, Vec3)>, transforms: &[(usize, Vec3, Quat)]) {
+        let Some(stream) = self.surface_stream.as_mut() else { return };
+        let StreamMotion::Rope {model, active} = &mut stream.motion else { return };
+        let grip = hand.filter(|(id, _)| id == model).map(|(_, p)| p);
+        *active |= grip.is_some();
+        if !*active || dt <= 0. { return; }
+        let Some(shape) = shapes.iter_mut().find(|r| r.model == *model) else { return };
+        let Some((_, origin, rotation)) = transforms.iter().find(|(id, _, _)| id == model) else { return };
+        shape.update(dt, grip, world);
+        let posed = shape.vertices(*origin, *rotation);
+        for (v, &source) in stream.vertices.iter_mut().zip(&stream.source_vertices) {
+            v.position = posed[source as usize].position.to_array();
+        }
+        stream.upload("vita_world_rope_upload_bytes");
+    }
+
     /// `release[i]`: batch `i` is dropped after construction (`authored_sky::kept`), so its CPU
     /// geometry is freed here as soon as its last reader is done. Only placement changes.
     pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool]) -> Result<Self> {
@@ -2108,8 +2136,15 @@ impl Renderer {
                 && b.layers.len() == 1 && b.base.len() <= 128 && b.full_indices.len() < 59997)
                 .map(|(i, _)| i)
         } else { None };
-        let mut ambient_group = None;
-        let mut ambient_sources = Vec::new();
+        let rope = if c.potears1_rope_strand && map == "potears1" && scene.rope_shapes.len() == 1 {
+            scene.rope_shapes.first()
+        } else { None };
+        let rope_batch = rope.and_then(|r| scene.batches.iter().position(|b| b.model == Some(r.model)
+            && b.parts.is_empty() && b.layers.len() == 1 && b.base.len() == r.points.len() * 9));
+        let stream_batch = rope_batch.or(ambient_batch);
+        let rope_bounds_pad = rope.map_or(Vec3::ZERO, |r| Vec3::splat(r.length * 2.));
+        let mut stream_group = None;
+        let mut stream_sources = Vec::new();
         let mut frozen_models = 0;
         let (mut autosprite_streamed, mut autosprite_frozen) = (0, 0);
         let (mut wave_normal_layers, mut wave_normal_triangles, mut wave_normal_skipped) = (0, 0, 0);
@@ -2119,7 +2154,7 @@ impl Renderer {
             if b.sky {
                 continue;
             }
-            frozen_models += usize::from(b.animation.is_some() && ambient_batch != Some(bi));
+            frozen_models += usize::from(b.animation.is_some() && stream_batch != Some(bi));
             frozen_deforms += b
                 .deforms
                 .iter()
@@ -2241,7 +2276,7 @@ impl Renderer {
                         let id = candidates
                             .iter()
                             .copied()
-                            .find(|&id| ambient_batch != Some(bi) && ambient_group != Some(id)
+                            .find(|&id| stream_batch != Some(bi) && stream_group != Some(id)
                                 && pending[id].sprite.is_some() == sprite && pending[id].geometry.fits(source))
                             .unwrap_or_else(|| {
                                 let id = pending.len();
@@ -2262,13 +2297,14 @@ impl Renderer {
                         {
                             let p = &mut pending[id];
                             p.geometry.append(bi, b, source, face);
-                            if ambient_batch == Some(bi) {
-                                ambient_group = Some(id);
-                                ambient_sources.resize(p.geometry.vertices.len(), 0);
+                            if stream_batch == Some(bi) {
+                                stream_group = Some(id);
+                                stream_sources.resize(p.geometry.vertices.len(), 0);
                                 for (&(_, original), &packed) in &p.geometry.remap {
-                                    ambient_sources[packed as usize] = original;
+                                    stream_sources[packed as usize] = original;
                                 }
-                                (p.geometry.min, p.geometry.max) = b.bounds;
+                                let pad = if rope_batch == Some(bi) { rope_bounds_pad } else { Vec3::ZERO };
+                                (p.geometry.min, p.geometry.max) = (b.bounds.0 - pad, b.bounds.1 + pad);
                             }
                             if let Some(sprites) = &mut p.sprite {
                                 sprite_stream::record_part(&mut sprites.quads, &p.geometry,
@@ -2525,12 +2561,12 @@ impl Renderer {
         // ids and order stay those of the pending flow, so PVS lists and the sort
         // orders that break ties by id are unchanged.
         let is_sprite: Vec<bool> = pending.iter().map(|p| p.sprite.is_some()).collect();
-        let pack_ids: Vec<usize> = (0..pending.len()).filter(|&i| !is_sprite[i] && Some(i) != ambient_group).collect();
+        let pack_ids: Vec<usize> = (0..pending.len()).filter(|&i| !is_sprite[i] && Some(i) != stream_group).collect();
         // The items lend each pending's geometry: iterate, do not index, so the borrows
         // stay disjoint.
         let pack_input: Vec<(Option<(usize, usize)>, &mut Vec<WorldVertex>, &mut Vec<u16>)> =
             pending.iter_mut().enumerate()
-            .filter(|(i, _)| !is_sprite[*i] && Some(*i) != ambient_group)
+            .filter(|(i, _)| !is_sprite[*i] && Some(*i) != stream_group)
             .map(|(_, p)| {
                 let key = (c.world_static_merge && submit::static_opaque(&p.recipe)).then_some((p.parameter,p.recipe.rank));
                 (key, &mut p.geometry.vertices, &mut p.geometry.indices)
@@ -2540,7 +2576,7 @@ impl Renderer {
         let mut allocations = vec![(usize::MAX, 0, 0); pending.len()];
         let mut sprite_bounds = vec![(Vec3::ZERO, Vec3::ZERO); pending.len()];
         for (n, &id) in pack_ids.iter().enumerate() { allocations[id] = packed_allocations[n]; }
-        let ambient_slot = ambient_group.map(|id| {
+        let stream_slot = stream_group.map(|id| {
             let g = &mut pending[id].geometry;
             let slot = packed.len();
             allocations[id] = (slot, 0, g.indices.len() as i32);
@@ -2600,14 +2636,19 @@ impl Renderer {
         } else { None };
         let packing_capacity_bytes: usize = packed.iter().map(|(_,v,i)|v.capacity()*52+i.capacity()*2).sum();
         if let Some(sprites) = &sprites { uploaded_geometry_bytes += sprites.bytes(); }
-        let mut ambient_stream = None;
+        let mut surface_stream = None;
         let buffers = packed.into_iter().enumerate().map(|(slot,(_,v,i))| {
-            let vertex = if Some(slot) == ambient_slot {
+            let vertex = if Some(slot) == stream_slot {
                 let buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<WorldVertex>(v.len()));
                 ctx.buffer_update(buffer, BufferSource::slice(&v));
-                let clip = scene.batches[ambient_batch.unwrap()].animation.as_ref().unwrap().clone();
-                ambient_stream = Some(AmbientStream { clip, source_vertices: std::mem::take(&mut ambient_sources),
-                    vertices: v.clone(), buffer, time: None });
+                let b = &scene.batches[stream_batch.unwrap()];
+                let motion = if let Some(model) = b.model {
+                    StreamMotion::Rope { model, active: false }
+                } else {
+                    StreamMotion::Ambient { clip: b.animation.as_ref().unwrap().clone(), time: None }
+                };
+                surface_stream = Some(SurfaceStream { motion, source_vertices: std::mem::take(&mut stream_sources),
+                    vertices: v.clone(), buffer });
                 buffer
             } else {
                 ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&v))
@@ -2818,7 +2859,7 @@ impl Renderer {
             pvs,
             water_join,
             sprites,
-            ambient_stream,
+            surface_stream,
             pipelines,
             shader, low_shader, low_pipelines, fog_free, fog_bounds,
             sky_pipeline,
@@ -2970,9 +3011,8 @@ impl Renderer {
         let probe_draw = water_probe::tick();
         let census_visibility = crate::phase_census::span(crate::phase_census::Region::WorldVisibility);
         if !alpha {
-            if let Some(stream) = &mut self.ambient_stream {
-                let gl = unsafe { get_internal_gl() };
-                stream.update(time, gl.quad_context);
+            if let Some(stream) = &mut self.surface_stream {
+                stream.update_ambient(time);
             }
         }
         let visibility_started = MetricInstant::now();
