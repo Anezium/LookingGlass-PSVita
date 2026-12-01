@@ -1876,6 +1876,11 @@ pub(crate) fn finish_world(
         let _span = crate::frame_profile::span("vita_fx_upload");
         let mut uniform_templates=[None;4];
         let mut shared_uploads=std::mem::take(&mut gpu.shared_storage); shared_uploads.clear();
+        if c.gpu_skin_shared_streams {
+            if let Some(skin) = gpu.skin.as_mut() {
+                skin.pack_new_streams(&groups);
+            }
+        }
         for (group_id, group) in groups.iter().enumerate() {
             let start = packets.len();
             for (pass_id, p) in group.passes.iter().enumerate() {

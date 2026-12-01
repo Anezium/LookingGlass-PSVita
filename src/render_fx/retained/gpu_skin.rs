@@ -3,6 +3,8 @@
 //! no influence truncation. Each packet keeps the fragment program RC20 would pick for
 //! its CPU twin (full, discard-free, lean, lean discard-free); only the vertex program changes.
 use super::*;
+use super::super::Group;
+
 use crate::skeletal::{SkinSurface, Transform};
 use std::{cell::{Cell,RefCell}, rc::{Rc,Weak}, sync::Arc};
 /// Bones per surface: two vec4 each (rotation quaternion; translation and scale).
@@ -22,6 +24,7 @@ thread_local! {
     /// Refused surfaces, kept while the load-time surface lives (identity checked).
     static REFUSED: RefCell<BTreeMap<usize,(std::sync::Weak<SkinSurface>,Reason)>> = RefCell::default();
 }
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Vertex { offsets: [[f32;4];5], indices: [f32;4], fifth: f32, normal: [f32;3], uv: [f32;2] }
 pub(crate) struct Input { source: Arc<SkinSurface>, vertices: Vec<Vertex>, bones: Vec<usize>, placeholder: Rc<crate::render_fx::prepared::Geometry>,
@@ -169,7 +172,17 @@ fn skin_meta()->ShaderMeta {
     let mut m=meta();
     m.uniforms.uniforms.extend([UniformDesc::new("Bones",UniformType::Float4).array(BONES*2),UniformDesc::new("SkinOrigin",UniformType::Float4),UniformDesc::new("SkinEye",UniformType::Float4)]);m
 }
-struct Buffers { _input:Rc<Input>, vertex:BufferId,index:BufferId,bindings:Option<Bindings> }
+struct Buffers {
+    _input: Rc<Input>,
+    vertex: BufferId,
+    index: BufferId,
+    first: i32,
+    owns_buffers: bool,
+    /// Subset IBOs keep their load-time local indices. Nonzero page bases need a local VBO.
+    subset_vertex: Option<BufferId>,
+    needs_local_vertex: bool,
+    bindings: Option<Bindings>,
+}
 /// Full, discard-free, lean pair and lean-lit pair, in retained route order.
 const VARIANTS: [&str; 6] = [
     "retained-gpu-skin-ants", "retained-gpu-skin-discard-free",
@@ -191,10 +204,10 @@ struct Uniforms {
 impl Uniforms {
     fn interrupt(&mut self) {self.fields.interrupt();self.occurrence=None;self.eye=None;}
 }
-/// Pipeline (variant, blend, depth equal, depth write) and bindings (stream, texture) the
+/// Pipeline (variant, blend, depth equal, depth write) and bindings (vertex buffer, texture, index buffer) the
 /// GL context holds from the last skin draw. Any other draw or GL user clears it.
 #[derive(Default)]
-struct State { pipeline: Option<(usize,usize,bool,bool)>, bindings: Option<(usize,TextureId,BufferId)> }
+struct State { pipeline: Option<(usize,usize,bool,bool)>, bindings: Option<(BufferId,TextureId,BufferId)> }
 pub(crate) struct Gpu { shaders:[Option<ShaderId>; VARIANTS.len()],pipelines:BTreeMap<(usize,usize,bool),Pipeline>,buffers:BTreeMap<usize,Buffers>,
     uniforms:[Uniforms; VARIANTS.len()], state:State, active:bool }
 impl Gpu {
@@ -247,8 +260,53 @@ impl Gpu {
             let ctx=unsafe{get_internal_gl()}.quad_context;
             let vertex=ctx.new_buffer(BufferType::VertexBuffer,BufferUsage::Immutable,BufferSource::slice(&skin.input.vertices));
             let index=ctx.new_buffer(BufferType::IndexBuffer,BufferUsage::Immutable,BufferSource::slice(&skin.input.source.indices));
-            Buffers {_input:skin.input.clone(),vertex,index,bindings:None}
+            Buffers {
+                _input: skin.input.clone(), vertex, index, first: 0, owns_buffers: true,
+                subset_vertex: None, needs_local_vertex: false, bindings: None,
+            }
         });
+    }
+    /// Pack one bounded page from newly referenced inputs before the upload loop.
+    /// Full draws keep their original count, primitive order and local bone indices.
+    pub(super) fn pack_new_streams(&mut self, groups: &[Group]) {
+        let mut inputs = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut vertex_count = 0;
+        let mut index_count = 0;
+        for pass in groups.iter().flat_map(|group| &group.passes) {
+            let Some(skin) = &pass.gpu_skin else { continue };
+            let input = &skin.occurrence.input;
+            let id = Rc::as_ptr(input) as usize;
+            if self.buffers.contains_key(&id) || !seen.insert(id) { continue; }
+            let indices = &input.source.indices;
+            // Keep the fixed primitive-restart index unused. Bound allocation and draw offsets.
+            if indices.is_empty() || vertex_count + input.vertices.len() > u16::MAX as usize
+                || index_count + indices.len() > 262_144
+                || indices.iter().any(|&index| usize::from(index) >= input.vertices.len()) {
+                continue;
+            }
+            inputs.push(input);
+            vertex_count += input.vertices.len();
+            index_count += indices.len();
+        }
+        if inputs.len() < 2 { return; }
+        let (mut vertices, mut indices) = (Vec::with_capacity(vertex_count), Vec::with_capacity(index_count));
+        let mut ranges = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let base = vertices.len() as u16;
+            ranges.push((input, indices.len() as i32, base != 0));
+            vertices.extend_from_slice(&input.vertices);
+            indices.extend(input.source.indices.iter().map(|&index| base + index));
+        }
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
+        let index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&indices));
+        for (slot, (input, first, needs_local_vertex)) in ranges.into_iter().enumerate() {
+            self.buffers.insert(Rc::as_ptr(input) as usize, Buffers {
+                _input: input.clone(), vertex, index, first, owns_buffers: slot == 0,
+                subset_vertex: None, needs_local_vertex, bindings: None,
+            });
+        }
     }
     /// One GPU-skinned packet. `variant` is the fragment program the CPU twin would use.
     #[allow(clippy::too_many_arguments)]
@@ -275,13 +333,25 @@ impl Gpu {
         let bindings=b.bindings.get_or_insert_with(||Bindings {vertex_buffers:vec![b.vertex],index_buffer:b.index,images:vec![texture,white,white]});
         bindings.images[0]=texture;
         let subset = subset.filter(|_| matches!(variant, 2 | 4));
-        let (index, index_count) = subset.map_or((b.index, occurrence.input.source.indices.len() as i32),
-            |subset| subset.draw_count(b.index));
+        let (index, index_count, first) = subset.map_or(
+            (b.index, occurrence.input.source.indices.len() as i32, b.first),
+            |subset| {
+                let (index, count) = subset.draw_count(b.index);
+                (index, count, 0)
+            },
+        );
+        let vertex = if subset.is_some() && index_count != 0 && b.needs_local_vertex {
+            *b.subset_vertex.get_or_insert_with(|| ctx.new_buffer(
+                BufferType::VertexBuffer, BufferUsage::Immutable,
+                BufferSource::slice(&occurrence.input.vertices),
+            ))
+        } else { b.vertex };
+        bindings.vertex_buffers[0] = vertex;
         // `fx_submit_state_cache`: the CPU programs' rule. A pipeline change reapplies the
         // bindings (vertex layout); otherwise only a changed stream or texture does.
         let key=(variant,p.blend_index,p.depth_equal,depth_write);
         let state=!c.fx_submit_state_cache || self.state.pipeline!=Some(key);
-        let binding_key = (id, texture, index);
+        let binding_key = (vertex, texture, index);
         let binding=state || self.state.bindings!=Some(binding_key);
         if state {ctx.apply_pipeline(pipeline);unsafe{gl::glDepthMask(u8::from(depth_write));}count("gpu_skin_pipeline_sets",1);}
         if binding {
@@ -298,7 +368,7 @@ impl Gpu {
             unsafe { if cull { gl::glEnable(0x0B44); gl::glCullFace(0x0404); } }
             if emit_actor_geometry(zero_glow && subset.is_none() && variant == 2) {
                 if let Some(subset) = subset { subset.record(true); }
-                if index_count != 0 { ctx.draw(0, index_count, 1); }
+                if index_count != 0 { ctx.draw(first, index_count, 1); }
             }
             unsafe { if cull { gl::glDisable(0x0B44); } }
         }
@@ -346,7 +416,10 @@ impl Gpu {
 impl Drop for Gpu {fn drop(&mut self) {
     if self.active { AVAILABLE.with(|v|v.set(v.get()-1)); }
     let ctx=unsafe{get_internal_gl()}.quad_context;
-    for (_,b) in std::mem::take(&mut self.buffers) {ctx.delete_buffer(b.vertex);ctx.delete_buffer(b.index);}
+    for (_, b) in std::mem::take(&mut self.buffers) {
+        if let Some(vertex) = b.subset_vertex { ctx.delete_buffer(vertex); }
+        if b.owns_buffers { ctx.delete_buffer(b.vertex); ctx.delete_buffer(b.index); }
+    }
     for (_,p) in std::mem::take(&mut self.pipelines) {ctx.delete_pipeline(p);}
     for shader in self.shaders.iter().flatten() {ctx.delete_shader(*shader);}
 }}

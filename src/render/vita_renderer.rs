@@ -513,6 +513,8 @@ pub struct Config {
     /// stream (<= 5 influences, <= 28 bones); everything else keeps CPU skinning.
     /// Picture-changing (stored normals instead of rebuilt face normals): opt in only.
     pub gpu_skin_actors: bool,
+    /// Pack immutable GPU skin geometry into shared buffers while keeping ordered draws.
+    pub gpu_skin_shared_streams: bool,
     /// Restrict actor GPU skinning to these exact map names when supplied.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_map_list")]
     pub gpu_skin_actor_maps: Option<Vec<String>>,
@@ -975,6 +977,7 @@ impl Default for Config {
             bone_palette: false,
             gpu_skin_ants: false,
             gpu_skin_actors: false,
+            gpu_skin_shared_streams: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
             skin_frustum_cull: true,
@@ -1965,6 +1968,16 @@ const WORLD_BLEND_CLASSES: usize = 5;
 /// list among the shaders the list is for is four (`textures/effects/starshootertube`).
 const EXTRA_LAYER_CAP: usize = 4;
 const CLOCK_DIAL_SHADER: &str = "textures/detail/clockface4_1sh";
+
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+fn world_visibility_probe() -> bool {
+    static WINDOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    WINDOW.get_or_init(|| {
+        let value = std::env::var("LOOKING_GLASS_WORLD_VISIBILITY_WINDOW").ok()?;
+        let (first, last) = value.split_once(':')?;
+        Some((first.parse().ok()?, last.parse().ok()?))
+    }).is_some_and(|(first, last)| (first..=last).contains(&crate::sim_maps::probe::frame()))
+}
 
 fn dial_extra_recipe(c: &Config, r: &Recipe) -> bool {
     r.rank == 2 && r.rank >= c.max_layers && r.model.is_none() && r.motion.is_none()
@@ -3178,6 +3191,19 @@ impl Renderer {
             self.schedule.apply(&mut self.alpha_order, &self.groups, projection, self.visibility_generation);
         }
         water_probe::add(|f| &mut f.sort_time, sort_started);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if world_visibility_probe() {
+            let forward = crate::render_fx::depth_view_bits()[3..].iter().copied()
+                .map(f32::from_bits).collect::<Vec<_>>();
+            println!("WORLD_VISIBILITY {}", serde_json::json!({
+                "frame": crate::sim_maps::probe::frame(), "alpha": alpha,
+                "cluster": cluster, "eye": eye.to_array(), "forward": forward,
+                "pvs": ids.len(), "unrestricted": if alpha { self.pvs.unknown.alpha.len() } else { self.pvs.unknown.opaque.len() },
+                "groups": self.alpha_order.len(),
+                "liquid": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].liquid).count(),
+                "models": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].recipe.model.is_some()).count(),
+            }));
+        }
         let probe_parameters = water_probe::tick();
         self.prepared.clear();
         {
@@ -5431,11 +5457,14 @@ mod tests {
     /// Keys added after every frozen era file. Those files stay valid unchanged; an
     /// omitted opt-in reads as an explicit off, and `audio_stats_log` keeps its
     /// default-on release behaviour until a config turns it off.
-    fn later_opt_in_key(k: &str) -> bool { matches!(k, "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options") }
+    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options") }
     #[test]
     fn gpu_skin_keys_are_explicitly_default_off_and_strict_booleans() {
         let c=Config::default();assert!(!c.gpu_skin_ants && !c.gpu_skin_actors && !c.gpu_skin_capture);
         assert!(serde_json::from_str::<Config>(r#"{"gpu_skin_actors":1}"#).is_err());
+        assert!(!c.gpu_skin_shared_streams);
+        assert!(serde_json::from_str::<Config>(r#"{"gpu_skin_shared_streams":true}"#).unwrap().gpu_skin_shared_streams);
+        assert!(serde_json::from_str::<Config>(r#"{"gpu_skin_shared_streams":1}"#).is_err());
         let on:Config=serde_json::from_str(r#"{"gpu_skin_ants":true}"#).unwrap();
         assert!(on.gpu_skin_ants && !on.gpu_skin_capture);
         assert!(serde_json::from_str::<Config>(r#"{"gpu_skin_ants":5}"#).is_err());

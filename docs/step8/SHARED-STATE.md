@@ -359,6 +359,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render/vita_renderer.rs:1105` | `CONSTRUCTION_FAILURES` | counter | Level material setup increments construction failures. Keep on graphics owner. See line 1107. |
 | `src/render/vita_renderer.rs:1113` | `INVENTORY` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 1142. |
 | `src/render/vita_renderer.rs:1126` | `VIEW` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 1128. |
+| `src/render/vita_renderer.rs:1915` | `WINDOW` | diagnostic | Host-only immutable replay frame range for the world visibility census. Initialized from the environment at the first world draw. |
 | `src/render.rs:637` | `thread_local!` | state | TLS block. World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. |
 | `src/render.rs:638` | `ACTIVE_WORLD_MATERIALS` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 647. |
 | `src/render.rs:644` | `WORLD_MATERIALS` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 649. |
