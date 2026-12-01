@@ -607,6 +607,12 @@ pub struct Config {
     /// Re-face eligible transparent sprite quads attached to rigid inline models.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mover_sprites: bool,
+    /// Draw additive, unlit, untested sprite-stream stages with the lean fragment program.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sprite_lite: bool,
+    /// With `sprite_lite`, use the fog-free program when every fog coefficient is nonpositive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sprite_lite_fogfree: bool,
     /// Stream the single Vale of Tears rope after the player first grabs it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub potears1_rope_strand: bool,
@@ -1000,6 +1006,8 @@ impl Default for Config {
             pack_language: None,
             single_ambient_clip: false,
             mover_sprites: false,
+            sprite_lite: false,
+            sprite_lite_fogfree: false,
             potears1_rope_strand: false,
             gamma_option: false,
             hide_pc_video_options: false,
@@ -1206,6 +1214,8 @@ impl Config {
         );
         ensure!(!self.extra_layer_lite_fogfree || self.extra_layer_lite,
             "extra_layer_lite_fogfree requires extra_layer_lite");
+        ensure!(!self.sprite_lite || self.autosprite_live, "sprite_lite requires autosprite_live");
+        ensure!(!self.sprite_lite_fogfree || self.sprite_lite, "sprite_lite_fogfree requires sprite_lite");
         ensure!(
             self.extra_layer_shaders.len() <= 32
                 && self.extra_layer_shaders.iter().all(|s| (1..64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())),
@@ -1725,6 +1735,7 @@ struct Group {
     recipe: Recipe,
     faces: Vec<usize>,
     dial_extra: bool,
+    sprite_lite: bool,
     liquid: bool,
 }
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1990,6 +2001,10 @@ fn world_visibility_probe() -> bool {
 fn dial_extra_recipe(c: &Config, r: &Recipe) -> bool {
     r.rank == 2 && r.rank >= c.max_layers && r.model.is_none() && r.motion.is_none()
         && r.stage.blend == Blend::Add && alpha_fill::lite_recipe(r)
+}
+/// A sprite-stream stage `sprite_lite` can draw with the scoped additive programs.
+fn sprite_lite_recipe(r: &Recipe) -> bool {
+    r.motion.is_none() && r.stage.blend == Blend::Add && alpha_fill::lite_recipe(r)
 }
 /// The stage cap of one world batch, from the BSP shader names of its faces: `max_layers`, or
 /// `EXTRA_LAYER_CAP` when one of them is listed in `extra_layer_shaders`.
@@ -2512,7 +2527,15 @@ impl Renderer {
         if track_dial_extra {
             println!("[lg/vita-renderer] extra_layer_lite={dial_lite} diag_skip_hatter2_dial_extra={skip_dial_extra} dial_groups={dial_groups}");
         }
-        let scoped_lite = dial_lite && dial_groups != 0;
+        let sprite_lite_groups = if c.sprite_lite {
+            pending.iter().filter(|p| p.sprite.is_some() && sprite_lite_recipe(&p.recipe)).count()
+        } else { 0 };
+        if c.sprite_lite {
+            println!("[lg/vita-renderer] sprite_lite=true fogfree={} groups={sprite_lite_groups}", c.sprite_lite_fogfree);
+        }
+        let scoped_fogfree = (dial_lite && dial_groups != 0 && c.extra_layer_lite_fogfree)
+            || (sprite_lite_groups != 0 && c.sprite_lite_fogfree);
+        let scoped_lite = (dial_lite && dial_groups != 0) || sprite_lite_groups != 0;
         let lite = (c.world_alpha_lite || scoped_lite).then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite");
@@ -2539,7 +2562,7 @@ impl Renderer {
             resources.pipelines.extend(lite_pipelines.iter().copied());
             alpha_fill.lite = Some((lite, lite_pipelines, super::uniform_fields::Cache::new(shader::meta())));
         }
-        if scoped_lite && c.extra_layer_lite_fogfree && !c.world_alpha_lite && alpha_fill.lite.is_some() {
+        if scoped_fogfree && !c.world_alpha_lite && alpha_fill.lite.is_some() {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite-fog-free");
             let fragment = alpha_fill::dial_fragment(false);
@@ -2711,6 +2734,7 @@ impl Renderer {
             } else {
                 (p.geometry.min - extent, p.geometry.max + extent)
             };
+            let sprite_lite = c.sprite_lite && slot == usize::MAX && sprite_lite_recipe(&p.recipe);
             groups.push(Group {
                 base_element, material_order: material_order[&material_key],
                 parameter: p.parameter,
@@ -2726,6 +2750,7 @@ impl Renderer {
                 recipe: p.recipe,
                 faces: p.geometry.faces,
                 dial_extra: p.dial_extra,
+                sprite_lite,
                 liquid: p.liquid,
             });
         }
@@ -3999,13 +4024,15 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             let census_started = crate::sim_maps::probe::draw_query::armed().then(std::time::Instant::now);
             let start = totals.start();
+            let scoped = g.dial_extra || g.sprite_lite;
             let fogfree_draw = self.alpha_fill.dial_fogfree.is_some()
-                && alpha_fill::dial_fogfree(g.dial_extra, u);
+                && if g.sprite_lite { config().sprite_lite_fogfree } else { config().extra_layer_lite_fogfree }
+                && alpha_fill::dial_fogfree(scoped, u);
             let lite = if fogfree_draw {
                 self.alpha_fill.dial_fogfree.as_mut()
             } else {
                 self.alpha_fill.lite.as_mut().filter(|_| {
-                    if global_lite { alpha_fill::lite_recipe(&g.recipe) } else { g.dial_extra }
+                    if global_lite { alpha_fill::lite_recipe(&g.recipe) } else { scoped }
                 })
             };
             let lite_draw = lite.is_some();
