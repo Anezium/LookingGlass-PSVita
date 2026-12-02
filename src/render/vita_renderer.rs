@@ -261,6 +261,10 @@ pub struct Config {
     /// production code does (tools/check_source.py fails on a new writer). Default on since r25;
     /// with prop_occurrence_reuse, console ABBA: hatter1 -10.16/-10.17, skool2 -4.11/-3.99, wchess2 -3.11/-3.04 ms.
     pub actor_publication_uv_reuse: bool,
+    /// Reuse empty actor pass storage and the NPC's serial-repair pose buffers.
+    pub actor_cpu_scratch_reuse: bool,
+    /// Record detailed actor subphases in a replay census (schema 9).
+    pub actor_cpu_detail: bool,
     /// Keep one animated copy per repeated Prop draw occurrence in a frame and skip the
     /// animation and the geometry compare while its exact inputs repeat. Default on since r25,
     /// measured with actor_publication_uv_reuse above.
@@ -919,6 +923,8 @@ impl Default for Config {
             actor_publication_occurrences: true,
             actor_deferred_layers: true,
             actor_publication_uv_reuse: true,
+            actor_cpu_scratch_reuse: false,
+            actor_cpu_detail: false,
             prop_occurrence_reuse: true,
             fx_observe_move: true,
             fx_attached_persist: false,
@@ -5539,7 +5545,7 @@ mod tests {
     /// Keys added after every frozen era file. Those files stay valid unchanged; an
     /// omitted opt-in reads as an explicit off, and `audio_stats_log` keeps its
     /// default-on release behaviour until a config turns it off.
-    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options") }
+    fn later_opt_in_key(k: &str) -> bool { matches!(k, "actor_cpu_scratch_reuse" | "actor_cpu_detail" | "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options") }
     #[test]
     fn gpu_skin_keys_are_explicitly_default_off_and_strict_booleans() {
         let c=Config::default();assert!(!c.gpu_skin_ants && !c.gpu_skin_actors && !c.gpu_skin_capture);

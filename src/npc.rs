@@ -1351,6 +1351,18 @@ impl ModelArt {
     }
     fn remember_skin(&mut self, pose: &[crate::skeletal::Transform], scales: &[f32], transform: crate::skeletal::Transform, scale: f32, fullbright: bool, alpha: f32) {
         if self.live_skin_current { return; }
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        crate::sim_maps::probe::actor_cpu_traffic("i40_npc_repair_copy_bytes",
+            std::mem::size_of_val(pose)+std::mem::size_of_val(scales));
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let _alloc=crate::sim_maps::probe::ActorCpuAlloc::begin("i40_npc_repair_allocation_calls");
+        #[cfg(feature="vita_renderer")]
+        if crate::render::vita_renderer::config().actor_cpu_scratch_reuse {
+            if let Some(skin)=&mut self.current_skin {
+                skin.refresh(pose, scales, transform, scale, fullbright, alpha);
+                return;
+            }
+        }
         self.current_skin = Some(crate::character::skinning::overlap::OwnedSkin {
             pose: pose.to_vec(), scales: scales.to_vec(), transform, scale, fullbright, alpha,
         });

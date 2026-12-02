@@ -91,6 +91,19 @@ pub(crate) struct OwnedSkin {
     pub fullbright: bool,
     pub alpha: f32,
 }
+#[cfg(feature="vita_renderer")]
+impl OwnedSkin {
+    pub(crate) fn refresh(&mut self, pose:&[Transform], scales:&[f32], transform:Transform, scale:f32, fullbright:bool, alpha:f32) {
+        self.pose.clear();
+        self.pose.extend_from_slice(pose);
+        self.scales.clear();
+        self.scales.extend_from_slice(scales);
+        self.transform=transform;
+        self.scale=scale;
+        self.fullbright=fullbright;
+        self.alpha=alpha;
+    }
+}
 /// Replay this skeleton's last gathered draw through the serial kernel.
 /// That kernel is the reference a missed consumer declaration was protecting.
 pub(crate) fn restore_serial_live(skeleton: &Skeleton, meshes: &mut [Option<Mesh>]) -> bool {
@@ -700,6 +713,9 @@ impl Store {
                 pose:i.pose.len()..i.pose.len()+p.pose.len(), scales:i.scales.len()..i.scales.len()+p.scales.len(),
                 palette:i.palette.len()..i.palette.len()+p.palette.len(), surfaces:start..i.surfaces.len(),
                 transform:p.transform,scale:p.scale,flat:p.flat,fullbright:p.fullbright,alpha:p.alpha,visible };
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            crate::sim_maps::probe::actor_cpu_traffic("i40_worker_capture_copy_bytes",
+                std::mem::size_of_val(p.pose)+std::mem::size_of_val(p.scales)+std::mem::size_of_val(p.palette));
             i.pose.extend_from_slice(p.pose); i.scales.extend_from_slice(p.scales); i.palette.extend_from_slice(p.palette);
 
             i.draws.push(d);

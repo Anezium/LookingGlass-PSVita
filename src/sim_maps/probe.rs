@@ -466,6 +466,27 @@ pub fn moving_view(frame:u64,eye:glam::Vec3,target:glam::Vec3)->(glam::Vec3,glam
     (eye+offset,target+glam::vec3((t*0.6).sin()*35.,(t*0.5).cos()*24.,0.))
 }
 
+pub(crate) fn actor_cpu_traffic_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    enabled() && *ON.get_or_init(||std::env::var_os("LOOKING_GLASS_ACTOR_CPU_TRAFFIC").is_some())
+}
+
+pub(crate) fn actor_cpu_traffic(name:&'static str, n:usize) {
+    if actor_cpu_traffic_enabled() { count(name,n as u64); }
+}
+
+pub(crate) struct ActorCpuAlloc(&'static str, Option<crate::kernel_alloc::Scope>);
+impl ActorCpuAlloc {
+    pub(crate) fn begin(name:&'static str)->Self {
+        Self(name, actor_cpu_traffic_enabled().then(crate::kernel_alloc::Scope::begin))
+    }
+}
+impl Drop for ActorCpuAlloc {
+    fn drop(&mut self) {
+        if let Some(scope)=self.1.take() { count(self.0,scope.finish()); }
+    }
+}
+
 pub struct NumericAlloc(Option<crate::kernel_alloc::Scope>);
 impl NumericAlloc {
     pub fn begin()->Self {

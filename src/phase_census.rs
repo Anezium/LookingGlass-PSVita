@@ -26,8 +26,11 @@ pub(crate) enum Region { Npc, PlayerMovement, FixedPhysics, Movers, Objects, Aud
     CameraScripted, CameraFollow, CameraHandoff, CameraPresentation, CameraPrepare3d, CameraTransforms,
     GatherStoryPose, GatherFrameBegin, GatherAlice, GatherNpcs, GatherLevelArt, GatherDispatch,
     WorldDrawBetween,
-    Render, WorldFrame, Sky, ActorWorkerDrain, ActorLayerMaterialize, RenderCapture, Other }
+    Render, WorldFrame, Sky, ActorWorkerDrain, ActorLayerMaterialize, RenderCapture,
+    ActorCull, ActorGpuAdmission, ActorGpuTopology, ActorGpuPalette, ActorGpuPackets,
+    ActorGpuSubmit, ActorGpuBinds, ActorGpuUniforms, Other }
 const LEGACY_REGIONS: usize = Region::Render as usize;
+const REPLAY_REGIONS: usize = Region::ActorCull as usize;
 const REGIONS: usize = Region::Other as usize;
 const NAMES: [&str; REGIONS] = ["npc_think_movement", "player_movement", "fixed_physics", "movers", "objects",
     "audio_prepare", "prepare_acoustics", "light_selection", "world_opaque", "world_visibility",
@@ -38,7 +41,9 @@ const NAMES: [&str; REGIONS] = ["npc_think_movement", "player_movement", "fixed_
     "camera_scripted", "camera_follow", "camera_handoff", "camera_presentation", "camera_prepare_3d", "camera_transforms_ropes",
     "gather_story_pose", "gather_frame_begin", "gather_alice", "gather_npcs", "gather_level_art", "gather_dispatch",
     "world_draw_between", "render", "world_frame", "world_sky", "actor_worker_drain",
-    "actor_layer_materialize", "render_capture"];
+    "actor_layer_materialize", "render_capture",
+    "actor_cull", "actor_gpu_admission", "actor_gpu_topology", "actor_gpu_palette", "actor_gpu_packets",
+    "actor_gpu_submit", "actor_gpu_binds", "actor_gpu_uniforms"];
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum Owner { Audio, Player, Npc, Camera, Other }
@@ -104,12 +109,13 @@ struct State {
     /// TLS counting state when the survey window opened (the survey arms counting first).
     tls_window:bool,
     replay_window: bool,
+    actor_cpu_detail: bool,
 }
 impl State {
     #[cfg(test)]
     const fn new() -> Self { Self { rows:[Row::ZERO;CAPACITY],current:Row::ZERO,count:0,accepted:0,
         start:None,pending:false,overflow:false,sequence:0,owner:Owner::Other,sweep_depth:0,scene:0,query_class:0,
-        stack:[0;DEPTH],children:[0;DEPTH],depth:0,table:[Entry::EMPTY;TABLE],serial_fallback_base:0,controller:2,category:4,epoch:0,exact:[ExactEntry::EMPTY;1024],tls_base:crate::tls_count::Snapshot::ZERO,tls_window:false,replay_window:false } }
+        stack:[0;DEPTH],children:[0;DEPTH],depth:0,table:[Entry::EMPTY;TABLE],serial_fallback_base:0,controller:2,category:4,epoch:0,exact:[ExactEntry::EMPTY;1024],tls_base:crate::tls_count::Snapshot::ZERO,tls_window:false,replay_window:false,actor_cpu_detail:false } }
     fn boxed() -> Box<Self> {
         // Initialize bounded storage once, before gameplay. A full const State
         // would embed the enlarged actor rows in the native ELF's initializer.
@@ -142,11 +148,15 @@ impl State {
             std::ptr::addr_of_mut!((*p).tls_base).write(crate::tls_count::Snapshot::ZERO);
             std::ptr::addr_of_mut!((*p).tls_window).write(false);
             std::ptr::addr_of_mut!((*p).replay_window).write(false);
+            std::ptr::addr_of_mut!((*p).actor_cpu_detail).write(false);
             storage.assume_init()
         }
     }
     fn root_bit(&self) -> usize {
-        if self.replay_window { REGIONS } else { LEGACY_REGIONS }
+        if self.replay_window { self.replay_width() } else { LEGACY_REGIONS }
+    }
+    fn replay_width(&self) -> usize {
+        if self.actor_cpu_detail { REGIONS } else { REPLAY_REGIONS }
     }
     fn close(&mut self, now: Instant) {
         if let Some(start) = self.start {
@@ -409,7 +419,12 @@ pub(crate) fn span(region:Region) -> Timer {
     STATE.with(|s| {let mut s=s.borrow_mut();
         // These are actor_gather subdivisions, not whole-frame pose/FX totals.
         if ((Region::ActorPose as usize..=Region::ActorAttachments as usize).contains(&(region as usize)) || region==Region::ActorNpcOverlays) && !s.stack[..s.depth].contains(&(Region::ActorGather as usize)) {return;}
+        if region as usize>=REPLAY_REGIONS && !(s.replay_window && s.actor_cpu_detail) {return;}
         let required=match region {
+            Region::ActorCull|Region::ActorGpuAdmission|Region::ActorGpuPackets=>Some(Region::ActorGather),
+            Region::ActorGpuTopology|Region::ActorGpuPalette=>Some(Region::ActorGpuAdmission),
+            Region::ActorGpuSubmit=>Some(Region::ActorSubmit),
+            Region::ActorGpuBinds|Region::ActorGpuUniforms=>Some(Region::ActorGpuSubmit),
             Region::NpcGeneric|Region::NpcLevels=>Some(Region::Npc),
             Region::FxWorld|Region::FxAttachedSample|Region::FxQuadBuild|Region::FxRegistration|Region::FxPairWait=>Some(Region::Fx),
             Region::PlayerPrepare|Region::PlayerChecks|Region::PlayerHooks=>Some(Region::PlayerMovement),
@@ -580,13 +595,13 @@ fn write_document(s: &State, map: &str, replay: Option<serde_json::Value>, out: 
     use serde::{ser::{SerializeMap, SerializeSeq}, Serializer};
     let rows = &s.rows[..s.count];
     anyhow::ensure!(rows.iter().all(|r|r.errors==0 && r.total>=r.coverage && r.total>0 && r.exclusive.iter().sum::<u64>()==r.coverage),"census hierarchy/closure failure");
-    let width = if replay.is_some() { REGIONS } else { LEGACY_REGIONS };
+    let width = if replay.is_some() { s.replay_width() } else { LEGACY_REGIONS };
     let serial_fallbacks:u64=rows.iter().map(|r|r.serial_fallbacks).sum();
     #[cfg(feature="vita_renderer")]
     let audio_static_cache=crate::render::vita_renderer::config().audio_static_cache;
     #[cfg(not(feature="vita_renderer"))]
     let audio_static_cache=false;
-    let fields = serde_json::json!({"schema":if replay.is_some() {8} else {7},"publication_rejection_columns":PUBLICATION_REJECTIONS,"diagnostic_counter_columns":&COUNTERS[..],"actor_capacity":ACTORS,"serial_reasons":REASONS,
+    let fields = serde_json::json!({"schema":if replay.is_some() {if s.actor_cpu_detail {9} else {8}} else {7},"publication_rejection_columns":PUBLICATION_REJECTIONS,"diagnostic_counter_columns":&COUNTERS[..],"actor_capacity":ACTORS,"serial_reasons":REASONS,
         "audio_static_cache":audio_static_cache,"map":map,"regions":&NAMES[..width],"owners":OWNERS,
         "static_count_columns":["queries","nodes","hulls_tested","hulls_clipped","planes","legacy_certificates","fallbacks"],
         "query_classes":["room","ambient","effects"],"capacity":CAPACITY,"table_entries":TABLE,"table_probes":PROBES,

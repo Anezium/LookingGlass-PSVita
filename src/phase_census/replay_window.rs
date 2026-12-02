@@ -28,6 +28,7 @@ impl ReplayWindow {
             s.pending = false;
             s.overflow = false;
             s.tls_window = false;
+            s.actor_cpu_detail = crate::render::vita_renderer::config().actor_cpu_detail;
             s.table.fill(Entry::EMPTY);
             s.exact.fill(ExactEntry::EMPTY);
         });
@@ -101,13 +102,13 @@ impl ReplayWindow {
             self.write(&s, self.initial_map.as_deref().unwrap(), &mut json)?;
             json.flush()?;
             let mut csv = BufWriter::new(std::fs::File::create(path.with_extension("csv"))?);
-            write_csv_rows(&s, REGIONS, &mut csv)?;
+            write_csv_rows(&s, s.replay_width(), &mut csv)?;
             csv.flush()?;
 
             println!("[lg/replay-census] file={} rows={} captured={}..{} requested={}..{} replay_frame={previous_frame}",
                 path.display(), rows.len(), rows[0].sequence, rows[rows.len() - 1].sequence, self.first, self.last);
             let mean_ms = |ns: u64| ns as f64 / (rows.len() as f64 * 1_000_000.);
-            for (i, name) in NAMES.iter().enumerate() {
+            for (i, name) in NAMES[..s.replay_width()].iter().enumerate() {
                 let inclusive = rows.iter().map(|r| r.inclusive[i]).sum();
                 let exclusive = rows.iter().map(|r| r.exclusive[i]).sum();
                 let calls: u64 = rows.iter().map(|r| u64::from(r.calls[i])).sum();

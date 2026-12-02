@@ -56,7 +56,11 @@ pub(crate) enum Reason { Gpu, Program, Corpse, Translucent, Mutable, Phase, Topo
 /// The immutable stream of one load-time surface, built once; a refusal is remembered.
 pub(crate) fn input(source:Arc<SkinSurface>)->Result<Rc<Input>,Reason> {
     let id=Arc::as_ptr(&source) as usize;
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    crate::sim_maps::probe::actor_cpu_traffic("i40_gpu_input_map_lookups",1);
     if let Some(input)=INPUTS.with(|c|c.borrow().get(&id).and_then(Weak::upgrade)) {return Ok(input);}
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    crate::sim_maps::probe::actor_cpu_traffic("i40_gpu_refusal_map_lookups",1);
     if let Some(reason)=REFUSED.with(|c|c.borrow().get(&id).filter(|(w,_)|w.upgrade().is_some_and(|a|Arc::ptr_eq(&a,&source))).map(|(_,r)|*r)) {
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if census::enabled() {census::refused(reason,&source);}
@@ -314,6 +318,8 @@ impl Gpu {
         white:&Texture2D,cull:bool,zero_glow:bool,subset:Option<&zero_glow::Subset>) {
         let _span=crate::frame_profile::span("gpu_skin_upload_draw");
         let _clock=Clock::new(1);
+        let _submit=crate::phase_census::span(crate::phase_census::Region::ActorGpuSubmit);
+        let binds=crate::phase_census::span(crate::phase_census::Region::ActorGpuBinds);
         let variant=if self.shaders[variant].is_some() {variant} else {count("vita_gpu_skin_variant_fallbacks",1);0};
         count(["vita_gpu_skin_full_draws","vita_gpu_skin_discard_free_draws","vita_gpu_skin_lean_draws","vita_gpu_skin_lean_opaque_draws",
             "vita_gpu_skin_lean_lit_draws", "vita_gpu_skin_lean_lit_opaque_draws"][variant],1);
@@ -322,6 +328,8 @@ impl Gpu {
         let ctx=unsafe{get_internal_gl()}.quad_context;
         let shader=self.shaders[variant].unwrap();
         let c=crate::render::vita_renderer::config();
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        crate::sim_maps::probe::actor_cpu_traffic("i40_gpu_submit_map_lookups",2);
         let pipeline=self.pipelines.entry((variant,p.blend_index,p.depth_equal)).or_insert_with(||{
             crate::frame_profile::pipeline_creation();
             ctx.new_pipeline(
@@ -359,7 +367,12 @@ impl Gpu {
             count("gpu_skin_binding_sets",1);
         }
         self.state=State {pipeline:Some(key),bindings:Some(binding_key)};
-        let bytes={let _upload=Clock::new(2);self.uniforms(variant,skin,u,c.uniform_field_cache)};
+        drop(binds);
+        let bytes={
+            let _uniforms=crate::phase_census::span(crate::phase_census::Region::ActorGpuUniforms);
+            let _upload=Clock::new(2);
+            self.uniforms(variant,skin,u,c.uniform_field_cache)
+        };
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         crate::sim_maps::probe::gpu_skin_packet(occurrence.input.vertices.len(),occurrence.input.source.indices.len(),u,
             &[p.effect as u32,p.blend_index as u32,p.depth_equal as u32,(!depth_write) as u32,p.lit as u32,p.clamp as u32,p.cutout.to_bits(),p.cutout_reference.to_bits(),p.fog.to_bits(),p.model as u32,p.filter_fade.to_bits()],p.mesh.texture.as_ref());
@@ -397,7 +410,10 @@ impl Gpu {
             ["Bones","SkinOrigin","SkinEye"].map(|name| {let name=std::ffi::CString::new(name).unwrap();unsafe {gl::glGetUniformLocation(program as u32,name.as_ptr())}})
         });
         if !state.occurrence.as_ref().is_some_and(|o|Rc::ptr_eq(o,occurrence)) {
-            let n=occurrence.bones();let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
+            let n=occurrence.bones();
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            crate::sim_maps::probe::actor_cpu_traffic("i40_gpu_uniform_stage_copy_bytes",n*32);
+            let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
             unsafe {
                 if bones!=-1 && n>0 {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
                 if origin!=-1 {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}

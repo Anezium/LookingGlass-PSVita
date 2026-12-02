@@ -189,6 +189,8 @@ impl State {
          ("actor_publication_mem_external_frame_not_bank_owned",frame_outside as u64)]
     }
     fn reserve_key(&mut self,mesh:&Mesh,cpu:Arc<SkinSurface>,unchanged:bool,instance:u64,alpha:PublicationMode,key:Key)->Option<(usize,usize,usize)> {
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        crate::sim_maps::probe::actor_cpu_traffic("i40_publication_bank_map_lookups",1);
         let id=if let Some(&id)=self.lookup.get(&key) {id} else {
             let id=if let Some(id)=self.banks.iter().position(|b|b.key.is_none()) {id}
                 else if self.banks.len()<SURFACES {self.banks.push(Bank::default());self.banks.len()-1}
@@ -255,6 +257,8 @@ impl State {
         } else {
             let same_uv=g.vertices.len()==mesh.vertices.len() && g.vertices.iter().zip(&mesh.vertices)
                 .all(|(a,b)|a.uv.to_array().map(f32::to_bits)==b.uv.to_array().map(f32::to_bits));
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            crate::sim_maps::probe::actor_cpu_traffic("i40_publication_uv_copy_bytes",mesh.vertices.len()*8);
             for (out,live) in g.mesh.vertices.iter_mut().zip(&mesh.vertices) {out.uv=live.uv;}
             bank.uv_live[slot]=if s.uv_reuse_on {live} else {0};
             bank.uv_edits[slot]=s.uv_edits;
@@ -263,6 +267,8 @@ impl State {
 
         if !same_cpu {
             g.mesh.indices.clear();g.mesh.indices.reserve_exact(cpu.indices.len());
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            crate::sim_maps::probe::actor_cpu_traffic("i40_publication_index_copy_bytes",cpu.indices.len()*2);
             g.mesh.indices.extend_from_slice(&cpu.indices);
         }
         if !(unchanged && bank.instance[slot]==Some(instance) && same_cpu && same_uv && bank.mode[slot]==Some(alpha) && bank.epoch[slot]==s.epoch.saturating_sub(1)) {g.advance_owned(!same_cpu);}

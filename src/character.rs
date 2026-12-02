@@ -2687,6 +2687,7 @@ fn draw_skin_deformed(
     let flat = false;
     let setup_profile = crate::frame_profile::span("skin_setup");
     let character_setup_profile = crate::frame_profile::characters_span("characters_skin_setup");
+    let cull_region=crate::phase_census::span(crate::phase_census::Region::ActorCull);
     let (cull, flat) = skinning::visual_options(cull, flat, meshes);
     #[cfg(feature = "vita_renderer")]
     let glow_subset = glow_subset && crate::render_fx::actor_glow_subset_active();
@@ -2700,6 +2701,7 @@ fn draw_skin_deformed(
     let bounds = (cull || glow_subset).then(|| skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose,
         bone_scales, world_rotation.unwrap(), transform.translation, scale)).flatten();
     let visible = !(cull && bounds.is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi)));
+    drop(cull_region);
     #[cfg(feature="vita_renderer")]
     let _glow_bounds = glow_subset.then(|| {
         crate::render_fx::retained::zero_glow::cpu_bounds(bounds)

@@ -5,7 +5,7 @@ use super::*;
 // Empty containers only: resource-owning Pass values are destroyed on the game
 // thread before recycling. Bound storage across view/map replacement.
 thread_local! { static PASS_STORAGE: RefCell<Vec<Vec<Pass>>> = RefCell::new(Vec::with_capacity(256)); }
-fn pass_storage(limit: usize) -> Vec<Pass> {
+pub(super) fn pass_storage(limit: usize) -> Vec<Pass> {
     let mut passes=PASS_STORAGE.with(|s|s.borrow_mut().pop()).unwrap_or_default();
     passes.reserve(limit);
     passes

@@ -1941,13 +1941,17 @@ pub(crate) type GpuSkinShare = retained::gpu_skin::Share;
 pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32)->bool {
     let c=crate::render::vita_renderer::config();
     if !(c.gpu_skin_ants && source.gpu_ant || FRAME.with(|f| f.borrow().gpu_skin_actors)) {return false;}
+    let admission=crate::phase_census::span(crate::phase_census::Region::ActorGpuAdmission);
     let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha);
+    drop(admission);
     retained::gpu_skin::census::note(verdict.as_ref().err().copied().unwrap_or(retained::gpu_skin::Reason::Gpu),mesh.vertices.len());
     let Ok((surface,payload))=verdict else {return false;};
     let (time,appearance)=FRAME.with(|f|{let f=f.borrow();(f.time,f.appearance)});
     // Layers over the cap are charged as the CPU layer paths charge them.
     if surface.layers.len()>actor_max_layers(c) {retained::count("vita_fx_dropped_layers",(surface.layers.len()-actor_max_layers(c)) as u64);}
-    let mut passes=Vec::with_capacity(actor_max_layers(c).min(surface.layers.len()));
+    let _build=crate::phase_census::span(crate::phase_census::Region::ActorGpuPackets);
+    let limit=actor_max_layers(c).min(surface.layers.len());
+    let mut passes=if c.actor_cpu_scratch_reuse && limit>0 {actor_cache::pass_storage(limit)} else {Vec::with_capacity(limit)};
     for layer in surface.layers.iter().take(actor_max_layers(c)) {
         let frame=if layer.stage.images.is_empty() {0} else {layer.stage.frame(time)};
         let mesh=Mesh {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())};
@@ -1974,8 +1978,11 @@ fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skele
     let layer_ok=|s:&Stage| actor_cache::simple(s) || s.environment && s.vector_uv.is_none() && s.dot_alpha.is_none() && s.mods.is_empty();
     if surface.transparent || surface.layers.iter().take(actor_max_layers(c)).any(|l|!layer_ok(&l.stage)) {return Err(Reason::Material);}
     let input=retained::gpu_skin::input(source.cpu())?;
+    let topology=crate::phase_census::span(crate::phase_census::Region::ActorGpuTopology);
     if source.vertices.len()!=mesh.vertices.len() || source.indices!=mesh.indices
         || source.vertices.iter().zip(&mesh.vertices).any(|(a,b)|a.uv.to_array().map(f32::to_bits)!=b.uv.to_array().map(f32::to_bits)) {return Err(Reason::Topology);}
+    drop(topology);
+    let _palette=crate::phase_census::span(crate::phase_census::Region::ActorGpuPalette);
     let eye=FRAME.with(|f|f.borrow().camera);
     let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye)?;
     Ok((surface.clone(),payload))
