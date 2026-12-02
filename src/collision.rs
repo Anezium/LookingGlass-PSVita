@@ -1016,6 +1016,34 @@ pub struct World {
 #[derive(Clone, Copy, Debug)]
 struct StaticSource { mask: i32, accelerate: bool, released: bool }
 
+/// The rope repeatedly sweeps in a short neighborhood around each particle.
+/// Reuse only the static candidate list, never a trace or mutable collider.
+#[cfg(feature = "vita_renderer")]
+pub(crate) struct RopeSweepCache {
+    geometry: std::sync::Weak<StaticGeometry>,
+    pub(crate) windows: Vec<NavSweepCache>,
+}
+
+#[cfg(feature = "vita_renderer")]
+impl RopeSweepCache {
+    pub(crate) fn new(points: usize) -> Self {
+        Self {
+            geometry: std::sync::Weak::new(),
+            windows: (0..points).map(|_| NavSweepCache::default()).collect(),
+        }
+    }
+
+    pub(crate) fn bind(&mut self, world: &World) {
+        let geometry = &world.static_geometry;
+        // The Weak keeps the allocation identity from being recycled, without
+        // keeping map hulls resident when a World drops or releases them.
+        if self.geometry.as_ptr() != std::sync::Arc::as_ptr(geometry) {
+            self.geometry = std::sync::Arc::downgrade(geometry);
+            self.windows.iter_mut().for_each(|window| *window = Default::default());
+        }
+    }
+}
+
 /// Only map-derived data crosses a restore. Traversal has live enable flags,
 /// and none of the dynamic geometry, counters or caches is carried over.
 pub(crate) struct RetryCollision {

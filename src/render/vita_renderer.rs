@@ -2149,8 +2149,8 @@ impl Renderer {
         let Some((_, origin, rotation)) = transforms.iter().find(|(id, _, _)| id == model) else { return };
         use crate::phase_census::{span, Region};
         let shape_clock = span(Region::RopeShape);
-        if mesh.is_some() {
-            shape.update_fast(dt, grip, world);
+        if let Some(mesh) = mesh {
+            shape.update_fast(dt, grip, world, &mut mesh.contacts);
         } else {
             shape.update(dt, grip, world);
         }
@@ -2159,7 +2159,7 @@ impl Renderer {
         if crate::sim_maps::probe::enabled() {
             let bits = shape.state_bits().fold(0xcbf29ce484222325u64,
                 |h, n| (h ^ u64::from(n)).wrapping_mul(0x100000001b3));
-            count("vita_world_rope_state_bits", bits);
+            crate::sim_maps::count("vita_world_rope_state_bits", bits);
         }
         let mesh_clock = span(Region::RopeMesh);
         if let Some(mesh) = mesh {

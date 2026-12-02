@@ -1,21 +1,29 @@
 //! Flexible presentation for the shared and controller-owned climbing ropes.
 //! The player's checked pendulum supplies the grip; the free tail keeps inertia.
-use crate::{collision::World, traversal::Rope};
+use crate::{collision::{NavSweepCache, World}, traversal::Rope};
 use macroquad::prelude::*;
 
 /// Swept, frictionless contact for a strand particle. Keep the tangential part
 /// of both the remaining displacement and its inertia when it touches a wall.
-fn slide_particle<const FAST: bool>(world: &World, from: Vec3, to: Vec3, velocity: Vec3) -> (Vec3, Vec3) {
+fn slide_particle<const FAST: bool>(world: &World, from: Vec3, to: Vec3, velocity: Vec3,
+                                    mut window: Option<&mut NavSweepCache>) -> (Vec3, Vec3) {
     let half = Vec3::splat(0.7);
     let mut position = from;
     let mut remaining = to - from;
     let mut normals = Vec::new();
     let mut inline = [Vec3::ZERO; 4];
     let mut count = 0;
+    let mut sweep = |a, b| {
+        if FAST {
+            world.sweep_with_navigation(a, b, half, window.as_deref_mut())
+        } else {
+            world.sweep(a, b, half)
+        }
+    };
     for _ in 0..4 {
-        let hit = world.sweep(position, position + remaining, half);
+        let hit = sweep(position, position + remaining);
         if hit.start_solid {
-            if !world.sweep(to, to, half).start_solid {
+            if !sweep(to, to).start_solid {
                 return (to, velocity);
             }
             return (position, Vec3::ZERO);
@@ -154,15 +162,18 @@ impl Strand {
         }
     }
     pub fn update(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
-        self.integrate::<false>(dt, grip, world);
+        self.integrate::<false>(dt, grip, world, &mut []);
     }
 
     #[cfg(feature = "vita_renderer")]
-    pub(crate) fn update_fast(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
-        self.integrate::<true>(dt, grip, world);
+    pub(crate) fn update_fast(&mut self, dt: f32, grip: Option<Vec3>, world: &World,
+                              cache: &mut crate::collision::RopeSweepCache) {
+        cache.bind(world);
+        self.integrate::<true>(dt, grip, world, &mut cache.windows);
     }
 
-    fn integrate<const FAST: bool>(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
+    fn integrate<const FAST: bool>(&mut self, dt: f32, grip: Option<Vec3>, world: &World,
+                                   windows: &mut [NavSweepCache]) {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
@@ -256,6 +267,7 @@ impl Strand {
                     from,
                     self.points[i],
                     self.points[i] - self.previous[i],
+                    if FAST { Some(&mut windows[i]) } else { None },
                 );
                 self.points[i] = point;
                 self.previous[i] = point - velocity;
@@ -318,6 +330,7 @@ impl Strand {
 /// Bit-exact retained mesh scratch. Length and ring count are immutable during a scene.
 #[cfg(feature = "vita_renderer")]
 pub(crate) struct StrandMesh {
+    pub(crate) contacts: crate::collision::RopeSweepCache,
     terms: Vec<[f32; 3]>,
     point_bits: Vec<[u32; 3]>,
     pose_bits: Option<([u32; 3], [u32; 4])>,
@@ -338,6 +351,7 @@ impl StrandMesh {
             }
         }
         Self {
+            contacts: crate::collision::RopeSweepCache::new(n),
             terms,
             point_bits: vec![[0; 3]; n],
             pose_bits: None,
@@ -376,6 +390,7 @@ mod tests {
     #[cfg(feature = "vita_renderer")]
     #[test]
     fn fast_strand_matches_solver_and_mesh_bits_through_release_and_regrab() {
+        crate::collision::set_sah_enabled_for_test(Some(true));
         let world = World::fixture(&[
             (vec3(-12., -100., -50.), vec3(-9., 100., 50.)),
             (vec3(-100., -100., -10.), vec3(100., 100., 0.)),
@@ -391,7 +406,7 @@ mod tests {
                 .then(|| r.anchor + vec3(23. * time.sin(), 58. * time.cos(), -256. + time));
             let dt = [0.002, 0.05, 0., 0.021, 0.008, 0.11][f % 6];
             a.update(dt, grip, &world);
-            b.update_fast(dt, grip, &world);
+            b.update_fast(dt, grip, &world, &mut mesh.contacts);
             let bits = |v: Vec3| v.to_array().map(f32::to_bits);
             assert_eq!(a.remaining.to_bits(), b.remaining.to_bits(), "frame {f}");
             assert_eq!(a.grip.map(bits), b.grip.map(bits), "frame {f}");
@@ -407,6 +422,7 @@ mod tests {
         }
         // Keying on raw bits is deliberate even when the float values compare equal.
         assert!(mesh.refresh(&b, vec3(1., -2., -0.), Quat::IDENTITY));
+        crate::collision::set_sah_enabled_for_test(None);
     }
 
     #[test]
@@ -420,11 +436,12 @@ mod tests {
             vec3(0., 0., 2.),
             vec3(20., 15., -4.),
             vec3(20., 15., -6.),
+            None,
         );
         assert!(!world.sweep(p, p, Vec3::splat(0.7)).start_solid);
         assert!(p.y > 14.9 && p.x < 9.31 && p.z > 0.69, "{p:?}");
         assert_eq!(v, vec3(0., 15., 0.));
-        let (escaped, _) = slide_particle::<false>(&world, p, p + vec3(-5., 0., 5.), vec3(-5., 0., 5.));
+        let (escaped, _) = slide_particle::<false>(&world, p, p + vec3(-5., 0., 5.), vec3(-5., 0., 5.), None);
         assert!(escaped.x < p.x - 4.9 && escaped.z > p.z + 4.9);
     }
 
