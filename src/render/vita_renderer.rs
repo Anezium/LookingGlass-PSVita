@@ -13,6 +13,7 @@ mod world_list;
 mod gxm;
 mod low_fog;
 mod draw_cuts;
+mod static_occlusion;
 mod alpha_fill;
 mod sky_surfaces;
 mod sky_room;
@@ -220,6 +221,9 @@ pub struct Config {
     /// Coalesce certified adjacent opaque ranges and reuse uninterrupted world-alpha state.
     /// Never changes the order of world groups or crosses an actor/FX callback. Default off.
     pub world_adjacent_batch: bool,
+    /// Experimental ordered opaque depth certificates. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_static_occlusion: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -905,6 +909,7 @@ impl Default for Config {
             world_material_sort: false,
             world_static_merge: false,
             world_adjacent_batch: false,
+            world_static_occlusion: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -1267,6 +1272,9 @@ impl Config {
         ensure!(self.world_gxm=="off" || self.world_list_submit,"world_gxm requires world_list_submit");
         ensure!(!self.world_adjacent_batch || (self.world_list_submit && self.world_shared_buffers),
             "world_adjacent_batch requires world_list_submit and world_shared_buffers");
+        ensure!(!self.world_static_occlusion || (self.world_list_submit && !self.world_adjacent_batch
+            && !self.world_static_merge && self.msaa_samples == 1 && self.render_scale >= 0.75),
+            "world_static_occlusion requires unmerged world_list_submit, single sampling and render_scale >= 0.75");
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
         ensure!(!self.fx_add_fog_free || self.fx_add_lean,"fx_add_fog_free requires fx_add_lean");
         ensure!(!self.actor_fogfree_route || (self.actor_lean_shader && self.msaa_samples==1),"actor_fogfree_route requires actor_lean_shader and msaa_samples=1");
@@ -1980,6 +1988,7 @@ pub struct Renderer {
     /// Some group draws a stage past `max_layers` (`extra_layer_shaders`).
     extra_stages: bool,
     skip_dial_extra: bool,
+    static_occlusion: Option<static_occlusion::State>,
     /// Boxed: `finish_fx` trades this field through a take/put-back pair every
     /// frame, and the box keeps those moves one pointer wide.
     fx_gpu: Option<Box<crate::render_fx::retained::Gpu>>,
@@ -2634,6 +2643,8 @@ impl Renderer {
         // of the immutable buffers; every other pending packs exactly as before. Group
         // ids and order stay those of the pending flow, so PVS lists and the sort
         // orders that break ties by id are unchanged.
+        let static_occlusion = c.world_static_occlusion
+            .then(|| static_occlusion::State::new(&pending, stream_group));
         let is_sprite: Vec<bool> = pending.iter().map(|p| p.sprite.is_some()).collect();
         let pack_ids: Vec<usize> = (0..pending.len()).filter(|&i| !is_sprite[i] && Some(i) != stream_group).collect();
         // The items lend each pending's geometry: iterate, do not index, so the borrows
@@ -2922,6 +2933,7 @@ impl Renderer {
             prepared: Vec::with_capacity(groups.len()),
             extra_stages: extra_groups > 0,
             skip_dial_extra,
+            static_occlusion,
             fx_gpu: None,
             visibility_key: None, visibility_generation: 0,
             visibility: vec![(0, None); groups.len()],
@@ -3250,6 +3262,22 @@ impl Renderer {
                 "liquid": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].liquid).count(),
                 "models": self.alpha_order.iter().filter(|&&(_, id)| self.groups[id].recipe.model.is_some()).count(),
             }));
+        }
+        if list_submit && self.static_occlusion.is_some() && world_viewport().is_none()
+            && !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_LOW | crate::gpu_timing::MASK_WORLD_FULL) {
+            if let Some(occlusion) = &self.static_occlusion {
+                let original = self.alpha_order.len();
+                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                let start = world_visibility_probe().then(std::time::Instant::now);
+                occlusion.filter(&mut self.alpha_order, &self.groups, projection);
+                count("vita_world_static_occlusion_removed", (original - self.alpha_order.len()) as u64);
+                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                if let Some(start) = start {
+                    let ns = start.elapsed().as_nanos();
+                    println!("WORLD_OCCLUSION {} {} {} {ns}", crate::sim_maps::probe::frame(),
+                        original, original - self.alpha_order.len());
+                }
+            }
         }
         let probe_parameters = water_probe::tick();
         self.prepared.clear();
