@@ -5,6 +5,7 @@
 #        tools/vita_release_build.sh --check-libraries --lib-dir DIR
 #        tools/vita_release_build.sh --private-test --out DIR [--lib-dir DIR]
 #
+#   --cap30       embed the 30 fps renderer profile instead of the uncapped one
 #   --out DIR      new or empty directory for the artifacts and BUILD.txt
 #   --lib-dir DIR  explicitly selected directory containing the pinned LGPL archive.
 #                  Release mode validates its bytes before and after the native link.
@@ -50,6 +51,7 @@ while [ $# -gt 0 ]; do
                 --source-bundle-sha256) source_bundle_sha256="$2" ;;
             esac
             shift 2 ;;
+        --cap30) FEATURES="$FEATURES,release_cap30"; shift ;;
         --private-test) private_test=true; shift ;;
         --check-libraries) check_libraries=true; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;

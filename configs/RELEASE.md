@@ -200,3 +200,16 @@ configuration types, so adding a field requires an explicit release decision.
 
 These are configuration selection guarantees checked on the host. Fresh-install
 startup and play on Vita still require separate hardware qualification.
+
+## v1.3 release profiles
+
+`PL-v13-ship.json` and `PL-v13-ship-cap30.json` extend the corresponding
+v1.2 profiles with `retry_collision_reuse`, `collision_sah_prefix`,
+`mover_sprites`, `sprite_lite` and `sprite_lite_fogfree`. No other field
+changes. The release builder selects the uncapped profile by default and the
+30 fps profile with `--cap30`.
+
+On Vita, the selected embedded profile is used when the private renderer
+file is missing, rejected, or unreadable. Host missing-file defaults,
+valid supplied full and partial files, per-key recovery and simulation
+configuration are unchanged. The renderer never writes the private file.
