@@ -92,6 +92,10 @@ fn current() -> Option<(String, u32)> {
 
 /// A finished stage. Presents one frame when a load is active and nothing suppresses frames.
 pub(crate) async fn between(stage: &'static str) {
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if stage == "scene_ready" {
+        crate::transition_memory::host_queue_retry_save_load();
+    }
     if SUPPRESS.with(|s| s.get()) > 0 { return; }
     let Some((destination, done)) = ACTIVE.with(|a| a.borrow_mut().as_mut().map(|a| {
         a.done = (a.done + 1).min(STEPS);

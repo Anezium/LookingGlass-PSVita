@@ -2318,6 +2318,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 };
                 #[cfg(not(feature = "vita_renderer"))]
                 let collision = None;
+                let reused_collision = collision.is_some();
                 let mut outgoing = unload_scene!();
                 #[cfg(feature = "vita_renderer")]
                 let reuse_alice = outgoing.is_none() && layout_config.alice_asset_reuse;
@@ -2335,6 +2336,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 let result = match owner_yield!($guards, Box::pin(save::Restored::build_transition(&mut assets, incoming, true, reusable, collision))) {
                     Ok(restored) => {
                         apply_loaded!(restored, $pause, $install, $guards);
+                        if reused_collision {
+                            eprintln!("[lg/collision] retry_static=reused");
+                        }
                         Ok(())
                     }
                     Err(error) => {
@@ -3260,6 +3264,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             (focused && !console_input && input.key(&preferences, KeyCode::F9, true))
                 .then_some(Slot::Quick);
         if matches!(host_transition.as_str(), "quick-load" | "new-game+quick-load") { load_requested = Some(Slot::Quick); }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if crate::transition_memory::host_take_retry_save_load() {
+            load_requested = Some(Slot::Quick);
+        }
         let mut autosave_requested = false;
         let mut finale_checkpoint_requested = None;
         let mut checkpoint_timing = save::CheckpointSubmitTiming::default();

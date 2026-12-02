@@ -1552,6 +1552,9 @@ impl World {
         Self::from_bsp_mask(map, PLAYER_MASK, true)
     }
 
+    /// Taking the static liquids invalidates the outgoing world. The caller must
+    /// drop it before loading and must exclude `legacy_overlap()`, which keeps it
+    /// alive as a rollback resource.
     pub(crate) fn take_retry_collision(&mut self) -> Option<RetryCollision> {
         self.static_source.filter(|source|
             source.mask == PLAYER_MASK && source.accelerate && !source.released)?;
@@ -1565,7 +1568,6 @@ impl World {
 
     pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
         let Some(collision) = collision else { return Self::from_bsp(map); };
-        eprintln!("[lg/collision] retry_static=reused");
         crate::phase_census::solid_publication();
         Self::with_static(map, PLAYER_MASK, true, collision)
     }

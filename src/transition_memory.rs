@@ -240,6 +240,30 @@ pub(crate) fn host_action(frame: u64) -> String {
     let _ = frame;
     String::new()
 }
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+thread_local! {
+    static HOST_QUEUED_SAVE_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Inject a Quick load once the retry's new scene exists but has not been installed.
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+pub(crate) fn host_queue_retry_save_load() {
+    if std::env::var_os("LOOKING_GLASS_TRANSITION_QUEUE_LOAD").is_some()
+        && CURRENT.with(|slot| slot.borrow().upgrade().is_some_and(|r| {
+            let r = r.borrow();
+            !r.finished && r.kind == "death-retry"
+        }))
+    {
+        HOST_QUEUED_SAVE_LOAD.with(|queued| queued.set(true));
+        eprintln!("[lg/transition-probe] queued Quick load inside death-retry");
+    }
+}
+
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+pub(crate) fn host_take_retry_save_load() -> bool {
+    HOST_QUEUED_SAVE_LOAD.with(|queued| queued.replace(false))
+}
+
 /// One-shot failures in real builders, armed only after startup. Absent on Vita.
 pub(crate) fn fault(stage: &str) -> anyhow::Result<()> {
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
