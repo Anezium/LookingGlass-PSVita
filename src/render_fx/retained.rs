@@ -1058,7 +1058,11 @@ impl Gpu {
         if skip { self.stats.uniform_skips += 1; }
         else {
             let fields = match program_bank(&mut self.lite, &mut self.corpse_opaque, &mut self.fx_add, &mut self.actor_lean, bank) { Some(l) => &mut l.fields, None => &mut self.field_uniforms };
-            traffic = fields.apply(ctx, u, c.uniform_field_cache);
+            traffic = if c.actor_cpu_r2 && !p.effect && c.uniform_field_cache {
+                fields.apply_active(u)
+            } else {
+                fields.apply(ctx, u, c.uniform_field_cache)
+            };
             self.stats.uniform_bytes += traffic.bytes;
         }
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]

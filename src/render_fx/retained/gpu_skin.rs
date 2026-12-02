@@ -113,6 +113,13 @@ impl Occurrence {
         out[EYE..EYE+4].copy_from_slice(&self.eye(environment));
         out
     }
+    /// The shader reads only this surface's palette prefix. Occurrences sharing
+    /// an actor palette read identical bits when their local index maps match.
+    fn covered_by(&self, uploaded: &Self) -> bool {
+        std::ptr::eq(self, uploaded)
+            || (Rc::ptr_eq(&self.palette, &uploaded.palette)
+                && uploaded.input.bones.starts_with(&self.input.bones))
+    }
     fn bones(&self)->usize {self.input.bones.len()}
     fn bones_into(&self,out:&mut [f32]) {
         let bones=self.palette.bones.borrow();
@@ -200,16 +207,46 @@ struct Uniforms {
     /// pointer cannot be reused), and the SkinEye bits.
     occurrence: Option<Rc<Occurrence>>,
     eye: Option<[u32;4]>,
+    origin: Option<[u32;4]>,
 }
 impl Uniforms {
-    fn interrupt(&mut self) {self.fields.interrupt();self.occurrence=None;self.eye=None;}
+    fn interrupt(&mut self) {self.fields.interrupt();self.occurrence=None;self.eye=None;self.origin=None;}
 }
-/// Pipeline (variant, blend, depth equal, depth write) and bindings (vertex buffer, texture, index buffer) the
-/// GL context holds from the last skin draw. Any other draw or GL user clears it.
+type PipelineKey = (usize, usize, bool);
+type BindingKey = (BufferId, TextureId, BufferId);
+
+/// Cached only across owned skin draws. CPU draws and pass/interop boundaries
+/// invalidate the state. Program uniforms have their own, per-program lifetime.
 #[derive(Default)]
-struct State { pipeline: Option<(usize,usize,bool,bool)>, bindings: Option<(BufferId,TextureId,BufferId)> }
-pub(crate) struct Gpu { shaders:[Option<ShaderId>; VARIANTS.len()],pipelines:BTreeMap<(usize,usize,bool),Pipeline>,buffers:BTreeMap<usize,Buffers>,
-    uniforms:[Uniforms; VARIANTS.len()], state:State, active:bool }
+struct State {
+    pipeline: Option<(PipelineKey, bool)>,
+    bindings: Option<BindingKey>,
+}
+impl State {
+    /// Returns (pipeline, depth mask). With R2, a depth mask change by itself
+    /// does not affect the program, vertex layout, blend or depth comparison.
+    fn pipeline_changes(&self, cache: bool, r2: bool, key: PipelineKey, write: bool) -> (bool, bool) {
+        let mask = !cache || self.pipeline != Some((key, write));
+        let pipeline = if r2 { !cache || self.pipeline.map(|(key, _)| key) != Some(key) }
+                       else { mask };
+        (pipeline, mask)
+    }
+
+    fn bindings_change(&self, pipeline: bool, key: BindingKey) -> bool {
+        pipeline || self.bindings != Some(key)
+    }
+}
+pub(crate) struct Gpu {
+    shaders: [Option<ShaderId>; VARIANTS.len()],
+    pipelines: BTreeMap<PipelineKey, Pipeline>,
+    buffers: BTreeMap<usize, Buffers>,
+    uniforms: [Uniforms; VARIANTS.len()],
+    state: State,
+    active: bool,
+    /// Guarded by actor_cpu_r2 and uniform_field_cache. glUniform4fv only reads
+    /// the fully written prefix for the current surface.
+    palette_words: Option<Box<[f32; BONES * 8]>>,
+}
 impl Gpu {
     pub(super) fn new(fragments:[Option<String>; VARIANTS.len()], active:bool)->Result<Self> {
         let mut attributes=0;let mut uniforms=0;
@@ -235,8 +272,10 @@ impl Gpu {
         }
         if active { AVAILABLE.with(|v|v.set(v.get()+1)); }
         println!("[lg/gpu-skin] READY programs={}",shaders.iter().flatten().count());
-        let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None});
-        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),active})
+        let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None,origin:None});
+        let c = crate::render::vita_renderer::config();
+        let palette_words = (c.actor_cpu_r2 && c.uniform_field_cache).then(|| Box::new([0.; BONES * 8]));
+        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),active,palette_words})
     }
     pub(super) fn activate(&mut self) {
         if !self.active {
@@ -320,18 +359,19 @@ impl Gpu {
         let occurrence=&skin.occurrence;
         let texture=p.mesh.texture.as_ref().unwrap_or(white).raw_miniquad_id();let white=white.raw_miniquad_id();
         let ctx=unsafe{get_internal_gl()}.quad_context;
-        let shader=self.shaders[variant].unwrap();
         let c=crate::render::vita_renderer::config();
-        let pipeline=self.pipelines.entry((variant,p.blend_index,p.depth_equal)).or_insert_with(||{
+        let r2 = c.actor_cpu_r2;
+        let key = (variant, p.blend_index, p.depth_equal);
+        let (pipeline_changed, mask_changed) = self.state.pipeline_changes(c.fx_submit_state_cache, r2, key, depth_write);
+        let pipeline = (!r2 || pipeline_changed).then(|| *self.pipelines.entry(key).or_insert_with(|| {
+            let shader=self.shaders[variant].unwrap();
             crate::frame_profile::pipeline_creation();
             ctx.new_pipeline(
             &[BufferLayout {stride:std::mem::size_of::<Vertex>() as i32,..Default::default()}],
             &[VertexAttribute::new("Offset0",VertexFormat::Float4),VertexAttribute::new("Offset1",VertexFormat::Float4),VertexAttribute::new("Offset2",VertexFormat::Float4),VertexAttribute::new("Offset3",VertexFormat::Float4),VertexAttribute::new("Offset4",VertexFormat::Float4),VertexAttribute::new("Indices",VertexFormat::Float4),VertexAttribute::new("Fifth",VertexFormat::Float1),VertexAttribute::new("BindNormal",VertexFormat::Float3),VertexAttribute::new("texcoord",VertexFormat::Float2)],shader,
-            PipelineParams {depth_test:if p.depth_equal {Comparison::Equal}else{Comparison::LessOrEqual},..crate::render::depth_pipeline(crate::render::blend(p.blend_index))})});
+            PipelineParams {depth_test:if p.depth_equal {Comparison::Equal}else{Comparison::LessOrEqual},..crate::render::depth_pipeline(crate::render::blend(p.blend_index))})}));
         let id=Rc::as_ptr(&occurrence.input) as usize;
         let b=self.buffers.get_mut(&id).unwrap();
-        let bindings=b.bindings.get_or_insert_with(||Bindings {vertex_buffers:vec![b.vertex],index_buffer:b.index,images:vec![texture,white,white]});
-        bindings.images[0]=texture;
         let subset = subset.filter(|_| matches!(variant, 2 | 4));
         let (index, index_count, first) = subset.map_or(
             (b.index, occurrence.input.source.indices.len() as i32, b.first),
@@ -346,20 +386,29 @@ impl Gpu {
                 BufferSource::slice(&occurrence.input.vertices),
             ))
         } else { b.vertex };
-        bindings.vertex_buffers[0] = vertex;
-        // `fx_submit_state_cache`: the CPU programs' rule. A pipeline change reapplies the
-        // bindings (vertex layout); otherwise only a changed stream or texture does.
-        let key=(variant,p.blend_index,p.depth_equal,depth_write);
-        let state=!c.fx_submit_state_cache || self.state.pipeline!=Some(key);
         let binding_key = (vertex, texture, index);
-        let binding=state || self.state.bindings!=Some(binding_key);
-        if state {ctx.apply_pipeline(pipeline);unsafe{gl::glDepthMask(u8::from(depth_write));}count("gpu_skin_pipeline_sets",1);}
-        if binding {
-            ctx.apply_bindings_from_slice(&bindings.vertex_buffers, index, &bindings.images);
+        let binding_changed = self.state.bindings_change(pipeline_changed, binding_key);
+        let legacy_bindings = (!r2).then(|| {
+            let bindings = b.bindings.get_or_insert_with(|| Bindings {
+                vertex_buffers: vec![b.vertex], index_buffer: b.index, images: vec![texture,white,white],
+            });
+            bindings.vertex_buffers[0] = vertex;
+            bindings.images[0] = texture;
+            bindings
+        });
+        if pipeline_changed { ctx.apply_pipeline(&pipeline.unwrap()); }
+        if mask_changed { unsafe { gl::glDepthMask(u8::from(depth_write)); } }
+        if pipeline_changed { count("gpu_skin_pipeline_sets",1); }
+        if binding_changed {
+            if let Some(bindings) = legacy_bindings {
+                ctx.apply_bindings_from_slice(&bindings.vertex_buffers, index, &bindings.images);
+            } else {
+                ctx.apply_bindings_from_slice(&[vertex], index, &[texture, white, white]);
+            }
             count("gpu_skin_binding_sets",1);
         }
-        self.state=State {pipeline:Some(key),bindings:Some(binding_key)};
-        let bytes={let _upload=Clock::new(2);self.uniforms(variant,skin,u,c.uniform_field_cache)};
+        self.state = State { pipeline: Some((key, depth_write)), bindings: Some(binding_key) };
+        let bytes = {let _upload=Clock::new(2);self.uniforms(variant,skin,u,c.uniform_field_cache,r2)};
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         crate::sim_maps::probe::gpu_skin_packet(occurrence.input.vertices.len(),occurrence.input.source.indices.len(),u,
             &[p.effect as u32,p.blend_index as u32,p.depth_equal as u32,(!depth_write) as u32,p.lit as u32,p.clamp as u32,p.cutout.to_bits(),p.cutout_reference.to_bits(),p.fog.to_bits(),p.model as u32,p.filter_fade.to_bits()],p.mesh.texture.as_ref());
@@ -378,7 +427,7 @@ impl Gpu {
     /// `uniform_field_cache` the base payload goes per changed field, the bones only for a
     /// new occurrence and only the `2 x bones` vectors the surface references (the program
     /// reads no other bone); otherwise the whole table goes every draw, as before.
-    fn uniforms(&mut self,variant:usize,skin:&Skin,u:&[f32;UNIFORM_FLOATS],cache:bool)->u64 {
+    fn uniforms(&mut self,variant:usize,skin:&Skin,u:&[f32;UNIFORM_FLOATS],cache:bool,r2:bool)->u64 {
         let ctx=unsafe{get_internal_gl()}.quad_context;
         let state=&mut self.uniforms[variant];
         let occurrence=&skin.occurrence;
@@ -389,21 +438,43 @@ impl Gpu {
             ctx.apply_uniforms(UniformsSource::table(&words));
             return ((UNIFORM_FLOATS+EXTRA)*4) as u64;
         }
-        let mut bytes=state.fields.apply(ctx,u,true).bytes;
+        let mut bytes = if r2 { state.fields.apply_active(u).bytes } else { state.fields.apply(ctx,u,true).bytes };
         let [bones,origin,eye]=*state.locations.get_or_insert_with(|| {
             let mut program=0;
             unsafe {gl::glGetIntegerv(0x8B8D,&mut program);}
             assert!(program!=0,"skin uniforms require the skin program");
             ["Bones","SkinOrigin","SkinEye"].map(|name| {let name=std::ffi::CString::new(name).unwrap();unsafe {gl::glGetUniformLocation(program as u32,name.as_ptr())}})
         });
-        if !state.occurrence.as_ref().is_some_and(|o|Rc::ptr_eq(o,occurrence)) {
-            let n=occurrence.bones();let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
-            unsafe {
-                if bones!=-1 && n>0 {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
-                if origin!=-1 {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}
+        if r2 {
+            if !state.occurrence.as_ref().is_some_and(|o| occurrence.covered_by(o)) {
+                let n = occurrence.bones();
+                if bones != -1 && n > 0 {
+                    let words = &mut self.palette_words.as_mut().unwrap()[..n*8];
+                    occurrence.bones_into(words);
+                    unsafe { gl::glUniform4fv(bones, (n*2) as i32, words.as_ptr()); }
+                    bytes += (n*32) as u64;
+                }
+                // An older, longer prefix remains valid until a real upload.
+                state.occurrence = Some(occurrence.clone());
             }
-            bytes+=(n*32+16) as u64;
-            state.occurrence=Some(occurrence.clone());
+            let bits = occurrence.palette.origin.map(f32::to_bits);
+            if state.origin != Some(bits) {
+                if origin != -1 {
+                    unsafe { gl::glUniform4fv(origin, 1, occurrence.palette.origin.as_ptr()); }
+                    bytes += 16;
+                }
+                state.origin = Some(bits);
+            }
+        } else {
+            if !state.occurrence.as_ref().is_some_and(|o|Rc::ptr_eq(o,occurrence)) {
+                let n=occurrence.bones();let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
+                unsafe {
+                    if bones!=-1 && n>0 {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
+                    if origin!=-1 {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}
+                }
+                bytes+=(n*32+16) as u64;
+                state.occurrence=Some(occurrence.clone());
+            }
         }
         let e=occurrence.eye(skin.environment);
         if state.eye!=Some(e.map(f32::to_bits)) {
@@ -564,6 +635,55 @@ mod tests {
         assert_eq!(share.0.as_ref().unwrap().bones.borrow().iter().filter(|b|b.is_some()).count(),8,"each bone computed once, bone 4 never");
         let far=input(surface(&[2,9])).ok().unwrap();
         assert_eq!(occurrence(far,&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.)).err(),Some(Reason::Pose));
+    }
+    #[test]
+    fn only_a_shared_palette_with_a_matching_prefix_can_reuse_uploaded_bones() {
+        let surface_with = |mapping: &[usize]| {
+            let mut s = surface(1);
+            let surface = Arc::get_mut(&mut s).unwrap();
+            surface.used_bones = mapping.to_vec();
+            surface.vertices[0].weights[0].bone = mapping[0];
+            input(s).unwrap()
+        };
+        let pose = [Transform { rotation: Quat::IDENTITY, translation: Vec3::ONE }; 7];
+        let model = Transform { rotation: Quat::IDENTITY, translation: Vec3::ZERO };
+        let capture = |mapping: &[usize], share: &mut Share| {
+            occurrence(surface_with(mapping), share, &pose, &[], model, 1., false, 1., Vec3::ZERO).unwrap()
+        };
+        let mut share = Share::default();
+        let long = capture(&[1, 4, 6], &mut share);
+        let short = capture(&[1, 4], &mut share);
+        let equal = capture(&[1, 4, 6], &mut share);
+        let different = capture(&[1, 5], &mut share);
+        let other_actor = capture(&[1, 4], &mut Share::default());
+        assert!(long.covered_by(&long) && equal.covered_by(&long) && short.covered_by(&long));
+        assert!(!long.covered_by(&short));
+        assert!(!different.covered_by(&long));
+        assert!(!other_actor.covered_by(&long));
+        // Reusing a dirty scratch buffer initializes exactly the uploaded words.
+        let mut scratch = [f32::from_bits(0x7fc0_0001); BONES*8];
+        for occurrence in [&long, &short] {
+            let n = occurrence.bones()*8;
+            occurrence.bones_into(&mut scratch[..n]);
+            for (&a, &b) in scratch[..n].iter().zip(&occurrence.table(false)[..n]) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        assert_eq!(scratch[24].to_bits(), 0x7fc0_0001);
+    }
+
+    #[test]
+    fn depth_only_change_reuses_pipeline_but_not_mask() {
+        let key = (2, 1, false);
+        let state = State { pipeline: Some((key, true)), bindings: None };
+        assert_eq!(state.pipeline_changes(true, true, key, true), (false, false));
+        assert_eq!(state.pipeline_changes(true, true, key, false), (false, true));
+        assert_eq!(state.pipeline_changes(true, false, key, false), (true, true));
+        assert_eq!(state.pipeline_changes(false, true, key, true), (true, true));
+        for other in [(3, 1, false), (2, 2, false), (2, 1, true)] {
+            assert_eq!(state.pipeline_changes(true, true, other, true), (true, true));
+        }
+        assert_eq!(State::default().pipeline_changes(true, true, key, true), (true, true));
     }
     #[test]
     fn declaration_and_uniform_budget_fit_native_contract() {
