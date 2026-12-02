@@ -5,11 +5,13 @@ use macroquad::prelude::*;
 
 /// Swept, frictionless contact for a strand particle. Keep the tangential part
 /// of both the remaining displacement and its inertia when it touches a wall.
-fn slide_particle(world: &World, from: Vec3, to: Vec3, velocity: Vec3) -> (Vec3, Vec3) {
+fn slide_particle<const FAST: bool>(world: &World, from: Vec3, to: Vec3, velocity: Vec3) -> (Vec3, Vec3) {
     let half = Vec3::splat(0.7);
     let mut position = from;
     let mut remaining = to - from;
     let mut normals = Vec::new();
+    let mut inline = [Vec3::ZERO; 4];
+    let mut count = 0;
     for _ in 0..4 {
         let hit = world.sweep(position, position + remaining, half);
         if hit.start_solid {
@@ -22,13 +24,20 @@ fn slide_particle(world: &World, from: Vec3, to: Vec3, velocity: Vec3) -> (Vec3,
         if hit.fraction >= 1. {
             break;
         }
-        normals.push(hit.normal);
-        remaining = crate::movement::constrain(remaining * (1. - hit.fraction), &normals);
+        let contacts = if FAST {
+            inline[count] = hit.normal;
+            count += 1;
+            &inline[..count]
+        } else {
+            normals.push(hit.normal);
+            &normals[..]
+        };
+        remaining = crate::movement::constrain(remaining * (1. - hit.fraction), contacts);
         if remaining.length_squared() < 1e-10 {
             break;
         }
     }
-    (position, crate::movement::constrain(velocity, &normals))
+    (position, crate::movement::constrain(velocity, if FAST { &inline[..count] } else { &normals }))
 }
 
 /// Both rope controllers use the same collision response. Resolve climbing
@@ -107,6 +116,18 @@ pub fn grip_facing(anchor: Vec3, feet: Vec3, facing: f32, dt: f32) -> f32 {
     facing + delta.clamp(-dt * 6., dt * 6.)
 }
 
+const MAX_SEGMENTS: usize = 128;
+
+fn normalize_with_length(delta: Vec3, length: f32) -> Vec3 {
+    // Match glam's normalize_or_zero, without recomputing the same length.
+    let reciprocal = length.recip();
+    if reciprocal.is_finite() && reciprocal > 0. {
+        delta * reciprocal
+    } else {
+        Vec3::ZERO
+    }
+}
+
 pub struct Strand {
     pub model: usize,
     pub anchor: Vec3,
@@ -118,7 +139,7 @@ pub struct Strand {
 }
 impl Strand {
     pub fn new(r: &Rope) -> Self {
-        let count = (r.length / 16.).ceil().clamp(8., 128.) as usize;
+        let count = (r.length / 16.).ceil().clamp(8., MAX_SEGMENTS as f32) as usize;
         let points: Vec<_> = (0..=count)
             .map(|i| r.anchor - Vec3::Z * r.length * i as f32 / count as f32)
             .collect();
@@ -133,6 +154,15 @@ impl Strand {
         }
     }
     pub fn update(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
+        self.integrate::<false>(dt, grip, world);
+    }
+
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn update_fast(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
+        self.integrate::<true>(dt, grip, world);
+    }
+
+    fn integrate<const FAST: bool>(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
@@ -156,7 +186,11 @@ impl Strand {
         const STEP: f32 = 1. / 120.;
         let mut elapsed = STEP - self.remaining;
         self.remaining += dt;
+        let mut steps = 0;
+        let mut slides = 0;
+        let mut scratch = [Vec3::ZERO; MAX_SEGMENTS + 1];
         while self.remaining + 1e-6 >= STEP {
+            steps += 1;
             self.remaining = (self.remaining - STEP).max(0.);
             // Sample the moving hand at each physics step, rather than applying
             // an entire render frame's climb/swing as one abrupt displacement.
@@ -165,7 +199,14 @@ impl Strand {
             let length = hand.map_or(0., |p| p.distance(self.anchor).min(self.length));
             let direction = hand.map_or(-Vec3::Z, |p| (p - self.anchor).normalize_or_zero());
             let pinned = (length / spacing).floor().min(count as f32) as usize;
-            let before = self.points.clone();
+            let allocated;
+            let before = if FAST {
+                scratch[..=count].copy_from_slice(&self.points);
+                &scratch[..=count]
+            } else {
+                allocated = self.points.clone();
+                &allocated[..]
+            };
             self.points[0] = self.anchor;
             for i in 1..=count {
                 let velocity = (self.points[i] - self.previous[i]) * 0.992;
@@ -194,7 +235,10 @@ impl Strand {
                         spacing
                     };
                     let delta = self.points[i] - from;
-                    let correction = delta.normalize_or_zero() * (delta.length() - rest);
+                    let distance = delta.length();
+                    let normal = if FAST { normalize_with_length(delta, distance) }
+                        else { delta.normalize_or_zero() };
+                    let correction = normal * (distance - rest);
                     if first {
                         self.points[i] -= correction;
                     } else {
@@ -203,8 +247,11 @@ impl Strand {
                     }
                 }
             }
-            for (i, from) in before.into_iter().enumerate().skip(pinned + 1) {
-                let (point, velocity) = slide_particle(
+            slides += count - pinned;
+            #[cfg(feature = "vita_renderer")]
+            let _contacts_clock = crate::phase_census::span(crate::phase_census::Region::RopeContact);
+            for (i, &from) in before.iter().enumerate().skip(pinned + 1) {
+                let (point, velocity) = slide_particle::<FAST>(
                     world,
                     from,
                     self.points[i],
@@ -215,20 +262,33 @@ impl Strand {
             }
         }
         self.grip = grip;
+        if cfg!(feature = "sim_maps_probe") {
+            crate::sim_maps::count("rope_solver_steps", steps);
+            crate::sim_maps::count("rope_slide_particles", slides as u64);
+        }
     }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn state_bits(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.remaining.to_bits())
+            .chain(std::iter::once(u32::from(self.grip.is_some())))
+            .chain(self.grip.into_iter().chain(self.points.iter().copied())
+                .chain(self.previous.iter().copied()).flat_map(|p| p.to_array().map(f32::to_bits)))
+    }
+
+    fn ring_frame(&self, i: usize) -> (Vec3, Vec3) {
+        let tangent = (self.points[(i + 1).min(self.points.len() - 1)]
+            - self.points[i.saturating_sub(1)])
+        .normalize_or_zero();
+        let axis = if tangent.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
+        let right = tangent.cross(axis).normalize_or_zero();
+        (right, tangent.cross(right))
+    }
+
     pub fn vertices(&self, origin: Vec3, rotation: Quat) -> Vec<Vertex> {
         let mut vertices = Vec::new();
         for (i, &p) in self.points.iter().enumerate() {
-            let tangent = (self.points[(i + 1).min(self.points.len() - 1)]
-                - self.points[i.saturating_sub(1)])
-            .normalize_or_zero();
-            let axis = if tangent.x.abs() < 0.8 {
-                Vec3::X
-            } else {
-                Vec3::Y
-            };
-            let right = tangent.cross(axis).normalize_or_zero();
-            let up = tangent.cross(right);
+            let (right, up) = self.ring_frame(i);
             let along = i as f32 / (self.points.len() - 1) as f32 * self.length;
             for side in 0..=8 {
                 let angle = side as f32 / 8. * std::f32::consts::TAU;
@@ -255,16 +315,107 @@ impl Strand {
         out
     }
 }
+/// Bit-exact retained mesh scratch. Length and ring count are immutable during a scene.
+#[cfg(feature = "vita_renderer")]
+pub(crate) struct StrandMesh {
+    terms: Vec<[f32; 3]>,
+    point_bits: Vec<[u32; 3]>,
+    pose_bits: Option<([u32; 3], [u32; 4])>,
+    pub(crate) positions: Vec<[f32; 3]>,
+}
+
+#[cfg(feature = "vita_renderer")]
+impl StrandMesh {
+    pub(crate) fn new(strand: &Strand) -> Self {
+        let n = strand.points.len();
+        let mut terms = Vec::with_capacity(n * 9);
+        for i in 0..n {
+            let along = i as f32 / (n - 1) as f32 * strand.length;
+            for side in 0..=8 {
+                let angle = side as f32 / 8. * std::f32::consts::TAU;
+                let radius = 1.25 * (1. + 0.1 * (angle * 3. + along * 0.8).sin());
+                terms.push([angle.cos(), angle.sin(), radius]);
+            }
+        }
+        Self {
+            terms,
+            point_bits: vec![[0; 3]; n],
+            pose_bits: None,
+            positions: vec![[0.; 3]; n * 9],
+        }
+    }
+
+    /// The initial buffer is the original rigid mesh. Always generate on the
+    /// first active update, then skip only for identical points and model pose.
+    pub(crate) fn refresh(&mut self, strand: &Strand, origin: Vec3, rotation: Quat) -> bool {
+        let key = (origin.to_array().map(f32::to_bits), rotation.to_array().map(f32::to_bits));
+        if self.pose_bits == Some(key) && self.point_bits.iter().zip(&strand.points)
+            .all(|(bits, point)| *bits == point.to_array().map(f32::to_bits))
+        {
+            return false;
+        }
+        self.pose_bits = Some(key);
+        let inverse = rotation.conjugate();
+        for (i, &p) in strand.points.iter().enumerate() {
+            self.point_bits[i] = p.to_array().map(f32::to_bits);
+            let (right, up) = strand.ring_frame(i);
+            let ring = i * 9..(i + 1) * 9;
+            for (position, &[cosine, sine, radius]) in
+                self.positions[ring.clone()].iter_mut().zip(&self.terms[ring])
+            {
+                *position = (inverse * (p + (right * cosine + up * sine) * radius - origin)).to_array();
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "vita_renderer")]
+    #[test]
+    fn fast_strand_matches_solver_and_mesh_bits_through_release_and_regrab() {
+        let world = World::fixture(&[
+            (vec3(-12., -100., -50.), vec3(-9., 100., 50.)),
+            (vec3(-100., -100., -10.), vec3(100., 100., 0.)),
+        ]);
+        let r = Rope { id: crate::entity::Id(1), model: 1, enabled: true,
+            origin: vec3(1., -2., 0.), anchor: vec3(2., -3., 390.), length: 510. };
+        let mut a = Strand::new(&r);
+        let mut b = Strand::new(&r);
+        let mut mesh = StrandMesh::new(&b);
+        for f in 0..400 {
+            let time = f as f32 * 0.12;
+            let grip = (f < 90 || (200..245).contains(&f))
+                .then(|| r.anchor + vec3(23. * time.sin(), 58. * time.cos(), -256. + time));
+            let dt = [0.002, 0.05, 0., 0.021, 0.008, 0.11][f % 6];
+            a.update(dt, grip, &world);
+            b.update_fast(dt, grip, &world);
+            let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+            assert_eq!(a.remaining.to_bits(), b.remaining.to_bits(), "frame {f}");
+            assert_eq!(a.grip.map(bits), b.grip.map(bits), "frame {f}");
+            assert!(a.points.iter().zip(&b.points).chain(a.previous.iter().zip(&b.previous))
+                .all(|(&x, &y)| bits(x) == bits(y)), "frame {f}");
+
+            let pose = Quat::from_rotation_x(if grip.is_some() {time * 0.21} else {0.});
+            mesh.refresh(&b, r.origin, pose);
+            for (legacy, &fast) in a.vertices(r.origin, pose).iter().zip(&mesh.positions) {
+                assert_eq!(bits(legacy.position), fast.map(f32::to_bits), "frame {f}");
+            }
+            assert!(!mesh.refresh(&b, r.origin, pose));
+        }
+        // Keying on raw bits is deliberate even when the float values compare equal.
+        assert!(mesh.refresh(&b, vec3(1., -2., -0.), Quat::IDENTITY));
+    }
+
     #[test]
     fn particles_slide_along_contacts_and_keep_tangential_inertia() {
         let world = World::fixture(&[
             (vec3(-100., -100., -10.), vec3(100., 100., 0.)),
             (vec3(10., -100., 0.), vec3(20., 100., 100.)),
         ]);
-        let (p, v) = slide_particle(
+        let (p, v) = slide_particle::<false>(
             &world,
             vec3(0., 0., 2.),
             vec3(20., 15., -4.),
@@ -273,7 +424,7 @@ mod tests {
         assert!(!world.sweep(p, p, Vec3::splat(0.7)).start_solid);
         assert!(p.y > 14.9 && p.x < 9.31 && p.z > 0.69, "{p:?}");
         assert_eq!(v, vec3(0., 15., 0.));
-        let (escaped, _) = slide_particle(&world, p, p + vec3(-5., 0., 5.), vec3(-5., 0., 5.));
+        let (escaped, _) = slide_particle::<false>(&world, p, p + vec3(-5., 0., 5.), vec3(-5., 0., 5.));
         assert!(escaped.x < p.x - 4.9 && escaped.z > p.z + 4.9);
     }
 

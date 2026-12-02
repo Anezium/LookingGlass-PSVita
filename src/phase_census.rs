@@ -26,7 +26,7 @@ pub(crate) enum Region { Npc, PlayerMovement, FixedPhysics, Movers, Objects, Aud
     CameraScripted, CameraFollow, CameraHandoff, CameraPresentation, CameraPrepare3d, CameraTransforms,
     GatherStoryPose, GatherFrameBegin, GatherAlice, GatherNpcs, GatherLevelArt, GatherDispatch,
     WorldDrawBetween,
-    Render, WorldFrame, Sky, ActorWorkerDrain, ActorLayerMaterialize, RenderCapture, Other }
+    Render, WorldFrame, Sky, ActorWorkerDrain, ActorLayerMaterialize, RenderCapture, RopeShape, RopeMesh, RopePack, RopeUpload, RopeContact, Other }
 const LEGACY_REGIONS: usize = Region::Render as usize;
 const REGIONS: usize = Region::Other as usize;
 const NAMES: [&str; REGIONS] = ["npc_think_movement", "player_movement", "fixed_physics", "movers", "objects",
@@ -38,7 +38,7 @@ const NAMES: [&str; REGIONS] = ["npc_think_movement", "player_movement", "fixed_
     "camera_scripted", "camera_follow", "camera_handoff", "camera_presentation", "camera_prepare_3d", "camera_transforms_ropes",
     "gather_story_pose", "gather_frame_begin", "gather_alice", "gather_npcs", "gather_level_art", "gather_dispatch",
     "world_draw_between", "render", "world_frame", "world_sky", "actor_worker_drain",
-    "actor_layer_materialize", "render_capture"];
+    "actor_layer_materialize", "render_capture", "rope_shape", "rope_mesh", "rope_pack", "rope_upload", "rope_contact"];
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum Owner { Audio, Player, Npc, Camera, Other }
@@ -417,6 +417,8 @@ pub(crate) fn span(region:Region) -> Timer {
             Region::TailSave|Region::TailProfiler=>Some(Region::FrameworkTail),
             Region::MergePuffBuild|Region::MergeObserve|Region::MergeSignature|Region::MergePlan|Region::MergeCopy=>Some(Region::FinishMergePack),
             Region::CameraScripted|Region::CameraFollow|Region::CameraHandoff|Region::CameraPresentation|Region::CameraPrepare3d|Region::CameraTransforms=>Some(Region::CameraScene),
+            Region::RopeContact=>Some(Region::RopeShape),
+            Region::RopeShape|Region::RopeMesh|Region::RopePack|Region::RopeUpload=>Some(Region::CameraTransforms),
             Region::GatherStoryPose|Region::GatherFrameBegin|Region::GatherAlice|Region::GatherNpcs|Region::GatherLevelArt|Region::GatherDispatch=>Some(Region::ActorGather),
             // Published only by world_between_publish, never as a pushed span.
             Region::WorldDrawBetween=>return,

@@ -616,6 +616,8 @@ pub struct Config {
     /// Stream the single Vale of Tears rope after the player first grabs it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub potears1_rope_strand: bool,
+    /// Reuse exact retained rope mesh inputs and skip redundant uploads.
+    pub potears1_rope_exact_fast: bool,
     /// Expose Brightness when the single upscale pass is active.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gamma_option: bool,
@@ -1009,6 +1011,7 @@ impl Default for Config {
             sprite_lite: false,
             sprite_lite_fogfree: false,
             potears1_rope_strand: false,
+            potears1_rope_exact_fast: false,
             gamma_option: false,
             hide_pc_video_options: false,
             audio_pcm_worker: false,
@@ -1699,7 +1702,7 @@ struct Recipe {
 }
 enum StreamMotion {
     Ambient { clip: crate::ambient_animation::Frames, time: Option<u32> },
-    Rope { model: usize, active: bool },
+    Rope { model: usize, active: bool, mesh: Option<Box<crate::rope::StrandMesh>> },
 }
 struct SurfaceStream {
     motion: StreamMotion,
@@ -2138,17 +2141,48 @@ impl Renderer {
     pub(super) fn update_rope(&mut self, shapes: &mut [crate::rope::Strand], world: &crate::collision::World,
                               dt: f32, hand: Option<(usize, Vec3)>, transforms: &[(usize, Vec3, Quat)]) {
         let Some(stream) = self.surface_stream.as_mut() else { return };
-        let StreamMotion::Rope {model, active} = &mut stream.motion else { return };
+        let StreamMotion::Rope {model, active, mesh} = &mut stream.motion else { return };
         let grip = hand.filter(|(id, _)| id == model).map(|(_, p)| p);
         *active |= grip.is_some();
         if !*active || dt <= 0. { return; }
         let Some(shape) = shapes.iter_mut().find(|r| r.model == *model) else { return };
         let Some((_, origin, rotation)) = transforms.iter().find(|(id, _, _)| id == model) else { return };
-        shape.update(dt, grip, world);
-        let posed = shape.vertices(*origin, *rotation);
-        for (v, &source) in stream.vertices.iter_mut().zip(&stream.source_vertices) {
-            v.position = posed[source as usize].position.to_array();
+        use crate::phase_census::{span, Region};
+        let shape_clock = span(Region::RopeShape);
+        if mesh.is_some() {
+            shape.update_fast(dt, grip, world);
+        } else {
+            shape.update(dt, grip, world);
         }
+        drop(shape_clock);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if crate::sim_maps::probe::enabled() {
+            let bits = shape.state_bits().fold(0xcbf29ce484222325u64,
+                |h, n| (h ^ u64::from(n)).wrapping_mul(0x100000001b3));
+            count("vita_world_rope_state_bits", bits);
+        }
+        let mesh_clock = span(Region::RopeMesh);
+        if let Some(mesh) = mesh {
+            let refreshed = mesh.refresh(shape, *origin, *rotation);
+            drop(mesh_clock);
+            if !refreshed { return; }
+            let _pack_clock = span(Region::RopePack);
+            let mut changed = false;
+            for (v, &source) in stream.vertices.iter_mut().zip(&stream.source_vertices) {
+                let position = mesh.positions[source as usize];
+                changed |= v.position.map(f32::to_bits) != position.map(f32::to_bits);
+                v.position = position;
+            }
+            if !changed { return; }
+        } else {
+            let posed = shape.vertices(*origin, *rotation);
+            drop(mesh_clock);
+            let _pack_clock = span(Region::RopePack);
+            for (v, &source) in stream.vertices.iter_mut().zip(&stream.source_vertices) {
+                v.position = posed[source as usize].position.to_array();
+            }
+        }
+        let _upload_clock = span(Region::RopeUpload);
         stream.upload("vita_world_rope_upload_bytes");
     }
 
@@ -2717,7 +2751,9 @@ impl Renderer {
                 ctx.buffer_update(buffer, BufferSource::slice(&v));
                 let b = &scene.batches[stream_batch.unwrap()];
                 let motion = if let Some(model) = b.model {
-                    StreamMotion::Rope { model, active: false }
+                    let mesh = rope.filter(|_| c.potears1_rope_exact_fast)
+                        .map(|r| Box::new(crate::rope::StrandMesh::new(r)));
+                    StreamMotion::Rope { model, active: false, mesh }
                 } else {
                     StreamMotion::Ambient { clip: b.animation.as_ref().unwrap().clone(), time: None }
                 };
