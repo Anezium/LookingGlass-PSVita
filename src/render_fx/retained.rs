@@ -817,8 +817,10 @@ impl Gpu {
         let shaders = std::iter::once((self.shader, &mut self.pipelines))
             .chain(self.lite.as_mut().map(|l| (l.shader, &mut l.pipelines)))
             .chain(self.corpse_opaque.as_mut().filter(|_|{let c=crate::render::vita_renderer::config();key==(0,false) || c.actor_discard_free_shader || c.actor_cutout_discard_free}).map(|l|(l.shader,&mut l.pipelines)))
-            // The additive programs only ever draw the two additive blends.
-            .chain(self.fx_add.iter_mut().flatten().filter(|_| add_program::additive(key.0)).map(|l| (l.shader, &mut l.pipelines)))
+            // The additive programs only ever draw the two additive blends, and the alpha
+            // blend under `fx_alpha_lean`.
+            .chain(self.fx_add.iter_mut().flatten().filter(|_| add_program::additive(key.0)
+                || add_program::alpha(key.0) && crate::render::vita_renderer::config().fx_alpha_lean).map(|l| (l.shader, &mut l.pipelines)))
             .chain(self.actor_lean.iter_mut().flatten().filter(|_| key.0 < ACTOR_LEAN_BLENDS).map(|l| (l.shader, &mut l.pipelines)));
         for (shader, pipelines) in shaders {
         pipelines.entry(key).or_insert_with(|| {
@@ -1061,8 +1063,21 @@ impl Gpu {
         {
             let (prop, name) = p.mesh.surface.as_ref().map(|s| s.label.clone()).unwrap_or_else(||
                 crate::sim_maps::probe::draw_query::actor_label(p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id)));
+            // Census class: the fragment route this draw took.
+            let class = match (p.effect, prop, drawn) {
+                (true, _, Route::Full) => "fx_full", (true, _, Route::Lite) => "fx_unlit",
+                (true, _, Route::AddLean) => "fx_add_lean", (true, _, Route::AddFogFree) => "fx_add_fogfree",
+                (true, ..) => "fx_other",
+                (false, true, Route::Full) => "prop_full", (false, false, Route::Full) => "actor_full",
+                (false, _, Route::Lite) => "actor_unlit", (false, _, Route::CorpseOpaque) => "actor_discard_free",
+                (false, _, Route::ActorLean) => "actor_lean", (false, _, Route::ActorLeanOpaque) => "actor_lean_opaque",
+                (false, _, Route::ActorLeanLit) => "actor_lean_lit", (false, _, Route::ActorLeanLitOpaque) => "actor_lean_lit_opaque",
+                (false, _, Route::ActorLeanFogFree) => "actor_lean_fogfree",
+                (false, _, Route::ActorLeanOpaqueFogFree) => "actor_lean_opaque_fogfree",
+                (false, ..) => "actor_other",
+            };
             crate::sim_maps::probe::draw_query::mark(
-                if p.effect {"fx"} else {"actors"}, if p.effect {"fx"} else if prop {"prop"} else {"actor"},
+                if p.effect {"fx"} else {"actors"}, class,
                 p.blend_index, None, 0, name.as_deref());
         }
         #[cfg(all(feature="sim_maps_probe",target_os="macos"))]

@@ -209,6 +209,18 @@ impl State {
             payload: Box::new([0.; MERGE_FLOATS]) }
     }
     pub fn active(&self) -> bool { self.lite.is_some() || !self.partner.is_empty() }
+    /// `world_alpha_lean`: the lean pipeline that stands for world pipeline `index` on a joined
+    /// water run, the fog-free twin when the run's uniforms carry no fog. `None` keeps the world's.
+    pub fn lean_pipeline(&self, lean: bool, fogfree: bool, u: &shader::Uniforms, index: usize) -> Option<Pipeline> {
+        if !lean { return None; }
+        let twin = self.dial_fogfree.as_ref().filter(|_| fogfree && dial_fogfree(true, u));
+        twin.or(self.lite.as_ref()).and_then(|(_, pipelines, _)| pipelines.get(index).copied())
+    }
+    /// The uniform cache of the lean program `pipeline` belongs to.
+    pub fn lean_fields(&mut self, pipeline: Pipeline) -> Option<&mut super::super::uniform_fields::Cache> {
+        self.lite.iter_mut().chain(self.dial_fogfree.iter_mut())
+            .find(|(_, pipelines, _)| pipelines.contains(&pipeline)).map(|(_, _, fields)| fields)
+    }
     pub fn interrupt(&mut self) {
         if let Some(l) = &mut self.lite { l.2.interrupt(); }
         if let Some(l) = &mut self.dial_fogfree { l.2.interrupt(); }
@@ -291,6 +303,20 @@ mod tests {
             r.motion = (bits & 16 != 0).then(crate::sky_sequence::Motion::default);
             assert_eq!(sprite_lite_recipe(&r), bits & 0b11101 == 0, "{bits}");
         }
+    }
+    #[test]
+    fn world_alpha_lean_is_off_by_default_and_excludes_the_other_world_fill_keys() {
+        let c = Config::default();
+        let json = serde_json::to_value(&c).unwrap();
+        assert!(!c.world_alpha_lean && json.get("world_alpha_lean").is_none() && json.get("world_alpha_lean_fogfree").is_none());
+        assert!(Config { world_alpha_lean_fogfree: true, ..Config::default() }.validate().is_err());
+        assert!(Config { world_alpha_lean: true, world_alpha_lite: true, ..Config::default() }.validate().is_err());
+        assert!(Config { world_alpha_lean: true, water_stage_merge: "merge".into(), ..Config::default() }.validate().is_err());
+        assert!(Config { world_alpha_lean: true, world_alpha_lean_fogfree: true, ..Config::default() }.validate().is_ok());
+        // Without the programs every draw keeps the world pipeline and uniform cache.
+        let state = State::off();
+        let u = uniforms(&recipe(Blend::Filter, 0), 0., Vec3::ZERO, Mat4::IDENTITY, Mat4::IDENTITY, false, Vec2::ONE);
+        assert!(state.lean_pipeline(true, true, &u, 0).is_none() && state.lean_pipeline(false, true, &u, 0).is_none());
     }
     #[test]
     fn partners_pair_only_a_filter_then_alpha_over_the_same_faces() {
