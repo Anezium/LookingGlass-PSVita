@@ -522,18 +522,20 @@ mod tests {
             crate::render::vita_renderer::with_config(|c| c.actor_gather_reuse = reuse, || {
                 let mut src = surface(1);
                 let uv = Vec2::new(-0., f32::from_bits(0x7fc0_0001));
-                Arc::get_mut(&mut src).unwrap().vertices[0].uv = uv;
+                let source = Arc::get_mut(&mut src).unwrap();
+                let weights = std::mem::take(&mut source.vertices[0].weights);
+                source.vertices[0] = SkinVertex { uv, weights };
                 let input = input(src).ok().unwrap();
                 assert_eq!(input.bind_uv_bits.is_some(), reuse);
+                let vertex = |u, v| macroquad::prelude::Vertex::new(0.,0.,0.,u,v,WHITE);
                 let mut mesh = Mesh { upload_identity: None, surface: None, texture: None,
-                    vertices: vec![macroquad::prelude::Vertex::new(0.,0.,0.,uv.x,uv.y,WHITE)],
-                    indices: vec![0,0,0] };
+                    vertices: vec![vertex(uv.x, uv.y)], indices: vec![0,0,0] };
                 assert!(input.matches_live_topology(&mesh));
-                mesh.vertices[0].uv.x = 0.;
+                mesh.vertices[0] = vertex(0., uv.y);
                 assert!(!input.matches_live_topology(&mesh));
-                mesh.vertices[0].uv = Vec2::new(-0., f32::from_bits(0x7fc0_0002));
+                mesh.vertices[0] = vertex(-0., f32::from_bits(0x7fc0_0002));
                 assert!(!input.matches_live_topology(&mesh));
-                mesh.vertices[0].uv = uv;
+                mesh.vertices[0] = vertex(uv.x, uv.y);
                 mesh.indices[1] = 1;
                 assert!(!input.matches_live_topology(&mesh));
                 mesh.indices[1] = 0;
