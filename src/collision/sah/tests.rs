@@ -584,3 +584,71 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn retry_reinstalls_camera_sharing_without_retaining_rabbit_geometry() {
+    let _reset = SwitchReset;
+    let Some(mut assets) = shipped_assets() else { return; };
+    crate::collision::set_sah_enabled_for_test(Some(true));
+    crate::collision::set_geometry_share_for_test(Some(true));
+    let crate::campaign::Loaded { map, mut world, mut interactions, .. } =
+        crate::campaign::load_visit(&mut assets, "potears1", None, None, Default::default(), false).unwrap();
+    let snapshot = interactions.snapshot();
+    let mut before = Vec::new();
+    interactions.static_worlds(&mut |w| before.push(std::sync::Arc::downgrade(&w.static_geometry)));
+    assert_eq!(before.len(), 2, "camera_world and rabbit_world");
+    let player = std::sync::Arc::downgrade(&world.static_geometry);
+    assert!(before[0].ptr_eq(&player));
+    assert!(!before[1].ptr_eq(&player));
+
+    let reuse = world.take_retry_collision().unwrap();
+    drop(world);
+    interactions.release_static_worlds();
+    assert!(before[1].upgrade().is_none(), "outgoing rabbit world retained");
+    let mut restored = World::from_bsp_retry(&map, Some(reuse)).unwrap();
+    let mut controllers = crate::interaction::Interactions::load(&map).unwrap();
+    controllers.set_entry(&mut assets, &map, "potears1", None).unwrap();
+    controllers.restore(&snapshot, &map).unwrap();
+    controllers.sync(&mut restored);
+    let after_player = std::sync::Arc::downgrade(&restored.static_geometry);
+    assert!(player.ptr_eq(&after_player));
+    let mut after = Vec::new();
+    controllers.static_worlds(&mut |w| after.push(std::sync::Arc::downgrade(&w.static_geometry)));
+    assert_eq!(after.len(), 2);
+    assert!(after[0].ptr_eq(&after_player), "camera should share player geometry");
+    assert!(!after[1].ptr_eq(&after_player), "rabbit must use actor geometry");
+    assert!(!after[1].ptr_eq(&before[1]), "rabbit must rebuild, not reuse outgoing geometry");
+}
+
+#[test]
+fn retry_restores_tower2_controller_liquid_to_the_checkpoint_height() {
+    let Some(mut assets) = shipped_assets() else { return; };
+    let crate::campaign::Loaded { map, mut world, mut interactions, .. } =
+        crate::campaign::load_visit(&mut assets, "tower2", None, None, Default::default(), false).unwrap();
+    let checkpoint = interactions.snapshot();
+    let dry = World::from_bsp(&map).unwrap();
+    let bounds = |w: &World| {
+        assert_eq!(w.dynamic_liquids.len(), 1);
+        w.dynamic_liquids[0].volume.bounds_for_review().unwrap()
+    };
+    let (_, checkpoint_max) = bounds(&world);
+    let tower = interactions.levels.iter_mut().find(|slot| !slot.ctl.liquids().is_empty()).unwrap();
+    // Load the authored state after the first two flushes, where the controller
+    // raises the moving water. This is the state that must not cross death.
+    tower.ctl.restore(&serde_json::json!({"version":1,"stages":[8.,2.5,null]}), &map).unwrap();
+    interactions.sync(&mut world);
+    let (lo, hi) = bounds(&world);
+    assert!(hi.z > checkpoint_max.z + 1.);
+    let probe = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (hi.z + checkpoint_max.z) * 0.5);
+    assert_ne!(world.liquid_at(probe), dry.liquid_at(probe), "raised water must cover the probe");
+
+    let reuse = world.take_retry_collision().unwrap();
+    drop(world);
+    let mut restored = World::from_bsp_retry(&map, Some(reuse)).unwrap();
+    let mut controllers = crate::interaction::Interactions::load(&map).unwrap();
+    controllers.set_entry(&mut assets, &map, "tower2", None).unwrap();
+    controllers.restore(&checkpoint, &map).unwrap();
+    controllers.sync(&mut restored);
+    assert_eq!(bounds(&restored).1, checkpoint_max);
+    assert_eq!(restored.liquid_at(probe), dry.liquid_at(probe));
+}

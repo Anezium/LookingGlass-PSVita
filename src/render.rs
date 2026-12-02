@@ -1826,6 +1826,17 @@ impl Scene {
     ) -> Result<Loaded> {
         let mut timing = crate::startup::Phase::new("map_load");
         let _r13_memory = crate::allocation_census::Scope::new(0);
+        let (map, world) = Self::load_retry_map(assets, name, difficulty, collision, &mut timing)?;
+        Self::from_parts_selected(assets, name, map, world, true)
+    }
+    /// The BSP and collision stage, before scene construction needs the graphics context.
+    pub(crate) fn load_retry_map(
+        assets: &mut Assets,
+        name: &str,
+        difficulty: crate::powerups::Difficulty,
+        collision: Option<crate::collision::RetryCollision>,
+        timing: &mut crate::startup::Phase,
+    ) -> Result<(Arc<Bsp>, World)> {
         eprintln!("[lg/startup] map_load map={name}");
         let bytes = assets.read(&format!("maps/{name}.bsp"))?;
         timing.mark("bsp_read");
@@ -1837,7 +1848,7 @@ impl Scene {
         let map = Arc::new(map);
         let world = World::from_bsp_retry(&map, collision)?;
         timing.mark("collision_world");
-        Self::from_parts_selected(assets, name, map, world, true)
+        Ok((map, world))
     }
     /// The window half of loading a scene, for a map and collision that `campaign::load_visit`
     /// already built (with the difficulty applied) so that the viewer and a headless route share

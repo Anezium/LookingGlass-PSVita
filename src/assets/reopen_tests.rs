@@ -309,3 +309,38 @@ fn language_pack_overrides_shared_entries_and_identifies_the_save_corpus() {
     assert_eq!(off.fingerprint().unwrap(), fingerprint);
     assert!(Assets::open_configured(&corpus.dir, false, false, Some(PackLanguage::German)).is_err());
 }
+
+#[test]
+fn retry_bsp_read_recovers_a_suspended_pk3_without_losing_collision() {
+    let source = std::env::var_os("LOOKING_GLASS_TEST_DATA").map(PathBuf::from)
+        .unwrap_or_else(|| "/Users/anezium/vita-work/alice-data/Alice1/bin/base".into());
+    if !source.is_dir() {
+        println!("skipping shipped map case: {} absent", source.display());
+        return;
+    }
+    let entry = "maps/hedge3.bsp";
+    let bsp = Assets::open(&source).unwrap().read(entry).unwrap();
+    let scratch = crate::config_input::TestDir::new("retry-suspend");
+    let pack = scratch.0.join("pak0.pk3");
+    let pad = noise(100_000, 6);
+    // Keep both the BSP header and its read cursor outside the cached ZIP tail.
+    write_pack(&pack, &[(entry, &bsp, true), ("pad.bin", &pad, false)]);
+    let plan = faults::install(&pack);
+    let mut assets = Assets::open_with(&scratch.0, true).unwrap();
+    let mut timing = crate::startup::Phase::new("retry_suspend_test");
+    let (_, mut outgoing) = crate::render::Scene::load_retry_map(
+        &mut assets, "hedge3", Default::default(), None, &mut timing).unwrap();
+    let identity = outgoing.audio_geometry();
+    let collision = outgoing.take_retry_collision().expect("player collision");
+    drop(outgoing);
+
+    // Invalidate the handle on the second physical read of the retry's BSP.
+    plan.suspend_after_reads.store(2, SeqCst);
+    let (_, restored) = crate::render::Scene::load_retry_map(
+        &mut assets, "hedge3", Default::default(), Some(collision), &mut timing).unwrap();
+    assert_eq!(plan.generation(), 1);
+    let recovered = reopens(&plan);
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    assert!(recovered[0].2 && recovered[0].1 > 0, "{recovered:?}");
+    assert!(std::sync::Arc::ptr_eq(&identity, &restored.audio_geometry()));
+}
