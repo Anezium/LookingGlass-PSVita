@@ -764,7 +764,7 @@ struct ModelArt {
 #[cfg(feature = "vita_renderer")]
 struct AttachmentLookup {
     removal_aliases: Vec<String>,
-    event_bones: BTreeMap<String, usize>,
+    event_bones: BTreeMap<String, Option<usize>>,
 }
 #[cfg(feature = "vita_renderer")]
 impl AttachmentLookup {
@@ -772,9 +772,14 @@ impl AttachmentLookup {
         let removal_aliases = data.meta.attachments.iter()
             .map(|(model, _, _)| format!("{model}.tik")).collect();
         let mut event_bones = BTreeMap::new();
-        for (i, bone) in data.skeleton.bones.iter().enumerate() {
-            // Match the serial search's first result even for a duplicate name.
-            event_bones.entry(bone.name.clone()).or_insert(i);
+        for event in data.events.clips.values().flatten() {
+            if let crate::animation_events::Command::Attach { tag, .. } = &event.command {
+                if !event_bones.contains_key(tag) {
+                    // Match the serial search's first result, including duplicate/missing names.
+                    let bone = data.skeleton.bones.iter().position(|b| &b.name == tag);
+                    event_bones.insert(tag.clone(), bone);
+                }
+            }
         }
         Self { removal_aliases, event_bones }
     }
@@ -1611,7 +1616,7 @@ impl ModelArt {
                 self.props.get_mut(&attachment.model),
                 {
                     #[cfg(feature = "vita_renderer")]
-                    let cached = lookup.map(|l| l.event_bones.get(name).copied());
+                    let cached = lookup.and_then(|l| l.event_bones.get(name).copied());
                     #[cfg(not(feature = "vita_renderer"))]
                     let cached: Option<Option<usize>> = None;
                     cached.unwrap_or_else(|| d.skeleton.bones.iter().position(|b| b.name == *name))
