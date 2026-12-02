@@ -628,7 +628,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/sim_maps/probe.rs:927` | `thread_local!` | diagnostic | Host probes use thread-local rows and owner graphics state. Output paths and frame lists are immutable once initialized. |
 | `src/sim_maps/probe.rs:927` | `BEST` | diagnostic | Host probes use thread-local rows and owner graphics state. Output paths and frame lists are immutable once initialized. |
 | `src/sim_maps/probe.rs:928` | `KEEP` | diagnostic | Host probes use thread-local rows and owner graphics state. Output paths and frame lists are immutable once initialized. |
-| `src/sim_maps/probe.rs:978` | `ON` | cache | Host fixture/probe accessor caches an immutable option. Read the initialized setting on both sides. See line 979. |
+| `src/sim_maps/probe.rs:470` | `ON` | cache | Host-only actor CPU traffic opt-in. The immutable switch enables frame-local counters and allocator probes, never renderer decisions. |
+| `src/sim_maps/probe.rs:999` | `ON` | cache | Host fixture/probe accessor caches an immutable option. Read the initialized setting on both sides. See line 1000. |
 | `src/sim_maps.rs:63` | `TEST_SWITCHES` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 68. |
 | `src/sim_maps.rs:63` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
 | `src/sim_maps.rs:69` | `DEFAULTS` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 70. |
