@@ -753,10 +753,31 @@ struct ModelArt {
     data: Arc<ModelData>,
     meshes: Vec<Option<Mesh>>,
     attachments: Vec<(usize, f32, Prop)>,
+    #[cfg(feature = "vita_renderer")]
+    attachment_lookup: Option<AttachmentLookup>,
     electric_attachments: Vec<usize>,
     electric_props: Vec<String>,
     /// `emitter_fast`: own-effect emitter timelines by (clip, looping), built on first use.
     emitter_timelines: Vec<(String, bool, crate::animation_events::EmitterTimeline)>,
+}
+/// Lookup inputs belong to the immutable model, not to an actor's visual state.
+#[cfg(feature = "vita_renderer")]
+struct AttachmentLookup {
+    removal_aliases: Vec<String>,
+    event_bones: BTreeMap<String, usize>,
+}
+#[cfg(feature = "vita_renderer")]
+impl AttachmentLookup {
+    fn new(data: &ModelData) -> Self {
+        let removal_aliases = data.meta.attachments.iter()
+            .map(|(model, _, _)| format!("{model}.tik")).collect();
+        let mut event_bones = BTreeMap::new();
+        for (i, bone) in data.skeleton.bones.iter().enumerate() {
+            // Match the serial search's first result even for a duplicate name.
+            event_bones.entry(bone.name.clone()).or_insert(i);
+        }
+        Self { removal_aliases, event_bones }
+    }
 }
 #[derive(Clone, Default)]
 struct PoseOverrides {
@@ -1564,11 +1585,19 @@ impl ModelArt {
             translation: transform.point(pose[bone].translation * d.def.scale * scale),
             rotation: transform.rotation * pose[bone].rotation,
         };
+        #[cfg(feature = "vita_renderer")]
+        let lookup = self.attachment_lookup.as_ref();
         for (i, (tag, size, prop)) in self.attachments.iter_mut().enumerate() {
             let (model, name, _) = &d.meta.attachments[i];
             if visual.removed.contains(name)
                 || visual.removed.contains(model)
-                || visual.removed.contains(&format!("{model}.tik"))
+                || {
+                    #[cfg(feature = "vita_renderer")]
+                    let cached = lookup.map(|l| visual.removed.contains(&l.removal_aliases[i]));
+                    #[cfg(not(feature = "vita_renderer"))]
+                    let cached: Option<bool> = None;
+                    cached.unwrap_or_else(|| visual.removed.contains(&format!("{model}.tik")))
+                }
                 || (visual.hide_weapon && name == "tag_weapon")
                 || visual.attachments.contains_key(name)
             {
@@ -1580,7 +1609,13 @@ impl ModelArt {
         for (name, attachment) in &visual.attachments {
             if let (Some(prop), Some(tag)) = (
                 self.props.get_mut(&attachment.model),
-                d.skeleton.bones.iter().position(|b| b.name == *name),
+                {
+                    #[cfg(feature = "vita_renderer")]
+                    let cached = lookup.map(|l| l.event_bones.get(name).copied());
+                    #[cfg(not(feature = "vita_renderer"))]
+                    let cached: Option<Option<usize>> = None;
+                    cached.unwrap_or_else(|| d.skeleton.bones.iter().position(|b| b.name == *name))
+                },
             ) {
                 prop.draw_frame(
                     tag_pose(tag),
@@ -2015,6 +2050,9 @@ impl ModelArt {
             own_effect,
             blink,
             _material_layers: material_layers,
+            #[cfg(feature = "vita_renderer")]
+            attachment_lookup: crate::render::vita_renderer::config().actor_gather_reuse
+                .then(|| AttachmentLookup::new(&data)),
             data: Arc::new(data),
             meshes,
             attachments,

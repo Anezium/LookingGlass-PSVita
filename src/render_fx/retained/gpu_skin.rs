@@ -30,7 +30,23 @@ struct Vertex { offsets: [[f32;4];5], indices: [f32;4], fifth: f32, normal: [f32
 pub(crate) struct Input { source: Arc<SkinSurface>, vertices: Vec<Vertex>, bones: Vec<usize>, placeholder: Rc<crate::render_fx::prepared::Geometry>,
     /// Per palette bone, the longest bone-local offset that references it; `None` when a
     /// vertex has a negative weight or weights that do not sum to one (no cull bounds then).
-    radius: Option<Vec<f32>> }
+    radius: Option<Vec<f32>>,
+    // The source is immutable, but the live mesh is not. Reuse only the compact
+    // bind-side witness, never a successful comparison from a previous draw.
+    bind_uv_bits: Option<Box<[[u32; 2]]>>,
+}
+impl Input {
+    pub(crate) fn matches_live_topology(&self, mesh: &Mesh) -> bool {
+        self.source.vertices.len() == mesh.vertices.len() && self.source.indices == mesh.indices
+            && if let Some(bits) = &self.bind_uv_bits {
+                bits.iter().zip(&mesh.vertices).all(|(bind, live)| *bind == uv_bits(live.uv))
+            } else {
+                self.source.vertices.iter().zip(&mesh.vertices).all(|(bind, live)| uv_bits(bind.uv) == uv_bits(live.uv))
+            }
+    }
+}
+#[inline]
+fn uv_bits(uv: Vec2) -> [u32; 2] { [uv.x.to_bits(), uv.y.to_bits()] }
 /// The bones of one actor draw, shared by all of its GPU surfaces and layers. A bone is
 /// computed the first time a surface references it; the arithmetic is the per-surface
 /// palette's, so every uploaded value is unchanged.
@@ -68,7 +84,9 @@ pub(crate) fn input(source:Arc<SkinSurface>)->Result<Rc<Input>,Reason> {
     }
     refused.map(|(vertices,bones,radius)| {
         let placeholder=Rc::new(crate::render_fx::prepared::Geometry::new(Mesh {upload_identity:None,surface:None,vertices:source.bind_vertices.clone(),indices:source.indices.clone(),texture:None}));
-        let result=Rc::new(Input {source,vertices,bones,placeholder,radius});
+        let bind_uv_bits=crate::render::vita_renderer::config().actor_gather_reuse
+            .then(|| source.vertices.iter().map(|v| uv_bits(v.uv)).collect());
+        let result=Rc::new(Input {source,vertices,bones,placeholder,radius,bind_uv_bits});
         INPUTS.with(|c| {let mut c=c.borrow_mut();if c.len()>512 {c.retain(|_,v|v.strong_count()>0);} c.insert(id,Rc::downgrade(&result));});
         if crate::spike_log::on() || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) && std::env::var_os("LOOKING_GLASS_GPU_SKIN_CENSUS").is_some() {
             println!("[lg/gpu-skin] immutable vertices={} influences={} bones={}",result.vertices.len(),result.source.vertices.iter().map(|v|v.weights.len()).max().unwrap_or(0),result.bones.len());
@@ -497,6 +515,32 @@ mod tests {
         let five=input(surface(5)).ok().unwrap();assert_eq!(five.vertices[0].fifth,4.);assert_eq!(five.vertices[0].offsets[4],[4.,4.,4.,0.2]);
         assert_eq!(input(surface(6)).err(),Some(Reason::Influences));
         let mut many=surface(1);Arc::get_mut(&mut many).unwrap().used_bones=(0..BONES+1).collect();assert_eq!(input(many).err(),Some(Reason::Bones));
+    }
+    #[test]
+    fn topology_witness_rechecks_length_indices_and_every_uv_bit() {
+        for reuse in [false, true] {
+            crate::render::vita_renderer::with_config(|c| c.actor_gather_reuse = reuse, || {
+                let mut src = surface(1);
+                let uv = Vec2::new(-0., f32::from_bits(0x7fc0_0001));
+                Arc::get_mut(&mut src).unwrap().vertices[0].uv = uv;
+                let input = input(src).ok().unwrap();
+                assert_eq!(input.bind_uv_bits.is_some(), reuse);
+                let mut mesh = Mesh { upload_identity: None, surface: None, texture: None,
+                    vertices: vec![macroquad::prelude::Vertex::new(0.,0.,0.,uv.x,uv.y,WHITE)],
+                    indices: vec![0,0,0] };
+                assert!(input.matches_live_topology(&mesh));
+                mesh.vertices[0].uv.x = 0.;
+                assert!(!input.matches_live_topology(&mesh));
+                mesh.vertices[0].uv = Vec2::new(-0., f32::from_bits(0x7fc0_0002));
+                assert!(!input.matches_live_topology(&mesh));
+                mesh.vertices[0].uv = uv;
+                mesh.indices[1] = 1;
+                assert!(!input.matches_live_topology(&mesh));
+                mesh.indices[1] = 0;
+                mesh.vertices.clear();
+                assert!(!input.matches_live_topology(&mesh));
+            });
+        }
     }
     /// The vertex program's position arithmetic, in Rust, for the CPU comparison below.
     fn emulate(v:&Vertex,palette:&[f32;EXTRA])->Vec3 {
