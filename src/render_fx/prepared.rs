@@ -194,7 +194,8 @@ mod tests {
                 revision.changed([true;2]);
                 let vertices:Vec<_>=input.vertices.iter().map(|v|[
                     actor_vertices::normalize(*v,false),actor_vertices::normalize(*v,true)]).collect();
-                let publication=actor_vertices::Publication {revision,vertices:&vertices,indices:&input.indices};
+                let indices = input.indices.clone();
+                let publication=actor_vertices::Publication {revision,vertices:&vertices,indices:&indices};
                 let a=cache.publish(&input,alpha,&publication);let b=reference.observe(&input,Some(alpha));
                 assert!(vertices_equal(&a.vertices,&b.vertices));assert_eq!(a.indices,b.indices);
                 let again=cache.publish(&input,alpha,&publication);assert!(Rc::ptr_eq(&a,&again));

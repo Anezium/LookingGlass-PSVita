@@ -674,7 +674,8 @@ mod tests {
     #[test]
     fn fog_cache_reuses_only_live_geometry_and_exact_distance_evidence() {
         let mut p = pass();
-        p.mesh.vertices.resize(32, p.mesh.vertices[0]);
+        let v = p.mesh.vertices[0];
+        p.mesh.vertices.resize(32, v);
         p.mesh.vertices[31].position = Vec3::new(100., 0., 0.);
         p.mesh.vertices[30].position = Vec3::new(0., 100., 0.);
         p.geometry = Some(std::rc::Rc::new(crate::render_fx::prepared::Geometry::new(

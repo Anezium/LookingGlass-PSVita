@@ -1788,6 +1788,7 @@ mod tests {
             texture: None,
         }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
+            let mesh = &mut **mesh;
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices,
                 vertices: &mut mesh.vertices,
@@ -1837,6 +1838,7 @@ mod tests {
             texture: None,
         }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
+            let mesh = &mut **mesh;
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices,
                 vertices: &mut mesh.vertices,
@@ -1880,6 +1882,7 @@ mod tests {
             vertices: mesh.vertices.clone(), indices: mesh.indices.clone(), texture: None,
         }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
+            let mesh = &mut **mesh;
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices, vertices: &mut mesh.vertices, indices: &mesh.indices,
             }, gathered);

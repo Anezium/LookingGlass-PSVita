@@ -229,7 +229,8 @@ mod tests {
     fn groups(large: bool) -> Vec<super::super::super::Group> {
         let mut first = pass_for(&puff(100, Blend::Alpha), true, false);
         if large {
-            first.mesh.vertices.resize(59996, first.mesh.vertices[0]);
+            let v = first.mesh.vertices[0];
+            first.mesh.vertices.resize(59996, v);
             first.mesh.indices = vec![0,1,2];
         }
         vec![
