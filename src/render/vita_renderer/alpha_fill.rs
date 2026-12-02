@@ -277,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn sprite_lite_needs_the_stream_and_takes_only_plain_additive_stages() {
+        let c = Config::default();
+        assert!(!c.sprite_lite && serde_json::to_value(&c).unwrap().get("sprite_lite").is_none());
+        assert!(Config { sprite_lite: true, ..Config::default() }.validate().is_err());
+        assert!(Config { sprite_lite_fogfree: true, autosprite_live: true, ..Config::default() }.validate().is_err());
+        assert!(Config { sprite_lite: true, sprite_lite_fogfree: true, autosprite_live: true, ..Config::default() }.validate().is_ok());
+        for bits in 0..64 {
+            let mut r = recipe(if bits & 1 == 0 { Blend::Add } else { Blend::Alpha }, bits >> 5);
+            r.model = (bits & 2 != 0).then_some(27);
+            r.lit = bits & 4 != 0;
+            r.stage.alpha_test = u8::from(bits & 8 != 0);
+            r.motion = (bits & 16 != 0).then(crate::sky_sequence::Motion::default);
+            assert_eq!(sprite_lite_recipe(&r), bits & 0b11101 == 0, "{bits}");
+        }
+    }
+    #[test]
     fn partners_pair_only_a_filter_then_alpha_over_the_same_faces() {
         let f = recipe(Blend::Filter, 0); let a = recipe(Blend::Alpha, 1);
         let other = recipe(Blend::Alpha, 1); let add = recipe(Blend::Add, 1);
