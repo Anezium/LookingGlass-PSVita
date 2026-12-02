@@ -727,6 +727,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/transition_memory.rs:71` | `CURRENT` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 79. |
 | `src/transition_memory.rs:168` | `LAST_PLAN_FRAME` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 171. |
 | `src/transition_memory.rs:177` | `FIRED` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 178. |
+| `src/transition_memory.rs:244` | `thread_local!` | host probe | Retry input injection is owned by the viewer thread and absent on Vita. |
+| `src/transition_memory.rs:245` | `HOST_QUEUED_SAVE_LOAD` | host probe | Arms a Quick load at the retry scene boundary. The owner consumes it once on the next step, after the inline retry returns. |
 | `src/transition_memory.rs:189` | `FAILED` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 195. |
 | `src/transition_memory.rs:208` | `FAILED` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 210. |
 | `src/transition_memory.rs:219` | `thread_local!` | state | TLS block. Recovery injection is owner-local. Capture once, peek on hop, consume with ui on the fenced path. |

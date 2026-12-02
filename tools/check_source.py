@@ -151,7 +151,7 @@ PINNED_FILES = {
     "configs/PL-rc9-release.json": "9dbf482cf40ff440dd74ecc5c6be45aaf5c3cb0b06da3bfc0fe47a4b76466cac",
     "configs/PL-release.json": "0f0e7fd94a076114da5bbfbe6732ca17b4e8bebdaf881fc205cbd41a117f8a29",
     "configs/PL-rc23-release.json": "80321c1e6462a35d99282d775dab006b0616d5455bab1f19d496f4c95d179c27",
-    "configs/RELEASE.md": "2232ab92f4db70d521942fa6a5781b7688263cf13967a35975e7133f237144d7",
+    "configs/RELEASE.md": "e7c35a5b9ae3b17f9ed67de590ab49891f88eb03a14dd7ce17a16d9bde96381e",
     "configs/vita-sim/vita-sim-release.json": "fa64b0c5b79c52d8e028f7fc9d0d3dd2eec57b7641dfc8f76b34212bdcb3334b",
     "configs/PL-rc15-release-play.json": "580f73ba3e3bd166fe2362e2e2a9ab229ad2080d0de8f1036b24d80975585c70",
     "configs/PL-rc16-release-play.json": "00b79a6797366e4aca9871883eef74a3aea64d6963f18bac8010c73d6d689677",
@@ -173,6 +173,8 @@ PINNED_FILES = {
     "configs/PL-v12-ship.json": "a655527cf753cf3618eaf62f06881b0f27e9f2e124c12c0e5ad9899a0feb6ade",
     "configs/PL-v12-ship-cap30.json": "85c296aca90bd599b7a7b08793fb17109bb66dae0e0ab90a642fc6eaf3b56815",
     # Tooling, licence texts and test fixtures.
+    "configs/PL-v13-ship.json": "d88102a54b171fc18b35a11712576c59f6b9882df28328ab075eb479a5adeb8a",
+    "configs/PL-v13-ship-cap30.json": "8b17b58a32097b27021cac17ace9e23b63d597e31c55beb59f0138b35b913a67",
     "tools/config_record/fixtures/host-bad.json": "0baa0c4b95907662865e70a9946f546c486fca6e3808dc64bab650a16b2b5912",
     "tools/config_record/fixtures/host-bad.txt": "9744a970a2ce54da3cfc3de774339a1989d6b1e4207fafe0b5686329089d0da5",
     "tools/config_record/fixtures/host-omitted.json": "20d99e4607c3551380fcba54dc663f047d8f62548e0cc0a85db6eb5a1e6c573a",
@@ -273,7 +275,7 @@ PINNED_FILES = {
     "tools/vita_licenses/vitaGL-COPYING": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "tools/vita_licenses/vitaGL-COPYING.LESSER": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
     "tools/vita_licenses/vitaShaRK-LICENSE": "6557adc4bc1d59232e27567a185dd70cf2ecca3154018b0be61ea29cf9e814e2",
-    "tools/vita_release_build.sh": "10fd8389b2dcb2694dc2637036204c77e246504f7bae91c51ca42d66c661b52f",
+    "tools/vita_release_build.sh": "7912c2135b5bdc592ca9f00f88569b0fe1a3949c3c87af05bef575144f1f4a8d",
     # Vita package metadata and original LiveArea art.
     "vita/sce_sys/icon0.png": "87fecbae90a292eedd79da63c552151a41b6ef6e76923fed53a24560de103e6a",
     "vita/sce_sys/livearea/contents/bg.png": "2d2480e5e23fd268a88ed36823837e7ee59afa9b9f193cafa78b24d2f1e13234",
