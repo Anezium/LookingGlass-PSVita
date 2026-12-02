@@ -387,7 +387,7 @@ impl Art {
             return;
         };
         let color = Color::new(1., 1., 1., alpha);
-        let mesh = Mesh { upload_identity: None, surface: Some(surface.clone()),
+        let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface.clone()),
             vertices: [
                 (a, vec2(0., 0.)),
                 (b, vec2(1., 0.)),
@@ -398,7 +398,7 @@ impl Art {
             .to_vec(),
             indices: vec![0, 1, 2, 0, 2, 3],
             texture: Some(texture.clone()),
-        };
+        });
         if decal { crate::render_fx::skin_decal(&mesh,crate::render_fx::time(),alpha); }
         else { crate::render_fx::skin_effect(&mesh,crate::render_fx::time(),alpha); }
     }

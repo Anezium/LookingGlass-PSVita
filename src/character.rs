@@ -1594,20 +1594,7 @@ impl Character {
                 &[format!("{}/{skin}", def.path), skin.clone()],
                 &specs,
             )?);
-            meshes.push(Some(Mesh { upload_identity: None, surface: material_layers.last().cloned(),
-                vertices: surface
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: Vec3::ZERO,
-                        uv: v.uv,
-                        color: [255; 4],
-                        normal: Vec4::ZERO,
-                    })
-                    .collect(),
-                indices: surface.indices.clone(),
-                texture: Some(tex),
-            }));
+            meshes.push(Some(Mesh::from_skin(surface, Some(tex), None, material_layers.last().cloned())));
         }
         let (face, face_art) = crate::facial::Face::load(
             assets,
@@ -2358,7 +2345,7 @@ pub async fn check_shared_material() -> Result<()> {
     };
     set_camera(&camera);
     let white = crate::texture::upload_rgba8(1, 1, &[255; 4]);
-    let quad = |x: f32| Mesh { upload_identity: None, surface: None,
+    let quad = |x: f32| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(x - 0.7, -1., 0.),
             vec3(x + 0.7, -1., 0.),
@@ -2375,7 +2362,7 @@ pub async fn check_shared_material() -> Result<()> {
         .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: Some(white.clone()),
-    };
+    });
     for (index, (x, power)) in [(-1_f32, 1_f32), (1., 0.)].into_iter().enumerate() {
         let m = &owners[index];
         m.atmosphere(
@@ -2697,8 +2684,15 @@ fn draw_skin_deformed(
     // Glow uses the culling box when one is already needed. A certified actor
     // whose visibility must stay uncullable transforms the same load-time bone
     // boxes for fog safety, without walking its skinned vertices or triangles.
-    let bounds = (cull || glow_subset).then(|| skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose,
-        bone_scales, world_rotation.unwrap(), transform.translation, scale)).flatten();
+    let bounds = (cull || glow_subset).then(|| {
+        let world = world_rotation.unwrap();
+        #[cfg(feature = "vita_renderer")]
+        if let Some(boxes) = &skeleton.cull_boxes {
+            return skinning::world_bounds_prepared(boxes, skeleton.skin_bounds.len(), pose,
+                bone_scales, world, transform.translation, scale);
+        }
+        skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose, bone_scales, world, transform.translation, scale)
+    }).flatten();
     let visible = !(cull && bounds.is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi)));
     #[cfg(feature="vita_renderer")]
     let _glow_bounds = glow_subset.then(|| {
@@ -2736,8 +2730,10 @@ fn draw_skin_deformed(
             let _batch = crate::frame_profile::span("skin_actor_batch");
             let mut source=skeleton.surfaces.iter().zip(meshes.iter_mut());
             let mut jobs: [Option<skinning::Job<'_>>;128]=std::array::from_fn(|_| {
-                source.next().and_then(|(s,m)|m.as_mut().map(|m|skinning::Job {
-                    input:&s.vertices,vertices:&mut m.vertices,indices:&m.indices }))
+                source.next().and_then(|(s,m)|m.as_mut().map(|m| {
+                    let m = &mut **m;
+                    skinning::Job { input:&s.vertices,vertices:&mut m.vertices,indices:&m.indices }
+                }))
             });
             if bench { skinning::bench_capture(&jobs,params); }
             let [main,service,wait]=if workers>0 {skinning::run_slots(&mut jobs,params,workers)}
@@ -2761,8 +2757,11 @@ fn draw_skin_deformed(
                 if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha) { continue; }
                 let _skin = crate::frame_profile::span("skinning");
                 let positions = crate::frame_profile::characters_span("characters_skinning_positions");
-                skinning::positions(&mut skinning::Job { input: &surface.vertices,
-                    vertices: &mut mesh.vertices, indices: &mesh.indices }, params);
+                {
+                    let data = &mut **mesh;
+                    skinning::positions(&mut skinning::Job { input: &surface.vertices,
+                        vertices: &mut data.vertices, indices: &data.indices }, params);
+                }
                 drop(positions);
                 skinning::shade(mesh, flat, fullbright, alpha);
                 drop(_skin);

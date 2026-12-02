@@ -244,11 +244,11 @@ impl Art {
             }
             if !vertices.is_empty() {
                 crate::render_fx::effect(
-                    &Mesh { upload_identity: None, surface: None,
+                    &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         indices: (0..vertices.len() as u16).collect(),
                         vertices,
                         texture: Some(self.swipe.clone()),
-                    },
+                    }),
                     crate::materials::Blend::AlphaAdd,
                 );
             }

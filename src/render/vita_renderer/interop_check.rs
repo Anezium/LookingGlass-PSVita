@@ -132,7 +132,7 @@ impl Drop for Plane {
     }
 }
 fn quad(z: f32, color: Color) -> Mesh {
-    Mesh { upload_identity: None, surface: None,
+    Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(-1., -1., z),
             vec3(1., -1., z),
@@ -148,7 +148,7 @@ fn quad(z: f32, color: Color) -> Mesh {
         .to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: None,
-    }
+    })
 }
 fn pixel() -> Color {
     let f = get_screen_data();

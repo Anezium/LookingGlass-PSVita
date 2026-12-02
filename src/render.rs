@@ -551,11 +551,11 @@ fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
             *next
         })
         .collect();
-    Mesh { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
+    Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
         vertices,
         indices,
         texture: mesh.texture.clone(),
-    }
+    })
 }
 fn upload(image: texture::RgbaImage) -> Texture2D {
     let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
@@ -859,10 +859,11 @@ impl Batch {
         self.visibility_work.invalidate();
         self.visibility_work.pvs_parts.reserve(self.parts.len());
         self.visibility_work.visible_parts.reserve(self.parts.len());
+        let existing_indices = self.mesh.indices.len();
         self.mesh.indices.reserve(
             self.full_indices
                 .len()
-                .saturating_sub(self.mesh.indices.len()),
+                .saturating_sub(existing_indices),
         );
         let mut end = 0;
         self.visibility_work.parts_cover_full = self.parts.iter().all(|p| {
@@ -2027,11 +2028,11 @@ impl Scene {
                         bounds: (Vec3::ZERO, Vec3::ZERO),
                         detail: Vec::new(),
                         animation: None,
-                        mesh: Mesh { upload_identity: None, surface: None,
+                        mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                             vertices: Vec::new(),
                             indices: Vec::new(),
                             texture: None,
-                        },
+                        }),
                         base: Vec::new(),
                         normals: Vec::new(),
                         deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
@@ -2118,11 +2119,11 @@ impl Scene {
                 bounds: (Vec3::ZERO, Vec3::ZERO),
                 detail: Vec::new(),
                 animation: None,
-                mesh: Mesh { upload_identity: None, surface: None,
+                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices,
                     indices: shape.indices(),
                     texture: None,
-                },
+                }),
                 base: Vec::new(),
                 normals: vec![Vec3::Z; count],
                 deforms: Vec::new(),
@@ -2239,11 +2240,11 @@ impl Scene {
                     center: placement.pose.translation,
                     base: vertices.clone(),
                     normals,
-                    mesh: Mesh { upload_identity: None, surface: None,
+                    mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         vertices,
                         indices: surface.indices.clone(),
                         texture: None,
-                    },
+                    }),
                     layers,
                     deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
                     sky: false,
@@ -3056,11 +3057,11 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
             model: None,
             #[cfg(feature = "vita_renderer")]
             model_shader: None,
-            mesh: Mesh { upload_identity: None, surface: None,
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices,
                 indices: vec![0, 1, 2, 0, 2, 3],
                 texture: None,
-            },
+            }),
             layers: vec![Layer {
                 textures: vec![crate::texture::upload_rgba8(1, 1, &rgba)],
                 spec: Stage {
@@ -3364,7 +3365,7 @@ pub async fn check_depth() -> Result<()> {
         z_far: 50.,
         ..Default::default()
     };
-    let quad = |z: f32, color: Color| Mesh { upload_identity: None, surface: None,
+    let quad = |z: f32, color: Color| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(-1., -1., z),
             vec3(1., -1., z),
@@ -3381,7 +3382,7 @@ pub async fn check_depth() -> Result<()> {
         .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: None,
-    };
+    });
     let plain = Atmosphere::default();
     let fog = Atmosphere {
         distance: vec4(0.7, 0.3, 0.4, 15.),

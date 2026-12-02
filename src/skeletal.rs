@@ -87,6 +87,12 @@ impl Surface {
     }
     #[cfg(feature="vita_renderer")]
     pub(crate) fn mark_gpu_ant(&mut self) { std::sync::Arc::get_mut(&mut self.cpu).expect("unshared load-time surface").gpu_ant=true; }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn topology_token(&self) -> std::sync::Weak<SkinSurface> { std::sync::Arc::downgrade(&self.cpu) }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn matches_topology_token(&self, proof: &std::sync::Weak<SkinSurface>) -> bool {
+        proof.as_ptr() == std::sync::Arc::as_ptr(&self.cpu)
+    }
     pub(crate) fn cpu(&self) -> std::sync::Arc<SkinSurface> { self.cpu.clone() }
     pub(crate) fn shares_cpu(&self, cpu: &std::sync::Arc<SkinSurface>) -> bool {
         std::sync::Arc::ptr_eq(&self.cpu, cpu)
@@ -96,11 +102,32 @@ impl std::ops::Deref for Surface {
     type Target = SkinSurface;
     fn deref(&self) -> &Self::Target { &self.cpu }
 }
+#[cfg(feature = "vita_renderer")]
+pub(crate) struct CullBox {
+    pub bone: usize,
+    pub center: Vec3,
+    pub half: Vec3,
+    pub max_abs: f32,
+}
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn prepare_cull_boxes(bounds: &[(Vec3, Vec3)]) -> Option<Vec<CullBox>> {
+    let mut boxes = Vec::new();
+    for (bone, &(lo, hi)) in bounds.iter().enumerate() {
+        if lo == Vec3::splat(f32::INFINITY) && hi == Vec3::splat(f32::NEG_INFINITY) { continue; }
+        if !(lo.is_finite() && hi.is_finite()) { return None; }
+        boxes.push(CullBox { bone, center: lo * 0.5 + hi * 0.5,
+            half: (hi * 0.5 - lo * 0.5).abs(), max_abs: lo.abs().max(hi.abs()).max_element() });
+    }
+    Some(boxes)
+}
+
 pub struct Skeleton {
     pub bones: Vec<Bone>,
     pub surfaces: Vec<Surface>,
     /// Bone-local boxes of positive offsets; their transformed union encloses skin.
     pub skin_bounds: Vec<(Vec3, Vec3)>,
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) cull_boxes: Option<Vec<CullBox>>,
 }
 
 impl Skeleton {
@@ -224,7 +251,11 @@ impl Skeleton {
                 *hi = hi.max(w.offset);
             }
         }
-        Ok(Self { bones, surfaces, skin_bounds })
+        #[cfg(feature = "vita_renderer")]
+        let cull_boxes = crate::render::vita_renderer::config().actor_cpu_fast
+            .then(|| prepare_cull_boxes(&skin_bounds)).flatten();
+        Ok(Self { bones, surfaces, skin_bounds,
+            #[cfg(feature = "vita_renderer")] cull_boxes })
     }
     /// Flags bones that are unskinned attachment tags: named `tag_*` and carrying
     /// no skin weight. Only these may store a non-unit packed rotation
@@ -868,6 +899,8 @@ pub(crate) mod tests {
         };
         let skeleton = Skeleton {
             skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             bones: vec![
                 bone("Bone01", None),
                 bone("tag_hand", Some(0)),
@@ -939,6 +972,7 @@ pub(crate) mod tests {
             bones: parents.iter().enumerate().map(|(i, &parent)| Bone { parent, name: format!("b{i}") }).collect(),
             surfaces: Vec::new(),
             skin_bounds: Vec::new(),
+            #[cfg(feature = "vita_renderer")] cull_boxes: None,
         };
         let frames = (0..7).map(|_| Frame {
             pose: (0..40).map(|_| Transform {

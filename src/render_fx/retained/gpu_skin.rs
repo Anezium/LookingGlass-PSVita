@@ -67,7 +67,7 @@ pub(crate) fn input(source:Arc<SkinSurface>)->Result<Rc<Input>,Reason> {
         REFUSED.with(|c| {let mut c=c.borrow_mut();if c.len()>512 {c.retain(|_,(w,_)|w.strong_count()>0);} c.insert(id,(Arc::downgrade(&source),reason));});
     }
     refused.map(|(vertices,bones,radius)| {
-        let placeholder=Rc::new(crate::render_fx::prepared::Geometry::new(Mesh {upload_identity:None,surface:None,vertices:source.bind_vertices.clone(),indices:source.indices.clone(),texture:None}));
+        let placeholder=Rc::new(crate::render_fx::prepared::Geometry::new(Mesh::new(crate::mesh::MeshData {upload_identity:None,surface:None,vertices:source.bind_vertices.clone(),indices:source.indices.clone(),texture:None})));
         let result=Rc::new(Input {source,vertices,bones,placeholder,radius});
         INPUTS.with(|c| {let mut c=c.borrow_mut();if c.len()>512 {c.retain(|_,v|v.strong_count()>0);} c.insert(id,Rc::downgrade(&result));});
         if crate::spike_log::on() || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) && std::env::var_os("LOOKING_GLASS_GPU_SKIN_CENSUS").is_some() {

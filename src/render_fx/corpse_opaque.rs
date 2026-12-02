@@ -60,7 +60,9 @@ fn diagnostic_scope(_:&Pass) -> bool { true }
 fn rejection_free(p:&Pass) -> bool {
     !p.effect && p.appearance.dissolve==0. && !p.appearance.ghost
         && (p.cutout==0. || (p.cutout==4. && p.gain.w==1.
-            && opaque_texture(p.mesh.texture.as_ref()) && p.geometry().vertices.iter().all(|v|v.color[3]==255)))
+            && opaque_texture(p.mesh.texture.as_ref())
+            && (crate::render::vita_renderer::config().actor_cpu_fast && p.gpu_skin.is_some()
+                || p.geometry().vertices.iter().all(|v|v.color[3]==255))))
 }
 pub(super) fn fragment() -> String {
     // Keep every lighting, fog, texture, colour and alpha expression verbatim.
@@ -76,7 +78,7 @@ mod tests {
             blend_index:0,depth_equal:false,
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
-            mesh:Mesh { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);3],indices:vec![0,1,2],texture:None},
+            mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);3],indices:vec![0,1,2],texture:None}),
             material:None,lit:true,clamp:false,cutout:4.,cutout_reference:0.5,gain:Vec4::ONE,
             fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.};
         assert!(eligible(&p));

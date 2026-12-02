@@ -753,6 +753,8 @@ struct ModelArt {
     data: Arc<ModelData>,
     meshes: Vec<Option<Mesh>>,
     attachments: Vec<(usize, f32, Prop)>,
+    attachment_aliases: Option<Vec<String>>,
+    attachment_tags: Option<BTreeMap<String, usize>>,
     electric_attachments: Vec<usize>,
     electric_props: Vec<String>,
     /// `emitter_fast`: own-effect emitter timelines by (clip, looping), built on first use.
@@ -1132,7 +1134,7 @@ impl Puppet {
             glow_subset: _, skin_identity, late_skin_overlays: _, afterimage_normals: _,
             live_skin_current, current_skin, frozen, electric, burst, visible,
             props, effects, magma_skins, own_effect, _material_layers, blink,
-            data: _, meshes, attachments, electric_attachments, electric_props, emitter_timelines: _,
+            data: _, meshes, attachments, attachment_aliases: _, attachment_tags: _, electric_attachments, electric_props, emitter_timelines: _,
         } = model;
         debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
         for effect in own_effect.iter_mut().chain(effects.values_mut()) {
@@ -1568,7 +1570,9 @@ impl ModelArt {
             let (model, name, _) = &d.meta.attachments[i];
             if visual.removed.contains(name)
                 || visual.removed.contains(model)
-                || visual.removed.contains(&format!("{model}.tik"))
+                || if let Some(aliases) = &self.attachment_aliases {
+                    !visual.removed.is_empty() && visual.removed.contains(&aliases[i])
+                } else { visual.removed.contains(&format!("{model}.tik")) }
                 || (visual.hide_weapon && name == "tag_weapon")
                 || visual.attachments.contains_key(name)
             {
@@ -1580,7 +1584,8 @@ impl ModelArt {
         for (name, attachment) in &visual.attachments {
             if let (Some(prop), Some(tag)) = (
                 self.props.get_mut(&attachment.model),
-                d.skeleton.bones.iter().position(|b| b.name == *name),
+                if let Some(tags) = &self.attachment_tags { tags.get(name).copied() }
+                else { d.skeleton.bones.iter().position(|b| b.name == *name) },
             ) {
                 prop.draw_frame(
                     tag_pose(tag),
@@ -1902,22 +1907,24 @@ impl ModelArt {
                 surface
             };
             material_layers.push(surface);
-            meshes.push(Some(Mesh { upload_identity: Some(tex.upload_identity), surface: material_layers.last().cloned(),
-                vertices: s
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: Vec3::ZERO,
-                        uv: v.uv,
-                        color: [255; 4],
-                        normal: Vec4::ZERO,
-                    })
-                    .collect(),
-                indices: s.indices.clone(),
-                texture: Some(tex.texture),
-            }));
+            meshes.push(Some(Mesh::from_skin(s, Some(tex.texture), Some(tex.upload_identity), material_layers.last().cloned())));
         }
         let mut attachments = Vec::new();
+        let fast = cfg!(feature = "vita_renderer") && {
+            #[cfg(feature = "vita_renderer")]
+            { crate::render::vita_renderer::config().actor_cpu_fast }
+            #[cfg(not(feature = "vita_renderer"))]
+            { false }
+        };
+        let attachment_aliases = fast.then(|| data.meta.attachments.iter()
+            .map(|(model, _, _)| format!("{model}.tik")).collect());
+        let attachment_tags = fast.then(|| {
+            let mut tags = BTreeMap::new();
+            for (i, b) in data.skeleton.bones.iter().enumerate() {
+                tags.entry(b.name.clone()).or_insert(i); // Preserve position()'s first match.
+            }
+            tags
+        });
         for (name, tag, scale) in &data.meta.attachments {
             let bone = data
                 .skeleton
@@ -2018,6 +2025,8 @@ impl ModelArt {
             data: Arc::new(data),
             meshes,
             attachments,
+            attachment_aliases,
+            attachment_tags,
             electric_attachments: Vec::new(),
             electric_props: Vec::new(),
             emitter_timelines: Vec::new(),

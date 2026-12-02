@@ -387,8 +387,8 @@ mod tests {
             blend_index: 0, depth_equal: false,
             #[cfg(target_os = "vita")] world_static: None,
             #[cfg(target_os = "vita")] world_geometry_counted: false,
-            mesh: Mesh { upload_identity: None, surface: None,
-                vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2], texture: None },
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2], texture: None }),
             material: None, lit: true, clamp: false, cutout: 4., cutout_reference: 0.5, gain: Vec4::ONE,
             fog: 0., model: true, appearance: Default::default(), filter_fade: 0.,
         }

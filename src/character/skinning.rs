@@ -180,6 +180,7 @@ pub(super) fn kernel(job: &mut Job<'_>, p: Params<'_>) {
     timing::skin(timing,timing::current(),p.pose.len(),job.vertices.len(),false);
 }
 pub(super) fn shade(mesh: &mut Mesh, flat: bool, fullbright: bool, alpha: f32) {
+    let mesh = &mut **mesh;
     if flat { shade_arrays(&mut mesh.vertices, &mesh.indices, flat, fullbright, alpha); return; }
     let timer = crate::frame_profile::characters_span("characters_skinning_normals");
     normals(&mut mesh.vertices, &mesh.indices); drop(timer);
@@ -495,6 +496,36 @@ pub(crate) fn world_bounds_from_pose(bounds: &[(Vec3, Vec3)], pose: &[Transform]
     bounds_with(bounds, pose.len(), |i| palette_bone(&pose[i], scales.get(i).copied().unwrap_or(1.)),
         world, origin, scale)
 }
+/// Identical arithmetic and iteration order to bounds_with. Empty bone boxes
+/// have already been filtered, and invalid input keeps the legacy fallback.
+#[cfg(feature = "vita_renderer")]
+pub(super) fn world_bounds_prepared(boxes: &[crate::skeletal::CullBox], bones: usize,
+    pose: &[Transform], scales: &[f32], world: Mat3, origin: Vec3, scale: f32)
+    -> Option<(Vec3, Vec3)> {
+    if bones != pose.len() || !world.is_finite() || !origin.is_finite() || !scale.is_finite() { return None; }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let magnitude = world.x_axis.abs() + world.y_axis.abs() + world.z_axis.abs();
+    let origin_abs = origin.abs();
+    let scale_abs = scale.abs();
+    for b in boxes {
+        let (rotation, translation) = palette_bone(&pose[b.bone], scales.get(b.bone).copied().unwrap_or(1.));
+        if !rotation.is_finite() || !translation.is_finite() { return None; }
+        let center = world * ((rotation * b.center + translation) * scale) + origin;
+        let matrix = world * rotation * scale;
+        let extent = matrix.x_axis.abs() * b.half.x + matrix.y_axis.abs() * b.half.y + matrix.z_axis.abs() * b.half.z;
+        let rotation_max = rotation.x_axis.abs().max(rotation.y_axis.abs())
+            .max(rotation.z_axis.abs()).max_element();
+        let pad = Vec3::splat(0.1) + (center.abs() + extent + origin_abs
+            + magnitude * (translation.abs().max_element() + 3. * rotation_max * b.max_abs) * scale_abs)
+            * (1024. * f32::EPSILON);
+        if !(center.is_finite() && extent.is_finite() && pad.is_finite()) { return None; }
+        lo = lo.min(center - extent - pad);
+        hi = hi.max(center + extent + pad);
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
 fn bounds_with(bounds: &[(Vec3, Vec3)], bones: usize,
     mut bone: impl FnMut(usize) -> (Mat3, Vec3), world: Mat3, origin: Vec3,
     scale: f32) -> Option<(Vec3, Vec3)> {
@@ -800,12 +831,12 @@ mod tests {
     }
     #[test]
     fn lean_overlay_keeps_reference_normals_and_shell_expansion() {
-        let mesh = || Mesh { upload_identity: None, surface: None,
+        let mesh = || Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: [Vec3::ZERO, Vec3::X, Vec3::Y].map(|position| Vertex {
                 position, uv: Vec2::ZERO, normal: Vec4::ZERO, color: [255; 4],
             }).to_vec(),
             indices: vec![0, 1, 2], texture: None,
-        };
+        });
         let mut reference = mesh();
         shade(&mut reference, false, false, 0.7);
         let mut lean = mesh();
@@ -949,3 +980,30 @@ mod cull_tests;
 
 pub(crate) mod timing;
 pub(super) mod experiment;
+
+#[cfg(all(test, feature = "vita_renderer"))]
+#[test]
+fn actor_cpu_prepared_cull_boxes_keep_legacy_bound_bits() {
+    let local = [
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        (vec3(-7., -0., -200.3), vec3(5., 30., 0.)),
+        (Vec3::ZERO, Vec3::ZERO),
+    ];
+    let boxes = crate::skeletal::prepare_cull_boxes(&local).unwrap();
+    let mut pose = [Transform { rotation: Quat::IDENTITY, translation: Vec3::ZERO }; 3];
+    let bits = |bounds: Option<(Vec3, Vec3)>| {
+        bounds.map(|(lo, hi)| [lo.to_array().map(f32::to_bits), hi.to_array().map(f32::to_bits)])
+    };
+    for i in -50..50 {
+        let angle = i as f32 * 0.173;
+        pose[1].rotation = Quat::from_euler(EulerRot::XYZ, angle, -angle, 4. - angle);
+        pose[1].translation = vec3(angle * 10_000., -5., 3.25);
+        let world = rotation(Quat::from_axis_angle(Vec3::Y, angle * 9.));
+        let origin = -pose[1].translation;
+        let scales = [1., angle * 0.123];
+        for scale in [-0., 0., -1.21, 1.53, f32::INFINITY] {
+            assert_eq!(bits(world_bounds_from_pose(&local, &pose, &scales, world, origin, scale)),
+                bits(world_bounds_prepared(&boxes, local.len(), &pose, &scales, world, origin, scale)));
+        }
+    }
+}

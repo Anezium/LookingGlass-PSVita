@@ -1633,8 +1633,8 @@ impl<'a> SteamDraw<'a> {
             normal: Vec4::ZERO,
         })
         .collect();
-        Mesh { upload_identity: e.upload_identities.get(e.stage.frame(p.age)).copied(), surface: None, vertices, indices: vec![0, 1, 2, 0, 2, 3],
-            texture: e.textures.get(e.stage.frame(p.age)).cloned() }
+        Mesh::new(crate::mesh::MeshData { upload_identity: e.upload_identities.get(e.stage.frame(p.age)).copied(), surface: None, vertices, indices: vec![0, 1, 2, 0, 2, 3],
+            texture: e.textures.get(e.stage.frame(p.age)).cloned() })
 
     }
 }
@@ -1735,11 +1735,11 @@ impl PickupBurst {
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
         crate::render_fx::effect(
-            &Mesh { upload_identity: None, surface: None,
+            &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices,
                 indices,
                 texture: Some(self.texture.clone()),
-            },
+            }),
             crate::materials::Blend::Add,
         );
         gl_use_default_material();

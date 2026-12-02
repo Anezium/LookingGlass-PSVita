@@ -513,6 +513,7 @@ pub(crate) struct Gpu {
     lean_routes: Box<[[bool; 6]]>,
     /// GPU-skin support of the two lit variants, read per draw.
     lit_skin: [bool; 2],
+    last_draw_was_skin: bool,
 }
 /// Credit omitted geometry separately from the logical packet transcript and
 /// preserve the state binding that subsequent packets already account for.
@@ -669,6 +670,7 @@ impl Gpu {
             bounds: Default::default(),
             lean_routes: Vec::new().into_boxed_slice(),
             lit_skin: [false; 2],
+            last_draw_was_skin: false,
         };
         // Pipeline objects share the one compiled program. Prewarm every LG blend
         // and depth key so first use of the held Blade does not create one later.
@@ -961,11 +963,16 @@ impl Gpu {
                 p, skin, variant, u, depth_write, &self.white, c.actor_frontface_cull, zero_glow, subset);
             // The skin program, pipeline and bindings replaced the CPU programs' state. Their
             // uniform values are per program in GL and stay valid: keep the field caches.
-            self.submit_cache.interrupt();
-            self.uniform_cache.interrupt();
-            for lite in self.lite.iter_mut().chain(&mut self.corpse_opaque).chain(self.fx_add.iter_mut().flatten()).chain(self.actor_lean.iter_mut().flatten()) {
-                lite.uniforms.interrupt();
+            if !c.actor_cpu_fast || !self.last_draw_was_skin {
+                self.submit_cache.interrupt();
+                self.uniform_cache.interrupt();
+                for lite in self.lite.iter_mut().chain(&mut self.corpse_opaque).chain(self.fx_add.iter_mut().flatten()).chain(self.actor_lean.iter_mut().flatten()) {
+                    lite.uniforms.interrupt();
+                }
             }
+            // Only a non-skin draw can repopulate these CPU caches; external draws
+            // and pass/frame boundaries can only invalidate them further.
+            self.last_draw_was_skin = c.actor_cpu_fast;
             self.stats.draws += 1;
             self.stats.triangles += p.geometry().indices.len() as u64 / 3;
             let metrics = &mut self.stats.render[usize::from(p.effect)];
@@ -975,6 +982,7 @@ impl Gpu {
             return actual.is_cutout_lean().then_some(actual);
         }
         // This draw applies another program's state: the next skin draw reapplies its own.
+        self.last_draw_was_skin = false;
         if let Some(skin) = &mut self.skin { skin.interrupt_state(); }
         // The specialized bank this draw uses; `None` is the full program.
         let bank = match drawn {
@@ -1517,7 +1525,7 @@ fn merge_cached_options<'a>(
         }
         if !hit && local_hit && same_topology { count("fx_merge_local_topology_hits", 1); }
         if in_place {
-            let mut dest = cached.map(|g|g.mesh).unwrap_or_else(|| Mesh { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None});
+            let mut dest = cached.map(|g|g.mesh).unwrap_or_else(|| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None}));
             dest.texture = groups[target].passes[0].mesh.texture.clone();
             dest.surface = groups[target].passes[0].mesh.surface.clone();
             dest.upload_identity = groups[target].passes[0].mesh.upload_identity;
@@ -1564,8 +1572,10 @@ fn merge_cached_options<'a>(
                 && merge_worker(inline, copied);
             count("fx_merge_inline_jobs", u64::from(!worker && vertices >= 256 && cache.packing.len() >= 2));
             if ranges {
+                let dest = &mut *dest;
                 pack_sources_mode::<true>(&cache.packing, &mut dest.vertices, &mut dest.indices, !keep_indices, worker);
             } else {
+                let dest = &mut *dest;
                 pack_sources_mode::<false>(&cache.packing, &mut dest.vertices, &mut dest.indices, !keep_indices, worker);
             }
             count("vita_fx_pack_vertices", copied as u64);
@@ -1604,7 +1614,7 @@ fn merge_cached_options<'a>(
             let offset = dest.vertices.len() as u16;
             dest.vertices.append(&mut source.mesh.vertices);
             dest.indices
-                .extend(source.mesh.indices.into_iter().map(|i| i + offset));
+                .extend(source.mesh.into_data().indices.into_iter().map(|i| i + offset));
             if !source.effect {count("vita_actor_batched_packets",1);}
         }
         }
@@ -1614,7 +1624,7 @@ fn merge_cached_options<'a>(
             let texture = groups[target].passes[0].mesh.texture.clone();
             let surface = groups[target].passes[0].mesh.surface.clone();
             let upload_identity = groups[target].passes[0].mesh.upload_identity;
-            let mesh = std::mem::replace(&mut groups[target].passes[0].mesh, Mesh { upload_identity, surface, vertices: Vec::new(), indices: Vec::new(), texture });
+            let mesh = std::mem::replace(&mut groups[target].passes[0].mesh, Mesh::new(crate::mesh::MeshData { upload_identity, surface, vertices: Vec::new(), indices: Vec::new(), texture }));
             let geometry = super::prepared::Geometry::merged(mesh, if certified_hit {old_version} else {None}, same_topology);
             if local_reuse { cache.outputs.insert(target, geometry.version); }
             groups[target].passes[0].geometry = Some(std::rc::Rc::new(geometry));
@@ -1662,7 +1672,7 @@ fn merge_adjacent(groups: &mut [super::Group], list: &mut Vec<(f32, Source)>) {
             target.vertices.append(&mut source.mesh.vertices);
             target
                 .indices
-                .extend(source.mesh.indices.into_iter().map(|i| i + offset));
+                .extend(source.mesh.into_data().indices.into_iter().map(|i| i + offset));
             count("vita_fx_merged_meshes", 1);
         } else {
             previous = Some(id);
@@ -2099,7 +2109,7 @@ pub(crate) fn finish_world(
             let geometry = if let Some(g) = p.geometry.take() {
                 std::rc::Rc::try_unwrap(g).unwrap_or_else(|g| super::prepared::Geometry::new(super::copy_mesh(&g)))
             } else { super::prepared::Geometry::new(std::mem::replace(&mut p.mesh,
-                Mesh { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None })) };
+                Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None }))) };
             gpu.merge_meshes[gpu.ring_phase].insert(id, geometry);
         }
     }
@@ -2207,8 +2217,8 @@ mod tests {
     fn owned_particle_publications_match_legacy_packet_geometry_and_blend_policy() {
         for blend in [crate::materials::Blend::Alpha,crate::materials::Blend::Add,crate::materials::Blend::AlphaAdd] {
             FRAME.with(|f| *f.borrow_mut()=Frame {active:true,direct:true,..Default::default()});
-            let mesh=Mesh { upload_identity: None, surface: None,vertices:vec![Vertex::new(1.,2.,3.,0.5,0.4,Color::new(0.7,0.4,0.2,0.3));4],
-                indices:vec![0,1,2,0,2,3],texture:None};
+            let mesh=Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(1.,2.,3.,0.5,0.4,Color::new(0.7,0.4,0.2,0.3));4],
+                indices:vec![0,1,2,0,2,3],texture:None});
             super::super::effect(&mesh,blend);
             let publication=std::rc::Rc::new(super::super::prepared::Geometry::new(super::super::copy_mesh(&mesh)));
             super::super::effect_geometry(publication.clone(),None,blend);
@@ -2583,11 +2593,11 @@ mod tests {
     }
     #[test]
     fn actor_ranges_reject_truncated_and_out_of_bounds_indices() {
-        let mut m = Mesh { upload_identity: None, surface: None,
+        let mut m = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3],
             indices: vec![0, 1, 2],
             texture: None,
-        };
+        });
         assert!(valid_mesh(&m));
         m.indices.push(0);
         assert!(!valid_mesh(&m));
@@ -2605,11 +2615,11 @@ mod tests {
                 effect: false,
                 blend_index: 1,
                 depth_equal: false,
-                mesh: Mesh { upload_identity: None, surface: None,
+                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3],
                     indices: vec![0, 1, 2],
                     texture: None,
-                },
+                }),
                 material: None,
                 lit: false,
                 clamp: false,
@@ -2708,11 +2718,11 @@ mod tests {
         let mut pool = BTreeMap::new();
         let merged = std::mem::replace(
             &mut groups[0].passes[0].mesh,
-            Mesh { upload_identity: None, surface: None,
+            Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 texture: None,
-            },
+            }),
         );
         pool.insert(0, super::super::prepared::Geometry::new(merged));
         let mut unchanged = make();
@@ -3039,7 +3049,7 @@ mod tests {
         use crate::render_fx::test_support;
         let base = test_support::texture(texture);
         let _surface = test_support::register(&base, vec![(stage, vec![base.clone()])], true);
-        let mesh = Mesh { upload_identity: None, surface: None,
+        let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![
                 Vertex { position: vec3(-1., -1., 0.), uv: vec2(0., 0.),
                     color: [255, 255, 255, 200], normal: vec4(0.25, 0.5, 2., 0.) },
@@ -3050,7 +3060,7 @@ mod tests {
             ],
             indices: vec![0, 1, 2],
             texture: Some(base),
-        };
+        });
         test_support::begin_direct(vec3(0., 0., 10.), Vec3::Z, 0.25, appearance);
         if effect { crate::render_fx::skin_effect(&mesh, 0.2, 1.); } else { crate::render_fx::skin(&mesh); }
         let row = FRAME.with(|f| {
@@ -3114,11 +3124,11 @@ mod tests {
         let unlit_texture = test_support::texture(0x7f51);
         let _lit = test_support::register(&lit_texture, vec![(lit_stage, vec![lit_texture.clone()])], true);
         let _unlit = test_support::register(&unlit_texture, vec![(unlit_stage, vec![unlit_texture.clone()])], true);
-        let mut mesh = Mesh { upload_identity: None, surface: None,
+        let mut mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3],
             indices: vec![0, 1, 2],
             texture: Some(lit_texture.clone()),
-        };
+        });
         let mut routes = Vec::new();
         for (lit_material, fullbright) in [(true, false), (false, false), (true, false), (false, true), (true, true)] {
             mesh.texture = Some(if lit_material { lit_texture.clone() } else { unlit_texture.clone() });

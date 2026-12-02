@@ -223,6 +223,8 @@ mod tests {
     fn leg_solver_preserves_lengths_and_reaches_floor_without_moving_root() {
         let skeleton = Skeleton {
             skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             surfaces: vec![],
             bones: vec![
                 crate::skeletal::Bone {

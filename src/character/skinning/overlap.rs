@@ -117,6 +117,7 @@ pub(crate) fn restore_serial_live(skeleton: &Skeleton, meshes: &mut [Option<Mesh
             let mesh_id = input.surfaces[surface_index].mesh;
             let Some(cpu) = skeleton.surfaces.get(mesh_id) else { continue; };
             let Some(mesh) = meshes.get_mut(mesh_id).and_then(Option::as_mut) else { continue; };
+            let mesh = &mut **mesh;
             super::kernel(&mut super::Job {
                 input: &cpu.vertices,
                 vertices: &mut mesh.vertices,
@@ -154,6 +155,7 @@ pub(crate) fn serial_skin_current(
         };
         for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
             let Some(mesh) = mesh else { continue };
+            let mesh = &mut **mesh;
             super::kernel(&mut super::Job {
                 input: &surface.vertices,
                 vertices: &mut mesh.vertices,
@@ -683,7 +685,8 @@ impl Store {
                 if reasons==0 {reasons=crate::phase_census::PUBLICATION;}
                 crate::phase_census::skin(actor,mesh.vertices.len(),reasons);
                 { let _census=crate::phase_census::span(crate::phase_census::Region::ActorSerial);
-                  super::kernel(&mut super::Job { input:&surface.vertices, vertices:&mut mesh.vertices, indices:&mesh.indices },p); }
+                  let data = &mut **mesh;
+                super::kernel(&mut super::Job { input:&surface.vertices, vertices:&mut data.vertices, indices:&data.indices },p); }
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 crate::sim_maps::probe::record_skin(oracle,&mesh.vertices,&mesh.indices);
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1186,7 +1189,7 @@ pub(crate) fn check_skeleton(
         .surfaces
         .iter()
         .map(|s| {
-            Some(Mesh { upload_identity: None, surface: None,
+            Some(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices: s
                     .vertices
                     .iter()
@@ -1199,7 +1202,7 @@ pub(crate) fn check_skeleton(
                     .collect(),
                 indices: s.indices.clone(),
                 texture: None,
-            })
+            }))
         })
         .collect();
     for workers in [1, 2] {
@@ -1304,14 +1307,15 @@ pub(crate) fn check_skeleton(
 pub(crate) fn check_direct(skeleton:&Skeleton,poses:&[Vec<Transform>])->anyhow::Result<usize> {
     let mut count=0;
     for workers in [1,2] {for pose in poses {for vertex_alpha in [false,true] {for fullbright in [false,true] {
-        let mut meshes:Vec<_>=skeleton.surfaces.iter().map(|s|Some(Mesh { upload_identity: None, surface: None,
-            vertices:s.cpu().bind_vertices.clone(),indices:s.indices.clone(),texture:None})).collect();
+        let mut meshes:Vec<_>=skeleton.surfaces.iter().map(|s|Some(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices:s.cpu().bind_vertices.clone(),indices:s.indices.clone(),texture:None}))).collect();
         for mesh in meshes.iter_mut().flatten() {if let Some(v)=mesh.vertices.first_mut() {v.uv=Vec2::new(-0.,7.);}}
         let mut expected:Vec<_>=meshes.iter().flatten().map(crate::render_fx::copy_mesh).collect();
         let palette=super::palette(pose,&[]);
         let p=Params {pose,scales:&[],palette:&palette,transform:Transform {
             translation:vec3(10.,20.,30.),rotation:Quat::from_rotation_z(0.731)},scale:-0.75,flat:false,fullbright,alpha:0.731};
         for (surface,mesh) in skeleton.surfaces.iter().zip(&mut expected) {
+            let mesh = &mut **mesh;
             super::kernel(&mut super::Job {input:&surface.vertices,vertices:&mut mesh.vertices,indices:&mesh.indices},p);
             for v in &mut mesh.vertices {*v=actor_vertices::normalize(*v,vertex_alpha);}
         }
@@ -1354,8 +1358,9 @@ mod tests {
                     .collect(),
                 vec![0, 1, 2])],
             skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")] cull_boxes: None,
         };
-        let meshes = vec![Some(Mesh { upload_identity: None, surface: None,
+        let meshes = vec![Some(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![
                 Vertex {
                     position: Vec3::ZERO,
@@ -1367,7 +1372,7 @@ mod tests {
             ],
             indices: vec![0, 1, 2],
             texture: None,
-        })];
+        }))];
         (skeleton, meshes, pose)
     }
     fn params(pose: &[Transform]) -> Params<'_> {
@@ -1777,11 +1782,11 @@ mod tests {
     fn serial_fallback_matches_the_reference_kernel() {
         let (skeleton, mut meshes, pose) = fixture();
         let p = params(&pose);
-        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
+        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
             vertices: mesh.vertices.clone(),
             indices: mesh.indices.clone(),
             texture: None,
-        })).collect();
+        }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices,
@@ -1826,11 +1831,11 @@ mod tests {
     fn release_fallback_skins_the_current_pose_when_no_draw_was_gathered() {
         let (skeleton, mut meshes, pose) = fixture();
         let p = params(&pose);
-        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
+        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
             vertices: mesh.vertices.clone(),
             indices: mesh.indices.clone(),
             texture: None,
-        })).collect();
+        }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices,
@@ -1871,9 +1876,9 @@ mod tests {
         let (skeleton, mut meshes, pose) = fixture();
         let gathered = params(&pose);
         let other = Transform { translation: vec3(4., 5., 6.), rotation: Quat::from_rotation_z(1.2) };
-        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
+        let mut reference: Vec<Option<Mesh>> = meshes.iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
             vertices: mesh.vertices.clone(), indices: mesh.indices.clone(), texture: None,
-        })).collect();
+        }))).collect();
         for (surface, mesh) in skeleton.surfaces.iter().zip(reference.iter_mut().flatten()) {
             super::super::kernel(&mut super::super::Job {
                 input: &surface.vertices, vertices: &mut mesh.vertices, indices: &mesh.indices,
@@ -1947,7 +1952,8 @@ mod tests {
             }).collect();
             let indices: Vec<u16> = (0..n as u16 - 2).flat_map(|i| if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] }).collect();
             let skeleton = Skeleton { bones: vec![crate::skeletal::Bone { parent: None, name: "root".into() }, crate::skeletal::Bone { parent: Some(0), name: "b".into() }],
-                surfaces: vec![crate::skeletal::Surface::new(format!("model{model}"), vertices, indices)], skin_bounds: vec![] };
+                surfaces: vec![crate::skeletal::Surface::new(format!("model{model}"), vertices, indices)], skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")] cull_boxes: None, };
             let base = ts::texture(1000 + 16 * model as u32);
             let layers = spec.layers.iter().enumerate().map(|(l, stage)| (stage.clone(),
                 (0..stage.images.len()).map(|f| ts::texture(1001 + 16 * model as u32 + 4 * l as u32 + f as u32)).collect())).collect();
@@ -1956,7 +1962,7 @@ mod tests {
             let cpu = skeleton.surfaces[0].cpu();
             let mut vertices = cpu.bind_vertices.clone();
             for v in &mut vertices { v.position = Vec3::splat(-77.); v.color = [9, 8, 7, 6]; }
-            Fixture { mesh: Mesh { upload_identity: None, surface: None, vertices, indices: cpu.indices.clone(), texture: Some(base) }, skeleton }
+            Fixture { mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices, indices: cpu.indices.clone(), texture: Some(base) }), skeleton }
         }
         thread_local! { static SURFACES_KEEP: RefCell<Vec<std::rc::Rc<crate::render_fx::Surface>>> = RefCell::default(); }
         #[derive(Clone)]
@@ -1998,9 +2004,9 @@ mod tests {
                                 Step::Hidden(m, a) => { let _s = actors[*a].scope(); assert_eq!(handle(&fixtures[*m].skeleton, &mut meshes[*m][*a], p(1., false, false), false), Some(false)); }
                                 Step::Topology(m, a) => {
                                     let _s = actors[*a].scope();
-                                    let mut changed: Vec<Option<Mesh>> = meshes[*m][*a].iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
+                                    let mut changed: Vec<Option<Mesh>> = meshes[*m][*a].iter().map(|mesh| mesh.as_ref().map(|mesh| Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
                                         vertices: mesh.vertices.clone(), indices: mesh.indices.clone(), texture: mesh.texture.clone(),
-                                    })).collect();
+                                    }))).collect();
                                     changed[0].as_mut().unwrap().indices.swap(0, 1);
                                     assert_eq!(handle(&fixtures[*m].skeleton, &mut changed, p(1., false, false), true), Some(true));
                                 }
@@ -2024,7 +2030,7 @@ mod tests {
                         frame.dispatch();
                         if world {
                             // A world packet between dispatch and collect: actor groups follow it.
-                            crate::render_fx::effect(&Mesh { upload_identity: None, surface: None, vertices: vec![Vertex::new(0., 0., 0., 0.5, 0.5, RED); 3], indices: vec![0, 1, 2], texture: None }, Blend::Alpha);
+                            crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: vec![Vertex::new(0., 0., 0., 0.5, 0.5, RED); 3], indices: vec![0, 1, 2], texture: None }), Blend::Alpha);
                         }
                         frame.collect();
                         drop(frame);
@@ -2200,7 +2206,7 @@ mod tests {
                             }
                             if index > 0 {
                                 frame.dispatch();
-                                crate::render_fx::effect(&Mesh { upload_identity: None, surface: None, vertices: vec![Vertex::new(4., 5., 6., 0.2, 0.3, RED); 3], indices: vec![0, 1, 2], texture: None }, Blend::Alpha);
+                                crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: vec![Vertex::new(4., 5., 6., 0.2, 0.3, RED); 3], indices: vec![0, 1, 2], texture: None }), Blend::Alpha);
                             }
                             if index == 2 { frame.collect(); }
                             drop(frame);
@@ -2332,14 +2338,15 @@ mod tests {
                         Weight { bone: 1, amount: 0.4, offset: vec3(-t * 0.2, 1., t * 0.05) }] }
             }).collect();
             let skeleton = Skeleton { bones: vec![crate::skeletal::Bone { parent: None, name: "root".into() }, crate::skeletal::Bone { parent: Some(0), name: "b".into() }],
-                surfaces: vec![crate::skeletal::Surface::new(format!("cap{model}"), vertices, indices)], skin_bounds: vec![] };
+                surfaces: vec![crate::skeletal::Surface::new(format!("cap{model}"), vertices, indices)], skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")] cull_boxes: None, };
             let base = ts::texture(100_000 + 4 * model as u32);
             let registered = layers.iter().enumerate().map(|(l, stage)| (stage.clone(), vec![ts::texture(100_001 + 4 * model as u32 + l as u32)])).collect();
             SURFACES_KEEP.with(|k| k.borrow_mut().push(ts::register(&base, registered, false)));
             let cpu = skeleton.surfaces[0].cpu();
             let mut vertices = cpu.bind_vertices.clone();
             for v in &mut vertices { v.position = Vec3::splat(-77.); v.color = [9, 8, 7, 6]; }
-            Fixture { mesh: Mesh { upload_identity: None, surface: None, vertices, indices: cpu.indices.clone(), texture: Some(base) }, skeleton }
+            Fixture { mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices, indices: cpu.indices.clone(), texture: Some(base) }), skeleton }
         }
         struct Unique { commits: u64, frames: Vec<ts::FrameSnapshot>, capacities: Vec<(usize, usize)> }
         /// Real draws through prepare, capture, workers, drain and complete with a one-layer cap.

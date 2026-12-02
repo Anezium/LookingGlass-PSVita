@@ -272,7 +272,7 @@ pub(crate) fn draw_shadow_input(input:&Option<ShadowInput>) {
     let mut vertices=Vec::new();let mut indices=Vec::new();
     for i in 0..26 {let (position,uv)=input.position(i);vertices.push(Vertex{position,uv,normal:Vec4::ZERO,color:[0,0,0,input.alpha[i]]});}
     for i in 1..=24 {indices.extend([0,i,i+1]);}
-    crate::render_fx::effect(&Mesh{upload_identity:None,surface:None,vertices,indices,texture:Some(texture)},crate::materials::Blend::Alpha);
+    crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData {upload_identity:None,surface:None,vertices,indices,texture:Some(texture)}),crate::materials::Blend::Alpha);
 }
 pub fn shadow(world: &World, feet: Vec3, radius: f32) {
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) { return; }
@@ -325,11 +325,11 @@ pub fn shadow(world: &World, feet: Vec3, radius: f32) {
         indices.extend([0, i, i + 1]);
     }
     crate::render_fx::effect(
-        &Mesh { upload_identity: None, surface: None,
+        &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices,
             indices,
             texture: Some(texture),
-        },
+        }),
         crate::materials::Blend::Alpha,
     );
 }
@@ -360,11 +360,11 @@ pub fn flares(eye: Vec3, direction: Vec3) {
                 })
                 .collect();
             crate::render_fx::effect(
-                &Mesh { upload_identity: None, surface: None,
+                &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices,
                     indices: vec![0, 1, 2, 0, 2, 3],
                     texture: Some(texture.clone()),
-                },
+                }),
                 crate::materials::Blend::Add,
             );
         }
