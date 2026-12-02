@@ -193,6 +193,13 @@ impl Pool {
         visit(&mut self.cinema.arrival.rabbit_world);
     }
     pub fn load(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<Self> {
+        Self::load_with_player(assets, map, None)
+    }
+    pub(crate) fn load_with_player(
+        assets: &mut crate::assets::Assets,
+        map: &Bsp,
+        player: Option<&World>,
+    ) -> Result<Self> {
         let paths = (1..=4)
             .map(|i| Path::load(map, &format!("rideleaf{i}path")))
             .collect::<Result<Vec<_>>>()?;
@@ -246,7 +253,7 @@ impl Pool {
                 cinema: cinema::State::fresh(),
                 ..Default::default()
             },
-            cinema: cinema::Data::load(assets, map)?,
+            cinema: cinema::Data::load(assets, map, player)?,
             paths,
             turtle_path,
             objects,

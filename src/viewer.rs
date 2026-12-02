@@ -1972,11 +1972,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         hints = crate::cheshire::Hints::load(&mut assets, &scene.map, &maps[current])?;
         steam = crate::particles::Steam::load(&mut assets, &scene.map)?;
         interactions = Interactions::load(&scene.map)?;
-        interactions.set_entry(
+        interactions.set_entry_with_player(
             &mut assets,
             &scene.map,
             &maps[current],
             options.entry.as_deref(),
+            Some(&world),
         )?;
         if options.npc_preview || options.combat_preview || options.larva_preview {
             interactions.encounters = None;

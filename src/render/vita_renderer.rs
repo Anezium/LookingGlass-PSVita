@@ -185,6 +185,9 @@ pub struct Config {
     /// Reuse SAH bin range counts and bounds during load.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub collision_sah_prefix: bool,
+    /// Reuse Pool camera geometry and unpack packed animation bones without heap scratch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_fast_r2: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
     /// Keep certified unchanged source ranges in a partially changing merge.
@@ -886,6 +889,7 @@ impl Default for Config {
             collision_sah: true,
             collision_build_fast: false,
             collision_sah_prefix: false,
+            load_fast_r2: false,
             fx_merge_local_reuse: true,
             fx_merge_ranges: false,
             fx_cpu_inline: false,
@@ -4767,6 +4771,17 @@ mod tests {
             assert!(unreadable.is_dir());
             assert_eq!(std::fs::read_dir(&unreadable).unwrap().count(), 0);
         }
+    }
+    #[test]
+    fn load_fast_r2_defaults_off_and_serializes_only_when_enabled() {
+        for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v13-ship.json")] {
+            let config = parse_runtime_config(bytes).unwrap().0;
+            assert!(!config.load_fast_r2);
+            assert!(serde_json::to_value(config).unwrap().get("load_fast_r2").is_none());
+        }
+        let config = parse_runtime_config(br#"{"load_fast_r2":true}"#).unwrap().0;
+        assert!(config.load_fast_r2);
+        assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r2"], true);
     }
     #[test]
     fn v13_release_profiles_change_only_the_five_device_proven_keys() {

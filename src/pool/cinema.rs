@@ -192,7 +192,7 @@ pub struct Data {
     frames: BTreeMap<String, f32>,
 }
 impl Data {
-    pub fn load(assets: &mut Assets, map: &Bsp) -> Result<Self> {
+    pub fn load(assets: &mut Assets, map: &Bsp, player: Option<&World>) -> Result<Self> {
         let mut tracks = BTreeMap::new();
         for name in (1..=7)
             .map(|n| format!("tears1_path{n}"))
@@ -245,7 +245,7 @@ impl Data {
         );
         Ok(Self {
             arrival: super::arrival::Data::load(map)?,
-            camera_world: World::from_bsp(map)?,
+            camera_world: World::player_camera(map, player)?,
             tracks,
             durations,
             speeds,

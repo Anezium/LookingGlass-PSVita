@@ -1552,6 +1552,33 @@ impl World {
         Self::from_bsp_mask(map, PLAYER_MASK, true)
     }
 
+    /// The caller supplies the player world constructed from this very BSP.
+    /// Only the immutable geometry is shared. In particular, a camera query
+    /// must never inherit the player's moving colliders, traversal or caches.
+    pub(crate) fn player_camera(map: &Bsp, player: Option<&Self>) -> Result<Self> {
+        #[cfg(feature = "vita_renderer")]
+        let reuse = crate::render::vita_renderer::config().load_fast_r2;
+        #[cfg(not(feature = "vita_renderer"))]
+        let reuse = false;
+        if reuse {
+            if let Some(player) = player.filter(|world| world.static_source.is_some_and(|s|
+                s.mask == PLAYER_MASK && s.accelerate && !s.released))
+            {
+                crate::phase_census::solid_publication();
+                let _memory = crate::allocation_census::Scope::new(3);
+                let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                    geometry: player.static_geometry.clone(),
+                    liquids: player.liquids.clone(),
+                    brush_count: player.brush_count,
+                    patch_count: player.patch_count,
+                })?;
+                eprintln!("[lg/collision] pool_camera_static=reused hulls={}", world.static_geometry.hulls.len());
+                return Ok(world);
+            }
+        }
+        Self::from_bsp(map)
+    }
+
     /// Taking the static liquids invalidates the outgoing world. The caller must
     /// drop it before loading and must exclude `legacy_overlap()`, which keeps it
     /// alive as a rollback resource.
