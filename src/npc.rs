@@ -1159,6 +1159,8 @@ impl Puppet {
             live_skin_current, current_skin, frozen, electric, burst, visible,
             props, effects, magma_skins, own_effect, _material_layers, blink,
             data: _, meshes, attachments, electric_attachments, electric_props, emitter_timelines: _,
+            #[cfg(feature = "vita_renderer")]
+            attachment_lookup: _, // Immutable, like the emitter timelines.
         } = model;
         debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
         for effect in own_effect.iter_mut().chain(effects.values_mut()) {
