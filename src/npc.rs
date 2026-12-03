@@ -1461,7 +1461,9 @@ impl ModelArt {
             self.late_skin_overlays, self.afterimage_normals);
         let d = self.data.as_ref();
         let prepared = crate::character::skinning::prepared::pose(
-            (&d.skeleton as *const Skeleton as usize, &self.blink as *const _ as usize),
+            // The rig can share its immutable skeleton, but this pose also uses
+            // model-local facial data. Keep the existing per-model cache identity.
+            (std::ptr::from_ref(&d.skeleton) as usize, &self.blink as *const _ as usize),
             local, mouth, &overrides.bone_scales, || {
                 let mut pose = d.mouth_rig.pose(&d.skeleton, local, mouth, overrides.mouth_angle);
                 let scales = if overrides.bone_scales.is_empty() { Vec::new() }
