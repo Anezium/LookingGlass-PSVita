@@ -837,7 +837,7 @@ pub(crate) struct Prop {
     culled: bool,
 }
 struct PropGeometry {
-    model: tan::Model,
+    model: crate::assets::Parsed<tan::Model>,
     scale: f32,
 }
 impl PropGeometry {
@@ -1006,8 +1006,8 @@ impl Prop {
         name: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model(assets, name)?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, None, true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn load_animation(
         assets: &mut Assets,
@@ -1015,8 +1015,8 @@ impl Prop {
         clip: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model_clip(assets, name, Some(clip))?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, Some(clip), true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn build(
         assets: &mut Assets,
@@ -1033,6 +1033,15 @@ impl Prop {
         assets: &mut Assets,
         def: Definition,
         model: tan::Model,
+        specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+        sampler: texture::Sampler,
+    ) -> Result<Self> {
+        Self::build_parsed(assets, def, crate::assets::Parsed::Owned(model), specs, sampler)
+    }
+    fn build_parsed(
+        assets: &mut Assets,
+        def: Definition,
+        model: crate::assets::Parsed<tan::Model>,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
         sampler: texture::Sampler,
     ) -> Result<Self> {
@@ -1235,6 +1244,13 @@ pub(crate) fn read_model_clip(
     name: &str,
     selected: Option<&str>,
 ) -> Result<(Definition, tan::Model)> {
+    let (definition, model) = read_model_clip_inner(assets, name, selected, false)?;
+    let crate::assets::Parsed::Owned(model) = model else { unreachable!("uncached prop read") };
+    Ok((definition, model))
+}
+fn read_model_clip_inner(
+    assets: &mut Assets, name: &str, selected: Option<&str>, reuse: bool,
+) -> Result<(Definition, crate::assets::Parsed<tan::Model>)> {
     let def = Definition::load(assets, &format!("models/{name}.tik"))?;
     let selected = selected
         .map(|clip| {
@@ -1315,7 +1331,7 @@ pub(crate) fn read_model_clip(
                 .collect(),
             frame_time: clip.frame_time,
         };
-        return Ok((def, model));
+        return Ok((def, crate::assets::Parsed::Owned(model)));
     }
     let file = selected
         .or_else(|| {
@@ -1326,7 +1342,11 @@ pub(crate) fn read_model_clip(
         })
         .context("Prop TAN model missing")?;
     let path = format!("{}/{file}", def.path);
-    let model = tan::Model::parse(&assets.read(&path)?).with_context(|| path)?;
+    let model = if reuse {
+        assets.parsed_tan(&path).with_context(|| path)?
+    } else {
+        crate::assets::Parsed::Owned(tan::Model::parse(&assets.read(&path)?).with_context(|| path)?)
+    };
     Ok((def, model))
 }
 
@@ -3995,7 +4015,7 @@ mod prop_occurrence_tests {
         let meshes = model.surfaces.iter().map(|s| Mesh { upload_identity: None, surface: None,
             vertices: s.uv.iter().map(|&uv| Vertex { position: Vec3::ZERO, uv, color: [255; 4], normal: Vec4::ZERO }).collect(),
             indices: s.indices.clone(), texture: Some(base.clone()) }).collect();
-        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model, scale: 1.25 }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
+        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model: crate::assets::Parsed::Owned(model), scale: 1.25 }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
     }
     fn at(x: f32) -> Transform { Transform { translation: vec3(x, 2., 3.), rotation: Quat::from_rotation_z(x * 0.1) } }
     #[test]

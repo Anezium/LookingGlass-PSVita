@@ -188,6 +188,9 @@ pub struct Config {
     /// Reuse Pool camera geometry and unpack packed animation bones without heap scratch.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub load_fast_r2: bool,
+    /// Flat collision load storage and install-local immutable model reuse.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_fast_r3: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
     /// Keep certified unchanged source ranges in a partially changing merge.
@@ -890,6 +893,7 @@ impl Default for Config {
             collision_build_fast: false,
             collision_sah_prefix: false,
             load_fast_r2: false,
+            load_fast_r3: false,
             fx_merge_local_reuse: true,
             fx_merge_ranges: false,
             fx_cpu_inline: false,
@@ -4772,6 +4776,17 @@ mod tests {
             assert_eq!(std::fs::read_dir(&unreadable).unwrap().count(), 0);
         }
     }
+    #[test]
+    fn load_fast_r3_defaults_off_and_serializes_only_when_enabled() {
+        for config in [Config::default(), parse_runtime_config(b"{}").unwrap().0] {
+            assert!(!config.load_fast_r3);
+            assert!(serde_json::to_value(config).unwrap().get("load_fast_r3").is_none());
+        }
+        let config = parse_runtime_config(br#"{"load_fast_r3":true}"#).unwrap().0;
+        assert!(config.load_fast_r3);
+        assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r3"], true);
+    }
+
     #[test]
     fn load_fast_r2_defaults_off_and_serializes_only_when_enabled() {
         for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v13-ship.json")] {

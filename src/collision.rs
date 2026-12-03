@@ -710,11 +710,122 @@ enum Node {
         left: Box<Node>,
         right: Box<Node>,
     },
+    Flat(FlatMedian),
 }
+
+/// Preorder nodes and their final partition of the input ranks. A leaf reuses
+/// its interval in that partition instead of owning another heap allocation.
+#[derive(Clone, Debug)]
+struct FlatMedian {
+    nodes: Vec<MedianEntry>,
+    ranks: Vec<usize>,
+}
+#[derive(Clone, Copy, Debug)]
+struct MedianEntry {
+    bounds: Bounds,
+    first: u32,
+    second: u32,
+}
+impl FlatMedian {
+    const LEAF: u32 = 1 << 31;
+
+    fn build(hulls: &[Hull], cached: bool) -> Self {
+        assert!(hulls.len() < Self::LEAF as usize);
+        // Median splits have only two adjacent possible sizes at each depth.
+        // Count their multiplicity without traversing all the eventual nodes.
+        fn count(n: usize) -> usize {
+            let mut width = 1;
+            while n.div_ceil(width) > 9 { width *= 2; }
+            let large_leaves = if n / width >= 8 { n % width } else { 0 };
+            // A whole row of nine also splits when there is no remainder.
+            (width + if n / width == 9 { width } else { large_leaves }) * 2 - 1
+        }
+        let bounds: Vec<_> = hulls.iter().map(|h| h.bounds).collect();
+        let keys = cached.then(|| [0usize, 1, 2].map(|axis| {
+            bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect::<Vec<_>>()
+        }));
+        let mut nodes = Vec::with_capacity(count(hulls.len()));
+        let mut ranks: Vec<_> = (0..hulls.len()).collect();
+        Self::split(&bounds, keys.as_ref(), &mut ranks, 0, &mut nodes);
+        debug_assert_eq!(nodes.len(), count(hulls.len()));
+        Self { nodes, ranks }
+    }
+
+    fn split(hull_bounds: &[Bounds], keys: Option<&[Vec<f32>; 3]>,
+             ranks: &mut [usize], offset: usize, nodes: &mut Vec<MedianEntry>) -> u32 {
+        let bounds = ranks.iter().map(|&i| hull_bounds[i]).reduce(Bounds::union).unwrap();
+        let id = nodes.len();
+        nodes.push(MedianEntry { bounds, first: offset as u32, second: Self::LEAF | ranks.len() as u32 });
+        if ranks.len() > 8 {
+            let extent = bounds.max - bounds.min;
+            let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 }
+                else if extent.y >= extent.z { 1 } else { 2 };
+            // Same complete sort, type, comparator and tie order as the legacy build.
+            if let Some(keys) = keys {
+                let key = &keys[axis];
+                ranks.sort_unstable_by(|&a, &b| key[a].total_cmp(&key[b]));
+            } else {
+                let key = |i: usize| hull_bounds[i].min[axis] + hull_bounds[i].max[axis];
+                ranks.sort_unstable_by(|&a, &b| key(a).total_cmp(&key(b)));
+            }
+            let middle = ranks.len() / 2;
+            let (left, right) = ranks.split_at_mut(middle);
+            let first = Self::split(hull_bounds, keys, left, offset, nodes);
+            let second = Self::split(hull_bounds, keys, right, offset + middle, nodes);
+            nodes[id].first = first;
+            nodes[id].second = second;
+        }
+        id as u32
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MedianRef<'a> {
+    Nested(&'a Node),
+    Flat(&'a FlatMedian, u32),
+}
+enum MedianView<'a> {
+    Leaf(Bounds, &'a [usize]),
+    Branch(Bounds, MedianRef<'a>, MedianRef<'a>),
+}
+impl<'a> MedianRef<'a> {
+    fn view(self) -> MedianView<'a> {
+        match self {
+            Self::Nested(Node::Leaf { bounds, hulls }) => MedianView::Leaf(*bounds, hulls),
+            Self::Nested(Node::Branch { bounds, left, right }) =>
+                MedianView::Branch(*bounds, Self::Nested(left), Self::Nested(right)),
+            Self::Nested(Node::Flat(tree)) => Self::Flat(tree, 0).view(),
+            Self::Flat(tree, id) => {
+                let MedianEntry { bounds, first, second } = tree.nodes[id as usize];
+                if second & FlatMedian::LEAF != 0 {
+                    let start = first as usize;
+                    MedianView::Leaf(bounds, &tree.ranks[start..start + (second & !FlatMedian::LEAF) as usize])
+                } else {
+                    MedianView::Branch(bounds, Self::Flat(tree, first), Self::Flat(tree, second))
+                }
+            }
+        }
+    }
+
+    fn visit_counted(self, query: &SweepBounds, c: &mut sah::Counts, callback: &mut impl FnMut(usize, &mut sah::Counts)) {
+        c.nodes += 1;
+        match self.view() {
+            MedianView::Leaf(bounds, hulls) => if query.overlaps(bounds) {
+                for &h in hulls { callback(h, c); }
+            },
+            MedianView::Branch(bounds, left, right) => if query.overlaps(bounds) {
+                left.visit_counted(query, c, callback);
+                right.visit_counted(query, c, callback);
+            },
+        }
+    }
+}
+
 impl Node {
     fn visit_counted(&self,query:&SweepBounds,c:&mut sah::Counts,callback:&mut impl FnMut(usize,&mut sah::Counts)) {
         c.nodes+=1;
         match self {
+            Self::Flat(tree) => { c.nodes -= 1; MedianRef::Flat(tree, 0).visit_counted(query, c, callback); }
             Self::Leaf{bounds,hulls}=>if query.overlaps(*bounds) {for &h in hulls {callback(h,c);}},
             Self::Branch{bounds,left,right}=>if query.overlaps(*bounds) {left.visit_counted(query,c,callback);right.visit_counted(query,c,callback);}
         }
@@ -792,6 +903,7 @@ impl Node {
     }
     fn visit(&self, query: &SweepBounds, callback: &mut impl FnMut(usize)) {
         match self {
+            Self::Flat(tree) => MedianRef::Flat(tree, 0).visit_counted(query, &mut sah::Counts::default(), &mut |h, _| callback(h)),
             Self::Leaf { bounds, hulls } => {
                 if query.overlaps(*bounds) {
                     for &h in hulls {
@@ -1097,6 +1209,12 @@ fn sah_switch() -> bool {
     #[cfg(not(feature="vita_renderer"))]
     { false }
 }
+fn load_fast_r3() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().load_fast_r3 }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
 fn collision_build_fast() -> bool {
     #[cfg(feature = "vita_renderer")]
     { crate::render::vita_renderer::config().collision_build_fast }
@@ -1138,6 +1256,8 @@ impl StaticGeometry {
     fn census_capacities(&self)->[usize;3] {
         fn tree(n:&Node)->usize {match n {
             Node::Leaf{hulls,..}=>hulls.capacity()*std::mem::size_of::<usize>(),
+            Node::Flat(tree)=>tree.nodes.capacity()*std::mem::size_of::<MedianEntry>()
+                +tree.ranks.capacity()*std::mem::size_of::<usize>(),
             Node::Branch{left,right,..}=>2*std::mem::size_of::<Node>()+tree(left)+tree(right),
         }}
         [self.flight_grid.as_ref().map_or(0,|g|g.bytes())+self.hulls.capacity()*std::mem::size_of::<Hull>()
@@ -1164,6 +1284,8 @@ impl StaticGeometry {
         }
         let tree = if hulls.is_empty() {
             None
+        } else if load_fast_r3() && hulls.len() < FlatMedian::LEAF as usize {
+            Some(Node::Flat(FlatMedian::build(&hulls, collision_build_fast())))
         } else {
             let mut indices: Vec<_> = (0..hulls.len()).collect();
             Some(if collision_build_fast() {
@@ -1257,6 +1379,8 @@ impl World {
     pub(crate) fn census_payload(&self)->serde_json::Value {
         fn tree(n:&Node)->usize {match n {
             Node::Leaf{hulls,..}=>hulls.capacity()*std::mem::size_of::<usize>(),
+            Node::Flat(tree)=>tree.nodes.capacity()*std::mem::size_of::<MedianEntry>()
+                +tree.ranks.capacity()*std::mem::size_of::<usize>(),
             Node::Branch{left,right,..}=>2*std::mem::size_of::<Node>()+tree(left)+tree(right),
         }}
         let g=&self.static_geometry;
@@ -1652,6 +1776,9 @@ impl World {
         }
         let brush_count = hulls.len();
         let fast = collision_build_fast();
+        let reuse_patch = fast && load_fast_r3();
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
         for index in map.world_surfaces.clone() {
             let surface = &map.surfaces[index];
             let shader = &map.shaders[surface.shader];
@@ -1659,7 +1786,14 @@ impl World {
                 continue;
             }
             if fast {
-                let (vertices, indices) = map.patch_positions(surface);
+                let owned;
+                let (vertices, indices) = if reuse_patch {
+                    map.patch_positions_into(surface, &mut positions, &mut triangles);
+                    (&positions, &triangles)
+                } else {
+                    owned = map.patch_positions(surface);
+                    (&owned.0, &owned.1)
+                };
                 for t in indices.chunks_exact(3) {
                     if let Some(hull) = triangle_hull_fast(
                         vertices[t[0] as usize],

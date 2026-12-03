@@ -344,3 +344,41 @@ fn retry_bsp_read_recovers_a_suspended_pk3_without_losing_collision() {
     assert!(recovered[0].2 && recovered[0].1 > 0, "{recovered:?}");
     assert!(std::sync::Arc::ptr_eq(&identity, &restored.audio_geometry()));
 }
+
+#[cfg(feature = "vita_renderer")]
+#[test]
+fn parsed_load_hit_then_suspend_reopens_on_miss_and_clears_on_error() {
+    use crate::render::vita_renderer::with_config;
+    let scratch = crate::config_input::TestDir::new("parsed-suspend");
+    let pack = scratch.0.join("pak0.pk3");
+    let first = b"setup { path models/one skelmodel one.skb }";
+    let second = b"setup { path models/two skelmodel two.skb }";
+    let pad = noise(100_000, 10);
+    write_pack(&pack, &[("one.tik", first, false), ("two.tik", second, true),
+                        ("invalid.tik", b"malformed", false), ("pad.bin", &pad, false)]);
+    let plan = faults::install(&pack);
+    let mut assets = Assets::open_with(&scratch.0, true).unwrap();
+    let mut live = None;
+    with_config(|c| c.load_fast_r3 = true, || {
+        assert!(assets.with_parsed_load(|a| {
+            let one = a.parsed_definition("one.tik")?;
+            plan.suspend();
+            let hits = plan.reads.load(SeqCst);
+            let reuse = a.parsed_definition("ONE.TIK")?;
+            assert!(std::ptr::eq(&*one, &*reuse));
+            assert_eq!(hits, plan.reads.load(SeqCst));
+            assert!(reopens(&plan).is_empty());
+            assert_eq!(a.parsed_definition("two.tik")?.model, "two.skb");
+            assert_eq!(reopens(&plan).len(), 1);
+            live = Some(one);
+            a.parsed_definition("invalid.tik")
+        }).is_err());
+        assert!(assets.parsed_load.is_none());
+        assets.with_parsed_load(|a| {
+            let fresh = a.parsed_definition("one.tik")?;
+            assert!(!std::ptr::eq(&*fresh, &**live.as_ref().unwrap()));
+            Ok(())
+        }).unwrap();
+        assert!(assets.parsed_load.is_none());
+    });
+}

@@ -355,6 +355,16 @@ fn metadata(text: &str) -> Result<Metadata> {
     }
     Ok(result)
 }
+enum ModelClip {
+    Owned(Animation),
+    Shared(Arc<(Animation, BTreeSet<usize>)>),
+}
+impl std::ops::Deref for ModelClip {
+    type Target = Animation;
+    fn deref(&self) -> &Animation {
+        match self { Self::Owned(clip) => clip, Self::Shared(clip) => &clip.0 }
+    }
+}
 struct ModelData {
     visual_radius: f32,
     mouth_rig: crate::facial::Rig,
@@ -363,10 +373,10 @@ struct ModelData {
     card_muzzle: Option<(usize, Vec3)>,
     ladybug_timing: Option<crate::ladybug::Timing>,
     events: crate::animation_events::Model,
-    def: Definition,
+    def: crate::assets::Parsed<Definition>,
     meta: Metadata,
-    skeleton: Skeleton,
-    clips: BTreeMap<String, Animation>,
+    skeleton: crate::assets::Parsed<Skeleton>,
+    clips: BTreeMap<String, ModelClip>,
     idle: String,
     greeting: String,
     idle_variants: Vec<String>,
@@ -391,18 +401,13 @@ const OFF_NORM_TAGS: &[(&str, &[&str], &str)] = &[(
 impl ModelData {
     fn load(assets: &mut Assets, name: &str, extra: &[String]) -> Result<Self> {
         let path = format!("models/{name}.tik");
-        let def = Definition::load(assets, &path)?;
+        let def = assets.parsed_definition(&path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
         let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
-        let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
-        #[cfg(feature="vita_renderer")]
-        let skeleton = { let mut skeleton=skeleton;
-            if (def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
-                || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")) {
-                for surface in &mut skeleton.surfaces { surface.mark_gpu_ant(); }
-            }
-            skeleton
-        };
+        let gpu_ant = cfg!(feature = "vita_renderer") &&
+            ((def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
+            || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")));
+        let skeleton = assets.parsed_skeleton(&format!("{}/{}", def.path, def.model), gpu_ant)?;
         let idle = [
             "idle",
             "idle1",
@@ -556,9 +561,17 @@ impl ModelData {
                 .get(&n)
                 .with_context(|| format!("Missing {name} animation {n}"))?;
             if file.ends_with(".ska") {
-                let (clip, repaired) =
-                    Animation::parse_tags(&assets.read(&format!("{}/{file}", def.path))?, &tags)?;
-                off_norm_tags.extend(repaired.into_iter().map(|b| skeleton.bones[b].name.clone()));
+                let repaired_tag = |b: usize| skeleton.bones[b].name.clone();
+                let clip = match assets.parsed_animation(&format!("{}/{file}", def.path), &tags)? {
+                    crate::assets::Parsed::Owned((clip, repaired)) => {
+                        off_norm_tags.extend(repaired.into_iter().map(repaired_tag));
+                        ModelClip::Owned(clip)
+                    }
+                    crate::assets::Parsed::Shared(clip) => {
+                        off_norm_tags.extend(clip.1.iter().copied().map(repaired_tag));
+                        ModelClip::Shared(clip)
+                    }
+                };
                 clips.insert(n, clip);
             }
         }
@@ -2899,6 +2912,13 @@ impl Npcs {
         entry: Option<&str>,
         preview: bool,
         combat_preview: bool,
+    ) -> Result<Self> {
+        assets.with_parsed_load(|assets| Self::load_inner(assets, map, name, entry, preview, combat_preview))
+    }
+
+    fn load_inner(
+        assets: &mut Assets, map: &Bsp, name: &str, entry: Option<&str>,
+        preview: bool, combat_preview: bool,
     ) -> Result<Self> {
         let _r13_memory = crate::allocation_census::Scope::new(4);
         let spawns = if combat_preview && name == "skool1" && entry.is_none() {

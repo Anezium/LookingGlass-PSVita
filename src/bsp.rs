@@ -404,12 +404,20 @@ impl Bsp {
     /// Collision only needs the positions and indices of the tessellated patch.
     /// Keep the control point accumulation and triangle order identical to `triangulate`.
     pub(crate) fn patch_positions(&self, surface: &Surface) -> (Vec<Vec3>, Vec<u16>) {
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+        self.patch_positions_into(surface, &mut vertices, &mut indices);
+        (vertices, indices)
+    }
+
+    pub(crate) fn patch_positions_into(&self, surface: &Surface, vertices: &mut Vec<Vec3>, indices: &mut Vec<u16>) {
         debug_assert!(surface.kind == 2 && surface.patch_width >= 3 && surface.patch_height >= 3);
         let verts =
             &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
         let cells = ((surface.patch_height - 1) / 2) * ((surface.patch_width - 1) / 2);
-        let mut vertices = Vec::with_capacity(cells * (PATCH_STEPS + 1) * (PATCH_STEPS + 1));
-        let mut indices = Vec::with_capacity(cells * PATCH_STEPS * PATCH_STEPS * 6);
+        vertices.clear();
+        indices.clear();
+        vertices.reserve_exact(cells * (PATCH_STEPS + 1) * (PATCH_STEPS + 1));
+        indices.reserve_exact(cells * PATCH_STEPS * PATCH_STEPS * 6);
         for py in (0..surface.patch_height - 2).step_by(2) {
             for px in (0..surface.patch_width - 2).step_by(2) {
                 let base = vertices.len() as u16;
@@ -436,7 +444,6 @@ impl Bsp {
                 }
             }
         }
-        (vertices, indices)
     }
 }
 

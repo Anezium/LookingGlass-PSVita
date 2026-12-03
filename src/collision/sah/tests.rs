@@ -417,14 +417,14 @@ fn bounds_bits(bounds: Bounds) -> ([u32; 3], [u32; 3]) {
 }
 
 #[cfg(feature = "vita_renderer")]
-fn assert_tree(base: &Node, fast: &Node) {
-    match (base, fast) {
-        (Node::Leaf { bounds: a, hulls: x }, Node::Leaf { bounds: b, hulls: y }) => {
-            assert_eq!(bounds_bits(*a), bounds_bits(*b));
+fn assert_tree(base: MedianRef<'_>, fast: MedianRef<'_>) {
+    match (base.view(), fast.view()) {
+        (MedianView::Leaf(a, x), MedianView::Leaf(b, y)) => {
+            assert_eq!(bounds_bits(a), bounds_bits(b));
             assert_eq!(x, y);
         }
-        (Node::Branch { bounds: a, left: x, right: y }, Node::Branch { bounds: b, left, right }) => {
-            assert_eq!(bounds_bits(*a), bounds_bits(*b));
+        (MedianView::Branch(a, x, y), MedianView::Branch(b, left, right)) => {
+            assert_eq!(bounds_bits(a), bounds_bits(b));
             assert_tree(x, left);
             assert_tree(y, right);
         }
@@ -436,7 +436,7 @@ fn assert_tree(base: &Node, fast: &Node) {
 fn assert_same_geometry(a: &StaticGeometry, b: &StaticGeometry) {
     assert!(same_bits(&a.hulls, &b.hulls), "hull planes, order or bounds differ");
     match (&a.tree, &b.tree) {
-        (Some(a), Some(b)) => assert_tree(a, b),
+        (Some(a), Some(b)) => assert_tree(MedianRef::Nested(a), MedianRef::Nested(b)),
         (None, None) => {}
         _ => panic!("collision tree presence differs"),
     }
@@ -514,20 +514,28 @@ fn fast_collision_matches_curved_patch() -> anyhow::Result<()> {
     };
     let surface = &map.surfaces[0];
     let (vertices, indices) = map.triangulate(surface);
-    let (positions, fast_indices) = map.patch_positions(surface);
-    assert_eq!(indices, fast_indices);
-    assert_eq!(vertices.len(), positions.len());
-    for (vertex, position) in vertices.iter().zip(positions) {
-        assert_eq!(vertex.position.to_array().map(f32::to_bits), position.to_array().map(f32::to_bits));
+    let (mut positions, mut fast_indices) = map.patch_positions(surface);
+    let buffers = (positions.as_ptr(), fast_indices.as_ptr());
+    for _ in 0..2 {
+        map.patch_positions_into(surface, &mut positions, &mut fast_indices);
+        assert_eq!(buffers, (positions.as_ptr(), fast_indices.as_ptr()));
+        assert_eq!(indices, fast_indices);
+        assert_eq!(vertices.len(), positions.len());
+        for (vertex, position) in vertices.iter().zip(&positions) {
+            assert_eq!(vertex.position.to_array().map(f32::to_bits), position.to_array().map(f32::to_bits));
+        }
     }
 
-    let build = |fast| with_config(|c| {
+    let build = |fast, flat| with_config(|c| {
         c.collision_build_fast = fast;
+        c.load_fast_r3 = flat;
         c.collision_geometry_share = false;
         c.collision_sah = true;
     }, || World::from_bsp_mask(&map, PLAYER_MASK, true));
-    let base = build(false)?;
-    let fast = build(true)?;
+    let base = build(false, false)?;
+    let uncached = build(false, true)?;
+    let fast = build(true, true)?;
+    assert_same_geometry(&base.static_geometry, &uncached.static_geometry);
     let (base, fast) = (&base.static_geometry, &fast.static_geometry);
     assert_eq!(base.hulls.len(), 64);
     assert!(base.sah.as_ref().unwrap().nodes.len() > 1);
@@ -556,7 +564,8 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         for mask in [PLAYER_MASK, 1 | 0x20000] {
             // Both worlds must actually build all fields, including the accelerators.
-            let build = |fast, prefix, round_two| with_config(|c| {
+            let build = |fast, prefix, round_two, round_three| with_config(|c| {
+                c.load_fast_r3 = round_three;
                 c.load_fast_r2 = round_two;
                 c.collision_build_fast = fast;
                 c.collision_sah_prefix = prefix;
@@ -564,8 +573,10 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
                 c.collision_sah = true;
                 c.sim_flight_memo = true;
             }, || World::from_bsp_mask(&map, mask, true));
-            let base = build(false, false, false)?;
-            let fast = build(true, true, true)?;
+            let base = build(false, false, false, false)?;
+            let r2 = build(true, true, true, false)?;
+            let fast = build(true, true, true, true)?;
+            assert_same_geometry(&base.static_geometry, &r2.static_geometry);
             println!("Comparing {name} mask={mask:#x}");
             assert_eq!(base.brush_count, fast.brush_count);
             assert_eq!(base.patch_count, fast.patch_count);

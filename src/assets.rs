@@ -16,6 +16,10 @@ mod reopen_tests;
 
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 
+#[path = "assets/parsed_load.rs"]
+mod parsed_load;
+pub(crate) use parsed_load::{Parsed, ParsedLoad};
+
 /// A small FIFO of decoded ZIP payloads for a single art installation.
 #[derive(Default)]
 struct ArtReadCache {
@@ -60,6 +64,7 @@ pub struct Assets {
     pub base: PathBuf,
     content_fingerprint: Option<String>,
     art_read_cache: Option<ArtReadCache>,
+    pub(crate) parsed_load: Option<Box<ParsedLoad>>,
     // One immutable, override-resolved shader library per mounted corpus.
     pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
 }
@@ -174,6 +179,7 @@ impl Assets {
             base: base.to_path_buf(),
             content_fingerprint: None,
             art_read_cache: None,
+            parsed_load: None,
             material_specs: None,
         })
     }
@@ -219,6 +225,22 @@ impl Assets {
         let result = load(self);
         let cache = self.art_read_cache.take().unwrap();
         println!("[lg/art-read-cache] hits={} retained_bytes={}", cache.hits, cache.bytes);
+        result
+    }
+
+    pub(crate) fn with_parsed_load<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        #[cfg(feature = "vita_renderer")]
+        let enabled = crate::render::vita_renderer::config().load_fast_r3;
+        #[cfg(not(feature = "vita_renderer"))]
+        let enabled = false;
+        if !enabled || self.parsed_load.is_some() {
+            return load(self);
+        }
+        self.parsed_load = Some(Box::default());
+        let result = load(self);
+        let cache = self.parsed_load.take().unwrap();
+        println!("[lg/parsed-load] tik={} skb={} ska={} tan={} hits",
+                 cache.definition.hits, cache.skeleton.hits, cache.animation.hits, cache.tan.hits);
         result
     }
 

@@ -113,7 +113,10 @@ pub(crate) fn allocation(size: usize) {
 #[cfg(not(target_os = "vita"))]
 pub(crate) fn allocation(size: usize) {
     let _ = size;
-    if ACTIVE.load(Relaxed) { PEAK.fetch_max(crate::kernel_alloc::live_bytes(), Relaxed); }
+    if ACTIVE.load(Relaxed) {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        PEAK.fetch_max(crate::kernel_alloc::live_bytes(), Relaxed);
+    }
 }
 struct Record {
     kind: String, from: String, to: String, before: Snapshot,
@@ -177,7 +180,8 @@ impl Record {
             "before":self.before,"released":self.released,"after":after,
             "peak_heap_used":PEAK.load(Relaxed),"peak_heap_arena":PEAK_ARENA.load(Relaxed),
             "peak_kind":if cfg!(target_os="vita") {"sampled-newlib"} else {"host-rust-requests"},
-            "host_requests_and_newlib32_upper_bound":census}), &self.left_vgl_min));
+            "host_requests_and_newlib32_upper_bound":census,
+            "host_rust_allocation_calls":census.map(|_| ALLOCATIONS.load(Relaxed))}), &self.left_vgl_min));
         self.finished = true;
     }
 }

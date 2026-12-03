@@ -288,11 +288,13 @@ impl LevelArt {
         i: &Interactions,
         cat: bool,
     ) -> Result<()> {
-        #[cfg(feature = "vita_renderer")]
-        if crate::render::vita_renderer::config().load_art_read_cache {
-            return assets.with_art_read_cache(|assets| self.prepare_inner(assets, scene, i, cat));
-        }
-        self.prepare_inner(assets, scene, i, cat)
+        assets.with_parsed_load(|assets| {
+            #[cfg(feature = "vita_renderer")]
+            if crate::render::vita_renderer::config().load_art_read_cache {
+                return assets.with_art_read_cache(|assets| self.prepare_inner(assets, scene, i, cat));
+            }
+            self.prepare_inner(assets, scene, i, cat)
+        })
     }
 
     fn prepare_inner(
