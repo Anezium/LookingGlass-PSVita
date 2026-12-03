@@ -561,8 +561,8 @@ impl Insect {
                 let end = body.center + self.velocity * STEP;
                 let targets = self
                     .opponents
-                    .bodies(eye)
-                    .into_iter()
+                    .frame_bodies(eye)
+                    .iter().copied()
                     .filter(|t| t.id == victim && (t.id == crate::dice::SUMMON || !self.notarget))
                     .collect::<Vec<_>>();
                 let contact = combat::contact_box(
@@ -591,7 +591,7 @@ impl Insect {
             }
             Phase::Attach | Phase::Suck => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                let target = self.opponents.bodies(eye).into_iter().find(|t| {
+                let target = self.opponents.frame_bodies(eye).iter().copied().find(|t| {
                     Some(t.id) == self.victim && !(t.id == crate::dice::ALICE && self.notarget)
                 });
                 let Some(target) = target else {

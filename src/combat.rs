@@ -232,15 +232,30 @@ impl std::ops::Deref for ThinkBodies {
         match self { Self::Heap(v) => v, Self::Stack(v, n) => &v[..*n] }
     }
 }
+impl<'a> IntoIterator for &'a ThinkBodies {
+    type Item = &'a Target;
+    type IntoIter = std::slice::Iter<'a, Target>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
 impl Opponents {
     pub(crate) fn think_bodies(&self, eye: Vec3) -> ThinkBodies {
         if !crate::sim_maps::npc_target_stack() { return ThinkBodies::Heap(self.bodies(eye)); }
+        crate::sim_maps::count("opponent_body_stack_calls", 1);
+        self.stack_bodies(eye)
+    }
+    pub(crate) fn frame_bodies(&self, eye: Vec3) -> ThinkBodies {
+        if crate::sim_maps::frame_alloc_fast() {
+            self.stack_bodies(eye)
+        } else {
+            ThinkBodies::Heap(self.bodies(eye))
+        }
+    }
+    fn stack_bodies(&self, eye: Vec3) -> ThinkBodies {
         let alice = Target {
             id: crate::dice::ALICE,
             center: eye - Vec3::Z * 20.,
             half: crate::collision::PLAYER_HALF,
         };
-        crate::sim_maps::count("opponent_body_stack_calls", 1);
         ThinkBodies::Stack([alice, self.summon.unwrap_or(alice)], 1 + usize::from(self.summon.is_some()))
     }
     pub fn bodies(&self, eye: Vec3) -> Vec<Target> {
@@ -523,7 +538,7 @@ impl Guard {
         self.feet += self.recoil.step(dt, world, self.target(0));
         self.time += dt;
         self.cooldown = (self.cooldown - dt).max(0.);
-        let bodies = self.opponents.bodies(eye);
+        let bodies = self.opponents.frame_bodies(eye);
         self.shots
             .retain_mut(|s| s.advance(dt, world, &bodies, out));
         // Authored actor starts can sit above the floor; settle with a swept body,

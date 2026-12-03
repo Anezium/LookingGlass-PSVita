@@ -1,6 +1,15 @@
 //! Exact simulation optimizations, independently selectable at startup.
 //! The host probe is excluded from production packages.
 
+/// Exact runtime allocation reductions, opt in only.
+#[inline]
+pub(crate) fn frame_alloc_fast() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().frame_alloc_fast }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+
 /// Backward-compatible packet tag for legacy classes, with a separate wide namespace.
 #[cfg(any(test, all(feature = "sim_maps_probe", not(target_os = "vita"))))]
 pub(crate) fn world_pipeline_tag(low: bool, class: usize) -> ([u8; 9], usize) {

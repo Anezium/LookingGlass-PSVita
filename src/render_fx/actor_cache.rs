@@ -11,6 +11,9 @@ fn pass_storage(limit: usize) -> Vec<Pass> {
     passes
 }
 pub(super) fn recycle(passes: &mut Vec<Pass>) {
+    if frame_alloc::enabled() && passes.first().is_some_and(|p| p.model) {
+        frame_alloc::recycle(passes);
+    }
     if !passes.is_empty() && passes.iter().all(|p|p.model && !p.effect) && passes.capacity()<=64 {
         passes.clear();
         recycle_empty(passes);
@@ -67,7 +70,8 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
     }
     let mut shared:[Option<Rc<prepared::Geometry>>;2]=[None,None];
     let mut copies=0;
-    let mut passes=if c.actor_layer_reuse {pass_storage(limit)} else {Vec::with_capacity(limit)};
+    let mut passes=if c.frame_alloc_fast {frame_alloc::passes(limit)}
+        else if c.actor_layer_reuse {pass_storage(limit)} else {Vec::with_capacity(limit)};
     for (p,l) in cached.layers.iter().zip(&surface.layers) {
         let variant=usize::from(p.vertex_alpha);
         let geometry=if c.actor_layer_reuse && shared[variant].is_some() {

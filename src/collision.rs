@@ -103,10 +103,15 @@ impl Hull {
     /// the BSP's precomputed bevels alone leaves phantom solid corners outside
     /// the model bounds, so a downward trace can report start-solid at clear feet.
     fn transformed(source: &[Plane], origin: Vec3, rotation: Quat) -> Result<Self> {
+        Self::transformed_with(source, origin, rotation, &mut HullScratch::default())
+    }
+    fn transformed_with(source: &[Plane], origin: Vec3, rotation: Quat, scratch: &mut HullScratch) -> Result<Self> {
         crate::sim_maps::count("brush_hulls_built", 1);
         #[cfg(target_os = "vita")]
         let _vertices_profile = crate::frame_profile::span("collider_vertices");
-        let vertices = local_vertices(source)?;
+        let HullScratch { vertices, edges, points, .. } = scratch;
+        vertices.clear();
+        local_vertices_into(source, vertices)?;
         #[cfg(target_os = "vita")]
         drop(_vertices_profile);
         #[cfg(target_os = "vita")]
@@ -127,15 +132,14 @@ impl Hull {
         ]);
         #[cfg(target_os = "vita")]
         let _edges_profile = crate::frame_profile::span("collider_edges");
-        let edges = hull_edges(source, &vertices, rotation);
+        edges.clear();
+        edge_deltas(source, vertices, |delta| push_edge(edges, (rotation * delta).normalize()));
         #[cfg(target_os = "vita")]
         drop(_edges_profile);
         #[cfg(target_os = "vita")]
         let _transform_profile = crate::frame_profile::span("collider_transform");
-        let points = vertices
-            .iter()
-            .map(|v| origin + rotation * *v)
-            .collect::<Vec<_>>();
+        points.clear();
+        points.extend(vertices.iter().map(|v| origin + rotation * *v));
         let mut planes = source
             .iter()
             .map(|p| {
@@ -146,7 +150,7 @@ impl Hull {
                 }
             })
             .collect::<Vec<_>>();
-        support_candidates(&edges, |normal| add_support(&mut planes, &points, normal));
+        support_candidates(edges, |normal| add_support(&mut planes, points, normal));
         Ok(Self {
             planes,
             bounds: Bounds {
@@ -160,6 +164,10 @@ impl Hull {
 /// lies inside all planes, without near duplicates.
 fn local_vertices(source: &[Plane]) -> Result<Vec<Vec3>> {
     let mut vertices = Vec::<Vec3>::new();
+    local_vertices_into(source, &mut vertices)?;
+    Ok(vertices)
+}
+fn local_vertices_into(source: &[Plane], vertices: &mut Vec<Vec3>) -> Result<()> {
     for (i, a) in source.iter().enumerate() {
         for (j, b) in source.iter().enumerate().skip(i + 1) {
             for c in &source[j + 1..] {
@@ -184,9 +192,38 @@ fn local_vertices(source: &[Plane]) -> Result<Vec<Vec3>> {
         vertices.len() >= 4,
         "Inline collision brush has no closed volume"
     );
-    Ok(vertices)
+    Ok(())
 }
-/// The brush's distinct edge directions after `rotation`, unit length, up to sign.
+
+#[derive(Default)]
+struct HullScratch {
+    vertices: Vec<Vec3>,
+    edges: Vec<Vec3>,
+    points: Vec<Vec3>,
+    source: Vec<Plane>,
+}
+thread_local! {
+    static HULL_SCRATCH: std::cell::RefCell<HullScratch> = std::cell::RefCell::default();
+}
+impl HullScratch {
+    fn trim(&mut self) {
+        fn trim_vec<T>(v: &mut Vec<T>) {
+            if v.capacity().saturating_mul(std::mem::size_of::<T>()) > 8192 {
+                *v = Vec::new();
+            } else {
+                v.clear();
+            }
+        }
+        trim_vec(&mut self.vertices);
+        trim_vec(&mut self.edges);
+        trim_vec(&mut self.points);
+        trim_vec(&mut self.source);
+    }
+}
+pub(crate) fn release_frame_scratch() {
+    HULL_SCRATCH.with(|s| *s.borrow_mut() = HullScratch::default());
+}
+#[cfg(test)]
 fn hull_edges(source: &[Plane], vertices: &[Vec3], rotation: Quat) -> Vec<Vec3> {
     let mut edges = Vec::<Vec3>::new();
     edge_deltas(source, vertices, |delta| push_edge(&mut edges, (rotation * delta).normalize()));
@@ -574,17 +611,30 @@ impl Collider {
             }
             #[cfg(target_os = "vita")]
             let _extract_profile = crate::frame_profile::span("collider_extract");
-            let planes = map.side_planes[brush.sides.clone()]
-                .iter()
-                .map(|&p| map.planes[p])
-                .collect::<Vec<_>>();
+            let source = map.side_planes[brush.sides.clone()].iter().map(|&p| map.planes[p]);
             #[cfg(target_os = "vita")]
             {
                 brushes_rebuilt += 1;
             }
-            #[cfg(target_os = "vita")]
-            drop(_extract_profile);
-            hulls.push(Hull::transformed(&planes, origin, rotation)?);
+            if crate::sim_maps::frame_alloc_fast() && crate::game_thread::is_current() {
+                let placed = HULL_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let mut planes = std::mem::take(&mut scratch.source);
+                    planes.extend(source);
+                    #[cfg(target_os = "vita")]
+                    drop(_extract_profile);
+                    let result = Hull::transformed_with(&planes, origin, rotation, &mut scratch);
+                    scratch.source = planes;
+                    scratch.trim();
+                    result
+                })?;
+                hulls.push(placed);
+            } else {
+                let planes = source.collect::<Vec<_>>();
+                #[cfg(target_os = "vita")]
+                drop(_extract_profile);
+                hulls.push(Hull::transformed(&planes, origin, rotation)?);
+            }
         }
         #[cfg(target_os = "vita")]
         crate::frame_profile::counts(&[("collider_brushes_rebuilt", brushes_rebuilt)]);
@@ -3431,4 +3481,24 @@ mod npc_sight_tests {
             assert_eq!(world.npc_sight(start, end).fraction, 1.);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_hull_scratch_is_bounded_and_released() {
+    HULL_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        s.vertices.reserve_exact(4);
+        s.edges.reserve_exact(4);
+        s.points.reserve_exact(4);
+        s.source.reserve_exact(8192);
+        s.trim();
+        assert_eq!(s.source.capacity(), 0);
+        assert!(s.vertices.capacity() > 0 && s.points.capacity() > 0 && s.edges.capacity() > 0);
+    });
+    release_frame_scratch();
+    HULL_SCRATCH.with(|s| {
+        let s = s.borrow();
+        assert!([s.vertices.capacity(), s.points.capacity(), s.edges.capacity(), s.source.capacity()].iter().all(|&n| n == 0));
+    });
 }

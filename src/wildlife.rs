@@ -823,7 +823,7 @@ impl Creature {
                         self.beam = Some(from.lerp(end, ray.fraction));
                         if self.cues == 0 {
                             self.cues = 1;
-                            let targets = self.opponents.bodies(eye);
+                            let targets = self.opponents.frame_bodies(eye);
                             if let Some((id, f)) = combat::contact(
                                 &combat::Context {
                                     world,

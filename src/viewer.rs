@@ -2242,6 +2242,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             // before budgeting the destination build.
             if sim_overlap { drop(acoustic_view.take()); }
             crate::render_fx::release_scene();
+            crate::collision::release_frame_scratch();
             let resources = (level_art, npcs, steam, Loaded { scene, world });
             if crate::transition_memory::legacy_overlap() { Some(resources) } else {
                 drop(resources);

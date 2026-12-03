@@ -481,7 +481,7 @@ impl Piece {
                         let end = from + (eye - from).normalize_or_zero() * 500.;
                         let wall = world.sweep(from, end, Vec3::splat(1.));
                         if visible && facing && !wall.start_solid {
-                            let bodies = self.opponents.bodies(player_eye);
+                            let bodies = self.opponents.frame_bodies(player_eye);
                             let contact = crate::combat::contact(
                                 &crate::combat::Context {
                                     world,
@@ -655,4 +655,29 @@ impl Piece {
         );
         Ok(())
     }
+}
+
+/// Borrow a byte-identical clip key from fixed stack storage; long authored
+/// names fall back to the formatted lookup.
+pub(crate) struct ClipKey([u8; 96], usize);
+impl ClipKey {
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..self.1]).expect("copied UTF-8 clip key")
+    }
+}
+pub(crate) fn clip_key(model: &str, clip: &str) -> Option<ClipKey> {
+    let mut key = [0; 96];
+    let len = model.len().checked_add(1)?.checked_add(clip.len())?;
+    if len > key.len() { return None; }
+    key[..model.len()].copy_from_slice(model.as_bytes());
+    key[model.len()] = b'/';
+    key[model.len() + 1..len].copy_from_slice(clip.as_bytes());
+    Some(ClipKey(key, len))
+}
+#[cfg(test)]
+#[test]
+fn stack_clip_keys_preserve_utf8_and_fall_back_for_long_names() {
+    assert_eq!(clip_key("c_échec", "walk_1").unwrap().as_str(), "c_échec/walk_1");
+    assert_eq!(clip_key(&"a".repeat(95), "").unwrap().as_str().len(), 96);
+    assert!(clip_key(&"a".repeat(96), "").is_none());
 }

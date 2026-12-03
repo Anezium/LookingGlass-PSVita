@@ -343,15 +343,25 @@ impl Model {
         };
         // One complete preceding cycle is enough for declarative assignments;
         // retain cycle zero separately because entry events only run once.
-        let mut cycles = vec![0];
-        if cycle > 1 {
-            cycles.push(cycle - 1);
-        }
-        if cycle > 0 {
-            cycles.push(cycle);
-        }
+        let stack = [Some(0), (cycle > 1).then(|| cycle - 1), (cycle > 0).then_some(cycle)];
+        let slow;
+        let mut fast = [0; 3];
+        let cycles: &[u64] = if crate::sim_maps::frame_alloc_fast() {
+            let mut n = 0;
+            for x in stack.into_iter().flatten() {
+                fast[n] = x;
+                n += 1;
+            }
+            &fast[..n]
+        } else {
+            let mut original = vec![0];
+            if cycle > 1 { original.push(cycle - 1); }
+            if cycle > 0 { original.push(cycle); }
+            slow = original;
+            &slow
+        };
         let mut events = Vec::new();
-        for n in cycles {
+        for &n in cycles {
             for e in self.clips.get(name).into_iter().flatten() {
                 if (looping && e.when == When::Exit) || (n > 0 && e.when == When::Entry) {
                     continue;

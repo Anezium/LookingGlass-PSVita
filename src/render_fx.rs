@@ -17,6 +17,8 @@ pub(crate) mod retained;
 #[cfg(feature="vita_renderer")]
 mod actor_cache;
 #[cfg(feature="vita_renderer")]
+mod frame_alloc;
+#[cfg(feature="vita_renderer")]
 pub(crate) mod actor_publication;
 pub(crate) mod actor_vertices;
 #[cfg(feature="vita_renderer")]
@@ -130,6 +132,7 @@ pub(crate) fn release_scene() {
     {
         crate::character::skinning::overlap::reset_publications();
         actor_cache::release_storage();
+        frame_alloc::release_scene();
     }
     FRAME.with(|f| *f.borrow_mut() = Frame::default());
 
@@ -1161,9 +1164,19 @@ fn skin_timed_produced(mesh: &Mesh, clock: Option<f32>, alpha: f32,
 #[allow(clippy::too_many_arguments)]
 fn layer_passes(vertices: &[Vertex], indices: &[u16], surface: &Rc<Surface>, camera: Vec3, time: f32,
     alpha: f32, appearance: Appearance, fast: bool, clock: Option<f32>, limit: usize) -> Vec<Pass> {
+    #[cfg(feature="vita_renderer")]
+    let reuse = frame_alloc::enabled() && retained_active();
+    #[cfg(feature="vita_renderer")]
+    let mut passes = if reuse { frame_alloc::passes(surface.layers.len().min(limit)) } else { Vec::new() };
+    #[cfg(not(feature="vita_renderer"))]
     let mut passes = Vec::new();
     for layer in surface.layers.iter().take(limit) {
-        let mut copy = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface.clone()), vertices: vertices.to_vec(), indices: indices.to_vec(), texture: None });
+        #[cfg(feature="vita_renderer")]
+        let (vertices, indices) = if reuse { frame_alloc::geometry(vertices, indices) }
+            else { (vertices.to_vec(), indices.to_vec()) };
+        #[cfg(not(feature="vita_renderer"))]
+        let (vertices, indices) = (vertices.to_vec(), indices.to_vec());
+        let mut copy = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface.clone()), vertices, indices, texture: None });
         let frame = if layer.stage.images.is_empty() { 0 } else { layer.stage.frame(time) };
         copy.texture = Some(layer.textures[frame].clone());
         copy.upload_identity = layer.upload_identities.get(frame).copied().flatten();
@@ -1947,7 +1960,8 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
     let (time,appearance)=FRAME.with(|f|{let f=f.borrow();(f.time,f.appearance)});
     // Layers over the cap are charged as the CPU layer paths charge them.
     if surface.layers.len()>actor_max_layers(c) {retained::count("vita_fx_dropped_layers",(surface.layers.len()-actor_max_layers(c)) as u64);}
-    let mut passes=Vec::with_capacity(actor_max_layers(c).min(surface.layers.len()));
+    let limit = actor_max_layers(c).min(surface.layers.len());
+    let mut passes = if c.frame_alloc_fast { frame_alloc::passes(limit) } else { Vec::with_capacity(limit) };
     for layer in surface.layers.iter().take(actor_max_layers(c)) {
         let frame=if layer.stage.images.is_empty() {0} else {layer.stage.frame(time)};
         let mesh=Mesh::new(crate::mesh::MeshData {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())});

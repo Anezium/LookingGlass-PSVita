@@ -219,7 +219,7 @@ impl Magma {
         None
     }
     fn shots(&mut self, world: &World, eye: Vec3, out: &mut Feedback) {
-        let targets = self.opponents.bodies(eye);
+        let targets = self.opponents.frame_bodies(eye);
         self.shots.retain_mut(|s| {
             let end = s.position + s.direction * 700. * DT;
             let hit = combat::contact(
@@ -402,7 +402,7 @@ impl Magma {
                             .push("sound/character/magma_man/attack_magmapunch.wav");
                     }
                     let direction = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
-                    let targets = self.opponents.bodies(eye);
+                    let targets = self.opponents.frame_bodies(eye);
                     let hits = if phase == Phase::Bash {
                         targets
                             .iter()

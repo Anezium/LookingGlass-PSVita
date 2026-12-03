@@ -769,7 +769,7 @@ impl Duchess {
         self.state.clock += STEP;
         self.state.wait = (self.state.wait - STEP).max(0.);
         self.state.dodge_wait = (self.state.dodge_wait - STEP).max(0.);
-        let bodies = self.state.opponents.bodies(player.eye());
+        let bodies = self.state.opponents.frame_bodies(player.eye());
         let (eye, notarget, victim) = self.state.opponents.aim(
             world,
             self.state.feet + Vec3::Z * 64.,

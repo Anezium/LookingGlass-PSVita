@@ -134,6 +134,9 @@ pub struct Config {
     /// Exact actor CPU fast paths. Disabled in the stock profiles.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub actor_cpu_fast: bool,
+    /// Reuse bounded, empty CPU frame scratch without changing rendered data.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub frame_alloc_fast: bool,
     /// Cull provably zero dynamic lights from bounded retained actor packets. Default off.
     pub actor_light_cull: bool,
     /// Use lean actor programs with the first two dynamic-light slots. Default off.
@@ -855,6 +858,7 @@ impl Default for Config {
             actor_cutout_discard_free: false,
             actor_lean_shader: false,
             actor_cpu_fast: false,
+            frame_alloc_fast: false,
             actor_light_cull: false,
             actor_lean_lights: false,
             actor_fogfree_route: false,
@@ -8210,4 +8214,17 @@ fn actor_cpu_fast_defaults_to_off_and_is_omitted_when_false() {
     let c: Config = serde_json::from_str(r#"{"actor_cpu_fast":true}"#).unwrap();
     c.validate().unwrap();
     assert_eq!(serde_json::to_value(c).unwrap()["actor_cpu_fast"], true);
+}
+
+#[cfg(test)]
+#[test]
+fn frame_alloc_fast_is_opt_in_and_false_is_omitted() {
+    for raw in ["{}", r#"{"frame_alloc_fast":false}"#] {
+        let c: Config = serde_json::from_str(raw).unwrap();
+        assert!(!c.frame_alloc_fast);
+        assert!(serde_json::to_value(c).unwrap().get("frame_alloc_fast").is_none());
+    }
+    let c: Config = serde_json::from_str(r#"{"frame_alloc_fast":true,"actor_cpu_fast":true}"#).unwrap();
+    assert!(c.frame_alloc_fast && c.actor_cpu_fast);
+    assert_eq!(serde_json::to_value(c).unwrap()["frame_alloc_fast"], true);
 }

@@ -1353,6 +1353,21 @@ impl ModelArt {
     }
     fn remember_skin(&mut self, pose: &[crate::skeletal::Transform], scales: &[f32], transform: crate::skeletal::Transform, scale: f32, fullbright: bool, alpha: f32) {
         if self.live_skin_current { return; }
+        if crate::sim_maps::frame_alloc_fast() {
+            if let Some(current) = &mut self.current_skin {
+                // Reuse only equal-sized last poses. No capacity is retained for
+                // a larger previous model or scale vector.
+                if current.pose.len() == pose.len() && current.scales.len() == scales.len() {
+                    current.pose.copy_from_slice(pose);
+                    current.scales.copy_from_slice(scales);
+                    current.transform = transform;
+                    current.scale = scale;
+                    current.fullbright = fullbright;
+                    current.alpha = alpha;
+                    return;
+                }
+            }
+        }
         self.current_skin = Some(crate::character::skinning::overlap::OwnedSkin {
             pose: pose.to_vec(), scales: scales.to_vec(), transform, scale, fullbright, alpha,
         });

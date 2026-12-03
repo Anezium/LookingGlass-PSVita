@@ -337,7 +337,7 @@ impl Snark {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
         tally!("snark_projectile_calls", 1);
         tally!("snark_projectile_target_scans", 1);
-        let targets = self.opponents.bodies(eye);
+        let targets = self.opponents.frame_bodies(eye);
         for acid in &mut self.acid {
             acid.time += STEP;
             if acid.time >= 1. {

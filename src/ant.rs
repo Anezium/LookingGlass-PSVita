@@ -328,7 +328,7 @@ impl Ant {
         drop(_npc_gravity);
         drop(_gravity_category);
         let _npc_section = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-        let bodies = self.opponents.bodies(player_eye);
+        let bodies = self.opponents.frame_bodies(player_eye);
         self.blasts.retain_mut(|b| {
             b.time += dt;
             b.time < 0.6

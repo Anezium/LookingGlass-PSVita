@@ -314,7 +314,7 @@ impl Ladybug {
             b.age < 0.6
         });
         let _npc_section = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-        let targets = self.opponents.bodies(eye);
+        let targets = self.opponents.frame_bodies(eye);
         self.acorns.retain_mut(|p| {
             p.age += STEP;
             p.velocity.z -= 800. * STEP;

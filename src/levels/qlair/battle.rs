@@ -584,7 +584,7 @@ impl Queen {
             summon: c.summon,
             demon: false,
         }
-        .bodies(c.player.eye());
+        .frame_bodies(c.player.eye());
         let target = if c.notarget {
             c.summon
         } else {

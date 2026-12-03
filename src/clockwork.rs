@@ -256,7 +256,7 @@ impl Automaton {
             impact.age += STEP;
         }
         self.impacts.retain(|i| i.age < 0.25);
-        let bodies = self.opponents.bodies(eye);
+        let bodies = self.opponents.frame_bodies(eye);
         self.fists.retain_mut(|f| {
             if let Some(target) = bodies.iter().find(|t| t.id == f.victim) {
                 let desired = (target.center - f.position).normalize_or_zero();
@@ -311,7 +311,7 @@ impl Automaton {
     fn steam(&mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback) {
         let origin = self.tag(data, "tag_steam", self.time).translation;
         let forward = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
-        for victim in self.opponents.bodies(eye) {
+        for victim in self.opponents.frame_bodies(eye).iter().copied() {
             let bit = if victim.id == crate::dice::SUMMON {
                 2
             } else {

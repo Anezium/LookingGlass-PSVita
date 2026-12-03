@@ -38,6 +38,12 @@ pub fn school_platform(e: &Entity) -> Option<bool> {
     None
 }
 pub fn vector(s: &str) -> Option<Vec3> {
+    if crate::sim_maps::frame_alloc_fast() {
+        let mut words = s.split_whitespace();
+        let mut next = || words.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+        let v = vec3(next()?, next()?, next()?);
+        return words.next().is_none().then_some(v);
+    }
     let v = s
         .split_whitespace()
         .map(str::parse::<f32>)

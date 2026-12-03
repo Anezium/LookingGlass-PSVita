@@ -118,6 +118,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision/sah_probe.rs:5` | `ACTIVE` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
 | `src/collision/sah_probe.rs:6` | `OWNER` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 10. |
 | `src/collision/sah_probe.rs:7` | `QUERIES` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
+| `src/collision.rs:205` | `thread_local!` | cache | Model hull construction borrows bounded transient vectors on the executing thread. Enabled only on the game thread, and emptied on owner-side unload. |
+| `src/collision.rs:206` | `HULL_SCRATCH` | cache | Local hull construction only, never publishes or borrows a scene. Retained capacity is limited and emptied on owner unload. |
+| `src/collision.rs:3186` | `thread_local!` | state | Test-only collider log. No production state. |
 | `src/collision.rs:685` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 686. |
 | `src/collision.rs:691` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 692. |
 | `src/collision.rs:695` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
@@ -401,6 +404,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_direct.rs:152` | `glVertexAttribDivisor::REAL` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. |
 | `src/render_direct.rs:153` | `glDrawElementsInstanced::REAL` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. |
 | `src/render_direct.rs:156` | `ONCE` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 157. |
+| `src/render_fx/frame_alloc.rs:62` | `thread_local!` | cache | Render owner alone borrows and returns empty buffers; clear at scene release. |
+| `src/render_fx/frame_alloc.rs:63` | `SCRATCH` | cache | Bounded empty CPU array storage only, without textures or shared publications. |
 | `src/render_fx/actor_cache.rs:7` | `PASS_STORAGE` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 9. |
 | `src/render_fx/actor_cache.rs:7` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx/actor_publication.rs:532` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |

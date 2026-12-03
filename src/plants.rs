@@ -301,7 +301,7 @@ impl Plant {
     }
     fn projectiles(&mut self, world: &World, eye: Vec3, out: &mut Feedback) {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-        let targets = self.opponents.bodies(eye);
+        let targets = self.opponents.frame_bodies(eye);
         self.shots.retain_mut(|s| {
             let end = s.position + s.direction * 600. * STEP;
             let hit = combat::contact(

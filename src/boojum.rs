@@ -199,7 +199,7 @@ impl Boojum {
         self.time += dt;
         self.wait = (self.wait - dt).max(0.);
         let _npc_section = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-        let player = self.opponents.bodies(eye);
+        let player = self.opponents.frame_bodies(eye);
         self.waves.retain_mut(|w| {
             let next = w.position + w.direction * w.speed * dt;
             let ctx = combat::Context {
