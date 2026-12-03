@@ -87,6 +87,12 @@ impl Surface {
     }
     #[cfg(feature="vita_renderer")]
     pub(crate) fn mark_gpu_ant(&mut self) { std::sync::Arc::get_mut(&mut self.cpu).expect("unshared load-time surface").gpu_ant=true; }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn topology_token(&self) -> std::sync::Weak<SkinSurface> { std::sync::Arc::downgrade(&self.cpu) }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn matches_topology_token(&self, proof: &std::sync::Weak<SkinSurface>) -> bool {
+        proof.as_ptr() == std::sync::Arc::as_ptr(&self.cpu)
+    }
     pub(crate) fn cpu(&self) -> std::sync::Arc<SkinSurface> { self.cpu.clone() }
     pub(crate) fn shares_cpu(&self, cpu: &std::sync::Arc<SkinSurface>) -> bool {
         std::sync::Arc::ptr_eq(&self.cpu, cpu)
@@ -96,11 +102,32 @@ impl std::ops::Deref for Surface {
     type Target = SkinSurface;
     fn deref(&self) -> &Self::Target { &self.cpu }
 }
+#[cfg(feature = "vita_renderer")]
+pub(crate) struct CullBox {
+    pub bone: usize,
+    pub center: Vec3,
+    pub half: Vec3,
+    pub max_abs: f32,
+}
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn prepare_cull_boxes(bounds: &[(Vec3, Vec3)]) -> Option<Vec<CullBox>> {
+    let mut boxes = Vec::new();
+    for (bone, &(lo, hi)) in bounds.iter().enumerate() {
+        if lo == Vec3::splat(f32::INFINITY) && hi == Vec3::splat(f32::NEG_INFINITY) { continue; }
+        if !(lo.is_finite() && hi.is_finite()) { return None; }
+        boxes.push(CullBox { bone, center: lo * 0.5 + hi * 0.5,
+            half: (hi * 0.5 - lo * 0.5).abs(), max_abs: lo.abs().max(hi.abs()).max_element() });
+    }
+    Some(boxes)
+}
+
 pub struct Skeleton {
     pub bones: Vec<Bone>,
     pub surfaces: Vec<Surface>,
     /// Bone-local boxes of positive offsets; their transformed union encloses skin.
     pub skin_bounds: Vec<(Vec3, Vec3)>,
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) cull_boxes: Option<Vec<CullBox>>,
 }
 
 impl Skeleton {
@@ -224,7 +251,11 @@ impl Skeleton {
                 *hi = hi.max(w.offset);
             }
         }
-        Ok(Self { bones, surfaces, skin_bounds })
+        #[cfg(feature = "vita_renderer")]
+        let cull_boxes = crate::render::vita_renderer::config().actor_cpu_fast
+            .then(|| prepare_cull_boxes(&skin_bounds)).flatten();
+        Ok(Self { bones, surfaces, skin_bounds,
+            #[cfg(feature = "vita_renderer")] cull_boxes })
     }
     /// Flags bones that are unskinned attachment tags: named `tag_*` and carrying
     /// no skin weight. Only these may store a non-unit packed rotation
@@ -361,6 +392,14 @@ impl Animation {
     /// rotation inside `TAG_NORM_BAND`; it is renormalised and its index is
     /// returned so the caller can report or allow-list the model explicitly.
     pub fn parse_tags(data: &[u8], tags: &[bool]) -> Result<(Self, BTreeSet<usize>)> {
+        #[cfg(feature = "vita_renderer")]
+        let stack_unpack = crate::render::vita_renderer::config().load_fast_r2;
+        #[cfg(not(feature = "vita_renderer"))]
+        let stack_unpack = false;
+        Self::parse_tags_with(data, tags, stack_unpack)
+    }
+
+    fn parse_tags_with(data: &[u8], tags: &[bool], stack_unpack: bool) -> Result<(Self, BTreeSet<usize>)> {
         let bones = tags.len();
         let mut renormalised = BTreeSet::new();
         let b = Bytes(data);
@@ -419,13 +458,19 @@ impl Animation {
                     )
                 } else {
                     let bytes = b.span(offset, 16)?;
-                    let v = (0..8)
-                        .map(|j| i16::from_le_bytes([bytes[j * 2], bytes[j * 2 + 1]]) as f32)
-                        .collect::<Vec<_>>();
-                    (
+                    let word = |j: usize| i16::from_le_bytes([bytes[j * 2], bytes[j * 2 + 1]]) as f32;
+                    let transform = |v: &[f32]| (
                         Quat::from_xyzw(-v[0], -v[1], -v[2], v[3]) / 32767.,
                         vec3(v[4], v[5], v[6]) / 64.,
-                    )
+                    );
+                    if stack_unpack {
+                        // The eighth word is padding. Keep the same float conversion,
+                        // conjugation, divisors and downstream validation.
+                        let v: [f32; 7] = std::array::from_fn(word);
+                        transform(&v)
+                    } else {
+                        transform(&(0..8).map(word).collect::<Vec<_>>())
+                    }
                 };
                 // Both versions store the conjugate of glam's rotation.
                 let unit = (q.length_squared() - 1.).abs() < 0.02;
@@ -717,6 +762,35 @@ pub(crate) mod tests {
         b
     }
     #[test]
+    fn stack_unpack_preserves_pose_bits_and_validation() {
+        let mut bytes = anim_fixture();
+        // Nonzero components, signed translations, padding and a repaired tag.
+        for (i, words) in [
+            [8192i16, -8192, 0, 30651, i16::MIN, 130, -17, i16::MAX],
+            [0, 0, 0, 28000, 1, -257, i16::MAX, -1234],
+        ].into_iter().enumerate() {
+            for (j, word) in words.into_iter().enumerate() {
+                let p = 108 + 40 + i * 16 + j * 2;
+                bytes[p..p + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let (old, old_tags) = Animation::parse_tags_with(&bytes, &[false, true], false).unwrap();
+        let (new, new_tags) = Animation::parse_tags_with(&bytes, &[false, true], true).unwrap();
+        assert_eq!(old_tags, BTreeSet::from([1]));
+        assert_eq!(old_tags, new_tags);
+        for (a, b) in old.frames.iter().zip(&new.frames) {
+            for (a, b) in a.pose.iter().zip(&b.pose) {
+                assert_eq!(a.rotation.to_array().map(f32::to_bits), b.rotation.to_array().map(f32::to_bits));
+                assert_eq!(a.translation.to_array().map(f32::to_bits), b.translation.to_array().map(f32::to_bits));
+            }
+        }
+        for malformed in [bytes.as_slice(), &bytes[..bytes.len() - 1]] {
+            let error = |stack| Animation::parse_tags_with(malformed, &[false, false], stack).err().unwrap().to_string();
+            assert_eq!(error(false), error(true));
+        }
+    }
+
+    #[test]
     fn parsed_bone_bounds_include_positive_weights_and_ignore_zero_weight_tags() {
         let mut bytes = mesh_fixture();
         bytes.splice(388..388, [0_u8; 20]);
@@ -868,6 +942,8 @@ pub(crate) mod tests {
         };
         let skeleton = Skeleton {
             skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             bones: vec![
                 bone("Bone01", None),
                 bone("tag_hand", Some(0)),
@@ -939,6 +1015,7 @@ pub(crate) mod tests {
             bones: parents.iter().enumerate().map(|(i, &parent)| Bone { parent, name: format!("b{i}") }).collect(),
             surfaces: Vec::new(),
             skin_bounds: Vec::new(),
+            #[cfg(feature = "vita_renderer")] cull_boxes: None,
         };
         let frames = (0..7).map(|_| Frame {
             pose: (0..40).map(|_| Transform {

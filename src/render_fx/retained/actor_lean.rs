@@ -387,8 +387,8 @@ mod tests {
             blend_index: 0, depth_equal: false,
             #[cfg(target_os = "vita")] world_static: None,
             #[cfg(target_os = "vita")] world_geometry_counted: false,
-            mesh: Mesh { upload_identity: None, surface: None,
-                vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2], texture: None },
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2], texture: None }),
             material: None, lit: true, clamp: false, cutout: 4., cutout_reference: 0.5, gain: Vec4::ONE,
             fog: 0., model: true, appearance: Default::default(), filter_fade: 0.,
         }
@@ -674,7 +674,8 @@ mod tests {
     #[test]
     fn fog_cache_reuses_only_live_geometry_and_exact_distance_evidence() {
         let mut p = pass();
-        p.mesh.vertices.resize(32, p.mesh.vertices[0]);
+        let v = p.mesh.vertices[0];
+        p.mesh.vertices.resize(32, v);
         p.mesh.vertices[31].position = Vec3::new(100., 0., 0.);
         p.mesh.vertices[30].position = Vec3::new(0., 100., 0.);
         p.geometry = Some(std::rc::Rc::new(crate::render_fx::prepared::Geometry::new(

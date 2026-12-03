@@ -281,7 +281,7 @@ pub(super) fn load(
                 destination,
                 forward,
                 local: vertices.iter().map(|v| v.position).collect(),
-                mesh: Mesh { upload_identity: None, surface: None,
+                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices: vertices
                         .iter()
                         .map(|v| {
@@ -290,7 +290,7 @@ pub(super) fn load(
                         .collect(),
                     indices,
                     texture: None,
-                },
+                }),
                 target: None,
                 #[cfg(not(test))]
                 material,

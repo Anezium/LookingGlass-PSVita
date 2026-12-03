@@ -203,8 +203,9 @@ startup and play on Vita still require separate hardware qualification.
 
 `PL-v13-ship.json` and `PL-v13-ship-cap30.json` extend the corresponding
 v1.2 profiles with `retry_collision_reuse`, `collision_sah_prefix`,
-`mover_sprites`, `sprite_lite` and `sprite_lite_fogfree`. No other field
-changes. The release builder selects the uncapped profile by default and the
+`mover_sprites`, `sprite_lite`, `sprite_lite_fogfree`, `world_alpha_lean`,
+`actor_cpu_fast`, `load_art_read_cache`, `load_audio_summary_only`, `load_fast_r2`
+and `load_fast_r3`. No other field changes. The release builder selects the uncapped profile by default and the
 30 fps profile with `--cap30`.
 
 On Vita, the selected embedded profile is used when the private renderer

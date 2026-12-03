@@ -131,6 +131,9 @@ pub struct Config {
     /// Lean fragment programs for actor packets with no dynamic light and no appearance effect:
     /// the actor program minus the lines such a packet cannot run. Default off.
     pub actor_lean_shader: bool,
+    /// Exact actor CPU fast paths. Disabled in the stock profiles.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_cpu_fast: bool,
     /// Cull provably zero dynamic lights from bounded retained actor packets. Default off.
     pub actor_light_cull: bool,
     /// Use lean actor programs with the first two dynamic-light slots. Default off.
@@ -185,6 +188,12 @@ pub struct Config {
     /// Reuse SAH bin range counts and bounds during load.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub collision_sah_prefix: bool,
+    /// Reuse Pool camera geometry and unpack packed animation bones without heap scratch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_fast_r2: bool,
+    /// Flat collision load storage and install-local immutable model reuse.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load_fast_r3: bool,
     /// Exact round-two candidates; console acceptance is still pending.
     pub fx_merge_local_reuse: bool,
     /// Keep certified unchanged source ranges in a partially changing merge.
@@ -613,6 +622,16 @@ pub struct Config {
     /// With `sprite_lite`, use the fog-free program when every fog coefficient is nonpositive.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sprite_lite_fogfree: bool,
+    /// Draw every unlit, unclamped, untested world alpha stage with the scoped lean fragment
+    /// program, in its own blend class. Joined water runs keep one draw.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_alpha_lean: bool,
+    /// With `world_alpha_lean`, use the fog-free program when every fog coefficient is nonpositive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_alpha_lean_fogfree: bool,
+    /// Draw plain alpha-blended effect packets with the `fx_add_lean` programs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fx_alpha_lean: bool,
     /// Stream the single Vale of Tears rope after the player first grabs it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub potears1_rope_strand: bool,
@@ -851,6 +870,7 @@ impl Default for Config {
             actor_discard_free_shader: false,
             actor_cutout_discard_free: false,
             actor_lean_shader: false,
+            actor_cpu_fast: false,
             actor_light_cull: false,
             actor_lean_lights: false,
             actor_fogfree_route: false,
@@ -886,6 +906,8 @@ impl Default for Config {
             collision_sah: true,
             collision_build_fast: false,
             collision_sah_prefix: false,
+            load_fast_r2: false,
+            load_fast_r3: false,
             fx_merge_local_reuse: true,
             fx_merge_ranges: false,
             fx_cpu_inline: false,
@@ -1008,6 +1030,9 @@ impl Default for Config {
             mover_sprites: false,
             sprite_lite: false,
             sprite_lite_fogfree: false,
+            world_alpha_lean: false,
+            world_alpha_lean_fogfree: false,
+            fx_alpha_lean: false,
             potears1_rope_strand: false,
             gamma_option: false,
             hide_pc_video_options: false,
@@ -1216,6 +1241,9 @@ impl Config {
             "extra_layer_lite_fogfree requires extra_layer_lite");
         ensure!(!self.sprite_lite || self.autosprite_live, "sprite_lite requires autosprite_live");
         ensure!(!self.sprite_lite_fogfree || self.sprite_lite, "sprite_lite_fogfree requires sprite_lite");
+        ensure!(!self.world_alpha_lean_fogfree || self.world_alpha_lean, "world_alpha_lean_fogfree requires world_alpha_lean");
+        ensure!(!self.world_alpha_lean || !self.world_alpha_lite && self.water_stage_merge == "off",
+            "world_alpha_lean excludes world_alpha_lite and water_stage_merge");
         ensure!(
             self.extra_layer_shaders.len() <= 32
                 && self.extra_layer_shaders.iter().all(|s| (1..64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())),
@@ -1269,6 +1297,7 @@ impl Config {
             "world_adjacent_batch requires world_list_submit and world_shared_buffers");
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
         ensure!(!self.fx_add_fog_free || self.fx_add_lean,"fx_add_fog_free requires fx_add_lean");
+        ensure!(!self.fx_alpha_lean || self.fx_add_lean, "fx_alpha_lean requires fx_add_lean");
         ensure!(!self.actor_fogfree_route || (self.actor_lean_shader && self.msaa_samples==1),"actor_fogfree_route requires actor_lean_shader and msaa_samples=1");
         ensure!(!self.actor_fogfree_gpu_gate || self.actor_fogfree_route,"actor_fogfree_gpu_gate requires actor_fogfree_route");
         ensure!(self.actor_fogfree_gate_exit_ms.is_finite() && self.actor_fogfree_gate_enter_ms.is_finite()
@@ -1750,6 +1779,8 @@ struct Group {
     faces: Vec<usize>,
     dial_extra: bool,
     sprite_lite: bool,
+    /// `world_alpha_lean`: the stage draws with the lean program of its blend class.
+    lean: bool,
     liquid: bool,
 }
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -2547,9 +2578,20 @@ impl Renderer {
         if c.sprite_lite {
             println!("[lg/vita-renderer] sprite_lite=true fogfree={} groups={sprite_lite_groups}", c.sprite_lite_fogfree);
         }
+        let lean_groups = if c.world_alpha_lean {
+            pending.iter().filter(|p| alpha_fill::lite_recipe(&p.recipe)).count()
+        } else { 0 };
+        if c.world_alpha_lean {
+            println!("[lg/vita-renderer] world_alpha_lean=true fogfree={} groups={lean_groups}", c.world_alpha_lean_fogfree);
+        }
         let scoped_fogfree = (dial_lite && dial_groups != 0 && c.extra_layer_lite_fogfree)
-            || (sprite_lite_groups != 0 && c.sprite_lite_fogfree);
-        let scoped_lite = (dial_lite && dial_groups != 0) || sprite_lite_groups != 0;
+            || (sprite_lite_groups != 0 && c.sprite_lite_fogfree)
+            || (lean_groups != 0 && c.world_alpha_lean_fogfree);
+        let scoped_lite = (dial_lite && dial_groups != 0) || sprite_lite_groups != 0 || lean_groups != 0;
+        // The scoped programs need the additive class alone until `world_alpha_lean` asks for all.
+        let scoped_states = if lean_groups != 0 { &blend_states[..] } else {
+            &blend_states[blend_class(Blend::Add)..=blend_class(Blend::Add)]
+        };
         let lite = (c.world_alpha_lite || scoped_lite).then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new("retained-world-alpha-lite");
@@ -2565,10 +2607,8 @@ impl Renderer {
         }).flatten();
         if let Some(lite) = lite {
             resources.shaders.push(lite);
-            // The scoped program needs just the additive blend class.
-            let states = if c.world_alpha_lite { &blend_states[..] } else {
-                &blend_states[blend_class(Blend::Add)..=blend_class(Blend::Add)]
-            };
+            // Without lean world groups, the scoped program needs only the additive blend class.
+            let states = if c.world_alpha_lite { &blend_states[..] } else { scoped_states };
             let mut lite_pipelines = Vec::new();
             for &state in states {
                 lite_pipelines.extend(alpha_fill::pipelines(ctx, lite, &attributes, state, state));
@@ -2584,8 +2624,10 @@ impl Renderer {
                 fragment: &fragment }, shader::meta()) {
                 Ok(shader) => {
                     resources.shaders.push(shader);
-                    let state = blend_states[blend_class(Blend::Add)];
-                    let pipelines = alpha_fill::pipelines(ctx, shader, &attributes, state, state);
+                    let mut pipelines = Vec::new();
+                    for &state in scoped_states {
+                        pipelines.extend(alpha_fill::pipelines(ctx, shader, &attributes, state, state));
+                    }
                     resources.pipelines.extend(pipelines.iter().copied());
                     alpha_fill.dial_fogfree = Some((shader, pipelines, super::uniform_fields::Cache::new(shader::meta())));
                 }
@@ -2749,6 +2791,7 @@ impl Renderer {
                 (p.geometry.min - extent, p.geometry.max + extent)
             };
             let sprite_lite = c.sprite_lite && slot == usize::MAX && sprite_lite_recipe(&p.recipe);
+            let lean = c.world_alpha_lean && alpha_fill::lite_recipe(&p.recipe);
             groups.push(Group {
                 base_element, material_order: material_order[&material_key],
                 parameter: p.parameter,
@@ -2765,6 +2808,7 @@ impl Renderer {
                 faces: p.geometry.faces,
                 dial_extra: p.dial_extra,
                 sprite_lite,
+                lean,
                 liquid: p.liquid,
             });
         }
@@ -2969,7 +3013,9 @@ impl Renderer {
                         Some(fence) => water_join::Entry::Fence(fence),
                         None => water_join::Entry::Join {
                             key: water_join::Key {
-                                pipeline: self.pipelines[g.recipe.blend * 3 + g.recipe.cull],
+                                pipeline: self.alpha_fill.lean_pipeline(g.lean, config().world_alpha_lean_fogfree,
+                                        &self.parameters[g.parameter].uniforms, g.recipe.blend * 3 + g.recipe.cull)
+                                    .unwrap_or(self.pipelines[g.recipe.blend * 3 + g.recipe.cull]),
                                 vertex: g.bindings.vertex_buffers[0], atlas: g.bindings.images[1],
                                 texture: self.prepared[id].texture, parameter: g.parameter,
                             },
@@ -3009,7 +3055,8 @@ impl Renderer {
                 let group = self.prepared[*member].group;
                 let g = &self.groups[group];
                 crate::sim_maps::probe::world_order(group, true);
-                crate::sim_maps::probe::draw_query::mark("world_alpha", "world_joined",
+                crate::sim_maps::probe::draw_query::mark("world_alpha",
+                    if run.key.pipeline == self.pipelines[g.recipe.blend * 3 + g.recipe.cull] { "world_joined" } else { "world_joined_lean" },
                     g.recipe.blend, Some(group), g.recipe.stage.alpha_test,
                     g.recipe.stage.images.first().map(String::as_str));
                 crate::sim_maps::probe::world_packet(group, g.base_element, g.indices,
@@ -3032,7 +3079,8 @@ impl Renderer {
             images: vec![run.key.texture, run.key.atlas] });
         water_probe::add(|f| &mut f.water_binding_time, probe_bindings);
         let probe_uniform = water_probe::tick();
-        let traffic = self.field_uniforms[0].apply(ctx, uniforms.values(), config().uniform_field_cache);
+        let fields = self.alpha_fill.lean_fields(run.key.pipeline).unwrap_or(&mut self.field_uniforms[0]);
+        let traffic = fields.apply(ctx, uniforms.values(), config().uniform_field_cache);
         water_probe::add(|f| &mut f.water_uniform_time, probe_uniform);
         let probe_draw = water_probe::tick();
         if !crate::gpu_timing::masked(crate::gpu_timing::MASK_WORLD_ALPHA) {
@@ -4038,9 +4086,10 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             let census_started = crate::sim_maps::probe::draw_query::armed().then(std::time::Instant::now);
             let start = totals.start();
-            let scoped = g.dial_extra || g.sprite_lite;
+            let scoped = g.dial_extra || g.sprite_lite || g.lean;
             let fogfree_draw = self.alpha_fill.dial_fogfree.is_some()
-                && if g.sprite_lite { config().sprite_lite_fogfree } else { config().extra_layer_lite_fogfree }
+                && (g.sprite_lite && config().sprite_lite_fogfree || g.dial_extra && config().extra_layer_lite_fogfree
+                    || g.lean && config().world_alpha_lean_fogfree)
                 && alpha_fill::dial_fogfree(scoped, u);
             let lite = if fogfree_draw {
                 self.alpha_fill.dial_fogfree.as_mut()
@@ -4053,7 +4102,7 @@ impl Renderer {
             if lite_draw { count("vita_world_alpha_lite_draws", 1); }
             let (pipeline, fields) = match lite {
                 Some((_, pipelines, fields)) => {
-                    let blend = if global_lite { g.recipe.blend } else { 0 };
+                    let blend = if pipelines.len() > 3 { g.recipe.blend } else { 0 };
                     (&pipelines[blend * 3 + g.recipe.cull], fields)
                 }
                 None => (&self.pipelines[g.recipe.blend * 3 + g.recipe.cull], &mut self.field_uniforms[0]),
@@ -4769,7 +4818,29 @@ mod tests {
         }
     }
     #[test]
-    fn v13_release_profiles_change_only_the_five_device_proven_keys() {
+    fn load_fast_r3_defaults_off_and_serializes_only_when_enabled() {
+        for config in [Config::default(), parse_runtime_config(b"{}").unwrap().0] {
+            assert!(!config.load_fast_r3);
+            assert!(serde_json::to_value(config).unwrap().get("load_fast_r3").is_none());
+        }
+        let config = parse_runtime_config(br#"{"load_fast_r3":true}"#).unwrap().0;
+        assert!(config.load_fast_r3);
+        assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r3"], true);
+    }
+
+    #[test]
+    fn load_fast_r2_defaults_off_and_serializes_only_when_enabled() {
+        for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v12-ship.json")] {
+            let config = parse_runtime_config(bytes).unwrap().0;
+            assert!(!config.load_fast_r2);
+            assert!(serde_json::to_value(config).unwrap().get("load_fast_r2").is_none());
+        }
+        let config = parse_runtime_config(br#"{"load_fast_r2":true}"#).unwrap().0;
+        assert!(config.load_fast_r2);
+        assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r2"], true);
+    }
+    #[test]
+    fn v13_release_profiles_change_only_device_proven_keys() {
         for (old, new) in [
             (&include_bytes!("../../configs/PL-v12-ship.json")[..],
              &include_bytes!("../../configs/PL-v13-ship.json")[..]),
@@ -4782,7 +4853,8 @@ mod tests {
             assert!(rejected.is_none());
             let mut expected = serde_json::to_value(old).unwrap();
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
-                        "sprite_lite", "sprite_lite_fogfree"] {
+                        "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
+                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
@@ -8193,4 +8265,17 @@ mod overlap_probe_tests {
             c.validate().unwrap();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn actor_cpu_fast_defaults_to_off_and_is_omitted_when_false() {
+    for raw in ["{}", r#"{"actor_cpu_fast":false}"#] {
+        let c: Config = serde_json::from_str(raw).unwrap();
+        assert!(!c.actor_cpu_fast);
+        assert!(serde_json::to_value(c).unwrap().get("actor_cpu_fast").is_none());
+    }
+    let c: Config = serde_json::from_str(r#"{"actor_cpu_fast":true}"#).unwrap();
+    c.validate().unwrap();
+    assert_eq!(serde_json::to_value(c).unwrap()["actor_cpu_fast"], true);
 }

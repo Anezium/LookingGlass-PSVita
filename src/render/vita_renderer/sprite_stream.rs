@@ -277,8 +277,8 @@ mod tests {
             bounds: (Vec3::ZERO, Vec3::ZERO),
             detail: Vec::new(),
             animation: None,
-            mesh: crate::mesh::Mesh { upload_identity: None, surface: None, vertices: Vec::new(),
-                indices: Vec::new(), texture: None },
+            mesh: crate::mesh::Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(),
+                indices: Vec::new(), texture: None }),
             base: positions.into_iter().zip([vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)]).map(|(position, uv)| Vertex {
                 position,
                 uv,

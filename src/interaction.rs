@@ -469,6 +469,17 @@ impl Interactions {
         name: &str,
         entry: Option<&str>,
     ) -> Result<()> {
+        self.set_entry_with_player(assets, map, name, entry, None)
+    }
+    /// `player`, if present, was built from `map` for this visit.
+    pub(crate) fn set_entry_with_player(
+        &mut self,
+        assets: &mut crate::assets::Assets,
+        map: &Bsp,
+        name: &str,
+        entry: Option<&str>,
+        player: Option<&World>,
+    ) -> Result<()> {
         self.map_name = name.into();
         self.presentation = crate::sky_sequence::Controller::load(assets, map, name)?;
         self.duchess = if name == "potears3" {
@@ -504,7 +515,7 @@ impl Interactions {
         }
         self.pool = if name == "potears1" {
             {
-                let mut pool = crate::pool::Pool::load(assets, map)?;
+                let mut pool = crate::pool::Pool::load_with_player(assets, map, player)?;
                 pool.select_arrival(map, entry);
                 Some(pool)
             }

@@ -59,8 +59,8 @@ struct Batch {
 impl Default for Batch {
     fn default() -> Self {
         Self { members: Vec::new(), output: 0, quad_members: 0,
-            geometry: Rc::new(super::super::prepared::Geometry::new(Mesh { upload_identity: None, surface: None,
-                vertices: Vec::new(), indices: Vec::new(), texture: None })) }
+            geometry: Rc::new(super::super::prepared::Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                vertices: Vec::new(), indices: Vec::new(), texture: None }))) }
     }
 }
 #[derive(Default)]
@@ -152,7 +152,7 @@ impl Bank {
         }
         if !same_vertices || !same_indices {
             let old = g.version;
-            let mesh = std::mem::replace(&mut g.mesh, Mesh { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None });
+            let mesh = std::mem::replace(&mut g.mesh, Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None }));
             *g = super::super::prepared::Geometry::merged(mesh, Some(old), same_indices);
             if same_vertices { g.version.vertices = old.vertices; }
         }
@@ -175,7 +175,7 @@ impl Bank {
                 Source::Actor(id) => groups[id].passes.pop().unwrap(),
                 Source::Puff(id) => {
                     let puff = &puffs[id];
-                    super::super::pass(Mesh { upload_identity: puff.upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: puff.texture.clone() },
+                    super::super::pass(Mesh::new(crate::mesh::MeshData { upload_identity: puff.upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: puff.texture.clone() }),
                         &Stage { blend: normalized(puff.blend), ..Default::default() }, true, false,
                         super::super::Appearance::default()).expect("direct puff pass")
                 }
@@ -220,8 +220,8 @@ mod tests {
             active: true, direct: true, ..Default::default() })))
     }
     fn pass_for(p: &Puff, effect: bool, equal: bool) -> super::super::super::Pass {
-        let mut pass = super::super::super::pass(Mesh { upload_identity: p.upload_identity, surface: None, vertices: p.vertices.to_vec(),
-            indices: vec![0,1,2,0,2,3], texture: None },
+        let mut pass = super::super::super::pass(Mesh::new(crate::mesh::MeshData { upload_identity: p.upload_identity, surface: None, vertices: p.vertices.to_vec(),
+            indices: vec![0,1,2,0,2,3], texture: None }),
             &Stage { blend: normalized(p.blend), depth_equal: equal, ..Default::default() },
             true, false, Default::default()).unwrap();
         pass.effect = effect; pass
@@ -229,7 +229,8 @@ mod tests {
     fn groups(large: bool) -> Vec<super::super::super::Group> {
         let mut first = pass_for(&puff(100, Blend::Alpha), true, false);
         if large {
-            first.mesh.vertices.resize(59996, first.mesh.vertices[0]);
+            let v = first.mesh.vertices[0];
+            first.mesh.vertices.resize(59996, v);
             first.mesh.indices = vec![0,1,2];
         }
         vec![

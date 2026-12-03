@@ -162,7 +162,7 @@ impl Level {
         assets: &mut Assets,
         map: &Bsp,
     ) -> Result<(Interactions, Story, Hints)> {
-        self.restore_logic_with_voices(assets, map, false)
+        self.restore_logic_with_voices(assets, map, false, None)
     }
 
     pub(crate) fn restore_logic_with_voices(
@@ -170,10 +170,11 @@ impl Level {
         assets: &mut Assets,
         map: &Bsp,
         install_voices: bool,
+        player: Option<&World>,
     ) -> Result<(Interactions, Story, Hints)> {
         validate_entry(map, self.entry.as_deref())?;
         let mut interactions = Interactions::load(map)?;
-        interactions.set_entry(assets, map, &self.map, self.entry.as_deref())?;
+        interactions.set_entry_with_player(assets, map, &self.map, self.entry.as_deref(), player)?;
         interactions.restore(&self.interactions, map)?;
         let mut hints = Hints::load(assets, map, &self.map)?;
         hints.restore(&self.hints)?;
@@ -1284,7 +1285,7 @@ fn resume(
     install_voices: bool,
 ) -> Result<Logic> {
     let (mut interactions, story, hints) =
-        level.restore_logic_with_voices(assets, map, install_voices)?;
+        level.restore_logic_with_voices(assets, map, install_voices, Some(world))?;
     for slot in &mut interactions.levels { slot.ctl.restore_position(&game.player, map)?; }
     settle(
         game,

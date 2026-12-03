@@ -68,13 +68,13 @@ fn scene_fixture() -> Scene {
             normal: Vec3::Z,
             destination: Vec3::ZERO,
             forward: Vec3::X,
-            mesh: Mesh {
+            mesh: Mesh::new(crate::mesh::MeshData {
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 texture: None,
                 upload_identity: None,
                 surface: None,
-            },
+            }),
             local: Vec::new(),
             target: None,
             material: None,

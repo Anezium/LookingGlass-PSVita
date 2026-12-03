@@ -263,5 +263,11 @@
   "collision_sah_prefix": true,
   "mover_sprites": true,
   "sprite_lite": true,
-  "sprite_lite_fogfree": true
+  "sprite_lite_fogfree": true,
+  "world_alpha_lean": true,
+  "actor_cpu_fast": true,
+  "load_art_read_cache": true,
+  "load_audio_summary_only": true,
+  "load_fast_r2": true,
+  "load_fast_r3": true
 }

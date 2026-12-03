@@ -277,10 +277,10 @@ pub async fn load_visit_async(
     let (mut interactions, mut story, hints) = if let Some(saved) = cached {
         let mut saved = saved.clone();
         saved.entry = entry.map(str::to_owned);
-        saved.restore_logic_with_voices(assets, &map, install_voices)?
+        saved.restore_logic_with_voices(assets, &map, install_voices, Some(&world))?
     } else {
         let mut i = Interactions::load(&map)?;
-        i.set_entry(assets, &map, name, entry)?;
+        i.set_entry_with_player(assets, &map, name, entry, Some(&world))?;
         (
             i,
             Story::load_with_voices(assets, name, install_voices),

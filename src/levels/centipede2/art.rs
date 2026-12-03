@@ -252,7 +252,7 @@ impl LevelArt for Art {
                     let y = s.normal.cross(x);
                     let center = s.at - s.normal * (if s.fragment { 8. } else { 16. } - 0.25);
                     let alpha = (1. - (s.age - end)).clamp(0., 1.);
-                    let mesh = Mesh { upload_identity: None, surface: None,
+                    let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         vertices: [
                             (center - x - y, vec2(0., 0.)),
                             (center + x - y, vec2(1., 0.)),
@@ -263,7 +263,7 @@ impl LevelArt for Art {
                         .to_vec(),
                         indices: vec![0, 1, 2, 0, 2, 3],
                         texture: Some(self.mark.clone()),
-                    };
+                    });
                     crate::render_fx::skin_decal(&mesh, o.saved.clock, alpha);
                 }
             }

@@ -228,12 +228,13 @@ impl State {
             || s.index_capacity-old_capacity.1+old_capacity.1.max(cpu.indices.len())>INDICES {return None;}
         let bank=&mut s.banks[id];
         let same_cpu=bank.cpu[slot].as_ref().is_some_and(|c|Arc::ptr_eq(c,&cpu));
-        let geometry=bank.slots[slot].get_or_insert_with(||Rc::new(prepared::Geometry::new(Mesh { upload_identity: None, surface: None,
-            vertices:Vec::new(),indices:Vec::new(),texture:None })));
+        let geometry=bank.slots[slot].get_or_insert_with(||Rc::new(prepared::Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices:Vec::new(),indices:Vec::new(),texture:None }))));
         let g=Rc::get_mut(geometry).unwrap();
         let resized=g.vertices.len()!=mesh.vertices.len();
         if resized {
-            g.mesh.vertices.reserve_exact(mesh.vertices.len().saturating_sub(g.vertices.len()));
+            let spare = mesh.vertices.len().saturating_sub(g.vertices.len());
+            g.mesh.vertices.reserve_exact(spare);
             g.mesh.vertices.resize(mesh.vertices.len(),Vertex::new(0.,0.,0.,0.,0.,WHITE));
         }
         // UV is the only live field untouched by the exact skin kernel. Snapshot it
@@ -1004,7 +1005,7 @@ mod tests {
         let surface=crate::skeletal::Surface::new("body".into(),
             [Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|offset|crate::skeletal::SkinVertex {
                 uv:Vec2::ONE,weights:vec![crate::skeletal::Weight {bone:0,amount:1.,offset}]}).collect(),vec![0,1,2]);
-        (Mesh { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,1.,1.,WHITE);3],indices:vec![0,1,2],texture:None},surface.cpu())
+        (Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,1.,1.,WHITE);3],indices:vec![0,1,2],texture:None}),surface.cpu())
     }
     fn key(actor:ActorId,cpu:&Arc<SkinSurface>)->Key { Key {actor,surface:Arc::as_ptr(cpu) as usize,occurrence:0} }
     #[test]
@@ -1081,7 +1082,7 @@ mod tests {
             if let Some(old)=held.take() {let old:Rc<prepared::Geometry>=old;assert_eq!(old.indices,[0,1,2]);}
             let source=crate::skeletal::Surface::new("body".into(),(0..4096).map(|_|crate::skeletal::SkinVertex {
                 uv:Vec2::ONE,weights:vec![crate::skeletal::Weight {bone:0,amount:1.,offset:Vec3::ZERO}]}).collect(),vec![0,1,2]);
-            let cpu=source.cpu();let mesh=Mesh { upload_identity: None, surface: None,vertices:cpu.bind_vertices.clone(),indices:cpu.indices.clone(),texture:None};
+            let cpu=source.cpu();let mesh=Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:cpu.bind_vertices.clone(),indices:cpu.indices.clone(),texture:None});
             state.next_frame();
             for _ in 0..5 {assert!(state.reserve_key(&mesh,cpu.clone(),false,0,O,key(ActorId::default(),&cpu)).is_some(),"unexpected serial fallback after map/reload");}
             let capacity=(state.vertex_capacity,state.index_capacity,state.lookup.len());
@@ -1200,7 +1201,7 @@ mod tests {
         for (surface, transparent, blend) in [(opaque, false, Blend::Opaque), (alpha, true, Blend::Alpha)] {
             reset(); ts::begin_direct(Vec3::ZERO, Vec3::Y, 0., Appearance::default()); begin();
             let (mesh, cpu) = fixture();
-            let mesh = Mesh { upload_identity: None, surface: Some(surface), texture: Some(base.clone()), ..mesh };
+            let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface), texture: Some(base.clone()), ..mesh.into_data() });
             assert!(prepare(&mesh, cpu.clone(), false, 1, key(ActorId::default(), &cpu)).is_some());
             let frame = ts::snapshot();
             assert_eq!(frame.groups.len(), 1);
@@ -1232,7 +1233,7 @@ mod tests {
         use super::super::test_support as ts;
         let three=vec![Stage {environment:true,..Default::default()},Stage::default(),Stage::default()];
         let (base,surface)=test_surface(three);
-        let (mesh,cpu)=fixture();let mesh=Mesh { upload_identity: None, surface: None,texture:Some(base),..mesh};
+        let (mesh,cpu)=fixture();let mesh=Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,texture:Some(base),..mesh.into_data()});
         let key=key(ActorId::default(),&cpu);
         with_deferred_layers(true,|| {
             for refusal in 0..3 {
@@ -1261,7 +1262,7 @@ mod tests {
     fn deferred_commit_counts_capped_layers_once_and_reserves_the_fallback_group() {
         use super::super::test_support as ts;
         let (base,surface)=test_surface(vec![Stage {dot_alpha:Some(Vec2::ONE),..Default::default()},Stage::default(),Stage::default()]);
-        let (mesh,cpu)=fixture();let mesh=Mesh { upload_identity: None, surface: None,texture:Some(base),..mesh};
+        let (mesh,cpu)=fixture();let mesh=Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,texture:Some(base),..mesh.into_data()});
         let [off,on]=[false,true].map(|on| with_deferred_layers(on,|| {
             reset();ts::begin_direct(Vec3::ZERO,Vec3::Y,1.,Appearance::default());retained::host_reset();begin();
             let direct=prepare(&mesh,cpu.clone(),false,1,key(ActorId::default(),&cpu));
@@ -1371,7 +1372,7 @@ mod tests {
         let source=crate::skeletal::Surface::new("body".into(),(0..vertices).map(|_|crate::skeletal::SkinVertex {
             uv:Vec2::ONE,weights:vec![crate::skeletal::Weight {bone:0,amount:1.,offset:Vec3::ZERO}]}).collect(),indices);
         let cpu=source.cpu();
-        (Mesh { upload_identity: None, surface: None,vertices:cpu.bind_vertices.clone(),indices:cpu.indices.clone(),texture:None},cpu)
+        (Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:cpu.bind_vertices.clone(),indices:cpu.indices.clone(),texture:None}),cpu)
     }
     fn on()->State { State {occurrences_on:true,..Default::default()} }
     /// prepare() after its eligibility checks: occurrence, reservation, frame budget.
@@ -1387,7 +1388,7 @@ mod tests {
         Pass {#[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread:crate::game_thread::GameThread::default(),geometry:None,effect:false,blend_index:0,depth_equal:false,
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
-            mesh:Mesh { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None},material:None,lit:false,clamp:false,cutout:0.,
+            mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None}),material:None,lit:false,clamp:false,cutout:0.,
             cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.}
     }
     /// The thread-local frame path of prepare() after its texture/recipe checks.

@@ -52,6 +52,7 @@ fn body(model: u32, environment: bool, dot_alpha: bool) -> Body {
         surfaces: vec![crate::skeletal::Surface::new(format!("body{model}"), skin, indices)],
         // world_bounds_from_pose needs one box per bone before it can decide visibility.
         skin_bounds: vec![(Vec3::splat(-0.6), Vec3::splat(0.6)); 2],
+            #[cfg(feature = "vita_renderer")] cull_boxes: None,
     };
     let texture = ts::texture(4000 + 16 * model);
     let layers = (0..LAYERS).map(|l| (stage(environment, dot_alpha), vec![ts::texture(4001 + 16 * model + l as u32)])).collect();
@@ -61,8 +62,8 @@ fn body(model: u32, environment: bool, dot_alpha: bool) -> Body {
 
 fn mesh(body: &Body) -> Option<Mesh> {
     let cpu = body.skeleton.surfaces[0].cpu();
-    Some(Mesh { upload_identity: None, surface: ts::surface(&body.texture), vertices: cpu.bind_vertices.clone(), indices: cpu.indices.clone(),
-        texture: Some(body.texture.clone()) })
+    Some(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: ts::surface(&body.texture), vertices: cpu.bind_vertices.clone(), indices: cpu.indices.clone(),
+        texture: Some(body.texture.clone()) }))
 }
 
 fn params(body: &Body, at: Transform) -> Params<'_> {
@@ -89,9 +90,9 @@ fn draw(body: &Body, meshes: &mut [Option<Mesh>], at: Transform, guarded: bool, 
 }
 
 fn fx() {
-    crate::render_fx::effect(&Mesh { upload_identity: None, surface: None,
+    crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: vec![Vertex::new(0., 0., 0., 0.5, 0.5, WHITE); FX_CHARGE],
-        indices: vec![0, 1, 2], texture: None }, Blend::Alpha);
+        indices: vec![0, 1, 2], texture: None }), Blend::Alpha);
 }
 
 fn clean() { overlap::reset_publications(); ts::clear(); KEEP.with(|k| k.borrow_mut().clear()); }

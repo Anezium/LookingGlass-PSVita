@@ -355,6 +355,16 @@ fn metadata(text: &str) -> Result<Metadata> {
     }
     Ok(result)
 }
+enum ModelClip {
+    Owned(Animation),
+    Shared(Arc<(Animation, BTreeSet<usize>)>),
+}
+impl std::ops::Deref for ModelClip {
+    type Target = Animation;
+    fn deref(&self) -> &Animation {
+        match self { Self::Owned(clip) => clip, Self::Shared(clip) => &clip.0 }
+    }
+}
 struct ModelData {
     visual_radius: f32,
     mouth_rig: crate::facial::Rig,
@@ -363,10 +373,10 @@ struct ModelData {
     card_muzzle: Option<(usize, Vec3)>,
     ladybug_timing: Option<crate::ladybug::Timing>,
     events: crate::animation_events::Model,
-    def: Definition,
+    def: crate::assets::Parsed<Definition>,
     meta: Metadata,
-    skeleton: Skeleton,
-    clips: BTreeMap<String, Animation>,
+    skeleton: crate::assets::Parsed<Skeleton>,
+    clips: BTreeMap<String, ModelClip>,
     idle: String,
     greeting: String,
     idle_variants: Vec<String>,
@@ -391,18 +401,13 @@ const OFF_NORM_TAGS: &[(&str, &[&str], &str)] = &[(
 impl ModelData {
     fn load(assets: &mut Assets, name: &str, extra: &[String]) -> Result<Self> {
         let path = format!("models/{name}.tik");
-        let def = Definition::load(assets, &path)?;
+        let def = assets.parsed_definition(&path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
         let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
-        let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
-        #[cfg(feature="vita_renderer")]
-        let skeleton = { let mut skeleton=skeleton;
-            if (def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
-                || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")) {
-                for surface in &mut skeleton.surfaces { surface.mark_gpu_ant(); }
-            }
-            skeleton
-        };
+        let gpu_ant = cfg!(feature = "vita_renderer") &&
+            ((def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
+            || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")));
+        let skeleton = assets.parsed_skeleton(&format!("{}/{}", def.path, def.model), gpu_ant)?;
         let idle = [
             "idle",
             "idle1",
@@ -556,9 +561,17 @@ impl ModelData {
                 .get(&n)
                 .with_context(|| format!("Missing {name} animation {n}"))?;
             if file.ends_with(".ska") {
-                let (clip, repaired) =
-                    Animation::parse_tags(&assets.read(&format!("{}/{file}", def.path))?, &tags)?;
-                off_norm_tags.extend(repaired.into_iter().map(|b| skeleton.bones[b].name.clone()));
+                let repaired_tag = |b: usize| skeleton.bones[b].name.clone();
+                let clip = match assets.parsed_animation(&format!("{}/{file}", def.path), &tags)? {
+                    crate::assets::Parsed::Owned((clip, repaired)) => {
+                        off_norm_tags.extend(repaired.into_iter().map(repaired_tag));
+                        ModelClip::Owned(clip)
+                    }
+                    crate::assets::Parsed::Shared(clip) => {
+                        off_norm_tags.extend(clip.1.iter().copied().map(repaired_tag));
+                        ModelClip::Shared(clip)
+                    }
+                };
                 clips.insert(n, clip);
             }
         }
@@ -753,6 +766,8 @@ struct ModelArt {
     data: Arc<ModelData>,
     meshes: Vec<Option<Mesh>>,
     attachments: Vec<(usize, f32, Prop)>,
+    attachment_aliases: Option<Vec<String>>,
+    attachment_tags: Option<BTreeMap<String, usize>>,
     electric_attachments: Vec<usize>,
     electric_props: Vec<String>,
     /// `emitter_fast`: own-effect emitter timelines by (clip, looping), built on first use.
@@ -1132,7 +1147,7 @@ impl Puppet {
             glow_subset: _, skin_identity, late_skin_overlays: _, afterimage_normals: _,
             live_skin_current, current_skin, frozen, electric, burst, visible,
             props, effects, magma_skins, own_effect, _material_layers, blink,
-            data: _, meshes, attachments, electric_attachments, electric_props, emitter_timelines: _,
+            data: _, meshes, attachments, attachment_aliases: _, attachment_tags: _, electric_attachments, electric_props, emitter_timelines: _,
         } = model;
         debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
         for effect in own_effect.iter_mut().chain(effects.values_mut()) {
@@ -1448,7 +1463,9 @@ impl ModelArt {
             self.late_skin_overlays, self.afterimage_normals);
         let d = self.data.as_ref();
         let prepared = crate::character::skinning::prepared::pose(
-            (&d.skeleton as *const Skeleton as usize, &self.blink as *const _ as usize),
+            // The rig can share its immutable skeleton, but this pose also uses
+            // model-local facial data. Keep the existing per-model cache identity.
+            (std::ptr::from_ref(&d.skeleton) as usize, &self.blink as *const _ as usize),
             local, mouth, &overrides.bone_scales, || {
                 let mut pose = d.mouth_rig.pose(&d.skeleton, local, mouth, overrides.mouth_angle);
                 let scales = if overrides.bone_scales.is_empty() { Vec::new() }
@@ -1568,7 +1585,9 @@ impl ModelArt {
             let (model, name, _) = &d.meta.attachments[i];
             if visual.removed.contains(name)
                 || visual.removed.contains(model)
-                || visual.removed.contains(&format!("{model}.tik"))
+                || if let Some(aliases) = &self.attachment_aliases {
+                    !visual.removed.is_empty() && visual.removed.contains(&aliases[i])
+                } else { visual.removed.contains(&format!("{model}.tik")) }
                 || (visual.hide_weapon && name == "tag_weapon")
                 || visual.attachments.contains_key(name)
             {
@@ -1580,7 +1599,8 @@ impl ModelArt {
         for (name, attachment) in &visual.attachments {
             if let (Some(prop), Some(tag)) = (
                 self.props.get_mut(&attachment.model),
-                d.skeleton.bones.iter().position(|b| b.name == *name),
+                if let Some(tags) = &self.attachment_tags { tags.get(name).copied() }
+                else { d.skeleton.bones.iter().position(|b| b.name == *name) },
             ) {
                 prop.draw_frame(
                     tag_pose(tag),
@@ -1902,22 +1922,24 @@ impl ModelArt {
                 surface
             };
             material_layers.push(surface);
-            meshes.push(Some(Mesh { upload_identity: Some(tex.upload_identity), surface: material_layers.last().cloned(),
-                vertices: s
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: Vec3::ZERO,
-                        uv: v.uv,
-                        color: [255; 4],
-                        normal: Vec4::ZERO,
-                    })
-                    .collect(),
-                indices: s.indices.clone(),
-                texture: Some(tex.texture),
-            }));
+            meshes.push(Some(Mesh::from_skin(s, Some(tex.texture), Some(tex.upload_identity), material_layers.last().cloned())));
         }
         let mut attachments = Vec::new();
+        let fast = cfg!(feature = "vita_renderer") && {
+            #[cfg(feature = "vita_renderer")]
+            { crate::render::vita_renderer::config().actor_cpu_fast }
+            #[cfg(not(feature = "vita_renderer"))]
+            { false }
+        };
+        let attachment_aliases = fast.then(|| data.meta.attachments.iter()
+            .map(|(model, _, _)| format!("{model}.tik")).collect());
+        let attachment_tags = fast.then(|| {
+            let mut tags = BTreeMap::new();
+            for (i, b) in data.skeleton.bones.iter().enumerate() {
+                tags.entry(b.name.clone()).or_insert(i); // Preserve position()'s first match.
+            }
+            tags
+        });
         for (name, tag, scale) in &data.meta.attachments {
             let bone = data
                 .skeleton
@@ -2018,6 +2040,8 @@ impl ModelArt {
             data: Arc::new(data),
             meshes,
             attachments,
+            attachment_aliases,
+            attachment_tags,
             electric_attachments: Vec::new(),
             electric_props: Vec::new(),
             emitter_timelines: Vec::new(),
@@ -2899,6 +2923,13 @@ impl Npcs {
         entry: Option<&str>,
         preview: bool,
         combat_preview: bool,
+    ) -> Result<Self> {
+        assets.with_parsed_load(|assets| Self::load_inner(assets, map, name, entry, preview, combat_preview))
+    }
+
+    fn load_inner(
+        assets: &mut Assets, map: &Bsp, name: &str, entry: Option<&str>,
+        preview: bool, combat_preview: bool,
     ) -> Result<Self> {
         let _r13_memory = crate::allocation_census::Scope::new(4);
         let spawns = if combat_preview && name == "skool1" && entry.is_none() {

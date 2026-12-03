@@ -143,11 +143,11 @@ fn actor_max_layers(c: &crate::render::vita_renderer::Config) -> usize {
     c.actor_max_layers
 }
 pub fn copy_mesh(m: &Mesh) -> Mesh {
-    Mesh { upload_identity: m.upload_identity, surface: m.surface.clone(),
+    Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity, surface: m.surface.clone(),
         vertices: m.vertices.clone(),
         indices: m.indices.clone(),
         texture: m.texture.clone(),
-    }
+    })
 }
 pub fn active() -> bool {
     FRAME.with(|f| f.borrow().active)
@@ -420,7 +420,7 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         FRAME.with(|f| {
             f.borrow_mut()
                 .retained
-                .extend(passes.into_iter().map(|p| (p.material.expect("legacy pass material"), p.mesh.texture)))
+                .extend(passes.into_iter().map(|p| (p.material.expect("legacy pass material"), p.mesh.into_data().texture)))
         });
         return;
     }
@@ -571,11 +571,11 @@ pub fn finish() -> (usize, usize) {
                         #[cfg(target_os = "vita")]
                         world_geometry_counted: true,
                         cutout_reference: p.cutout_reference,
-                        mesh: Mesh { upload_identity: p.mesh.upload_identity, surface: p.mesh.surface.clone(),
+                        mesh: Mesh::new(crate::mesh::MeshData { upload_identity: p.mesh.upload_identity, surface: p.mesh.surface.clone(),
                             vertices,
                             indices,
                             texture: p.mesh.texture.clone(),
-                        },
+                        }),
                         material: p.material.clone(),
                         lit: p.lit,
                         clamp: p.clamp,
@@ -748,7 +748,7 @@ pub(crate) fn effect_geometry_identified(geometry: Rc<prepared::Geometry>, textu
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
     debug_assert!(retained_active());
     let blend = if blend == Blend::Add { Blend::AlphaAdd } else { blend };
-    if let Ok(mut p) = pass(Mesh { upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture },
+    if let Ok(mut p) = pass(Mesh::new(crate::mesh::MeshData { upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture }),
         &Stage { blend, ..Default::default() }, true, false, Appearance::default()) {
         p.effect = true; p.geometry = Some(geometry);
         let mut passes = FRAME.with(|f| f.borrow_mut().group_pool.pop().unwrap_or_default());
@@ -845,11 +845,11 @@ pub fn line(a: Vec3, b: Vec3, color: Color) {
         })
         .collect();
     effect(
-        &Mesh { upload_identity: None, surface: None,
+        &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
             texture: None,
-        },
+        }),
         Blend::Alpha,
     );
 }
@@ -881,11 +881,11 @@ pub fn sphere(center: Vec3, radius: f32, texture: Option<&Texture2D>, color: Col
         }
     }
     effect(
-        &Mesh { upload_identity: None, surface: None,
+        &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices,
             indices,
             texture: texture.cloned(),
-        },
+        }),
         Blend::Alpha,
     );
 }
@@ -1163,7 +1163,7 @@ fn layer_passes(vertices: &[Vertex], indices: &[u16], surface: &Rc<Surface>, cam
     alpha: f32, appearance: Appearance, fast: bool, clock: Option<f32>, limit: usize) -> Vec<Pass> {
     let mut passes = Vec::new();
     for layer in surface.layers.iter().take(limit) {
-        let mut copy = Mesh { upload_identity: None, surface: Some(surface.clone()), vertices: vertices.to_vec(), indices: indices.to_vec(), texture: None };
+        let mut copy = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface.clone()), vertices: vertices.to_vec(), indices: indices.to_vec(), texture: None });
         let frame = if layer.stage.images.is_empty() { 0 } else { layer.stage.frame(time) };
         copy.texture = Some(layer.textures[frame].clone());
         copy.upload_identity = layer.upload_identities.get(frame).copied().flatten();
@@ -1329,7 +1329,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     std::fs::create_dir_all("private/render-fx")?;
     let crate::render::Loaded { mut scene, mut world } = crate::render::Scene::load(assets, "skool1")?;
     let white = crate::texture::upload_rgba8(1, 1, &[255; 4]);
-    let quad = |z: f32, color: Color| Mesh { upload_identity: None, surface: None,
+    let quad = |z: f32, color: Color| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(-1., -1., z),
             vec3(1., -1., z),
@@ -1347,7 +1347,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
         .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: Some(white.clone()),
-    };
+    });
     let camera = Camera3D {
         position: vec3(0., 0., 10.),
         target: Vec3::ZERO,
@@ -1759,8 +1759,8 @@ mod tests {
             crate::skeletal::SkinVertex { uv: Vec2::ONE, weights: vec![crate::skeletal::Weight { bone: 0, amount: 1., offset }] }).collect(), vec![0, 1, 2]);
         let cpu = source.cpu();
         // Raw alpha 128: the serial cache and the worker both publish it normalized.
-        let mesh = Mesh { upload_identity: None, surface: None, vertices: (0..3).map(|i| Vertex::new(i as f32, 2. * i as f32, 1., 0.25 * i as f32, 0.5, Color::from_rgba(10, 20, 30, 128))).collect(),
-            indices: cpu.indices.clone(), texture: None };
+        let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: (0..3).map(|i| Vertex::new(i as f32, 2. * i as f32, 1., 0.25 * i as f32, 0.5, Color::from_rgba(10, 20, 30, 128))).collect(),
+            indices: cpu.indices.clone(), texture: None });
         // Three layers over actor_max_layers=2: one capped layer per kept draw.
         let surface = Rc::new(Surface {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1888,8 +1888,8 @@ mod material_identity_tests {
         let opaque = ts::register(&base, vec![(Stage::default(), vec![base.clone()])], false);
         let alpha = ts::register(&base, vec![(Stage { blend: Blend::Alpha, environment: true,
             ..Default::default() }, vec![base.clone()])], true);
-        let mesh = |surface| Mesh { upload_identity: None, surface: Some(surface), texture: Some(base.clone()),
-            vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2] };
+        let mesh = |surface| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface), texture: Some(base.clone()),
+            vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2] });
         let a = mesh(opaque.clone());
         let b = mesh(alpha.clone());
         assert!(!skin_requires_preservation(&a));
@@ -1950,7 +1950,7 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
     let mut passes=Vec::with_capacity(actor_max_layers(c).min(surface.layers.len()));
     for layer in surface.layers.iter().take(actor_max_layers(c)) {
         let frame=if layer.stage.images.is_empty() {0} else {layer.stage.frame(time)};
-        let mesh=Mesh {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())};
+        let mesh=Mesh::new(crate::mesh::MeshData {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())});
         let Ok(mut pass)=pass_at(mesh,&layer.stage,true,!layer.stage.identity,appearance,time) else {return false;};
         pass.geometry=Some(payload.placeholder());
         pass.gpu_skin=Some(retained::gpu_skin::Skin {occurrence:payload.clone(),environment:layer.stage.environment});
@@ -1974,9 +1974,52 @@ fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skele
     let layer_ok=|s:&Stage| actor_cache::simple(s) || s.environment && s.vector_uv.is_none() && s.dot_alpha.is_none() && s.mods.is_empty();
     if surface.transparent || surface.layers.iter().take(actor_max_layers(c)).any(|l|!layer_ok(&l.stage)) {return Err(Reason::Material);}
     let input=retained::gpu_skin::input(source.cpu())?;
-    if source.vertices.len()!=mesh.vertices.len() || source.indices!=mesh.indices
-        || source.vertices.iter().zip(&mesh.vertices).any(|(a,b)|a.uv.to_array().map(f32::to_bits)!=b.uv.to_array().map(f32::to_bits)) {return Err(Reason::Topology);}
+    gpu_skin_topology(source, mesh, c.actor_cpu_fast)?;
     let eye=FRAME.with(|f|f.borrow().camera);
     let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye)?;
     Ok((surface.clone(),payload))
+}
+
+#[cfg(feature = "vita_renderer")]
+fn gpu_skin_topology(source: &crate::skeletal::Surface, mesh: &Mesh, fast: bool)
+    -> Result<(), retained::gpu_skin::Reason> {
+    if fast && mesh.has_skin_topology(source) { return Ok(()); }
+    if source.vertices.len() != mesh.vertices.len() || source.indices != mesh.indices
+        || source.vertices.iter().zip(&mesh.vertices)
+            .any(|(a, b)| a.uv.to_array().map(f32::to_bits) != b.uv.to_array().map(f32::to_bits)) {
+        return Err(retained::gpu_skin::Reason::Topology);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "vita_renderer"))]
+#[test]
+fn actor_cpu_topology_proof_invalidates_before_geometry_mutation() {
+    use crate::skeletal::{SkinVertex, Surface};
+    use retained::gpu_skin::Reason;
+    crate::render::vita_renderer::with_config(|c| c.actor_cpu_fast = true, || {
+        let source = Surface::new("triangle".into(), (0..3).map(|_| SkinVertex {
+            uv: Vec2::new(0.25, -0.0), weights: Vec::new() }).collect(), vec![0, 1, 2]);
+        let make = || Mesh::from_skin(&source, None, None, None);
+        let mut mesh = make();
+        assert!(mesh.has_skin_topology(&source));
+        assert_eq!(gpu_skin_topology(&source, &mesh, true), Ok(()));
+        assert_eq!(gpu_skin_topology(&source, &mesh, false), Ok(()));
+        mesh.vertices[0].uv.x = f32::from_bits(0.25_f32.to_bits() ^ 1);
+        assert!(!mesh.has_skin_topology(&source));
+        assert_eq!(gpu_skin_topology(&source, &mesh, true), Err(Reason::Topology));
+
+        let mut mesh = make();
+        mesh.indices[0] ^= 1;
+        assert!(!mesh.has_skin_topology(&source));
+        assert_eq!(gpu_skin_topology(&source, &mesh, true), Err(Reason::Topology));
+
+        let mut mesh = make();
+        mesh.vertices.pop();
+        assert_eq!(gpu_skin_topology(&source, &mesh, true), Err(Reason::Topology));
+        let mut mesh = make();
+        mesh.vertices[0].position.x = 2.;
+        assert!(!mesh.has_skin_topology(&source));
+        assert_eq!(gpu_skin_topology(&source, &mesh, true), Ok(()));
+    });
 }

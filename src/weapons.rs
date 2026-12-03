@@ -837,8 +837,21 @@ pub(crate) struct Prop {
     culled: bool,
 }
 struct PropGeometry {
-    model: tan::Model,
+    model: crate::assets::Parsed<tan::Model>,
     scale: f32,
+    /// Single-frame positions after the original interpolation and authored scale.
+    /// Draw-time scale and pose are deliberately not folded into this data.
+    rigid: Vec<Option<Vec<Vec3>>>,
+}
+fn rigid_prop_frames(model: &tan::Model, scale: f32) -> Vec<Option<Vec<Vec3>>> {
+    model.surfaces.iter().map(|s| {
+        if let [positions] = s.frames.as_slice() {
+            if positions.iter().all(|p| p.is_finite()) && scale.is_finite() {
+                return Some(positions.iter().map(|&p| p.lerp(p, 0.) * scale).collect());
+            }
+        }
+        None
+    }).collect()
 }
 impl PropGeometry {
     fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
@@ -918,14 +931,26 @@ fn surface_frame(s: &tan::Surface, frame_time: f32, time: f32, looping: bool) ->
     (frame, a, b)
 }
 #[allow(clippy::too_many_arguments)]
-fn animate_meshes(model: &tan::Model, meshes: &mut [Mesh], own_scale: f32, attachment: Transform,
+fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Transform,
     scale: f32, fullbright: bool, time: f32, looping: bool) {
-    for (s, m) in model.surfaces.iter().zip(meshes) {
+    let model = &geometry.model;
+    for (i, (s, m)) in model.surfaces.iter().zip(meshes).enumerate() {
+        let m = &mut **m;
         let (frame, a, b) = surface_frame(s, model.frame_time, time, looping);
-        for ((v, &p), &q) in m.vertices.iter_mut().zip(&s.frames[a]).zip(&s.frames[b]) {
-            let p = p.lerp(q, frame.fract());
-            v.position = attachment.point(p * own_scale * scale);
-            v.normal = Vec4::ZERO;
+        let rigid = geometry.rigid.get(i).and_then(Option::as_ref);
+        // For finite one-frame data p - p is +0. The sign guard preserves the
+        // original signed-zero behavior even for a negative-zero frame input.
+        if let Some(positions) = rigid.filter(|_| frame.is_finite() && !frame.is_sign_negative()) {
+            for (v, &p) in m.vertices.iter_mut().zip(positions) {
+                v.position = attachment.point(p * scale);
+                v.normal = Vec4::ZERO;
+            }
+        } else {
+            for ((v, &p), &q) in m.vertices.iter_mut().zip(&s.frames[a]).zip(&s.frames[b]) {
+                let p = p.lerp(q, frame.fract());
+                v.position = attachment.point(p * geometry.scale * scale);
+                v.normal = Vec4::ZERO;
+            }
         }
         for tri in m.indices.chunks_exact(3) {
             let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
@@ -1006,8 +1031,8 @@ impl Prop {
         name: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model(assets, name)?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, None, true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn load_animation(
         assets: &mut Assets,
@@ -1015,8 +1040,8 @@ impl Prop {
         clip: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model_clip(assets, name, Some(clip))?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, Some(clip), true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn build(
         assets: &mut Assets,
@@ -1033,6 +1058,15 @@ impl Prop {
         assets: &mut Assets,
         def: Definition,
         model: tan::Model,
+        specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+        sampler: texture::Sampler,
+    ) -> Result<Self> {
+        Self::build_parsed(assets, def, crate::assets::Parsed::Owned(model), specs, sampler)
+    }
+    fn build_parsed(
+        assets: &mut Assets,
+        def: Definition,
+        model: crate::assets::Parsed<tan::Model>,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
         sampler: texture::Sampler,
     ) -> Result<Self> {
@@ -1056,7 +1090,7 @@ impl Prop {
                 &[format!("{}/{skin}", def.path), skin.clone()],
                 specs,
             )?);
-            meshes.push(Mesh { upload_identity: Some(tex.upload_identity), surface: material_layers.last().cloned(),
+            meshes.push(Mesh::new(crate::mesh::MeshData { upload_identity: Some(tex.upload_identity), surface: material_layers.last().cloned(),
                 vertices: s
                     .uv
                     .iter()
@@ -1069,12 +1103,18 @@ impl Prop {
                     .collect(),
                 indices: s.indices.clone(),
                 texture: Some(tex.texture),
-            });
+            }));
         }
+        #[cfg(feature = "vita_renderer")]
+        let rigid = if crate::render::vita_renderer::config().actor_cpu_fast {
+            rigid_prop_frames(&model, def.scale)
+        } else { Vec::new() };
+        #[cfg(not(feature = "vita_renderer"))]
+        let rigid = Vec::new();
         Ok(Self {
             bounds: model_bounds(&model),
             culled: false,
-            geometry: Arc::new(PropGeometry { model, scale: def.scale }),
+            geometry: Arc::new(PropGeometry { model, scale: def.scale, rigid }),
             _material_layers: material_layers,
             meshes,
             occurrences: PropOccurrences::default(),
@@ -1183,11 +1223,11 @@ impl Prop {
             return false;
         }
         if entry.meshes.is_empty() {
-            entry.meshes = self.meshes.iter().map(|m| Mesh { upload_identity: m.upload_identity, surface: m.surface.clone(),
-                vertices: m.vertices.clone(), indices: m.indices.clone(), texture: m.texture.clone() }).collect();
+            entry.meshes = self.meshes.iter().map(|m| Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity, surface: m.surface.clone(),
+                vertices: m.vertices.clone(), indices: m.indices.clone(), texture: m.texture.clone() })).collect();
             crate::sim_maps::count("prop_occurrence_copied_vertices", entry.meshes.iter().map(|m| m.vertices.len() as u64).sum());
         }
-        animate_meshes(&self.geometry.model, &mut entry.meshes, self.geometry.scale, attachment, scale, fullbright, time, looping);
+        animate_meshes(&self.geometry, &mut entry.meshes, attachment, scale, fullbright, time, looping);
         memo.last = Some(index);
         for mesh in &entry.meshes {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1222,7 +1262,7 @@ impl Prop {
             return &mut self.meshes[..0];
         }
         self.culled = false;
-        animate_meshes(&self.geometry.model, &mut self.meshes, self.geometry.scale, attachment, scale, fullbright, time, looping);
+        animate_meshes(&self.geometry, &mut self.meshes, attachment, scale, fullbright, time, looping);
         self.occurrences.last = None;
         &mut self.meshes
     }
@@ -1235,6 +1275,13 @@ pub(crate) fn read_model_clip(
     name: &str,
     selected: Option<&str>,
 ) -> Result<(Definition, tan::Model)> {
+    let (definition, model) = read_model_clip_inner(assets, name, selected, false)?;
+    let crate::assets::Parsed::Owned(model) = model else { unreachable!("uncached prop read") };
+    Ok((definition, model))
+}
+fn read_model_clip_inner(
+    assets: &mut Assets, name: &str, selected: Option<&str>, reuse: bool,
+) -> Result<(Definition, crate::assets::Parsed<tan::Model>)> {
     let def = Definition::load(assets, &format!("models/{name}.tik"))?;
     let selected = selected
         .map(|clip| {
@@ -1315,7 +1362,7 @@ pub(crate) fn read_model_clip(
                 .collect(),
             frame_time: clip.frame_time,
         };
-        return Ok((def, model));
+        return Ok((def, crate::assets::Parsed::Owned(model)));
     }
     let file = selected
         .or_else(|| {
@@ -1326,7 +1373,11 @@ pub(crate) fn read_model_clip(
         })
         .context("Prop TAN model missing")?;
     let path = format!("{}/{file}", def.path);
-    let model = tan::Model::parse(&assets.read(&path)?).with_context(|| path)?;
+    let model = if reuse {
+        assets.parsed_tan(&path).with_context(|| path)?
+    } else {
+        crate::assets::Parsed::Owned(tan::Model::parse(&assets.read(&path)?).with_context(|| path)?)
+    };
     Ok((def, model))
 }
 
@@ -2618,11 +2669,11 @@ impl VisualArt {
         if !vertices.is_empty() {
             gl_use_material(&self.effect_material);
             crate::sim_maps::count("imm_weapon_mesh", 1);
-            draw_mesh(&Mesh { upload_identity: None, surface: None,
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.return_texture.clone()),
-            });
+            }));
             gl_use_default_material();
         }
     }
@@ -2634,11 +2685,11 @@ impl VisualArt {
         if !vertices.is_empty() {
             let age = trail.first().map_or(0., |t| 0.2 - t.life);
             crate::render_fx::skin_effect(
-                &Mesh { upload_identity: None, surface: Some(self._swipe_surface.clone()),
+                &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(self._swipe_surface.clone()),
                     indices: (0..vertices.len() as u16).collect(),
                     vertices,
                     texture: Some(self.swipe_texture.clone()),
-                },
+                }),
                 age,
                 1.,
             );
@@ -2651,11 +2702,11 @@ impl VisualArt {
         append_swing(&mut vertices, &sim.trail, false);
         if !vertices.is_empty() {
             crate::sim_maps::count("imm_weapon_mesh", 1);
-            draw_mesh(&Mesh { upload_identity: None, surface: None,
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
         gl_use_default_material();
     }
@@ -2666,11 +2717,11 @@ impl VisualArt {
         append_swing(&mut vertices, &input.trail, false);
         if !vertices.is_empty() {
             crate::sim_maps::count("imm_weapon_mesh", 1);
-            draw_mesh(&Mesh { upload_identity: None, surface: None,
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
         gl_use_default_material();
     }
@@ -2770,11 +2821,11 @@ impl VisualArt {
         }
         if !vertices.is_empty() {
             crate::sim_maps::count("imm_weapon_mesh", 1);
-            draw_mesh(&Mesh { upload_identity: None, surface: None,
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
         self.heavy_art.draw_input(
             sim.heavy.render_view(),
@@ -2889,11 +2940,11 @@ impl VisualArt {
         }
         if !vertices.is_empty() {
             crate::sim_maps::count("imm_weapon_mesh", 1);
-            draw_mesh(&Mesh { upload_identity: None, surface: None,
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
         self.heavy_art.draw_input(
             input.heavy.view(), input.view_muzzle,
@@ -3992,12 +4043,36 @@ mod prop_occurrence_tests {
         // A second registered texture for a caller to swap in.
         let swapped = ts::register(&ts::texture(texture + 300), vec![(stage, vec![ts::texture(texture + 400)])], false);
         let model = tan::Model { surfaces: vec![surface(frames)], tags: Default::default(), tag_rotations: Default::default(), frame_time: 0.1 };
-        let meshes = model.surfaces.iter().map(|s| Mesh { upload_identity: None, surface: None,
+        let meshes = model.surfaces.iter().map(|s| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: s.uv.iter().map(|&uv| Vertex { position: Vec3::ZERO, uv, color: [255; 4], normal: Vec4::ZERO }).collect(),
-            indices: s.indices.clone(), texture: Some(base.clone()) }).collect();
-        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model, scale: 1.25 }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
+            indices: s.indices.clone(), texture: Some(base.clone()) })).collect();
+        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model: crate::assets::Parsed::Owned(model), scale: 1.25, rigid: Vec::new() }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
     }
     fn at(x: f32) -> Transform { Transform { translation: vec3(x, 2., 3.), rotation: Quat::from_rotation_z(x * 0.1) } }
+    #[test]
+    fn actor_cpu_rigid_prop_keeps_vertex_bits_and_animated_fallback() {
+        for frames in [1, 5] {
+            let (mut original, _) = prop(frames, 7100);
+            let (mut prepared, _) = prop(frames, 7100);
+            let g = Arc::get_mut(&mut prepared.geometry).unwrap();
+            g.rigid = rigid_prop_frames(&g.model, g.scale);
+            assert_eq!(g.rigid[0].is_some(), frames == 1);
+            for t in [-0., 0., 0.31, 99., f32::INFINITY] {
+                for looping in [false, true] {
+                    let a = original.animate(at(7.), 0.73, false, t, looping);
+                    let b = prepared.animate(at(7.), 0.73, false, t, looping);
+                    assert_eq!(a[0].vertices.len(), b[0].vertices.len());
+                    for (a, b) in a[0].vertices.iter().zip(&b[0].vertices) {
+                        assert_eq!(a.position.to_array().map(f32::to_bits), b.position.to_array().map(f32::to_bits));
+                        assert_eq!(a.normal.to_array().map(f32::to_bits), b.normal.to_array().map(f32::to_bits));
+                        assert_eq!(a.uv.to_array().map(f32::to_bits), b.uv.to_array().map(f32::to_bits));
+                        assert_eq!(a.color, b.color);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn prop_frustum_box_holds_every_animated_vertex() {
         let (mut p, _keep) = prop(5, 7100);

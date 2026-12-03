@@ -77,11 +77,11 @@ impl Cache {
         if !same_vertices { version.vertices = generation(); }
         if !same_topology { version.topology = generation(); }
         let cached_valid = old.filter(|_| same_topology).map(|g| g.valid);
-        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None,
-            vertices: Vec::new(), indices: Vec::new(), texture: None })));
+        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices: Vec::new(), indices: Vec::new(), texture: None }))));
         // Queued packets own old immutable arrays until finish; never mutate them.
         if Rc::get_mut(slot).is_none() {
-            *slot = Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None }));
+            *slot = Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None })));
         }
         let g = Rc::get_mut(slot).unwrap();
         g.mesh.vertices.clear();
@@ -119,11 +119,11 @@ impl Cache {
         if !same_vertices { version.vertices = generation(); }
         if !same_topology { version.topology = generation(); }
         let cached_valid = old.filter(|_| same_topology).map(|g|g.valid);
-        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None,
-            vertices: Vec::new(), indices: Vec::new(), texture: None })));
+        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices: Vec::new(), indices: Vec::new(), texture: None }))));
         let replaced = Rc::get_mut(slot).is_none();
         if replaced {
-            *slot = Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None }));
+            *slot = Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None })));
         }
         let g = Rc::get_mut(slot).unwrap();
         if !same_vertices || g.vertices.len() != mesh.vertices.len() {
@@ -161,10 +161,10 @@ impl Cache {
         if !same_vertices { version.vertices = generation(); }
         if !same_topology { version.topology = generation(); }
         let cached_valid = old.filter(|_| same_topology).map(|g|g.valid);
-        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None,
-            vertices: Vec::new(), indices: Vec::new(), texture: None })));
+        let slot = self.current.get_or_insert_with(|| Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices: Vec::new(), indices: Vec::new(), texture: None }))));
         if Rc::get_mut(slot).is_none() {
-            *slot = Rc::new(Geometry::new(Mesh { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None }));
+            *slot = Rc::new(Geometry::new(Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: None })));
         }
         let g = Rc::get_mut(slot).unwrap();
         if !same_vertices || g.vertices.len() != mesh.vertices.len() {
@@ -181,7 +181,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn mesh() -> Mesh { Mesh { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);4],indices:vec![0,1,2,0,2,3],texture:None} }
+    fn mesh() -> Mesh { Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);4],indices:vec![0,1,2,0,2,3],texture:None}) }
     #[test]
     fn producer_publications_match_reference_and_keep_live_uv_and_packet_lifetimes() {
         for alpha in [false,true] {
@@ -194,7 +194,8 @@ mod tests {
                 revision.changed([true;2]);
                 let vertices:Vec<_>=input.vertices.iter().map(|v|[
                     actor_vertices::normalize(*v,false),actor_vertices::normalize(*v,true)]).collect();
-                let publication=actor_vertices::Publication {revision,vertices:&vertices,indices:&input.indices};
+                let indices = input.indices.clone();
+                let publication=actor_vertices::Publication {revision,vertices:&vertices,indices:&indices};
                 let a=cache.publish(&input,alpha,&publication);let b=reference.observe(&input,Some(alpha));
                 assert!(vertices_equal(&a.vertices,&b.vertices));assert_eq!(a.indices,b.indices);
                 let again=cache.publish(&input,alpha,&publication);assert!(Rc::ptr_eq(&a,&again));

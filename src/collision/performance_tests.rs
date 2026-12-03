@@ -1,12 +1,12 @@
 use super::*;
 
 // Preserve the old broad phase and traversal order as an independent oracle.
-fn old_visit(node: &Node, query: Bounds, f: &mut impl FnMut(usize)) {
-    match node {
-        Node::Leaf { bounds, hulls } => {
+fn old_visit(node: MedianRef<'_>, query: Bounds, f: &mut impl FnMut(usize)) {
+    match node.view() {
+        MedianView::Leaf(bounds, hulls) => {
             if bounds.overlaps(query) { for &i in hulls { f(i); } }
         }
-        Node::Branch { bounds, left, right } => {
+        MedianView::Branch(bounds, left, right) => {
             if bounds.overlaps(query) { old_visit(left, query, f); old_visit(right, query, f); }
         }
     }
@@ -15,7 +15,7 @@ fn original(w: &World, a: Vec3, b: Vec3, half: Vec3) -> Trace {
     let q=Bounds { min:a.min(b)-half-Vec3::splat(SKIN), max:a.max(b)+half+Vec3::splat(SKIN) };
     let mut t=Trace::default();
     if let Some(tree)=&w.static_geometry.tree {
-        old_visit(tree,q,&mut |i| { let h=&w.static_geometry.hulls[i]; if h.bounds.overlaps(q) {clip_hull(h,a,b,half,&mut t);} });
+        old_visit(MedianRef::Nested(tree),q,&mut |i| { let h=&w.static_geometry.hulls[i]; if h.bounds.overlaps(q) {clip_hull(h,a,b,half,&mut t);} });
     }
     t
 }
@@ -52,7 +52,7 @@ fn segment_broad_phase_preserves_collision_and_prunes_diagonal_queries() {
     compare(&w,10000);
     let q=SweepBounds::new(Vec3::new(-32.,-32.,20.),Vec3::new(2080.,2080.,20.),Vec3::splat(0.5));
     let mut old=0;let mut new=0;
-    old_visit(w.static_geometry.tree.as_ref().unwrap(),q.bounds,&mut |_|old+=1);
+    old_visit(MedianRef::Nested(w.static_geometry.tree.as_ref().unwrap()),q.bounds,&mut |_|old+=1);
     w.static_geometry.tree.as_ref().unwrap().visit(&q,&mut |_|new+=1);
     assert!(new*4<old,"candidates {old} -> {new}");
 }

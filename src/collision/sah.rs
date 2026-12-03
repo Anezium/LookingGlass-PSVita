@@ -50,17 +50,23 @@ impl Hierarchy {
         BUILDS.fetch_add(1, Ordering::Relaxed);
         let start=std::time::Instant::now();
         assert!(hulls.len()<(LEAF as usize)/2);
-        let mut legacy=Vec::new();let mut order=Vec::with_capacity(hulls.len());
-        fn certificate(n:&Node,parent:u32,nodes:&mut Vec<Certificate>,order:&mut Vec<Original>) {
+        let mut legacy = match tree { Node::Flat(flat) => Vec::with_capacity(flat.nodes.len()), _ => Vec::new() };
+        let mut order=Vec::with_capacity(hulls.len());
+        fn certificate(n: MedianRef<'_>,parent:u32,nodes:&mut Vec<Certificate>,order:&mut Vec<Original>) {
             let id=nodes.len() as u32;
-            let bounds=match n {Node::Leaf{bounds,..}|Node::Branch{bounds,..}=>*bounds};
-            nodes.push(Certificate{bounds,parent});
-            match n {
-                Node::Leaf{hulls,..}=>order.extend(hulls.iter().map(|&h|Original{hull:h as u32,leaf:id})),
-                Node::Branch{left,right,..}=>{certificate(left,id,nodes,order);certificate(right,id,nodes,order);}
+            match n.view() {
+                MedianView::Leaf(bounds, hulls) => {
+                    nodes.push(Certificate{bounds,parent});
+                    order.extend(hulls.iter().map(|&h|Original{hull:h as u32,leaf:id}));
+                }
+                MedianView::Branch(bounds, left, right) => {
+                    nodes.push(Certificate{bounds,parent});
+                    certificate(left,id,nodes,order);
+                    certificate(right,id,nodes,order);
+                }
             }
         }
-        certificate(tree,NONE,&mut legacy,&mut order);
+        certificate(MedianRef::Nested(tree),NONE,&mut legacy,&mut order);
         let mut ranks:Vec<u32>=(0..order.len() as u32).collect();
         let mut nodes=Vec::new();let mut indices=Vec::with_capacity(hulls.len());
         if fast {

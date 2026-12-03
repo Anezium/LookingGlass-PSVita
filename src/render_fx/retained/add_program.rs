@@ -78,9 +78,18 @@ pub(super) const NAMES: [&str; 2] = ["retained-fx-add-lean", "retained-fx-add-fo
 /// Blend indices of `Blend::Add` and `Blend::AlphaAdd`, the `fx_add` class of `gpu_timing`.
 pub(super) fn additive(blend_index: usize) -> bool { blend_index == 2 || blend_index == 5 }
 
+/// Blend index of `Blend::Alpha`, which `fx_alpha_lean` adds to the two additive ones.
+pub(super) fn alpha(blend_index: usize) -> bool { blend_index == 1 }
+
 /// A packet for which every line `LEAN` leaves out of `render::FRAGMENT` is a no-op.
 pub(super) fn lean_pass(p: &Pass) -> bool {
-    additive(p.blend_index) && lite_pass(p) && p.model && p.fog == 1.
+    lean_pass_with(p, crate::render::vita_renderer::config().fx_alpha_lean)
+}
+/// `fx_alpha_lean` admits the plain alpha blend too. `FogMode` is 0 there, and both programs
+/// pass it to the unchanged `fogged` call as the full program does below 3.5.
+pub(super) fn lean_pass_with(p: &Pass, alpha_blend: bool) -> bool {
+    lite_pass(p) && p.model
+        && (additive(p.blend_index) && p.fog == 1. || alpha_blend && alpha(p.blend_index) && p.fog == 0.)
 }
 
 // Offsets into the retained uniform block (`UNIFORM_FIELDS`).
@@ -138,10 +147,10 @@ mod tests {
             blend_index: crate::render::blend_index(crate::materials::Blend::AlphaAdd), depth_equal: false,
             #[cfg(target_os = "vita")] world_static: None,
             #[cfg(target_os = "vita")] world_geometry_counted: false,
-            mesh: Mesh { upload_identity: None, surface: None,
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE), Vertex::new(10., 0., 0., 1., 0., WHITE),
                     Vertex::new(10., 10., 0., 1., 1., WHITE), Vertex::new(0., 10., 0., 0., 1., WHITE)],
-                indices: vec![0, 1, 2, 0, 2, 3], texture: None },
+                indices: vec![0, 1, 2, 0, 2, 3], texture: None }),
             material: None, lit: false, clamp: false, cutout: 0., cutout_reference: 0.5, gain: Vec4::ONE,
             fog: crate::render_fx::fog(crate::materials::Blend::AlphaAdd), model: true,
             appearance: Default::default(), filter_fade: 0.,
@@ -193,6 +202,15 @@ mod tests {
         let mut add = pass();
         add.blend_index = 2;
         assert!(lean_pass(&add), "Blend::Add is the other fx_add index");
+        // `fx_alpha_lean` adds the plain alpha blend with its own fog mode, and nothing else.
+        let mut blended = pass();
+        blended.blend_index = 1;
+        assert!(!lean_pass_with(&blended, true), "additive fog mode on an alpha packet");
+        blended.fog = 0.;
+        assert!(lean_pass_with(&blended, true) && !lean_pass_with(&blended, false));
+        blended.blend_index = 3;
+        assert!(!lean_pass_with(&blended, true));
+        assert!(lean_pass_with(&add, true));
     }
     #[test]
     fn the_lean_sources_keep_the_full_program_arithmetic_and_nothing_else() {
