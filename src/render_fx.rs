@@ -1980,7 +1980,7 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
     // Layers over the cap are charged as the CPU layer paths charge them.
     if surface.layers.len()>actor_max_layers(c) {retained::count("vita_fx_dropped_layers",(surface.layers.len()-actor_max_layers(c)) as u64);}
     let limit = actor_max_layers(c).min(surface.layers.len());
-    let mut passes = if c.frame_alloc_fast { frame_alloc::passes(limit) } else { Vec::with_capacity(limit) };
+    let mut passes = if frame_alloc::enabled() { frame_alloc::passes(limit) } else { Vec::with_capacity(limit) };
     for layer in surface.layers.iter().take(actor_max_layers(c)) {
         let frame=if layer.stage.images.is_empty() {0} else {layer.stage.frame(time)};
         let mesh=Mesh::new(crate::mesh::MeshData {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())});

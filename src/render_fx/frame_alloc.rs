@@ -65,7 +65,7 @@ thread_local! {
 
 pub(super) fn release_scene() { SCRATCH.with(|s| s.borrow_mut().clear()); }
 
-pub(super) fn enabled() -> bool { crate::render::vita_renderer::config().frame_alloc_fast }
+pub(super) fn enabled() -> bool { crate::sim_maps::frame_alloc_fast() }
 
 pub(super) fn passes(len: usize) -> Vec<Pass> {
     SCRATCH.with(|s| {

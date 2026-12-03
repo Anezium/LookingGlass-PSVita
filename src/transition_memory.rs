@@ -11,6 +11,10 @@ pub(crate) struct Snapshot {
     heap_used: Option<usize>, heap_free: Option<usize>, heap_arena: Option<usize>,
     vgl_ram_free: Option<usize>, vgl_vram_free: Option<usize>, vgl_phycont_free: Option<usize>,
 }
+/// Gameplay scratch must not warm while the destination is being constructed.
+#[inline]
+pub(crate) fn active() -> bool { ACTIVE.load(Relaxed) }
+
 fn sample() -> Snapshot {
     #[cfg(target_os = "vita")]
     {

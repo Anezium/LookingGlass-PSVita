@@ -8228,3 +8228,15 @@ fn frame_alloc_fast_is_opt_in_and_false_is_omitted() {
     assert!(c.frame_alloc_fast && c.actor_cpu_fast);
     assert_eq!(serde_json::to_value(c).unwrap()["frame_alloc_fast"], true);
 }
+
+#[cfg(test)]
+#[test]
+fn frame_alloc_fast_does_not_warm_scratch_during_transition() {
+    with_config(|c| c.frame_alloc_fast = true, || {
+        assert!(crate::sim_maps::frame_alloc_fast());
+        let mut operation = crate::transition_memory::Transition::begin("test", "source", "destination");
+        assert!(!crate::sim_maps::frame_alloc_fast());
+        operation.finish(true);
+        assert!(crate::sim_maps::frame_alloc_fast());
+    });
+}

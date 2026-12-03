@@ -70,7 +70,7 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
     }
     let mut shared:[Option<Rc<prepared::Geometry>>;2]=[None,None];
     let mut copies=0;
-    let mut passes=if c.frame_alloc_fast {frame_alloc::passes(limit)}
+    let mut passes=if frame_alloc::enabled() {frame_alloc::passes(limit)}
         else if c.actor_layer_reuse {pass_storage(limit)} else {Vec::with_capacity(limit)};
     for (p,l) in cached.layers.iter().zip(&surface.layers) {
         let variant=usize::from(p.vertex_alpha);

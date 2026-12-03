@@ -5,7 +5,7 @@
 #[inline]
 pub(crate) fn frame_alloc_fast() -> bool {
     #[cfg(feature = "vita_renderer")]
-    { crate::render::vita_renderer::config().frame_alloc_fast }
+    { crate::render::vita_renderer::config().frame_alloc_fast && !crate::transition_memory::active() }
     #[cfg(not(feature = "vita_renderer"))]
     { false }
 }
