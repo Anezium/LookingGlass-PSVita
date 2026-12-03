@@ -45,7 +45,7 @@ fn state(s:&Stage,t:f32)->LayerState {
         gain:gain(s,t),fog:fog(s.blend),frame:s.frame(t),vertex_alpha:s.vertex_alpha,
         dynamic:s.rgb.is_some()||s.alpha.is_some()||s.images.len()>1}
 }
-pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appearance,producer:Option<&actor_vertices::Publication<'_>>,unchanged:bool)->Option<Vec<Pass>> {
+pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appearance,producer:Option<&actor_vertices::Publication<'_>>,unchanged:bool,opaque_vertices:bool)->Option<Vec<Pass>> {
     let c=crate::render::vita_renderer::config();
     let limit=super::actor_max_layers(c).min(surface.layers.len());
     if !surface.layers.iter().take(limit).all(|l|simple(&l.stage)){return None;}
@@ -67,7 +67,11 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
     }
     let mut shared:[Option<Rc<prepared::Geometry>>;2]=[None,None];
     let mut copies=0;
-    let mut passes=if c.actor_layer_reuse {pass_storage(limit)} else {Vec::with_capacity(limit)};
+    let mut passes = if reuse_actor_pass_storage(c) {
+        pass_storage(limit)
+    } else {
+        Vec::with_capacity(limit)
+    };
     for (p,l) in cached.layers.iter().zip(&surface.layers) {
         let variant=usize::from(p.vertex_alpha);
         let geometry=if c.actor_layer_reuse && shared[variant].is_some() {
@@ -78,7 +82,7 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
                 cached.geometry[variant].publish(mesh,p.vertex_alpha,producer)
             } else {
                 let vouched=if unchanged {cached.geometry[variant].unchanged()} else {None};
-                vouched.unwrap_or_else(||cached.geometry[variant].observe(mesh, Some(p.vertex_alpha)))
+                vouched.unwrap_or_else(||cached.geometry[variant].observe(mesh, (!opaque_vertices).then_some(p.vertex_alpha)))
             };
             if previous!=Some(geometry.version) { copies+=1; }
             geometry
@@ -126,9 +130,33 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
     Some(passes)
 }
 
+fn reuse_actor_pass_storage(c: &crate::render::vita_renderer::Config) -> bool {
+    // The single-prepare route already clears and returns actor pass lists at
+    // finish. Reuse those containers without enabling layer geometry sharing.
+    c.actor_layer_reuse || (c.actor_prop_cpu_fast && c.actor_single_prepare)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prop_key_only_borrows_storage_when_finish_recycles_it() {
+        let mut c = crate::render::vita_renderer::Config::default();
+        c.actor_layer_reuse = false;
+        c.actor_single_prepare = true;
+        assert!(!reuse_actor_pass_storage(&c));
+        c.actor_prop_cpu_fast = true;
+        assert!(reuse_actor_pass_storage(&c));
+        release_storage();
+        let mut old = Vec::with_capacity(2);
+        let ptr = old.as_ptr();
+        recycle_empty(&mut old);
+        let reused = pass_storage(2);
+        assert_eq!(ptr, reused.as_ptr());
+        c.actor_single_prepare = false;
+        assert!(!reuse_actor_pass_storage(&c));
+        release_storage();
+    }
     #[test]
     fn camera_or_normal_dependent_layers_require_exact_preparation() {
         assert!(simple(&Stage::default()));

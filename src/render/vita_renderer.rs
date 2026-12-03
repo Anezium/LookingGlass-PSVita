@@ -134,6 +134,9 @@ pub struct Config {
     /// Exact actor CPU fast paths. Disabled in the stock profiles.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub actor_cpu_fast: bool,
+    /// Reuse exact opaque prop bytes and ring-buffer index contents.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_prop_cpu_fast: bool,
     /// Cull provably zero dynamic lights from bounded retained actor packets. Default off.
     pub actor_light_cull: bool,
     /// Use lean actor programs with the first two dynamic-light slots. Default off.
@@ -855,6 +858,7 @@ impl Default for Config {
             actor_cutout_discard_free: false,
             actor_lean_shader: false,
             actor_cpu_fast: false,
+            actor_prop_cpu_fast: false,
             actor_light_cull: false,
             actor_lean_lights: false,
             actor_fogfree_route: false,
@@ -8200,6 +8204,17 @@ mod overlap_probe_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn actor_prop_cpu_fast_defaults_to_off_and_is_omitted_when_false() {
+    for raw in ["{}", r#"{"actor_prop_cpu_fast":false}"#] {
+        let c: Config = serde_json::from_str(raw).unwrap();
+        assert!(!c.actor_prop_cpu_fast);
+        assert!(serde_json::to_value(c).unwrap().get("actor_prop_cpu_fast").is_none());
+    }
+    let c: Config = serde_json::from_str(r#"{"actor_prop_cpu_fast":true,"actor_cpu_fast":true}"#).unwrap();
+    assert!(c.actor_cpu_fast);
+    assert_eq!(serde_json::to_value(c).unwrap()["actor_prop_cpu_fast"], true);
+}
 #[test]
 fn actor_cpu_fast_defaults_to_off_and_is_omitted_when_false() {
     for raw in ["{}", r#"{"actor_cpu_fast":false}"#] {

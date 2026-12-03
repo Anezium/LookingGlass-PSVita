@@ -270,6 +270,36 @@ impl Stats {
         }
     }
 }
+#[derive(Default)]
+struct ActorIndexShadow(Vec<u16>);
+impl ActorIndexShadow {
+    fn matches(&self, indices: &[u16]) -> bool {
+        !self.0.is_empty() && self.0 == indices
+    }
+    fn updated(&mut self, tracked: bool, indices: &[u16]) {
+        self.0.clear();
+        if tracked { self.0.extend_from_slice(indices); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn actor_index_shadow_matches_only_current_physical_slot_bytes() {
+    let a = [0, 1, 2];
+    let b = [0, 2, 1];
+    let mut x = ActorIndexShadow::default();
+    assert!(!x.matches(&a));
+    x.updated(true, &a);
+    assert!(x.matches(&a));
+    assert!(!x.matches(&b));
+    assert!(!x.matches(&[0, 1, 2, 0, 2, 1]));
+    x.updated(false, &b);
+    assert!(!x.matches(&a) && !x.matches(&b));
+    x.updated(true, &b);
+    assert!(x.matches(&b) && !x.matches(&a));
+    assert!(!ActorIndexShadow::default().matches(&b)); // slot replacement
+}
+
 struct Buffers {
     vertex: BufferId,
     index: BufferId,
@@ -278,6 +308,7 @@ struct Buffers {
     bindings: Bindings,
     previous_vertices: Vec<Vertex>,
     previous_indices: Vec<u16>,
+    actor_indices: ActorIndexShadow,
     version: Option<super::prepared::Version>,
 }
 fn make_buffers(
@@ -321,6 +352,7 @@ fn make_buffers(
         },
         previous_vertices: Vec::new(),
         previous_indices: Vec::new(),
+        actor_indices: ActorIndexShadow::default(),
         version: None,
     }
 }
@@ -762,8 +794,11 @@ impl Gpu {
         let track_index = track_vertex || c.gpu_index_dedupe;
         let same_vertex = if let Some(v) = version { b.version.is_some_and(|old| old.identity == v.identity && old.vertices == v.vertices) }
             else { track_vertex && vertices_equal(&b.previous_vertices, &mesh.vertices) };
-        let same_index = if let Some(v) = version { b.version.is_some_and(|old| old.identity == v.identity && old.topology == v.topology) }
-            else { track_index && b.previous_indices == mesh.indices };
+        let track_actor_indices = c.actor_prop_cpu_fast && ring && !p.effect && version.is_some();
+        let same_index = if let Some(v) = version {
+            b.version.is_some_and(|old| old.identity == v.identity && old.topology == v.topology)
+                || (track_actor_indices && b.actor_indices.matches(&mesh.indices))
+        } else { track_index && b.previous_indices == mesh.indices };
         // Host oracle: upload every packet, so two arms differ in nothing the GL driver sees.
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let (same_vertex,same_index)=if crate::sim_maps::probe::force_uploads() {(false,false)} else {(same_vertex,same_index)};
@@ -811,6 +846,11 @@ impl Gpu {
             b.previous_vertices.extend_from_slice(&mesh.vertices);
         }
         if version.is_none() && track_index && !same_index { b.previous_indices.clone_from(&mesh.indices); }
+        if plan.index {
+            // Physical slot content, not a second version cache. Any writer
+            // outside the eligible path invalidates the remembered bytes.
+            b.actor_indices.updated(track_actor_indices, &mesh.indices);
+        }
         b.version = version;
         Ok(slot)
     }

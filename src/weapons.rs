@@ -981,6 +981,19 @@ fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Tran
         }
     }
 }
+fn skin_animated_prop(mesh: &Mesh, surface: Option<&tan::Surface>) {
+    // meshes_at() exposes mutable scratch geometry. Certify the length again
+    // because animate_meshes only overwrites the vertices covered by authored UVs.
+    #[cfg(feature="vita_renderer")]
+    if crate::render::vita_renderer::config().actor_prop_cpu_fast
+        && surface.is_some_and(|s| mesh.vertices.len() <= s.uv.len())
+    {
+        crate::render_fx::skin_opaque_prop_vertices(mesh);
+        return;
+    }
+    let _ = surface;
+    crate::render_fx::skin(mesh);
+}
 fn draw_mesh(mesh: &Mesh) {
     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
 }
@@ -1153,8 +1166,9 @@ impl Prop {
         }
         #[cfg(feature="vita_renderer")]
         if self.draw_occurrence(attachment, scale, fullbright, time, looping) { return; }
-        for mesh in self.animate(attachment, scale, fullbright, time, looping) {
-            crate::render_fx::skin(mesh);
+        let n = self.animate(attachment, scale, fullbright, time, looping).len();
+        for (i, mesh) in self.meshes[..n].iter().enumerate() {
+            skin_animated_prop(mesh, self.geometry.model.surfaces.get(i));
         }
     }
     /// Returns false when the draw is the plain one: lever off, outside single preparation,
@@ -1220,13 +1234,13 @@ impl Prop {
         }
         animate_meshes(&self.geometry, &mut entry.meshes, attachment, scale, fullbright, time, looping);
         memo.last = Some(index);
-        for mesh in &entry.meshes {
+        for (i, mesh) in entry.meshes.iter().enumerate() {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             if crate::sim_maps::probe::negative_control() == Some("prop-observe") {
                 crate::render_fx::skin_unchanged(mesh);
                 continue;
             }
-            crate::render_fx::skin(mesh);
+            skin_animated_prop(mesh, self.geometry.model.surfaces.get(i));
         }
         true
     }

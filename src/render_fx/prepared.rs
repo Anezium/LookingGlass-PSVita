@@ -168,7 +168,12 @@ impl Cache {
         }
         let g = Rc::get_mut(slot).unwrap();
         if !same_vertices || g.vertices.len() != mesh.vertices.len() {
-            g.mesh.vertices.clear(); g.mesh.vertices.extend(mesh.vertices.iter().map(|v| { let mut v=*v; v.color=color(&v); v }));
+            g.mesh.vertices.clear();
+            if alpha_variant.is_none() {
+                g.mesh.vertices.extend_from_slice(&mesh.vertices);
+            } else {
+                g.mesh.vertices.extend(mesh.vertices.iter().map(|v| { let mut v=*v; v.color=color(&v); v }));
+            }
         }
         // A replaced Rc needs both arrays even when only one generation changed.
         if !same_topology || g.indices != mesh.indices { g.mesh.indices.clone_from(&mesh.indices); }
@@ -182,6 +187,28 @@ impl Cache {
 mod tests {
     use super::*;
     fn mesh() -> Mesh { Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);4],indices:vec![0,1,2,0,2,3],texture:None}) }
+    #[test]
+    fn opaque_prop_observe_matches_both_alpha_variants() {
+        for alpha in [false, true] {
+            let mut raw = Cache::default();
+            let mut baseline = Cache::default();
+            let mut input = mesh();
+            let (mut prev_raw, mut prev_base) = (None, None);
+            for step in 0..6 {
+                match step {
+                    1 => input.vertices[0].position.x = -0.,
+                    3 => input.vertices[1].normal.y = f32::from_bits(0x7fc00001),
+                    4 => input.indices.swap(0, 1),
+                    _ => {}
+                }
+                let a = raw.observe(&input, None);
+                let b = baseline.observe(&input, Some(alpha));
+                assert_eq!(observed(&a, &prev_raw), observed(&b, &prev_base));
+                prev_raw = Some((a.clone(), a.version));
+                prev_base = Some((b.clone(), b.version));
+            }
+        }
+    }
     #[test]
     fn producer_publications_match_reference_and_keep_live_uv_and_packet_lifetimes() {
         for alpha in [false,true] {
