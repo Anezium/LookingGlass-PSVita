@@ -389,10 +389,21 @@ impl Bsp {
             let (vertices, indices) = self.face_slices(surface);
             return (vertices.to_vec(), indices.iter().map(|&i| i as u16).collect());
         }
-        let verts =
-            &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
+        self.patch_triangles_into(surface, &mut vertices, &mut indices);
+        (vertices, indices)
+    }
+
+    /// Keep the full vertex attributes and triangle order of `triangulate`.
+    pub(crate) fn patch_triangles_into(
+        &self, surface: &Surface, vertices: &mut Vec<MapVertex>, indices: &mut Vec<u16>,
+    ) {
+        debug_assert_eq!(surface.kind, 2);
+        vertices.clear();
+        indices.clear();
+        let verts =
+            &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
         for py in (0..surface.patch_height - 2).step_by(2) {
             for px in (0..surface.patch_width - 2).step_by(2) {
                 let base = vertices.len() as u16;
@@ -435,7 +446,6 @@ impl Bsp {
                 }
             }
         }
-        (vertices, indices)
     }
 
     /// Collision only needs the positions and indices of the tessellated patch.

@@ -1418,38 +1418,51 @@ fn draw_batch(
 }
 
 enum FaceIndices<'a> {
-    Borrowed(&'a [usize]),
-    Owned(Vec<u16>),
+    Bsp(&'a [usize]),
+    Triangulated(Cow<'a, [u16]>),
 }
 
 impl FaceIndices<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Borrowed(indices) => indices.len(),
-            Self::Owned(indices) => indices.len(),
+            Self::Bsp(indices) => indices.len(),
+            Self::Triangulated(indices) => indices.len(),
         }
     }
 
     fn append(&self, output: &mut Vec<u16>, offset: u16) {
         match self {
-            Self::Borrowed(indices) => output.extend(indices.iter().map(|&i| i as u16 + offset)),
-            Self::Owned(indices) => output.extend(indices.iter().map(|&i| i + offset)),
+            Self::Bsp(indices) => output.extend(indices.iter().map(|&i| i as u16 + offset)),
+            Self::Triangulated(indices) => output.extend(indices.iter().map(|&i| i + offset)),
         }
     }
 }
 
-fn scene_face<'a>(map: &'a Bsp, surface: &crate::bsp::Surface, borrow: bool)
-    -> (Cow<'a, [crate::bsp::MapVertex]>, FaceIndices<'a>)
-{
-    if borrow && surface.kind != 2 {
-        let (vertices, indices) = map.face_slices(surface);
-        (Cow::Borrowed(vertices), FaceIndices::Borrowed(indices))
-    } else {
-        let (vertices, indices) = map.triangulate(surface);
-        (Cow::Owned(vertices), FaceIndices::Owned(indices))
-    }
+#[derive(Default)]
+struct PatchFaceScratch {
+    vertices: Vec<crate::bsp::MapVertex>,
+    indices: Vec<u16>,
 }
 
+fn scene_face<'a>(
+    map: &'a Bsp, surface: &crate::bsp::Surface, scratch: Option<&'a mut PatchFaceScratch>,
+) -> (Cow<'a, [crate::bsp::MapVertex]>, FaceIndices<'a>) {
+    if let Some(scratch) = scratch {
+        if surface.kind == 2 {
+            map.patch_triangles_into(surface, &mut scratch.vertices, &mut scratch.indices);
+            (
+                Cow::Borrowed(&scratch.vertices),
+                FaceIndices::Triangulated(Cow::Borrowed(&scratch.indices)),
+            )
+        } else {
+            let (vertices, indices) = map.face_slices(surface);
+            (Cow::Borrowed(vertices), FaceIndices::Bsp(indices))
+        }
+    } else {
+        let (vertices, indices) = map.triangulate(surface);
+        (Cow::Owned(vertices), FaceIndices::Triangulated(Cow::Owned(indices)))
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -1466,17 +1479,25 @@ fn scene_face_borrow_preserves_vertices_and_offset_indices() -> Result<()> {
     for name in ["hedge3", "gvillage"] {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         let (mut patches, mut ordinary) = (0, 0);
+        let mut scratch = PatchFaceScratch::default();
         for surface in map.surfaces.iter().filter(|s| [1, 2, 3].contains(&s.kind)) {
-            let (before_v, before_i) = scene_face(&map, surface, false);
-            let (after_v, after_i) = scene_face(&map, surface, true);
+            let (before_v, before_i) = scene_face(&map, surface, None);
+            let packed_before = (scratch.vertices.as_ptr(), scratch.indices.as_ptr());
+            let fits = scratch.vertices.capacity() >= before_v.len()
+                && scratch.indices.capacity() >= before_i.len();
+            let (after_v, after_i) = scene_face(&map, surface, Some(&mut scratch));
             if surface.kind == 2 {
-                assert!(matches!(after_v, Cow::Owned(_)));
-                assert!(matches!(after_i, FaceIndices::Owned(_)));
+                assert!(matches!(after_v, Cow::Borrowed(_)));
+                assert!(matches!(after_i, FaceIndices::Triangulated(Cow::Borrowed(_))));
+                if fits {
+                    let FaceIndices::Triangulated(ref indices) = after_i else { unreachable!() };
+                    assert_eq!((after_v.as_ptr(), indices.as_ptr()), packed_before);
+                }
                 patches += 1;
             } else {
                 let (v, i) = map.face_slices(surface);
                 assert!(matches!(&after_v, Cow::Borrowed(vertices) if std::ptr::eq(*vertices, v)));
-                assert!(matches!(after_i, FaceIndices::Borrowed(indices) if std::ptr::eq(indices, i)));
+                assert!(matches!(after_i, FaceIndices::Bsp(indices) if std::ptr::eq(indices, i)));
                 ordinary += 1;
             }
             assert_eq!(before_v.len(), after_v.len());
@@ -2023,9 +2044,9 @@ impl Scene {
         let mut pending_layers = Vec::new();
         let mut planned_shaders = std::collections::BTreeSet::new();
         #[cfg(feature = "vita_renderer")]
-        let borrow_faces = vita_renderer::config().load_fast_r4;
+        let mut patch_scratch = vita_renderer::config().load_fast_r4.then(PatchFaceScratch::default);
         #[cfg(not(feature = "vita_renderer"))]
-        let borrow_faces = false;
+        let mut patch_scratch = None;
         for model in models {
             if world.traversal.ropes.iter().any(|r| r.model == model) {
                 continue;
@@ -2043,7 +2064,7 @@ impl Scene {
                 {
                     continue;
                 }
-                let (vertices, indices) = scene_face(&map, surface, borrow_faces);
+                let (vertices, indices) = scene_face(&map, surface, patch_scratch.as_mut());
                 if indices.len() == 0 {
                     continue;
                 }
@@ -2156,6 +2177,7 @@ impl Scene {
                 indices.append(&mut batch.mesh.indices, offset);
             }
         }
+        drop(patch_scratch);
         for (i, shader, spec, hide_portal) in pending_layers {
             let layers = load_layers(assets, shader, spec, &specs, &mut cache,
                 &fallback, &white, &mut missing, prep.as_mut())?;
