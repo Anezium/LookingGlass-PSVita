@@ -1507,6 +1507,9 @@ impl ModelArt {
     ) {
         let d = self.data.as_ref();
         self.blink.apply(&mut self.meshes, time, alive);
+        let stack_removals = crate::sim_maps::frame_alloc_fast();
+        let mut removed_inline: [Option<(usize, Option<Mesh>)>; 8] = Default::default();
+        let mut removed_count = 0;
         let mut removed = Vec::new();
         for (i, surface) in d.skeleton.surfaces.iter().enumerate() {
             let mut hidden = d
@@ -1532,7 +1535,13 @@ impl ModelArt {
                 };
             }
             if hidden {
-                removed.push((i, self.meshes[i].take()));
+                let entry = (i, self.meshes[i].take());
+                if stack_removals && removed_count < removed_inline.len() {
+                    removed_inline[removed_count] = Some(entry);
+                    removed_count += 1;
+                } else {
+                    removed.push(entry);
+                }
             }
         }
         // Visibility/lighting remains identical even when owned worker publications
@@ -1569,7 +1578,7 @@ impl ModelArt {
             *visible = skin_visible && mesh.is_some();
         }
         // ModelArt instances are shared by many actors. Always restore every mesh.
-        for (i, mesh) in removed {
+        for (i, mesh) in removed_inline.into_iter().flatten().chain(removed) {
             self.meshes[i] = mesh;
         }
         if !attachments || crate::character::skinning::overlap::gather_only() {

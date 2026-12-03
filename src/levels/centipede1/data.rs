@@ -138,15 +138,25 @@ impl Data {
         crate::cinematic::Camera::look(p.translation, p.translation + p.rotation * Vec3::X * 100.)
     }
 }
+impl Data {
+    fn clip_timing(&self, model: &str, clip: &str) -> (f32, f32, f32) {
+        if crate::sim_maps::frame_alloc_fast() {
+            if let Some(key) = crate::chess::clip_key(model, clip) {
+                return self.clips[key.as_str()];
+            }
+        }
+        self.clips[&format!("{model}/{clip}")]
+    }
+}
 impl Timing for Data {
     fn duration(&self, m: &str, c: &str) -> f32 {
-        self.clips[&format!("{m}/{c}")].0
+        self.clip_timing(m,c).0
     }
     fn frame(&self, m: &str, c: &str) -> f32 {
-        self.clips[&format!("{m}/{c}")].1
+        self.clip_timing(m,c).1
     }
     fn speed(&self, m: &str, c: &str) -> f32 {
-        self.clips[&format!("{m}/{c}")].2
+        self.clip_timing(m,c).2
     }
 }
 fn chain(map: &Bsp, first: &str) -> Result<Vec<Transform>> {

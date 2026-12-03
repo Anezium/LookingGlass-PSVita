@@ -546,12 +546,25 @@ impl State {
                 b.life > 0.
             });
         }
-        let enemies = ctx
-            .targets
-            .iter()
-            .copied()
-            .filter(eligible)
-            .collect::<Vec<_>>();
+        let enemies_heap;
+        let mut enemies_stack = [Target { id: ALICE, center: Vec3::ZERO, half: Vec3::ZERO }; 64];
+        let enemies: &[Target] = if !crate::sim_maps::frame_alloc_fast() {
+            enemies_heap = ctx.targets.iter().copied().filter(eligible).collect::<Vec<_>>();
+            &enemies_heap
+        } else if !(world_active && (self.demon.is_some() || self.bolts.iter().any(|b| !b.hostile))
+            || real_active && !self.dice.is_empty()) {
+            &[]
+        } else if ctx.targets.len() <= enemies_stack.len() {
+            let mut n = 0;
+            for t in ctx.targets.iter().copied().filter(eligible) {
+                enemies_stack[n] = t;
+                n += 1;
+            }
+            &enemies_stack[..n]
+        } else {
+            enemies_heap = ctx.targets.iter().copied().filter(eligible).collect::<Vec<_>>();
+            &enemies_heap
+        };
         let alice = Target {
             id: ALICE,
             center: eye - Vec3::Z * 22.,
@@ -564,7 +577,7 @@ impl State {
                 let targets = if b.hostile {
                     std::slice::from_ref(&alice)
                 } else {
-                    &enemies
+                    enemies
                 };
                 let contact = combat::contact(
                     &Context {
@@ -714,7 +727,7 @@ impl State {
             } else if d.hostile {
                 std::slice::from_ref(&alice)
             } else {
-                &enemies
+                enemies
             };
             let center = d.center();
             let attacking = !matches!(d.phase, Phase::Idle | Phase::Move);

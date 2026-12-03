@@ -120,7 +120,6 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision/sah_probe.rs:7` | `QUERIES` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
 | `src/collision.rs:205` | `thread_local!` | cache | Model hull construction borrows bounded transient vectors on the executing thread. Enabled only on the game thread, and emptied on owner-side unload. |
 | `src/collision.rs:206` | `HULL_SCRATCH` | cache | Local hull construction only, never publishes or borrows a scene. Retained capacity is limited and emptied on owner unload. |
-| `src/collision.rs:3186` | `thread_local!` | state | Test-only collider log. No production state. |
 | `src/collision.rs:685` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 686. |
 | `src/collision.rs:691` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 692. |
 | `src/collision.rs:695` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |

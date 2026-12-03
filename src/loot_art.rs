@@ -137,7 +137,6 @@ impl Art {
         );
         for mesh in meshes {
             let uv: Vec<_> = mesh.vertices.iter().map(|v| v.uv).collect();
-            let mut queued = Vec::new();
             #[allow(unused_mut)]
             let mut limit = self.layers[i].len();
             #[cfg(feature = "vita_renderer")]
@@ -145,6 +144,7 @@ impl Art {
                 limit = limit.min(crate::render::vita_renderer::config().actor_max_layers);
                 crate::render_fx::retained::count("vita_fx_dropped_layers", (self.layers[i].len() - limit) as u64);
             }
+            let mut queued = crate::render_fx::frame_passes(limit);
             for layer in &self.layers[i][..limit] {
                 for (v, &base) in mesh.vertices.iter_mut().zip(&uv) {
                     v.uv = layer.spec.view_uv(
@@ -158,7 +158,7 @@ impl Art {
                 mesh.texture = Some(layer.texture.clone());
                 if crate::render_fx::active() {
                     if let Ok(p) = crate::render_fx::pass(
-                        crate::render_fx::copy_mesh(mesh),
+                        crate::render_fx::copy_frame_mesh(mesh),
                         &layer.spec,
                         true,
                         false,

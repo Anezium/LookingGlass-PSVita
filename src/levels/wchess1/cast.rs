@@ -351,13 +351,14 @@ impl Realm {
             damage: std::mem::take(&mut self.saved.damage),
             ..Default::default()
         };
+        let scratch = crate::sim_maps::frame_alloc_fast();
         let roster: Vec<_> = self
             .saved
             .cast
             .iter()
             .map(|a| {
                 (
-                    a.name.clone(),
+                    (!scratch).then(|| a.name.clone()),
                     a.white,
                     a.piece.active && a.piece.health > 0.,
                     a.piece.target(a.id()),
@@ -365,8 +366,15 @@ impl Realm {
                 )
             })
             .collect();
+        // Find explicit opponents against the same immutable pre-update roster.
+        // Names need not be cloned merely to survive the mutable cast traversal.
+        let forced_ids: Vec<_> = if scratch {
+            self.saved.cast.iter().map(|a| a.foe.as_ref().and_then(|name| {
+                self.saved.cast.iter().zip(&roster).position(|(other, row)| row.2 && &other.name == name)
+            })).collect()
+        } else { Vec::new() };
         let mut hits = Vec::new();
-        for a in &mut self.saved.cast {
+        for (index, a) in self.saved.cast.iter_mut().enumerate() {
             if a.walk.is_some() {
                 continue;
             }
@@ -405,10 +413,11 @@ impl Realm {
                     }
                 }
             }
-            let forced = a
-                .foe
-                .as_ref()
-                .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
+            let forced = if scratch {
+                forced_ids[index].map(|i| &roster[i])
+            } else {
+                a.foe.as_ref().and_then(|n| roster.iter().find(|r| r.0.as_ref() == Some(n) && r.2))
+            };
             let foe = forced.or_else(|| {
                 roster
                     .iter()

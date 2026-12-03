@@ -152,6 +152,22 @@ pub fn copy_mesh(m: &Mesh) -> Mesh {
         texture: m.texture.clone(),
     })
 }
+/// Only for mesh copies submitted and consumed in this retained frame.
+pub(crate) fn copy_frame_mesh(m: &Mesh) -> Mesh {
+    #[cfg(feature="vita_renderer")]
+    if frame_alloc::enabled() && retained_active() {
+        let (vertices, indices) = frame_alloc::geometry(&m.vertices, &m.indices);
+        return Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity,
+            surface: m.surface.clone(), vertices, indices, texture: m.texture.clone() });
+    }
+    copy_mesh(m)
+}
+pub(crate) fn frame_passes(len: usize) -> Vec<Pass> {
+    #[cfg(feature="vita_renderer")]
+    if frame_alloc::enabled() && retained_active() { return frame_alloc::passes(len); }
+    let _ = len;
+    Vec::new()
+}
 pub fn active() -> bool {
     FRAME.with(|f| f.borrow().active)
 }
@@ -719,7 +735,7 @@ pub fn effect(mesh: &Mesh, blend: Blend) {
         draw_mesh(mesh);
         return;
     }
-    let mesh = copy_mesh(mesh);
+    let mesh = copy_frame_mesh(mesh);
     // Source-alpha/additive is equivalent to the former shader's premultiply,
     // including the texture alpha (not only the vertex fade).
     let blend = if blend == Blend::Add {
@@ -738,7 +754,10 @@ pub fn effect(mesh: &Mesh, blend: Blend) {
         Appearance::default(),
     ) {
         #[cfg(feature="vita_renderer")] {p.effect=true;}
-        submit(vec![p], true);
+        let mut passes = frame_passes(1);
+        // Keep the old exact-capacity one-packet path with the key off.
+        if passes.capacity() == 0 { passes = vec![p]; } else { passes.push(p); }
+        submit(passes, true);
     }
 }
 /// A producer publication already owns its persistent CPU arrays.
