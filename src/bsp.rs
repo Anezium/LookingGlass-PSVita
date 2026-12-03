@@ -50,8 +50,23 @@ pub struct Fog {
     pub shader: String,
     pub brush: usize,
 }
+/// Process-local identity of one parsed BSP. Unlike a pointer, this survives moves
+/// and cannot alias a different parse after a map is dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Identity(u32);
+
+impl Identity {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        Self(NEXT.fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .expect("BSP identity space exhausted"))
+    }
+}
+
 #[derive(Debug)]
 pub struct Bsp {
+    pub(crate) identity: Identity,
     pub visibility: crate::visibility::Visibility,
     pub difficulty: crate::powerups::Difficulty,
     pub models: Vec<Model>,
@@ -289,6 +304,7 @@ impl Bsp {
             surfaces.len(),
         )?;
         Ok(Self {
+            identity: Identity::new(),
             visibility,
             difficulty: Default::default(),
             models,
@@ -341,19 +357,23 @@ impl Bsp {
         )
     }
 
+    /// Slices for an ordinary BSP face. Its indices are relative to its first vertex.
+    pub(crate) fn face_slices(&self, surface: &Surface) -> (&[MapVertex], &[usize]) {
+        debug_assert_ne!(surface.kind, 2);
+        (
+            &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count],
+            &self.indices[surface.first_index..surface.first_index + surface.index_count],
+        )
+    }
+
     /// Convert quadratic control grids to explicit triangles; ordinary faces use relative indices.
     pub fn triangulate(&self, surface: &Surface) -> (Vec<MapVertex>, Vec<u16>) {
+        if surface.kind != 2 {
+            let (vertices, indices) = self.face_slices(surface);
+            return (vertices.to_vec(), indices.iter().map(|&i| i as u16).collect());
+        }
         let verts =
             &self.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
-        if surface.kind != 2 {
-            return (
-                verts.to_vec(),
-                self.indices[surface.first_index..surface.first_index + surface.index_count]
-                    .iter()
-                    .map(|&i| i as u16)
-                    .collect(),
-            );
-        }
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         for py in (0..surface.patch_height - 2).step_by(2) {

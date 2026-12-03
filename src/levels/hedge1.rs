@@ -74,12 +74,15 @@ pub struct Maze {
 }
 impl Maze {
     fn load(map: &Bsp) -> Result<Self> {
+        Self::load_with_player(map, None)
+    }
+    fn load_with_player(map: &Bsp, player: Option<&World>) -> Result<Self> {
         Ok(Self {
             saved: Saved {
                 version: 1,
                 ..Default::default()
             },
-            data: data::Data::load(map)?,
+            data: data::Data::load(map, player)?,
             companions: vec![],
             actors: vec![],
         })
@@ -282,7 +285,7 @@ impl LevelController for Maze {
 pub static REGISTRATION: Registration = Registration {
     id: "hedge1",
     applies: |m, e| super::first_visit(m, e, "hedge1"),
-    load: |_, m, _, _| Ok(Box::new(Maze::load(m)?)),
+    load: |_, m, player, _| Ok(Box::new(Maze::load_with_player(m, player)?)),
     art: None,
     owns_submodel: |m, e| m == "hedge1" && e.get("classname").is_some_and(|s| s == "func_door"),
     owns_npc: |_, _| false,

@@ -62,9 +62,9 @@ pub(super) fn answer(n: &str) -> Option<(usize, bool)> {
     }
 }
 impl Data {
-    pub fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
+    pub fn load(a: &mut Assets, map: &Bsp, player: Option<&World>) -> Result<Self> {
         let mut points = BTreeMap::new();
-        let world = World::from_bsp(map)?;
+        let world = World::player_footing(map, player)?;
         let actor_world = World::actor_world(map)?;
         for name in [
             "black_sky",

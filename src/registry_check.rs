@@ -231,7 +231,7 @@ impl LevelController for Probe {
         self
     }
 }
-fn never(_: &mut Assets, _: &Bsp, _: &str, _: Option<&str>) -> Result<Box<dyn LevelController>> {
+fn never(_: &mut Assets, _: &Bsp, _: Option<&crate::collision::World>, _: Option<&str>) -> Result<Box<dyn LevelController>> {
     unreachable!("the probe is injected, never loaded")
 }
 /// Never in `LEVELS`: `applies` is false for every visit.

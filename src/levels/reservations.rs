@@ -682,7 +682,7 @@ mod tests {
             self
         }
     }
-    fn load(_: &mut Assets, _: &Bsp, _: &str, _: Option<&str>) -> Result<Box<dyn LevelController>> {
+    fn load(_: &mut Assets, _: &Bsp, _: Option<&crate::collision::World>, _: Option<&str>) -> Result<Box<dyn LevelController>> {
         Ok(Box::new(Probe))
     }
     fn nothing(_: &mut Assets) -> Result<()> {

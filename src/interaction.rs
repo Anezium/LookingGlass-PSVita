@@ -600,7 +600,7 @@ impl Interactions {
                 d.locked = false;
             }
         }
-        self.load_levels(assets, map, name, entry)?;
+        self.load_levels(assets, map, name, entry, player)?;
         self.configure_events(map)?;
         Ok(())
     }
@@ -2736,6 +2736,7 @@ pub(crate) mod tests {
             ("origin".into(), "0 100 0".into()),
         ]);
         Bsp {
+            identity: crate::bsp::Identity::new(),
             visibility: Default::default(),
             difficulty: Default::default(),
             models: boxes

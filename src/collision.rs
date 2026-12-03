@@ -1126,7 +1126,18 @@ pub struct World {
     pub max: Vec3,
 }
 #[derive(Clone, Copy, Debug)]
-struct StaticSource { mask: i32, accelerate: bool, released: bool }
+struct StaticSource {
+    bsp: Option<crate::bsp::Identity>,
+    mask: i32,
+    accelerate: bool,
+    released: bool,
+    drained: bool,
+}
+impl StaticSource {
+    fn live_player(self) -> bool {
+        self.mask == PLAYER_MASK && self.accelerate && !self.released && !self.drained
+    }
+}
 
 /// Only map-derived data crosses a restore. Traversal has live enable flags,
 /// and none of the dynamic geometry, counters or caches is carried over.
@@ -1212,6 +1223,12 @@ fn sah_switch() -> bool {
 fn load_fast_r3() -> bool {
     #[cfg(feature = "vita_renderer")]
     { crate::render::vita_renderer::config().load_fast_r3 }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+fn load_fast_r4() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().load_fast_r4 }
     #[cfg(not(feature = "vita_renderer"))]
     { false }
 }
@@ -1676,29 +1693,34 @@ impl World {
         Self::from_bsp_mask(map, PLAYER_MASK, true)
     }
 
-    /// The caller supplies the player world constructed from this very BSP.
-    /// Only the immutable geometry is shared. In particular, a camera query
-    /// must never inherit the player's moving colliders, traversal or caches.
     pub(crate) fn player_camera(map: &Bsp, player: Option<&Self>) -> Result<Self> {
         #[cfg(feature = "vita_renderer")]
         let reuse = crate::render::vita_renderer::config().load_fast_r2;
         #[cfg(not(feature = "vita_renderer"))]
         let reuse = false;
-        if reuse {
-            if let Some(player) = player.filter(|world| world.static_source.is_some_and(|s|
-                s.mask == PLAYER_MASK && s.accelerate && !s.released))
-            {
-                crate::phase_census::solid_publication();
-                let _memory = crate::allocation_census::Scope::new(3);
-                let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
-                    geometry: player.static_geometry.clone(),
-                    liquids: player.liquids.clone(),
-                    brush_count: player.brush_count,
-                    patch_count: player.patch_count,
-                })?;
-                eprintln!("[lg/collision] pool_camera_static=reused hulls={}", world.static_geometry.hulls.len());
-                return Ok(world);
-            }
+        Self::secondary_player(map, player.filter(|_| reuse), "pool_camera_static")
+    }
+
+    pub(crate) fn player_footing(map: &Bsp, player: Option<&Self>) -> Result<Self> {
+        Self::secondary_player(map, player.filter(|_| load_fast_r4()), "player_footing_static")
+    }
+
+    /// Keep a fresh traversal, moving colliders, obstacles and caches. Only share
+    /// immutable geometry when the donor still has the matching BSP's static data.
+    fn secondary_player(map: &Bsp, player: Option<&Self>, label: &str) -> Result<Self> {
+        if let Some(player) = player.filter(|world| world.static_source.is_some_and(|s|
+            s.live_player() && s.bsp == Some(map.identity)))
+        {
+            crate::phase_census::solid_publication();
+            let _memory = crate::allocation_census::Scope::new(3);
+            let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                geometry: player.static_geometry.clone(),
+                liquids: player.liquids.clone(),
+                brush_count: player.brush_count,
+                patch_count: player.patch_count,
+            })?;
+            eprintln!("[lg/collision] {label}=reused hulls={}", world.static_geometry.hulls.len());
+            return Ok(world);
         }
         Self::from_bsp(map)
     }
@@ -1707,8 +1729,8 @@ impl World {
     /// drop it before loading and must exclude `legacy_overlap()`, which keeps it
     /// alive as a rollback resource.
     pub(crate) fn take_retry_collision(&mut self) -> Option<RetryCollision> {
-        self.static_source.filter(|source|
-            source.mask == PLAYER_MASK && source.accelerate && !source.released)?;
+        let source = self.static_source.as_mut().filter(|source| source.live_player())?;
+        source.drained = true;
         Some(RetryCollision {
             geometry: self.static_geometry.clone(),
             liquids: std::mem::take(&mut self.liquids),
@@ -1834,7 +1856,10 @@ impl World {
         let _r13_memory = crate::allocation_census::Scope::new(3);
         let (hulls, _, _) = Self::map_hulls(map, source.mask)?;
         self.static_geometry = StaticGeometry::shared_or_built(hulls, source.accelerate);
-        self.static_source = Some(StaticSource { released: false, ..source });
+        // The liquids survived the release. A reparse can restore the old world
+        // for its caller, but cannot certify it as a donor for another world.
+        let bsp = source.bsp.filter(|id| *id == map.identity);
+        self.static_source = Some(StaticSource { bsp, released: false, ..source });
         Ok(())
     }
     #[cfg(test)]
@@ -1876,7 +1901,9 @@ impl World {
             liquids,
             dynamic_liquids: Vec::new(),
             static_geometry,
-            static_source: Some(StaticSource { mask, accelerate, released: false }),
+            static_source: Some(StaticSource {
+                bsp: Some(map.identity), mask, accelerate, released: false, drained: false,
+            }),
             brush_count,
             patch_count,
             min: map.world_min,

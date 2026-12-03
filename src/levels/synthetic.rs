@@ -206,7 +206,7 @@ fn check_open(
     ensure!(c.state.open, "The lever reset on reload");
     Ok(())
 }
-fn nowhere(_: &mut Assets, _: &Bsp, _: &str, _: Option<&str>) -> Result<Box<dyn LevelController>> {
+fn nowhere(_: &mut Assets, _: &Bsp, _: Option<&crate::collision::World>, _: Option<&str>) -> Result<Box<dyn LevelController>> {
     unreachable!("the unit tests inject the controller")
 }
 pub static REGISTRATION: Registration = Registration {

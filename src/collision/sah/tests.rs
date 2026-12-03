@@ -484,6 +484,7 @@ fn fast_collision_matches_curved_patch() -> anyhow::Result<()> {
         })
         .collect();
     let map = Bsp {
+        identity: crate::bsp::Identity::new(),
         vertices,
         surfaces: vec![Surface {
             shader: 0,
@@ -564,8 +565,9 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         for mask in [PLAYER_MASK, 1 | 0x20000] {
             // Both worlds must actually build all fields, including the accelerators.
-            let build = |fast, prefix, round_two, round_three| with_config(|c| {
+            let build = |fast, prefix, round_two, round_three, round_four| with_config(|c| {
                 c.load_fast_r3 = round_three;
+                c.load_fast_r4 = round_four;
                 c.load_fast_r2 = round_two;
                 c.collision_build_fast = fast;
                 c.collision_sah_prefix = prefix;
@@ -573,24 +575,24 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
                 c.collision_sah = true;
                 c.sim_flight_memo = true;
             }, || World::from_bsp_mask(&map, mask, true));
-            let base = build(false, false, false, false)?;
-            let r2 = build(true, true, true, false)?;
-            let fast = build(true, true, true, true)?;
+            let base = build(false, false, false, false, false)?;
+            let r2 = build(true, true, true, false, false)?;
+            let fast = build(true, true, true, true, false)?;
+            let round_four = build(true, true, true, true, true)?;
             assert_same_geometry(&base.static_geometry, &r2.static_geometry);
             println!("Comparing {name} mask={mask:#x}");
-            assert_eq!(base.brush_count, fast.brush_count);
-            assert_eq!(base.patch_count, fast.patch_count);
-            assert_eq!(bounds_bits(Bounds { min: base.min, max: base.max }),
-                       bounds_bits(Bounds { min: fast.min, max: fast.max }));
-            assert_eq!(base.liquids.len(), fast.liquids.len());
-            for ((kind, a), (other_kind, b)) in base.liquids.iter().zip(&fast.liquids) {
-                assert_eq!(kind, other_kind);
-                assert!(same_bits(std::slice::from_ref(a), std::slice::from_ref(b)));
+            for candidate in [&fast, &round_four] {
+                assert_eq!(base.brush_count, candidate.brush_count);
+                assert_eq!(base.patch_count, candidate.patch_count);
+                assert_eq!(bounds_bits(Bounds { min: base.min, max: base.max }),
+                           bounds_bits(Bounds { min: candidate.min, max: candidate.max }));
+                assert_eq!(base.liquids.len(), candidate.liquids.len());
+                for ((kind, a), (other_kind, b)) in base.liquids.iter().zip(&candidate.liquids) {
+                    assert_eq!(kind, other_kind);
+                    assert!(same_bits(std::slice::from_ref(a), std::slice::from_ref(b)));
+                }
+                assert_same_geometry(&base.static_geometry, &candidate.static_geometry);
             }
-
-            let a = &base.static_geometry;
-            let b = &fast.static_geometry;
-            assert_same_geometry(a, b);
             if mask == PLAYER_MASK {
                 let camera = with_config(|c| c.load_fast_r2 = true,
                     || World::player_camera(&map, Some(&fast)))?;
@@ -603,7 +605,7 @@ fn fast_collision_matches_every_map() -> anyhow::Result<()> {
                 }
                 assert!(camera.dynamic.is_empty() && camera.settled_supports.is_empty());
             }
-            println!("PASS fast collision {name} mask={mask:#x} hulls={}", a.hulls.len());
+            println!("PASS fast collision {name} mask={mask:#x} hulls={}", base.static_geometry.hulls.len());
         }
     }
     Ok(())
@@ -699,6 +701,86 @@ fn round_two_pool_routes_keep_the_camera_and_rabbit_worlds_distinct() -> anyhow:
         let fallback = World::player_camera(&map, Some(&fresh))?;
         assert!(!std::sync::Arc::ptr_eq(&fallback.static_geometry, &fresh.static_geometry));
         assert_same_geometry(&fallback.static_geometry, &world.static_geometry);
+        Ok(())
+    })
+}
+
+
+#[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+#[test]
+fn round_four_keep_and_hedge1_share_only_same_mask_footing() -> anyhow::Result<()> {
+    use crate::render::vita_renderer::with_config;
+    use std::sync::Arc;
+    let Some(mut assets) = shipped_assets() else { return Ok(()); };
+    for name in ["keep", "hedge1"] {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        let config = |fast| move |c: &mut crate::render::vita_renderer::Config| {
+            c.load_fast_r4 = fast;
+            c.collision_geometry_share = false;
+            c.collision_sah = true;
+        };
+        with_config(config(true), || -> anyhow::Result<()> {
+            let mut player = World::from_bsp(&map)?;
+            let baseline = with_config(config(false),
+                || World::player_footing(&map, Some(&player)))?;
+            assert!(!Arc::ptr_eq(&baseline.static_geometry, &player.static_geometry));
+
+            player.set_dynamic(vec![Collider::box_bounds(-Vec3::ONE, Vec3::ONE)]);
+            player.query_cache_active.set(true);
+            let footing = World::player_footing(&map, Some(&player))?;
+            assert!(Arc::ptr_eq(&footing.static_geometry, &player.static_geometry));
+            assert!(footing.dynamic.is_empty() && !footing.query_cache_active.get());
+            assert_same_geometry(&baseline.static_geometry, &footing.static_geometry);
+            assert_eq!(probe(&baseline), probe(&footing));
+
+            let actor = World::actor_world(&map)?;
+            let fallback = World::player_footing(&map, Some(&actor))?;
+            assert!(!Arc::ptr_eq(&fallback.static_geometry, &actor.static_geometry));
+            assert_same_geometry(&baseline.static_geometry, &fallback.static_geometry);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+#[test]
+fn secondary_player_refuses_other_bsp_and_drained_donors() -> anyhow::Result<()> {
+    use crate::render::vita_renderer::with_config;
+    use std::sync::Arc;
+    let Some(mut assets) = shipped_assets() else { return Ok(()); };
+    let bytes = assets.read("maps/potears1.bsp")?;
+    let map = Bsp::parse(&bytes)?;
+    let reparse = Bsp::parse(&bytes)?;
+    let other = Bsp::parse(&assets.read("maps/keep.bsp")?)?;
+    with_config(|c| {
+        c.load_fast_r2 = true;
+        c.load_fast_r4 = true;
+        c.collision_geometry_share = false;
+    }, || {
+        let mut player = World::from_bsp(&map)?;
+        let liquid_count = player.liquids.len();
+        assert!(liquid_count > 0);
+        for create in [World::player_camera, World::player_footing] {
+            for target in [&reparse, &other] {
+                let fresh = World::from_bsp(target)?;
+                let refused = create(target, Some(&player))?;
+                assert!(!Arc::ptr_eq(&refused.static_geometry, &player.static_geometry));
+                assert_same_geometry(&fresh.static_geometry, &refused.static_geometry);
+            }
+        }
+
+        let retry = player.take_retry_collision().expect("live donor");
+        assert!(player.liquids.is_empty() && player.take_retry_collision().is_none());
+        for create in [World::player_camera, World::player_footing] {
+            let refused = create(&map, Some(&player))?;
+            assert!(!Arc::ptr_eq(&refused.static_geometry, &player.static_geometry));
+            assert_eq!(refused.liquids.len(), liquid_count);
+        }
+        let restored = World::from_bsp_retry(&reparse, Some(retry))?;
+        let camera = World::player_camera(&reparse, Some(&restored))?;
+        assert!(Arc::ptr_eq(&restored.static_geometry, &camera.static_geometry));
+        assert_eq!(camera.liquids.len(), liquid_count);
         Ok(())
     })
 }

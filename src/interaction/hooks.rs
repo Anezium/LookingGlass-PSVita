@@ -111,9 +111,10 @@ impl Interactions {
         map: &Bsp,
         name: &str,
         entry: Option<&str>,
+        player: Option<&World>,
     ) -> Result<()> {
         let serving = levels::serving(name, entry).collect::<Vec<_>>();
-        self.load_levels_from(name, serving, |reg| (reg.load)(assets, map, name, entry))?;
+        self.load_levels_from(name, serving, |reg| (reg.load)(assets, map, player, entry))?;
         // A registered mover may own a rotating door as part of a scene. Keep its
         // stable save identity, but leave both its pose and collision to that owner.
         for door in &mut self.doors {
@@ -688,7 +689,7 @@ mod tests {
     fn nowhere(
         _: &mut Assets,
         _: &Bsp,
-        _: &str,
+        _: Option<&World>,
         _: Option<&str>,
     ) -> Result<Box<dyn LevelController>> {
         unreachable!("the unit tests inject the controller")

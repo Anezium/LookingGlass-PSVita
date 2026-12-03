@@ -14,6 +14,7 @@ use crate::{
     texture,
 };
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use macroquad::{
     miniquad::{
         BlendFactor, BlendState, BlendValue, Comparison, Equation, PipelineParams, ShaderSource,
@@ -1416,6 +1417,81 @@ fn draw_batch(
     }
 }
 
+enum FaceIndices<'a> {
+    Borrowed(&'a [usize]),
+    Owned(Vec<u16>),
+}
+
+impl FaceIndices<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(indices) => indices.len(),
+            Self::Owned(indices) => indices.len(),
+        }
+    }
+
+    fn append(&self, output: &mut Vec<u16>, offset: u16) {
+        match self {
+            Self::Borrowed(indices) => output.extend(indices.iter().map(|&i| i as u16 + offset)),
+            Self::Owned(indices) => output.extend(indices.iter().map(|&i| i + offset)),
+        }
+    }
+}
+
+fn scene_face<'a>(map: &'a Bsp, surface: &crate::bsp::Surface, borrow: bool)
+    -> (Cow<'a, [crate::bsp::MapVertex]>, FaceIndices<'a>)
+{
+    if borrow && surface.kind != 2 {
+        let (vertices, indices) = map.face_slices(surface);
+        (Cow::Borrowed(vertices), FaceIndices::Borrowed(indices))
+    } else {
+        let (vertices, indices) = map.triangulate(surface);
+        (Cow::Owned(vertices), FaceIndices::Owned(indices))
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn scene_face_borrow_preserves_vertices_and_offset_indices() -> Result<()> {
+    let Some(data) = std::env::var_os("LOOKING_GLASS_TEST_DATA") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&data))?;
+    let bits = |v: &crate::bsp::MapVertex| (
+        v.position.to_array().map(f32::to_bits),
+        v.normal.to_array().map(f32::to_bits),
+        v.uv.to_array().map(f32::to_bits),
+        v.light_uv.to_array().map(f32::to_bits),
+        v.color,
+    );
+    for name in ["hedge3", "gvillage"] {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        let (mut patches, mut ordinary) = (0, 0);
+        for surface in map.surfaces.iter().filter(|s| [1, 2, 3].contains(&s.kind)) {
+            let (before_v, before_i) = scene_face(&map, surface, false);
+            let (after_v, after_i) = scene_face(&map, surface, true);
+            if surface.kind == 2 {
+                assert!(matches!(after_v, Cow::Owned(_)));
+                assert!(matches!(after_i, FaceIndices::Owned(_)));
+                patches += 1;
+            } else {
+                let (v, i) = map.face_slices(surface);
+                assert!(matches!(&after_v, Cow::Borrowed(vertices) if std::ptr::eq(*vertices, v)));
+                assert!(matches!(after_i, FaceIndices::Borrowed(indices) if std::ptr::eq(indices, i)));
+                ordinary += 1;
+            }
+            assert_eq!(before_v.len(), after_v.len());
+            assert!(before_v.iter().map(bits).eq(after_v.iter().map(bits)));
+            assert_eq!(before_i.len(), after_i.len());
+            let (mut before, mut after) = (vec![8, 7, 6], vec![8, 7, 6]);
+            before_i.append(&mut before, 9);
+            after_i.append(&mut after, 9);
+            assert_eq!(before, after);
+        }
+        assert!(patches > 0 && ordinary > 0, "{name}");
+    }
+    Ok(())
+}
+
 impl Scene {
     pub(crate) fn map_mut(&mut self) -> &mut Bsp {
         Arc::get_mut(&mut self.map).expect("map is not shared while the level loads")
@@ -1946,6 +2022,10 @@ impl Scene {
         let mut prep = texture_prep::Prep::begin();
         let mut pending_layers = Vec::new();
         let mut planned_shaders = std::collections::BTreeSet::new();
+        #[cfg(feature = "vita_renderer")]
+        let borrow_faces = vita_renderer::config().load_fast_r4;
+        #[cfg(not(feature = "vita_renderer"))]
+        let borrow_faces = false;
         for model in models {
             if world.traversal.ropes.iter().any(|r| r.model == model) {
                 continue;
@@ -1963,8 +2043,8 @@ impl Scene {
                 {
                     continue;
                 }
-                let (vertices, indices) = map.triangulate(surface);
-                if indices.is_empty() {
+                let (vertices, indices) = scene_face(&map, surface, borrow_faces);
+                if indices.len() == 0 {
                     continue;
                 }
                 let min = vertices
@@ -2073,10 +2153,7 @@ impl Scene {
                         0.,
                     ),
                 }));
-                batch
-                    .mesh
-                    .indices
-                    .extend(indices.iter().map(|i| i + offset));
+                indices.append(&mut batch.mesh.indices, offset);
             }
         }
         for (i, shader, spec, hide_portal) in pending_layers {

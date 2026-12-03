@@ -15,7 +15,7 @@ pub(super) struct Data {
     pub portal_landing: Vec3,
 }
 impl Data {
-    pub fn load(map: &Bsp) -> Result<Self> {
+    pub fn load(map: &Bsp, player: Option<&World>) -> Result<Self> {
         ensure!(
             map.entities[21]["spawnflags"] == "12" && map.entities[21]["thread"] == "SeekHold",
             "Maze Hold response changed"
@@ -80,7 +80,7 @@ impl Data {
         let portal_origin =
             crate::interaction::vector(&destination["origin"]).context("Portal origin")?;
         let yaw = destination["angle"].parse::<f32>()?.to_radians();
-        let world = World::from_bsp(map)?;
+        let world = World::player_footing(map, player)?;
         // The supplied marker lies in the solid teleporter2_1red patch. Place the
         // player's body just in front of that sheet along the marker's facing.
         // This bounded, map-specific correction preserves the surrounding walls.

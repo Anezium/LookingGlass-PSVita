@@ -222,9 +222,12 @@ struct Keep {
 }
 impl Keep {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
+        Self::load_with_player(a, map, None)
+    }
+    fn load_with_player(a: &mut Assets, map: &Bsp, player: Option<&World>) -> Result<Self> {
         let mut k = Self {
             saved: Saved::default(),
-            data: data::Data::load(a, map)?,
+            data: data::Data::load(a, map, player)?,
             motion: motion::Motion::load(map)?,
         };
         k.motion.rebuild(map, &k.saved)?;
@@ -709,7 +712,7 @@ impl LevelController for Keep {
 pub static REGISTRATION: Registration = Registration {
     id: "keep",
     applies: |m, e| super::first_visit(m, e, "keep"),
-    load: |a, m, _, _| Ok(Box::new(Keep::load(a, m)?)),
+    load: |a, m, player, _| Ok(Box::new(Keep::load_with_player(a, m, player)?)),
     art: Some(|a, _, _| Ok(Box::new(art::Art::load(a)?))),
     owns_submodel: |m, e| m == "keep" && motion::owned(e),
     owns_npc: |n, _| {

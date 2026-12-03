@@ -82,10 +82,10 @@ impl Hierarchy {
             let prefix = false;
             if prefix {
                 Self::split_fast::<true>(&bounds, &centers,
-                    &mut ranks, &mut nodes, &mut indices, 0);
+                    &mut ranks, &mut nodes, &mut indices, 0, load_fast_r4());
             } else {
                 Self::split_fast::<false>(&bounds, &centers,
-                    &mut ranks, &mut nodes, &mut indices, 0);
+                    &mut ranks, &mut nodes, &mut indices, 0, load_fast_r4());
             }
         } else {
             Self::split(hulls,&order,&mut ranks,&mut nodes,&mut indices,0);
@@ -152,6 +152,7 @@ impl Hierarchy {
         nodes: &mut Vec<SpatialNode>,
         indices: &mut Vec<u32>,
         depth: usize,
+        fused_extrema: bool,
     ) -> u32 {
         let bound = |rank: u32| rank_bounds[rank as usize];
         let center = |rank: u32, axis: usize| centers[rank as usize][axis];
@@ -163,9 +164,27 @@ impl Hierarchy {
         }
         let area=|b:Bounds| {let d=(b.max.as_dvec3()-b.min.as_dvec3()).max(glam::DVec3::ZERO);2.*(d.x*d.y+d.x*d.z+d.y*d.z)};
         let mut best=(f64::INFINITY,0usize,0usize,0f64,1f64);
+        // The fast input is already dense and in certificate rank order. Read
+        // all three centers together, preserving each extremum's fold order
+        // and f64 min/max semantics, even on ties and signed zeros.
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        if fused_extrema {
+            for &rank in ranks.iter() {
+                let xyz = centers[rank as usize];
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(xyz[axis]);
+                    hi[axis] = hi[axis].max(xyz[axis]);
+                }
+            }
+        }
         for axis in 0..3 {
-            let mn=ranks.iter().map(|&r|center(r,axis)).fold(f64::INFINITY,f64::min);
-            let mx=ranks.iter().map(|&r|center(r,axis)).fold(f64::NEG_INFINITY,f64::max);
+            let (mn, mx) = if fused_extrema {
+                (lo[axis], hi[axis])
+            } else {
+                (ranks.iter().map(|&r|center(r,axis)).fold(f64::INFINITY,f64::min),
+                 ranks.iter().map(|&r|center(r,axis)).fold(f64::NEG_INFINITY,f64::max))
+            };
             if !mn.is_finite()||!mx.is_finite()||mx<=mn {continue;}
             let bin=|r|(((center(r,axis)-mn)/(mx-mn)*16.) as usize).min(15);
             let mut bs=[None::<Bounds>;16];let mut ns=[0usize;16];
@@ -207,8 +226,8 @@ impl Hierarchy {
         }
         if middle==0||middle==ranks.len(){middle=ranks.len()/2;}
         let (a,b)=ranks.split_at_mut(middle);
-        let left=Self::split_fast::<PREFIX>(rank_bounds,centers,a,nodes,indices,depth+1);
-        let right=Self::split_fast::<PREFIX>(rank_bounds,centers,b,nodes,indices,depth+1);
+        let left=Self::split_fast::<PREFIX>(rank_bounds,centers,a,nodes,indices,depth+1,fused_extrema);
+        let right=Self::split_fast::<PREFIX>(rank_bounds,centers,b,nodes,indices,depth+1,fused_extrema);
         nodes[id as usize].first=left;nodes[id as usize].second=right;id
     }
     fn gather(&self,id:u32,g:&StaticGeometry,q:&SweepBounds,out:&mut[u32;CANDIDATES],len:&mut usize,c:&mut Counts)->bool {

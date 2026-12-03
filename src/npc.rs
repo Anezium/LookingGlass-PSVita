@@ -5781,6 +5781,7 @@ mod tests {
     }
     fn map(entities: Vec<Entity>) -> Bsp {
         Bsp {
+            identity: crate::bsp::Identity::new(),
             visibility: Default::default(),
             difficulty: Default::default(),
             entities,

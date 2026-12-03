@@ -149,7 +149,7 @@ pub type Entity = BTreeMap<String, String>;
 /// Whether the registration serves this `(map, entry)` visit.
 pub type Applies = fn(&str, Option<&str>) -> bool;
 /// Build the controller for a visit. `Interactions::set_entry` calls it after the legacy loads.
-pub type Load = fn(&mut Assets, &Bsp, &str, Option<&str>) -> Result<Box<dyn LevelController>>;
+pub type Load = fn(&mut Assets, &Bsp, Option<&crate::collision::World>, Option<&str>) -> Result<Box<dyn LevelController>>;
 /// Build the visit's art from its controller. Window-bound; called by the viewer.
 pub type LoadArt = fn(&mut Assets, &Bsp, &dyn LevelController) -> Result<Box<dyn LevelArt>>;
 /// Whether an inline model belongs to the controller (`map` name, entity).
@@ -402,7 +402,7 @@ mod tests {
             self
         }
     }
-    fn load(_: &mut Assets, _: &Bsp, _: &str, _: Option<&str>) -> Result<Box<dyn LevelController>> {
+    fn load(_: &mut Assets, _: &Bsp, _: Option<&crate::collision::World>, _: Option<&str>) -> Result<Box<dyn LevelController>> {
         Ok(Box::new(Probe))
     }
     fn nothing(_: &mut Assets) -> Result<()> {
