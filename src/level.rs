@@ -673,7 +673,7 @@ mod tests {
     fn fake_load(
         _: &mut crate::assets::Assets,
         _: &Bsp,
-        _: &str,
+        _: Option<&crate::collision::World>,
         _: Option<&str>,
     ) -> Result<Box<dyn LevelController>> {
         unreachable!("the unit tests build slots directly")
