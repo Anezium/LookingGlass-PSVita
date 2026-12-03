@@ -777,7 +777,17 @@ fn secondary_player_refuses_other_bsp_and_drained_donors() -> anyhow::Result<()>
             assert!(!Arc::ptr_eq(&refused.static_geometry, &player.static_geometry));
             assert_eq!(refused.liquids.len(), liquid_count);
         }
-        let restored = World::from_bsp_retry(&reparse, Some(retry))?;
+        let foreign = World::from_bsp_retry(&other, Some(retry))?;
+        assert!(!Arc::ptr_eq(&foreign.static_geometry, &player.static_geometry));
+        assert_same_geometry(&World::from_bsp(&other)?.static_geometry, &foreign.static_geometry);
+
+        let (bytes, bsp) = assets.read_bsp("potears1")?;
+        let mounted = Bsp::parse_with_identity(&bytes, bsp)?;
+        let mut donor = World::from_bsp(&mounted)?;
+        let data = donor.take_retry_collision().expect("mounted donor");
+        let reparse = Bsp::parse_with_identity(&bytes, bsp)?;
+        let restored = World::from_bsp_retry(&reparse, Some(data))?;
+        assert!(Arc::ptr_eq(&donor.static_geometry, &restored.static_geometry));
         let camera = World::player_camera(&reparse, Some(&restored))?;
         assert!(Arc::ptr_eq(&restored.static_geometry, &camera.static_geometry));
         assert_eq!(camera.liquids.len(), liquid_count);

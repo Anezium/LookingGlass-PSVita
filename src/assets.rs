@@ -56,6 +56,7 @@ impl ArtReadCache {
 
 /// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
 pub struct Assets {
+    mount: crate::bsp::Nonce,
     packs: Vec<ZipArchive<pk3::PackReader>>,
     paths: Vec<PathBuf>,
     /// `pk3_reopen_on_enodev`, also given to streamed entries.
@@ -172,6 +173,7 @@ impl Assets {
         }
         eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
         Ok(Self {
+            mount: crate::bsp::Nonce::new(),
             packs,
             paths,
             reopen,
@@ -242,6 +244,14 @@ impl Assets {
         println!("[lg/parsed-load] tik={} skb={} ska={} tan={} hits",
                  cache.definition.hits, cache.skeleton.hits, cache.animation.hits, cache.tan.hits);
         result
+    }
+
+    pub(crate) fn read_bsp(&mut self, map: &str) -> Result<(Vec<u8>, crate::bsp::Identity)> {
+        let path = format!("maps/{map}.bsp");
+        let &(pack, entry, _, _) = self.entries.get(&normalize(&path))
+            .with_context(|| format!("Asset not found: {path}"))?;
+        let source = crate::bsp::Identity::Mounted { mount: self.mount, pack, entry };
+        Ok((self.read(&path)?, source))
     }
 
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {

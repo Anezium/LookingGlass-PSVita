@@ -50,17 +50,30 @@ pub struct Fog {
     pub shader: String,
     pub brush: usize,
 }
-/// Process-local identity of one parsed BSP. Unlike a pointer, this survives moves
-/// and cannot alias a different parse after a map is dropped.
+/// Process-local counter shared by direct BSP parses and immutable asset mounts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Identity(u32);
+pub(crate) struct Nonce(u32);
 
-impl Identity {
+impl Nonce {
     pub(crate) fn new() -> Self {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
         static NEXT: AtomicU32 = AtomicU32::new(0);
         Self(NEXT.fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
             .expect("BSP identity space exhausted"))
+    }
+}
+
+/// An anonymous parse never aliases another parse. Mounted loads can prove a
+/// match across retry by naming the same resolved entry in the same live mount.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Identity {
+    Parsed(Nonce),
+    Mounted { mount: Nonce, pack: usize, entry: usize },
+}
+
+impl Identity {
+    pub(crate) fn new() -> Self {
+        Self::Parsed(Nonce::new())
     }
 }
 
@@ -134,6 +147,10 @@ fn bounded(first: usize, size: usize, total: usize) -> Result<std::ops::Range<us
 
 impl Bsp {
     pub fn parse(b: &[u8]) -> Result<Self> {
+        Self::parse_with_identity(b, Identity::new())
+    }
+
+    pub(crate) fn parse_with_identity(b: &[u8], identity: Identity) -> Result<Self> {
         ensure!(b.len() >= 172, "Truncated FAKK BSP header");
         ensure!(&b[..4] == b"FAKK", "Expected an Alice FAKK BSP");
         ensure!(
@@ -304,7 +321,7 @@ impl Bsp {
             surfaces.len(),
         )?;
         Ok(Self {
-            identity: Identity::new(),
+            identity,
             visibility,
             difficulty: Default::default(),
             models,

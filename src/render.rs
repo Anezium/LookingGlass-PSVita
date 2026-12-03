@@ -1914,9 +1914,9 @@ impl Scene {
         timing: &mut crate::startup::Phase,
     ) -> Result<(Arc<Bsp>, World)> {
         eprintln!("[lg/startup] map_load map={name}");
-        let bytes = assets.read(&format!("maps/{name}.bsp"))?;
+        let (bytes, identity) = assets.read_bsp(name)?;
         timing.mark("bsp_read");
-        let mut map = Bsp::parse(&bytes)
+        let mut map = Bsp::parse_with_identity(&bytes, identity)
             .with_context(|| format!("Loading {name}"))?;
         drop(bytes);
         timing.mark("bsp_parse");

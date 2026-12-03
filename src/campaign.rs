@@ -263,9 +263,9 @@ pub async fn load_visit_async(
     install_voices: bool,
 ) -> Result<Loaded> {
     let mut timing = crate::startup::Phase::new("campaign_map_load");
-    let bytes = assets.read(&format!("maps/{name}.bsp"))?;
+    let (bytes, identity) = assets.read_bsp(name)?;
     timing.mark("bsp_read");
-    let mut map = Bsp::parse(&bytes)
+    let mut map = Bsp::parse_with_identity(&bytes, identity)
         .with_context(|| format!("Loading {name}"))?;
     drop(bytes);
     timing.mark("bsp_parse");

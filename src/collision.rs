@@ -1127,7 +1127,7 @@ pub struct World {
 }
 #[derive(Clone, Copy, Debug)]
 struct StaticSource {
-    bsp: Option<crate::bsp::Identity>,
+    bsp: crate::bsp::Identity,
     mask: i32,
     accelerate: bool,
     released: bool,
@@ -1142,6 +1142,7 @@ impl StaticSource {
 /// Only map-derived data crosses a restore. Traversal has live enable flags,
 /// and none of the dynamic geometry, counters or caches is carried over.
 pub(crate) struct RetryCollision {
+    bsp: crate::bsp::Identity,
     geometry: std::sync::Arc<StaticGeometry>,
     liquids: Vec<(i32, Hull)>,
     brush_count: usize,
@@ -1709,11 +1710,12 @@ impl World {
     /// immutable geometry when the donor still has the matching BSP's static data.
     fn secondary_player(map: &Bsp, player: Option<&Self>, label: &str) -> Result<Self> {
         if let Some(player) = player.filter(|world| world.static_source.is_some_and(|s|
-            s.live_player() && s.bsp == Some(map.identity)))
+            s.live_player() && s.bsp == map.identity))
         {
             crate::phase_census::solid_publication();
             let _memory = crate::allocation_census::Scope::new(3);
             let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                bsp: map.identity,
                 geometry: player.static_geometry.clone(),
                 liquids: player.liquids.clone(),
                 brush_count: player.brush_count,
@@ -1732,6 +1734,7 @@ impl World {
         let source = self.static_source.as_mut().filter(|source| source.live_player())?;
         source.drained = true;
         Some(RetryCollision {
+            bsp: source.bsp,
             geometry: self.static_geometry.clone(),
             liquids: std::mem::take(&mut self.liquids),
             brush_count: self.brush_count,
@@ -1740,7 +1743,9 @@ impl World {
     }
 
     pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
-        let Some(collision) = collision else { return Self::from_bsp(map); };
+        let Some(collision) = collision.filter(|c| c.bsp == map.identity) else {
+            return Self::from_bsp(map);
+        };
         crate::phase_census::solid_publication();
         Self::with_static(map, PLAYER_MASK, true, collision)
     }
@@ -1853,13 +1858,11 @@ impl World {
     /// bit-identical to the one released.
     pub(crate) fn restore_static(&mut self, map: &Bsp) -> Result<()> {
         let Some(source) = self.static_source.filter(|s| s.released) else { return Ok(()); };
+        ensure!(source.bsp == map.identity, "Cannot restore static collision from a different BSP");
         let _r13_memory = crate::allocation_census::Scope::new(3);
         let (hulls, _, _) = Self::map_hulls(map, source.mask)?;
         self.static_geometry = StaticGeometry::shared_or_built(hulls, source.accelerate);
-        // The liquids survived the release. A reparse can restore the old world
-        // for its caller, but cannot certify it as a donor for another world.
-        let bsp = source.bsp.filter(|id| *id == map.identity);
-        self.static_source = Some(StaticSource { bsp, released: false, ..source });
+        self.static_source = Some(StaticSource { released: false, ..source });
         Ok(())
     }
     #[cfg(test)]
@@ -1870,11 +1873,14 @@ impl World {
         let (hulls, liquids, brush_count) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
         let geometry = StaticGeometry::shared_or_built(hulls, accelerate);
-        Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
+        Self::with_static(map, mask, accelerate, RetryCollision {
+            bsp: map.identity, geometry, liquids, brush_count, patch_count,
+        })
     }
 
     fn with_static(map: &Bsp, mask: i32, accelerate: bool, data: RetryCollision) -> Result<Self> {
-        let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
+        let RetryCollision { bsp, geometry: static_geometry, liquids, brush_count, patch_count } = data;
+        debug_assert_eq!(bsp, map.identity);
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
             npc_sight_cache: std::cell::RefCell::default(),
@@ -1902,7 +1908,7 @@ impl World {
             dynamic_liquids: Vec::new(),
             static_geometry,
             static_source: Some(StaticSource {
-                bsp: Some(map.identity), mask, accelerate, released: false, drained: false,
+                bsp, mask, accelerate, released: false, drained: false,
             }),
             brush_count,
             patch_count,
