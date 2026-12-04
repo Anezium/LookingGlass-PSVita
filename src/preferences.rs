@@ -121,9 +121,9 @@ impl LanguageChoice {
         match self {
             Self::Auto => "Auto",
             Self::English => "English",
-            Self::French => "Français",
-            Self::German => "Deutsch",
-            Self::Spanish => "Español",
+            Self::French => "French",
+            Self::German => "German",
+            Self::Spanish => "Spanish",
         }
     }
 

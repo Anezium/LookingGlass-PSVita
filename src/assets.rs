@@ -575,9 +575,16 @@ mod tests {
             let mut assets = Assets::open_configured(&base, false, false, Some(language))?;
             assert_eq!(assets.fingerprint()?, identity);
             let body = crate::ui::FontMetrics::load(&mut assets, "verdana-12")?;
-            let menu = crate::ui::FontMetrics::load(&mut assets, "asrafel")?;
+            let courier = crate::ui::FontMetrics::load(&mut assets, "courier-14")?;
+            let mut menu = crate::ui::FontMetrics::load(&mut assets, "asrafel")?;
+            menu.strip_high_placeholders();
+            for choice in crate::preferences::LanguageChoice::ALL {
+                for c in choice.label().chars() {
+                    assert!(menu.glyph(c).is_some(), "Menu glyph {c:?}");
+                }
+            }
             for c in "Français Español".chars() {
-                assert!(menu.glyph(c).is_some(), "Menu glyph {c:?}");
+                assert!(menu.glyph(c).or_else(|| courier.glyph(c)).is_some(), "Fallback glyph {c:?}");
             }
             let (mut tlk, mut txt, mut subtitles, mut accent_glyphs) = (0, 0, 0, 0);
             for name in names {
@@ -597,7 +604,7 @@ mod tests {
                 subtitles += lines.len();
                 for c in decoded.chars().chain(lines.values().flat_map(|line| line.chars())) {
                     if c.is_whitespace() { continue; }
-                    let glyph = body.glyph(c).or_else(|| menu.glyph(c));
+                    let glyph = body.glyph(c).or_else(|| courier.glyph(c));
                     assert!(glyph.is_some_and(|r| r.w > 0. && r.h > 0.), "{language:?} {name}: missing glyph {c:?}");
                     accent_glyphs += usize::from(!c.is_ascii());
                 }

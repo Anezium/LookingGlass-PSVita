@@ -114,11 +114,19 @@ impl FontMetrics {
                 .clamp(1., 128.),
         })
     }
+    pub(crate) fn strip_high_placeholders(&mut self) {
+        // Asrafel's 128..256 atlas entries are hollow notdef boxes; clear them so
+        // non-ASCII characters fall back to courier-14's real Latin-1 glyphs.
+        for index in &mut self.indices[128..] {
+            *index = -1;
+        }
+    }
     pub(crate) fn glyph(&self, c: char) -> Option<Rect> {
         let c = match c {
             '’' | '‘' => '\'',
             '“' | '”' => '"',
             '—' | '–' => '-',
+            '¡' => '!',
             _ => c,
         };
         let i = *self.indices.get(c as usize)?;
@@ -209,9 +217,9 @@ pub fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
 
 pub struct Ui {
     resource: crate::render_snapshot::RenderVisit,
-    pub font: Rc<BitmapFont>,
+    pub font: BitmapFont,
     pub body: BitmapFont,
-    pub courier: BitmapFont,
+    pub courier: Rc<BitmapFont>,
     left: Texture2D,
     right: Texture2D,
     talk: Texture2D,
@@ -227,16 +235,19 @@ impl Ui {
         if let Some(ui) = SHARED.with(|s| s.borrow().upgrade()) {
             return Ok(ui);
         }
-        let font = Rc::new(BitmapFont::load(assets, "asrafel")?);
+        let courier = Rc::new(BitmapFont::load(assets, "courier-14")?);
+        let mut font = BitmapFont::load(assets, "asrafel")?;
+        font.metrics.strip_high_placeholders();
+        font.fallback = Some(Rc::clone(&courier));
         let mut body = BitmapFont::load(assets, "verdana-12")?;
-        // Verdana has no Latin-1 letters. Use the existing Asrafel atlas for
-        // those glyphs while preserving the original face for supported text.
-        body.fallback = Some(Rc::clone(&font));
+        // Verdana lacks Latin-1 letters and Asrafel's 128..256 entries are hollow boxes;
+        // courier-14 has real Latin-1 glyphs for French, German and Spanish text.
+        body.fallback = Some(Rc::clone(&courier));
         let ui = Rc::new(Self {
             resource: Default::default(),
             font,
             body,
-            courier: BitmapFont::load(assets, "courier-14")?,
+            courier,
             left: load_texture(assets, "ui/dialog/leftframe.tga")?,
             right: load_texture(assets, "ui/dialog/rightframe.tga")?,
             talk: load_texture(assets, "gfx/2d/talkmenu.tga")?,
