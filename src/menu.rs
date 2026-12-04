@@ -75,7 +75,7 @@ pub enum Action {
     NewGame(Difficulty),
     Quit,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Click {
     Page(Page),
     Back,
@@ -346,9 +346,9 @@ use GameRow::*;
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        &[(Look, 60.), (InvertLook, 88.), (Camera, 116.), (AlwaysRun, 144.),
-          (Subtitles, 172.), (Touch, 200.), (InvertTouch, 228.), (Deadzone, 256.),
-          (Language, 284.)]
+        &[(Look, 72.), (InvertLook, 99.), (Camera, 126.), (AlwaysRun, 153.),
+          (Subtitles, 180.), (Touch, 207.), (InvertTouch, 234.), (Deadzone, 261.),
+          (Language, 288.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 168.), (AlwaysRun, 222.),
           (Subtitles, 267.), (Language, 293.)]
@@ -412,7 +412,7 @@ impl GameRow {
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
             Subtitles => draft.subtitles = !draft.subtitles,
-            Language => draft.language = draft.language.next(available, delta as i32),
+            Language => draft.language = displayed_language(draft.language, available).next(available, delta as i32),
         }
     }
 }
@@ -421,10 +421,15 @@ fn settings_button(x: f32, label: &'static str, action: Click) -> Button {
     Button::text(Rect::new(x, 400., 100., 35.), label, action)
 }
 
-fn game_buttons(vita: bool, draft: &Preferences) -> Vec<Button> {
+fn displayed_language(choice: LanguageChoice, available: &[PackLanguage]) -> LanguageChoice {
+    if choice.installed(available) { choice } else { LanguageChoice::English }
+}
+
+fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage]) -> Vec<Button> {
+    let language = displayed_language(draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
         rect: Rect::new(65., y, 226., if !vita && row.slider(draft, vita).is_some() { 45. } else { 26. }),
-        text: row.label(vita, draft.language),
+        text: row.label(vita, language),
         art: String::new(),
         hover: String::new(),
         click: Click::Row(i),
@@ -448,7 +453,7 @@ fn controls_buttons(vita: bool, controller: bool, page: usize) -> Vec<Button> {
     let start = page * 8;
     for (row, (label, _)) in BINDINGS.iter().enumerate().skip(start).take(8) {
         buttons.push(Button {
-            rect: Rect::new(65., 96. + (row - start) as f32 * 26., 226., 26.),
+            rect: Rect::new(65., 96. + (row - start) as f32 * 26., 226., if vita { 25. } else { 26. }),
             text: (*label).into(),
             art: String::new(),
             hover: String::new(),
@@ -730,9 +735,6 @@ impl Menu {
         self.selected = 0;
         self.binding = None;
         self.draft = preferences.clone();
-        if !self.draft.language.installed(&self.available_languages) {
-            self.draft.language = LanguageChoice::English;
-        }
         self.draft_audio = audio;
         self.previous_pointer = Vec2::from(mouse_position());
         self.message.clear();
@@ -885,7 +887,7 @@ impl Menu {
                 buttons
             }
             Page::Controls => controls_buttons(self.vita, self.controls_pad, self.controls_page),
-            Page::Game => game_buttons(self.vita, &self.draft),
+            Page::Game => game_buttons(self.vita, &self.draft, &self.available_languages),
             Page::Credits => vec![
                 back(),
                 Button::text(
@@ -1307,7 +1309,7 @@ impl Menu {
             );
         }
         if page == Page::Controls && self.vita {
-            self.ui.font.draw(canvas, "PS Vita Controls", Rect::new(65., 59., 226., 29.), 25., crate::ui::INK);
+            self.ui.font.draw(canvas, "PS Vita Controls", Rect::new(65., 70., 226., 25.), 25., crate::ui::INK);
         }
         if page == Page::Settings {
             if let Some(b) = buttons.get(self.selected) {
@@ -1890,10 +1892,10 @@ mod tests {
     #[test]
     fn vita_settings_navigation_and_touch_use_disjoint_rows() {
         let draft = Preferences::default();
-        let game = game_buttons(true, &draft);
+        let game = game_buttons(true, &draft, &[]);
         let controls = controls_buttons(true, false, 0);
         assert_eq!(controls[0].click, Click::Row(0));
-        assert_eq!(game_buttons(false, &draft)[0].text, "Sensitivity");
+        assert_eq!(game_buttons(false, &draft, &[])[0].text, "Sensitivity");
         assert_eq!(game[0].text, "Stick Sensitivity");
         assert_eq!(game[5].text, "Touch Sensitivity");
         assert_eq!(game[6].text, "Invert Touch");
@@ -1953,6 +1955,8 @@ mod tests {
         }
         assert_eq!(settings_saved(LanguageChoice::Auto, draft.language), "Settings saved - restart for language");
         assert_eq!(settings_saved(LanguageChoice::French, draft.language), "Settings saved");
+        assert_eq!(game_buttons(true, &draft, &[])[8].text, "Language: English");
+        assert_eq!(draft.language, LanguageChoice::French);
         draft.language = LanguageChoice::Auto;
         for choice in [LanguageChoice::English, LanguageChoice::Auto] {
             Language.adjust(&mut draft, true, 1., &[]);
