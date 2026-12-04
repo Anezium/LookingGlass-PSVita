@@ -4854,7 +4854,7 @@ mod tests {
             let mut expected = serde_json::to_value(old).unwrap();
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
-                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3"] {
+                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }

@@ -655,6 +655,7 @@ mod tests {
     use super::*;
     #[test]
     fn spike_log_is_off_by_default_and_counts_nothing() {
+        #[cfg(feature = "vita_renderer")]
         assert_eq!(crate::render::vita_renderer::Config::default().spike_log_ms, 0.);
         assert!(!on());
         begin_frame();
@@ -684,6 +685,7 @@ mod tests {
     }
     #[test]
     fn play_lines_are_written_at_once_with_the_key_off() {
+        #[cfg(feature = "vita_renderer")]
         assert!(!crate::render::vita_renderer::Config::default().play_log_buffer);
         begin_frame();
         assert!(!PLAY_OPEN.with(Cell::get));
