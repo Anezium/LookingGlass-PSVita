@@ -158,7 +158,7 @@ impl WorldMap {
         }
         if let Some((title, scale)) = &self.title {
             let size = self.ui.font.height() * scale;
-            self.ui.font.draw_left(canvas, title, Rect::new(400., 440., 240., size), size, TITLE_INK);
+            self.ui.font.draw_world_map_title(canvas, title, Rect::new(400., 440., 240., size), TITLE_INK);
         }
     }
 }

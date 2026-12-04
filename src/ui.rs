@@ -185,12 +185,36 @@ impl BitmapFont {
         self.draw(canvas, text, r, size, color);
     }
     pub fn draw(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color) {
-        let width: f32 = text.chars().map(|c| self.advance(c)).sum();
+        self.draw_run(canvas, text, r, size, color, false);
+    }
+
+    /// The World Map uses Asrafel's small caps in a fixed-height title box.
+    /// Courier's lowercase ink sits lower and is taller when scaled by line
+    /// height alone. Match the ink band of Asrafel's small caps (about 11 px
+    /// high, bottom near y=16) instead. Leave other overlays unchanged.
+    pub(crate) fn draw_world_map_title(&self, canvas: Canvas, text: &str, r: Rect, color: Color) {
+        self.draw_run(canvas, text, r, r.h, color, true);
+    }
+
+    fn draw_run(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color, world_map: bool) {
+        let glyph_for = |c| {
+            let (texture, glyph, font_scale) = self.glyph(c);
+            let font_scale = if world_map && !std::ptr::eq(texture, &self.texture) {
+                font_scale * 0.65
+            } else {
+                font_scale
+            };
+            (texture, glyph, font_scale)
+        };
+        let width: f32 = text.chars().map(|c| {
+            let (_, glyph, font_scale) = glyph_for(c);
+            glyph.w * font_scale
+        }).sum();
         let scale = (size / self.metrics.height).min(r.w / width.max(1.));
-        let mut x = r.x + (r.w - width * scale) * 0.5;
+        let mut x = if world_map { r.x } else { r.x + (r.w - width * scale) * 0.5 };
         let y = r.y + (r.h - self.metrics.height * scale) * 0.5;
         for c in text.chars() {
-            let (texture, glyph, font_scale) = self.glyph(c);
+            let (texture, glyph, font_scale) = glyph_for(c);
             if glyph.w > 0. && glyph.h > 0. {
                 let dest = canvas.rect(Rect::new(x, y, glyph.w * font_scale * scale, glyph.h * font_scale * scale));
                 draw_texture_ex(
