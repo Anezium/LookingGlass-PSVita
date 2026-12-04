@@ -163,6 +163,8 @@ impl BitmapFont {
         glyph.w * scale
     }
 
+    pub(crate) fn height(&self) -> f32 { self.metrics.height }
+
     pub fn width(&self, text: &str, size: f32) -> f32 {
         text.chars().map(|c| self.advance(c)).sum::<f32>() * size / self.metrics.height
     }

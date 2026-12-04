@@ -697,25 +697,10 @@ async fn finish_entered(
     })
 }
 
-// Present before the synchronous resource work starts. This overlay remains
-// visible until the first destination frame; it does not claim animated progress.
-pub(crate) fn draw_transition_loading(name: &str) {
-    set_default_camera();
-    clear_background(BLACK);
-    let text = "Loading";
-    let title = crate::campaign::level_title(name);
-    let size = 32.;
-    // Measuring caches glyphs and can grow the shared font atlas. Cache both
-    // lines before either draw queues a reference to the atlas texture.
-    let text_width = measure_text(text, None, size as u16, 1.).width;
-    let title_width = measure_text(title, None, 20, 1.).width;
-    draw_text(text, (screen_width()-text_width)*0.5, screen_height()*0.48, size, WHITE);
-    draw_text(title, (screen_width()-title_width)*0.5, screen_height()*0.58, 20., GRAY);
-}
 async fn present_transition_loading(name: &str) {
     crate::frame_profile::exclude_transition_frame();
     let start = std::time::Instant::now();
-    crate::loading_screen::draw_or(|| draw_transition_loading(name));
+    crate::loading_screen::draw_or(crate::loading_screen::draw_fallback);
     #[cfg(not(target_os="vita"))]
     if let Some(path) = std::env::var_os("LOOKING_GLASS_LOADING_CAPTURE") {
         save_capture(std::path::Path::new(&path)).expect("loading indicator capture");
@@ -770,8 +755,9 @@ pub(crate) async fn check_loading_screen(assets: &mut Assets, options: &Options)
         }
         Ok(())
     };
+    let ui = crate::ui::Ui::load(assets)?;
     for map in &maps {
-        let load = crate::loading_screen::begin("chapter-or-console", map);
+        let load = crate::loading_screen::begin("chapter-or-console", map, assets, &ui);
         anyhow::ensure!(load.is_some() == on, "begin follows the key");
         crate::loading_screen::released().await;
         let start = std::time::Instant::now();
@@ -782,7 +768,7 @@ pub(crate) async fn check_loading_screen(assets: &mut Assets, options: &Options)
         drop(next);
         // A restore of the same visit, as death retry and save load run it.
         let saved = crate::recovery::retry_check::capture(&crate::recovery::retry_check::fixture(assets, map, "entry")?);
-        let load = crate::loading_screen::begin("death-retry", map);
+        let load = crate::loading_screen::begin("death-retry", map, assets, &ui);
         crate::loading_screen::released().await;
         let start = std::time::Instant::now();
         let restored = Box::pin(save::Restored::build_async(assets, saved, true)).await?;
@@ -1927,7 +1913,7 @@ pub async fn run(
         #[cfg(feature = "vita_renderer")]
         let _layout_loading = if layout_config.sim_overlap_normal {
             let destination = &prepared.as_ref().unwrap().game.level()?.map;
-            let loading = crate::loading_screen::begin("startup-restore", destination);
+            let loading = crate::loading_screen::begin("startup-restore", destination, &mut assets, &ui);
             crate::loading_screen::show().await;
             Some(loading)
         } else {
@@ -1972,7 +1958,7 @@ pub async fn run(
         // The load guard makes this build a single cache window and clears it on
         // every return path.
         let _share = crate::texture::load_scope();
-        let boot_loading = crate::loading_screen::begin("chapter-or-console", &maps[current]);
+        let boot_loading = crate::loading_screen::begin("chapter-or-console", &maps[current], &mut assets, &ui);
         crate::loading_screen::show().await;
         Loaded { scene, world } = load_scene(&mut assets, &maps[current], options.difficulty)?;
         crate::loading_screen::between("scene").await;
@@ -2312,7 +2298,6 @@ pub async fn run(
                 let particles = steam.runtime();
                 let audio_checkpoint = audio.transition_checkpoint();
                 let mut memory = crate::transition_memory::Transition::begin($kind, &maps[current], &destination);
-                let _loading = crate::loading_screen::begin($kind, &destination);
                 // The destination build, its install and any rollback share one
                 // cache window; the guard clears it on success and every error.
                 let _share = crate::texture::load_scope();
@@ -2341,6 +2326,7 @@ pub async fn run(
                     drop(alice);
                     None
                 };
+                let _loading = crate::loading_screen::begin($kind, &destination, &mut assets, &ui);
                 owner_yield!($guards, crate::loading_screen::released());
                 memory.after_release();
                 let reusable = reuse_alice.then_some(&mut outgoing_alice);
@@ -4032,8 +4018,8 @@ pub async fn run(
                 let mut memory = if let Some(memory) = new_campaign_memory.take() { memory } else {
                     crate::transition_memory::Transition::begin("chapter-or-console", &maps[current], &maps[selected])
                 };
-                let _loading = crate::loading_screen::begin("chapter-or-console", &maps[selected]);
                 let mut outgoing = unload_scene!();
+                let _loading = crate::loading_screen::begin("chapter-or-console", &maps[selected], &mut assets, &ui);
                 owner_yield!(step_guards, crate::loading_screen::released());
                 memory.after_release();
                 match owner_yield!(step_guards, Box::pin(enter_level_async(
@@ -4366,7 +4352,7 @@ pub async fn run(
             crate::frame_profile::log_report_error(crate::frame_profile::report(&maps[current]));
             #[cfg(feature = "native_timing")]
             timing.with(|r| r.discontinuity(crate::native_timing::Milestone::TransitionBegin, crate::native_timing::TRANSITION));
-            let _loading = crate::loading_screen::begin("natural-exit", &name);
+            let _loading = crate::loading_screen::begin("natural-exit", &name, &mut assets, &ui);
             owner_yield!(step_guards, present_transition_loading(&name));
             let transition_started = std::time::Instant::now();
             let checkpoint = game_snapshot!();
@@ -4375,7 +4361,7 @@ pub async fn run(
             let mut memory = crate::transition_memory::Transition::begin("natural-exit", &maps[current], &name);
             let mut outgoing = unload_scene!();
             owner_yield!(step_guards, crate::transition_memory::released_with(|| {
-                crate::loading_screen::draw_or(|| draw_transition_loading(&name));
+                crate::loading_screen::draw_or(crate::loading_screen::draw_fallback);
                 // Inspect the submitted loading frame before the swap. Reading
                 // the next back buffer after next_frame only sees its clear.
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
