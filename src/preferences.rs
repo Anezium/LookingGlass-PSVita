@@ -216,6 +216,9 @@ pub struct Preferences {
     pub always_run: bool,
     pub subtitles: bool,
     pub language: LanguageChoice,
+    /// Unset keeps the built-in profile or an existing diagnostic override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vita_cap_30: Option<bool>,
     pub bindings: Vec<String>,
     pub pad_bindings: Vec<String>,
     pub pad_sensitivity: f32,
@@ -234,6 +237,7 @@ impl Default for Preferences {
             always_run: false,
             subtitles: true,
             language: LanguageChoice::Auto,
+            vita_cap_30: None,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
             pad_bindings: pad_defaults(),
             pad_sensitivity: 1.,
@@ -414,6 +418,17 @@ mod tests {
         assert!(!p.run(false));
         assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
     }
+    #[test]
+    fn vita_frame_limit_preserves_old_preferences_and_roundtrips_both_choices() {
+        let old = Preferences::parse(br#"{"always_run":true}"#).unwrap();
+        assert_eq!(old.vita_cap_30, None);
+        assert!(serde_json::to_value(&old).unwrap().get("vita_cap_30").is_none());
+        for cap in [false, true] {
+            let p = Preferences { vita_cap_30: Some(cap), ..old.clone() };
+            assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
+        }
+    }
+
     #[test]
     fn language_choice_is_backward_compatible_and_optional() {
         use PackLanguage::{French, German, Spanish};

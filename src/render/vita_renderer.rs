@@ -1418,6 +1418,20 @@ fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::Mis
     eprintln!("[lg/startup] renderer_config validate done elapsed_ms={:.3}", start.elapsed().as_secs_f64()*1000.);
     Ok(c)
 }
+// Apply the saved choice as one pair before config logging or GL initialization.
+#[cfg(any(test, target_os = "vita"))]
+fn apply_vita_frame_limit(config: &mut Config, choice: Option<bool>) -> Result<()> {
+    let Some(capped) = choice else { return Ok(()); };
+    let previous = (config.sim_overlap_cap_30, config.cap_queue_depth);
+    config.sim_overlap_cap_30 = capped;
+    config.cap_queue_depth = if capped { 1 } else { 2 };
+    if let Err(error) = config.validate() {
+        (config.sim_overlap_cap_30, config.cap_queue_depth) = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "vita")]
 const CONFIG_PATH: &str = "ux0:data/alice/private/vita_renderer.json";
 #[cfg(not(target_os = "vita"))]
@@ -1469,6 +1483,11 @@ pub fn config() -> &'static Config {
         let c = {
             let mut c = c;
             c.log_to_card = crate::log_card::configure(c.log_to_card, &c.log_to_card_path);
+            let choice = crate::preferences::Preferences::load().vita_cap_30;
+            if let Err(error) = apply_vita_frame_limit(&mut c, choice) {
+                eprintln!("[lg/display] saved frame limit not applied with this renderer config: {error:#}");
+            }
+            println!("[lg/display] frame_limit={} queue_depth={}", if c.sim_overlap_cap_30 { "30" } else { "uncapped" }, c.cap_queue_depth);
             c
         };
         for line in config_log_lines(&c) {
@@ -7351,6 +7370,26 @@ mod tests {
         rest.as_object_mut().unwrap().remove("extra_layer_shaders");
         assert_eq!(rest, serde_json::to_value(&four).unwrap(), "only the list differs from PL-v11-4-cand");
     }
+    #[test]
+    fn saved_frame_limit_matches_the_two_qualified_profiles() {
+        let parse = |bytes| parse_runtime_config(bytes).unwrap().0;
+        let uncapped = parse(include_bytes!("../../configs/PL-v13-ship.json").as_slice());
+        let capped = parse(include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice());
+        let val = |c: &Config| serde_json::to_value(c).unwrap();
+        let mut c = uncapped.clone();
+        apply_vita_frame_limit(&mut c, None).unwrap();
+        assert_eq!(val(&c), val(&uncapped));
+        apply_vita_frame_limit(&mut c, Some(true)).unwrap();
+        assert_eq!(val(&c), val(&capped));
+        apply_vita_frame_limit(&mut c, Some(false)).unwrap();
+        assert_eq!(val(&c), val(&uncapped));
+
+        let mut custom = Config::default();
+        let before = val(&custom);
+        assert!(apply_vita_frame_limit(&mut custom, Some(true)).is_err());
+        assert_eq!(val(&custom), before, "invalid custom combinations leave the pair unchanged");
+    }
+
     // v1.2 ship profiles: the compiled release fallback plus the accepted v1.2 keys, and a
     // variant with the 30 fps cap for the owner's play test. cap_queue_depth 1 is valid only under
     // the cap, so only the cap variant sets it. The compiled fallback itself is unchanged.

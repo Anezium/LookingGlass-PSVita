@@ -1457,6 +1457,8 @@ pub async fn run(
     let mut escape_menu = crate::menu::Menu::load(&mut assets).context("Loading original menus")?;
     eprintln!("[lg/startup] menu done elapsed_ms={:.3}",startup.elapsed().as_secs_f64()*1000.);
     escape_menu.set_languages(preferences.language, available_languages);
+    #[cfg(feature = "vita_renderer")]
+    escape_menu.set_startup_frame_limit(crate::render::vita_renderer::config().sim_overlap_cap_30);
     let mut preferences = std::sync::Arc::new(preferences);
     let mut input = crate::input::Input::default();
     let mut weapon_buttons = crate::weapon_rules::Buttons::default();
