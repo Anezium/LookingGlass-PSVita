@@ -718,7 +718,11 @@ impl Input {
     }
     fn running_with(&self, prefs: &Preferences, shift: bool, handheld: bool) -> bool {
         if handheld && (cfg!(target_os = "vita") || self.pad.move_axis != Vec2::ZERO) {
-            analog_run(self.pad.move_axis)
+            if prefs.always_run {
+                self.pad.move_axis != Vec2::ZERO
+            } else {
+                analog_run(self.pad.move_axis)
+            }
         } else { prefs.run(shift) }
     }
     pub fn movement(&self) -> Vec2 {
@@ -966,6 +970,12 @@ mod vita_preset_tests {
         assert!(input.running_with(&p, false, true));
         assert!(!input.running_with(&p, false, false)); // Desktop preference behavior survives.
         let mut p = p;
+        p.always_run = true;
+        input.pad.move_axis = vec2(0.01, 0.);
+        assert!(input.running_with(&p, false, true));
+        assert!(input.running_with(&p, true, true));
+        input.pad.move_axis = Vec2::ZERO;
+        assert!(!input.running_with(&p, true, true));
         p.apply_vita_preset();
         input.using_pad = true; // Analog use must not switch prompts to XInput labels.
         for (action, label) in [("Space", "Cross"), ("E", "Square"), ("Enter", "Triangle"),

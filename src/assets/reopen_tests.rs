@@ -293,21 +293,25 @@ fn art_read_cache_reuses_bytes_only_within_the_install() {
 }
 
 #[test]
-fn language_pack_overrides_shared_entries_and_identifies_the_save_corpus() {
+fn language_packs_override_assets_without_changing_save_identity() {
     let corpus = corpus("language");
     let mut english = Assets::open(&corpus.dir).unwrap();
     let fingerprint = english.fingerprint().unwrap();
+    assert!(Assets::available_languages(&corpus.dir).is_empty());
     let loc = corpus.dir.join("loc");
     fs::create_dir(&loc).unwrap();
+    fs::create_dir(loc.join("base_g.pk3")).unwrap();
     write_pack(&loc.join("base_f.pk3"), &[(SHARED, b"fr", false)]);
-
-    let mut french = Assets::open_configured(&corpus.dir, false, false, Some(PackLanguage::French)).unwrap();
-    assert_eq!(french.read(SHARED).unwrap(), b"fr");
-    assert_eq!(french.read(OTHER).unwrap(), corpus.files[OTHER]);
-    assert_ne!(french.fingerprint().unwrap(), fingerprint);
-    let mut off = Assets::open_configured(&corpus.dir, false, false, None).unwrap();
-    assert_eq!(off.fingerprint().unwrap(), fingerprint);
-    assert!(Assets::open_configured(&corpus.dir, false, false, Some(PackLanguage::German)).is_err());
+    assert_eq!(Assets::available_languages(&corpus.dir), [PackLanguage::French]);
+    fs::remove_dir(loc.join("base_g.pk3")).unwrap();
+    write_pack(&loc.join("base_g.pk3"), &[(SHARED, b"de", false)]);
+    write_pack(&loc.join("base_s.pk3"), &[(SHARED, b"es", false)]);
+    for (language, text) in [(PackLanguage::French, b"fr"), (PackLanguage::German, b"de"), (PackLanguage::Spanish, b"es")] {
+        let mut localized = Assets::open_configured(&corpus.dir, false, false, Some(language)).unwrap();
+        assert_eq!(localized.read(SHARED).unwrap(), text);
+        assert_eq!(localized.read(OTHER).unwrap(), corpus.files[OTHER]);
+        assert_eq!(localized.fingerprint().unwrap(), fingerprint);
+    }
 }
 
 #[test]

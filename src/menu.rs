@@ -1,10 +1,10 @@
 //! Original archive menu art/layouts, with a small, explicit Rust action router.
 //! URC commands are data only: no original console/script commands are executed.
 use crate::{
-    assets::Assets,
+    assets::{Assets, PackLanguage},
     audio, bsp,
     powerups::Difficulty,
-    preferences::{Preferences, BINDINGS, GAMMA_MAX, GAMMA_MIN, SIZES},
+    preferences::{LanguageChoice, Preferences, BINDINGS, GAMMA_MAX, GAMMA_MIN, SIZES},
     save::{MenuKeys, Slot, Store},
     texture,
     ui::{Canvas, Ui},
@@ -338,17 +338,170 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
     committed.resolution != draft.resolution || committed.fullscreen != draft.fullscreen
 }
 
-fn game_rows(vita: bool) -> Vec<(String, f32)> {
+#[derive(Clone, Copy)]
+enum GameRow {
+    Look, InvertLook, Camera, AlwaysRun, Subtitles, Touch, InvertTouch, Deadzone, Language,
+}
+use GameRow::*;
+
+fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        [("Stick Sensitivity", 60.), ("Invert Look", 104.),
-         ("Camera Distance", 136.), ("Always Run", 180.), ("Subtitles", 212.),
-         ("Touch Sensitivity", 244.), ("Invert Touch", 288.)]
-            .into_iter().map(|(label, y)| (label.into(), y)).collect()
+        &[(Look, 60.), (InvertLook, 88.), (Camera, 116.), (AlwaysRun, 144.),
+          (Subtitles, 172.), (Touch, 200.), (InvertTouch, 228.), (Deadzone, 256.),
+          (Language, 284.)]
     } else {
-        [("Sensitivity", 80.), ("Invert Mouse", 130.), ("Camera Distance", 168.),
-         ("Always Run", 222.), ("Subtitles", 270.)]
-            .into_iter().map(|(label, y)| (label.into(), y)).collect()
+        &[(Look, 80.), (InvertLook, 130.), (Camera, 168.), (AlwaysRun, 222.),
+          (Subtitles, 267.), (Language, 293.)]
     }
+}
+
+impl GameRow {
+    fn label(self, vita: bool, language: LanguageChoice) -> String {
+        match self {
+            Look if vita => "Stick Sensitivity",
+            InvertLook if vita => "Invert Look",
+            Look => "Sensitivity",
+            InvertLook => "Invert Mouse",
+            Camera => "Camera Distance",
+            AlwaysRun => "Always Run",
+            Subtitles => "Subtitles",
+            Touch => "Touch Sensitivity",
+            InvertTouch => "Invert Touch",
+            Deadzone => "Stick Deadzone",
+            Language => return format!("Language: {}", language.label()),
+        }.into()
+    }
+
+    fn toggle(self, draft: &Preferences, vita: bool) -> Option<bool> {
+        match self {
+            InvertLook if vita => Some(draft.invert_pad),
+            InvertLook | InvertTouch => Some(draft.invert_mouse),
+            AlwaysRun => Some(draft.always_run),
+            Subtitles => Some(draft.subtitles),
+            _ => None,
+        }
+    }
+
+    fn slider(self, draft: &Preferences, vita: bool) -> Option<f32> {
+        match self {
+            Look if vita => Some((draft.pad_sensitivity - 0.2) / 2.8),
+            Look | Touch => Some((draft.sensitivity - 0.2) / 2.8),
+            Camera => Some(((draft.camera_distance - 80.) / 140.).clamp(0., 1.)),
+            Deadzone => Some((draft.pad_deadzone - 0.1) / 0.3),
+            _ => None,
+        }
+    }
+
+    fn drag(self, draft: &mut Preferences, vita: bool, v: f32) {
+        match self {
+            Look if vita => draft.pad_sensitivity = 0.2 + v * 2.8,
+            Look | Touch => draft.sensitivity = 0.2 + v * 2.8,
+            Camera => draft.camera_distance = 80. + v * 140.,
+            Deadzone => draft.pad_deadzone = 0.1 + v * 0.3,
+            _ => (),
+        }
+    }
+
+    fn adjust(self, draft: &mut Preferences, vita: bool, delta: f32, available: &[PackLanguage]) {
+        match self {
+            Look if vita => draft.pad_sensitivity = (draft.pad_sensitivity + delta * 0.1).clamp(0.2, 3.),
+            Look | Touch => draft.sensitivity = (draft.sensitivity + delta * 0.1).clamp(0.2, 3.),
+            Camera => draft.camera_distance = (draft.camera_distance + delta * 10.).clamp(80., 220.),
+            Deadzone => draft.pad_deadzone = (draft.pad_deadzone + delta * 0.02).clamp(0.1, 0.4),
+            InvertLook if vita => draft.invert_pad = !draft.invert_pad,
+            InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
+            AlwaysRun => draft.always_run = !draft.always_run,
+            Subtitles => draft.subtitles = !draft.subtitles,
+            Language => draft.language = draft.language.next(available, delta as i32),
+        }
+    }
+}
+
+fn settings_button(x: f32, label: &'static str, action: Click) -> Button {
+    Button::text(Rect::new(x, 400., 100., 35.), label, action)
+}
+
+fn game_buttons(vita: bool, draft: &Preferences) -> Vec<Button> {
+    let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
+        rect: Rect::new(65., y, 226., if !vita && row.slider(draft, vita).is_some() { 45. } else { 26. }),
+        text: row.label(vita, draft.language),
+        art: String::new(),
+        hover: String::new(),
+        click: Click::Row(i),
+    }).collect();
+    buttons.push(settings_button(50., "Apply", Click::Apply));
+    buttons.push(settings_button(200., "Cancel", Click::Cancel));
+    buttons
+}
+
+fn controls_buttons(vita: bool, controller: bool, page: usize) -> Vec<Button> {
+    let mut buttons = Vec::new();
+    if !vita {
+        buttons.push(Button {
+            rect: Rect::new(65., 62., 226., 28.),
+            text: if controller { "Controller" } else { "Keyboard / Mouse" }.into(),
+            art: String::new(),
+            hover: String::new(),
+            click: Click::Device,
+        });
+    }
+    let start = page * 8;
+    for (row, (label, _)) in BINDINGS.iter().enumerate().skip(start).take(8) {
+        buttons.push(Button {
+            rect: Rect::new(65., 96. + (row - start) as f32 * 26., 226., 26.),
+            text: (*label).into(),
+            art: String::new(),
+            hover: String::new(),
+            click: Click::Row(row),
+        });
+    }
+    if !vita && controller && page == BINDINGS.len().div_ceil(8) {
+        for (i, label) in ["Look Sensitivity", "Invert Look", "Stick Deadzone"].into_iter().enumerate() {
+            buttons.push(Button {
+                rect: Rect::new(65., 110. + i as f32 * 66., 226., 45.),
+                text: label.into(),
+                art: String::new(),
+                hover: String::new(),
+                click: Click::Row(BINDINGS.len() + i),
+            });
+        }
+    }
+    for (x, label, delta) in [(50., "Previous", -1), (206., "Next", 1)] {
+        buttons.push(Button::text(Rect::new(x, 311., 100., 32.), label, Click::ControlsPage(delta)));
+    }
+    buttons.push(Button::text(Rect::new(125., 352., 100., 32.), "Reset", Click::Reset));
+    buttons.push(settings_button(50., "Apply", Click::Apply));
+    buttons.push(settings_button(200., "Cancel", Click::Cancel));
+    buttons
+}
+
+fn reset_controls(draft: &mut Preferences, vita: bool, controller: bool) {
+    if vita {
+        draft.apply_vita_preset();
+    } else if controller {
+        let defaults = Preferences::default();
+        draft.pad_bindings = defaults.pad_bindings;
+        draft.pad_sensitivity = defaults.pad_sensitivity;
+        draft.pad_deadzone = defaults.pad_deadzone;
+        draft.invert_pad = defaults.invert_pad;
+    } else {
+        draft.bindings = Preferences::default().bindings;
+    }
+}
+
+fn settings_saved(startup_language: LanguageChoice, saved: LanguageChoice) -> &'static str {
+    if saved != startup_language { "Settings saved - restart for language" } else { "Settings saved" }
+}
+
+fn slider_bar(inline: bool, row: Rect) -> Rect {
+    if inline { Rect::new(207., row.y + 9., 67., 8.) }
+    else { Rect::new(88., row.y + 30., 200., 8.) }
+}
+
+fn slider_pointer(inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
+    let bar = slider_bar(inline, row);
+    let hit = if inline { pos.x >= bar.x - 8. } else { pos.y >= row.y + 26. };
+    (row.contains(pos) && hit).then(|| (pos.x - bar.x) / bar.w)
 }
 
 pub struct Menu {
@@ -377,6 +530,9 @@ pub struct Menu {
     save_confirm_opened: Option<f64>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     probe: save_screen::Probe,
+    vita: bool,
+    startup_language: LanguageChoice,
+    available_languages: Vec<PackLanguage>,
     controls_pad: bool,
     controls_page: usize,
     using_pad: bool,
@@ -398,7 +554,7 @@ impl Menu {
         let mut credits = Vec::new();
         for name in ["main", "controls", "loadsave", "newgame", "quit", "credits"] {
             let data = assets.read(&format!("ui/{name}.urc"))?;
-            let source = String::from_utf8_lossy(&data);
+            let source = crate::story::decode_localized_text(&data);
             if name == "credits" {
                 for line in source.lines() {
                     let t = bsp::tokens(line)?;
@@ -543,6 +699,9 @@ impl Menu {
             save_confirm_opened: None,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             probe: Default::default(),
+            vita: Preferences::vita_emulation(),
+            startup_language: LanguageChoice::Auto,
+            available_languages: Vec::new(),
             controls_pad: false,
             controls_page: 0,
             using_pad: false,
@@ -562,11 +721,18 @@ impl Menu {
         timing.mark("ui_save_film_target");
         Ok(menu)
     }
+    pub fn set_languages(&mut self, startup: LanguageChoice, available: Vec<PackLanguage>) {
+        self.startup_language = startup;
+        self.available_languages = available;
+    }
     pub fn open(&mut self, page: Page, preferences: &Preferences, audio: audio::Settings) {
         self.page = Some(page);
         self.selected = 0;
         self.binding = None;
         self.draft = preferences.clone();
+        if !self.draft.language.installed(&self.available_languages) {
+            self.draft.language = LanguageChoice::English;
+        }
         self.draft_audio = audio;
         self.previous_pointer = Vec2::from(mouse_position());
         self.message.clear();
@@ -718,67 +884,8 @@ impl Menu {
                 buttons.push(back());
                 buttons
             }
-            Page::Controls => {
-                let mut buttons = vec![Button {
-                    rect: Rect::new(65., 62., 226., 28.),
-                    text: if self.controls_pad {
-                        "Controller"
-                    } else {
-                        "Keyboard / Mouse"
-                    }
-                    .into(),
-                    art: String::new(),
-                    hover: String::new(),
-                    click: Click::Device,
-                }];
-                let start = self.controls_page * 8;
-                for (row, (label, _)) in BINDINGS.iter().enumerate().skip(start).take(8) {
-                    buttons.push(Button {
-                        rect: Rect::new(65., 96. + (row - start) as f32 * 26., 226., 26.),
-                        text: (*label).into(),
-                        art: String::new(),
-                        hover: String::new(),
-                        click: Click::Row(row),
-                    });
-                }
-                if self.controls_pad && self.controls_page == BINDINGS.len().div_ceil(8) {
-                    for (i, label) in ["Look Sensitivity", "Invert Look", "Stick Deadzone"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        buttons.push(Button {
-                            rect: Rect::new(65., 110. + i as f32 * 66., 226., 44.),
-                            text: label.into(),
-                            art: String::new(),
-                            hover: String::new(),
-                            click: Click::Row(BINDINGS.len() + i),
-                        });
-                    }
-                }
-                for (x, label, delta) in [(50., "Previous", -1), (206., "Next", 1)] {
-                    buttons.push(Button::text(
-                        Rect::new(x, 311., 100., 32.),
-                        label,
-                        Click::ControlsPage(delta),
-                    ));
-                }
-                buttons.push(Button::text(
-                    Rect::new(125., 352., 100., 32.),
-                    "Reset",
-                    Click::Reset,
-                ));
-                buttons.push(Button::text(
-                    Rect::new(50., 400., 100., 35.),
-                    "Apply",
-                    Click::Apply,
-                ));
-                buttons.push(Button::text(
-                    Rect::new(200., 400., 100., 35.),
-                    "Cancel",
-                    Click::Cancel,
-                ));
-                buttons
-            }
+            Page::Controls => controls_buttons(self.vita, self.controls_pad, self.controls_page),
+            Page::Game => game_buttons(self.vita, &self.draft),
             Page::Credits => vec![
                 back(),
                 Button::text(
@@ -808,7 +915,6 @@ impl Menu {
                         ("Effects Volume".into(), 208.),
                         ("Mute".into(), 298.),
                     ],
-                    Page::Game => game_rows(cfg!(target_os = "vita")),
                     _ => Vec::new(),
                 };
                 let mut buttons = rows
@@ -841,13 +947,6 @@ impl Menu {
                     "Cancel",
                     Click::Cancel,
                 ));
-                if page == Page::Controls {
-                    buttons.push(Button::text(
-                        Rect::new(125., 344., 100., 35.),
-                        "Reset",
-                        Click::Reset,
-                    ));
-                }
                 buttons
             }
         }
@@ -862,24 +961,9 @@ impl Menu {
                 self.draft_audio.effects = (self.draft_audio.effects + delta * 0.05).clamp(0., 1.)
             }
             (Page::Audio, 2) => self.draft_audio.muted = !self.draft_audio.muted,
-            (Page::Game, 0) if cfg!(target_os = "vita") => {
-                self.draft.pad_sensitivity = (self.draft.pad_sensitivity + delta * 0.1).clamp(0.2, 3.)
-            }
-            (Page::Game, 1) if cfg!(target_os = "vita") => self.draft.invert_pad = !self.draft.invert_pad,
-            (Page::Game, 0) => {
-                self.draft.sensitivity = (self.draft.sensitivity + delta * 0.1).clamp(0.2, 3.)
-            }
-            (Page::Game, 1) => self.draft.invert_mouse = !self.draft.invert_mouse,
-            (Page::Game, 5) if cfg!(target_os = "vita") => {
-                self.draft.sensitivity = (self.draft.sensitivity + delta * 0.1).clamp(0.2, 3.)
-            }
-            (Page::Game, 6) if cfg!(target_os = "vita") => self.draft.invert_mouse = !self.draft.invert_mouse,
-            (Page::Game, 2) => {
-                self.draft.camera_distance =
-                    (self.draft.camera_distance + delta * 10.).clamp(80., 220.)
-            }
-            (Page::Game, 3) => self.draft.always_run = !self.draft.always_run,
-            (Page::Game, 4) => self.draft.subtitles = !self.draft.subtitles,
+            (Page::Game, i) => game_rows(self.vita)[i].0.adjust(
+                &mut self.draft, self.vita, delta, &self.available_languages,
+            ),
             (Page::Controls, row) if row < BINDINGS.len() => self.binding = Some(row),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 self.draft.pad_sensitivity =
@@ -897,11 +981,7 @@ impl Menu {
     fn toggle(&self, page: Page, row: usize) -> Option<bool> {
         match (page, row) {
             (Page::Audio, 2) => Some(self.draft_audio.muted),
-            (Page::Game, 1) if cfg!(target_os = "vita") => Some(self.draft.invert_pad),
-            (Page::Game, 1) => Some(self.draft.invert_mouse),
-            (Page::Game, 6) if cfg!(target_os = "vita") => Some(self.draft.invert_mouse),
-            (Page::Game, 3) => Some(self.draft.always_run),
-            (Page::Game, 4) => Some(self.draft.subtitles),
+            (Page::Game, i) => game_rows(self.vita)[i].0.toggle(&self.draft, self.vita),
             (Page::Controls, row) if row == BINDINGS.len() + 1 => Some(self.draft.invert_pad),
             _ => None,
         }
@@ -915,10 +995,7 @@ impl Menu {
             (Page::Video, row) => video_slider(&self.draft, row),
             (Page::Audio, 0) => Some(self.draft_audio.music),
             (Page::Audio, 1) => Some(self.draft_audio.effects),
-            (Page::Game, 0) if cfg!(target_os = "vita") => Some((self.draft.pad_sensitivity - 0.2) / 2.8),
-            (Page::Game, 0) => Some((self.draft.sensitivity - 0.2) / 2.8),
-            (Page::Game, 5) if cfg!(target_os = "vita") => Some((self.draft.sensitivity - 0.2) / 2.8),
-            (Page::Game, 2) => Some(((self.draft.camera_distance - 80.) / 140.).clamp(0., 1.)),
+            (Page::Game, i) => game_rows(self.vita)[i].0.slider(&self.draft, self.vita),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 Some((self.draft.pad_sensitivity - 0.2) / 2.8)
             }
@@ -934,10 +1011,7 @@ impl Menu {
             (Page::Video, row) => drag_video(&mut self.draft, row, v),
             (Page::Audio, 0) => self.draft_audio.music = v,
             (Page::Audio, 1) => self.draft_audio.effects = v,
-            (Page::Game, 0) if cfg!(target_os = "vita") => self.draft.pad_sensitivity = 0.2 + v * 2.8,
-            (Page::Game, 0) => self.draft.sensitivity = 0.2 + v * 2.8,
-            (Page::Game, 5) if cfg!(target_os = "vita") => self.draft.sensitivity = 0.2 + v * 2.8,
-            (Page::Game, 2) => self.draft.camera_distance = 80. + v * 140.,
+            (Page::Game, i) => game_rows(self.vita)[i].0.drag(&mut self.draft, self.vita, v),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 self.draft.pad_sensitivity = 0.2 + v * 2.8
             }
@@ -1232,6 +1306,9 @@ impl Menu {
                 1.,
             );
         }
+        if page == Page::Controls && self.vita {
+            self.ui.font.draw(canvas, "PS Vita Controls", Rect::new(65., 59., 226., 29.), 25., crate::ui::INK);
+        }
         if page == Page::Settings {
             if let Some(b) = buttons.get(self.selected) {
                 let art = match b.click {
@@ -1361,6 +1438,8 @@ impl Menu {
                     } else if page != Page::Video {
                         let width = if self.toggle(page, row).is_some() {
                             r.w - 38.
+                        } else if page == Page::Game && self.vita && self.slider(page, row).is_some() {
+                            129.
                         } else {
                             r.w
                         };
@@ -1368,7 +1447,7 @@ impl Menu {
                             canvas,
                             &b.text,
                             Rect::new(r.x, r.y, width, r.h),
-                            24.,
+                            if page == Page::Game && self.vita { 22. } else { 24. },
                             dark,
                         );
                     } else {
@@ -1392,16 +1471,17 @@ impl Menu {
                     );
                 }
                 if let Some(value) = self.slider(page, row) {
+                    let bar = slider_bar(page == Page::Game && self.vita, b.rect);
                     self.art(
                         canvas,
                         "ui/control/hslider_bar",
-                        Rect::new(88., b.rect.y + 30., 200., 8.),
+                        bar,
                         1.,
                     );
                     self.art(
                         canvas,
                         "ui/control/hslider_indicator",
-                        Rect::new(84. + value * 200., b.rect.y + 25., 12., 20.),
+                        Rect::new(bar.x - 4. + value * bar.w, bar.y - 5., 12., 20.),
                         1.,
                     );
                 }
@@ -1550,10 +1630,10 @@ impl Menu {
                         if let Some(i) = hit {
                             if let Click::Row(row) = buttons[i].click {
                                 let p = canvas.pointer(mouse);
-                                if self.slider(page, row).is_some()
-                                    && p.y >= buttons[i].rect.y + 26.
+                                if let Some(value) = slider_pointer(page == Page::Game && self.vita, buttons[i].rect, p)
+                                    .filter(|_| self.slider(page, row).is_some())
                                 {
-                                    self.drag_slider(page, row, (p.x - 88.) / 200.);
+                                    self.drag_slider(page, row, value);
                                 }
                             }
                         }
@@ -1606,9 +1686,10 @@ impl Menu {
                     } else {
                         None
                     };
-                    if input.ui(KeyCode::Left) || input.ui(KeyCode::Right) {
+                    let left = input.ui(KeyCode::Left);
+                    if left || input.ui(KeyCode::Right) {
                         if let Click::Row(row) = buttons[self.selected].click {
-                            self.adjust(page, row, if input.ui(KeyCode::Left) { -1. } else { 1. });
+                            self.adjust(page, row, if left { -1. } else { 1. });
                         }
                     }
                     if page == Page::LoadSave && self.selected != previous_selected {
@@ -1646,8 +1727,8 @@ impl Menu {
                             Click::Row(row) => {
                                 if !(pointer_input && is_mouse_button_pressed(MouseButton::Left)
                                     && self.slider(page, row).is_some()
-                                    && canvas.pointer(mouse).y
-                                        >= buttons[hit.unwrap_or(self.selected)].rect.y + 26.)
+                                    && slider_pointer(page == Page::Game && self.vita,
+                                        buttons[hit.unwrap_or(self.selected)].rect, canvas.pointer(mouse)).is_some())
                                 {
                                     let previous = page == Page::Video
                                         && pointer_input
@@ -1658,23 +1739,14 @@ impl Menu {
                                     self.adjust(page, row, if previous { -1. } else { 1. });
                                 }
                             }
-                            Click::Reset => {
-                                let defaults = Preferences::default();
-                                if self.controls_pad {
-                                    self.draft.pad_bindings = defaults.pad_bindings;
-                                    self.draft.pad_sensitivity = defaults.pad_sensitivity;
-                                    self.draft.pad_deadzone = defaults.pad_deadzone;
-                                    self.draft.invert_pad = false;
-                                } else {
-                                    self.draft.bindings = defaults.bindings;
-                                }
-                            }
+                            Click::Reset => reset_controls(&mut self.draft, self.vita, self.controls_pad),
                             Click::ControlsPage(delta) => self.controls_page(delta),
-                            Click::Device => {
+                            Click::Device if !self.vita => {
                                 self.controls_pad = !self.controls_pad;
                                 self.controls_page = 0;
                                 self.selected = 0;
                             }
+                            Click::Device => (),
                             Click::Slot(i) => {
                                 self.save_selected = i;
                                 self.save_film.select(i, get_time());
@@ -1767,7 +1839,7 @@ impl Menu {
                                         #[cfg(feature = "vita_renderer")]
                                         crate::render::vita_renderer::prepare_gamma(prefs.gamma);
                                         self.open(Page::Settings, prefs, audio.settings);
-                                        self.message = "Settings saved".into();
+                                        self.message = settings_saved(self.startup_language, prefs.language).into();
                                     }
                                     Err(e) => {
                                         self.message = format!("Could not save settings: {e}")
@@ -1816,21 +1888,75 @@ impl Menu {
 mod tests {
     use super::*;
     #[test]
-    fn game_look_rows_preserve_host_mouse_and_expose_vita_touch_separately() {
-        let host = game_rows(false);
-        assert_eq!(host.len(), 5);
-        assert_eq!(host[0], ("Sensitivity".into(), 80.));
-        assert_eq!(host[1], ("Invert Mouse".into(), 130.));
-        let vita = game_rows(true);
-        assert_eq!(vita.len(), 7);
-        assert_eq!(vita[0].0, "Stick Sensitivity");
-        assert_eq!(vita[1].0, "Invert Look");
-        assert_eq!(vita[5].0, "Touch Sensitivity");
-        assert_eq!(vita[6].0, "Invert Touch");
-        for (i, row) in vita.iter().enumerate() {
-            let height = if matches!(i, 0 | 2 | 5) { 40. } else { 26. };
-            let next_y = vita.get(i + 1).map_or(319., |next| next.1);
-            assert!(row.1 + height <= next_y, "overlapping Game row {i}");
+    fn vita_settings_navigation_and_touch_use_disjoint_rows() {
+        let draft = Preferences::default();
+        let game = game_buttons(true, &draft);
+        let controls = controls_buttons(true, false, 0);
+        assert_eq!(controls[0].click, Click::Row(0));
+        assert_eq!(game_buttons(false, &draft)[0].text, "Sensitivity");
+        assert_eq!(game[0].text, "Stick Sensitivity");
+        assert_eq!(game[5].text, "Touch Sensitivity");
+        assert_eq!(game[6].text, "Invert Touch");
+        assert_eq!(game[7].text, "Stick Deadzone");
+        assert_eq!(game[8].text, "Language: Auto");
+        let check_layout = |buttons: &[Button]| {
+            for (i, button) in buttons.iter().enumerate() {
+                assert_ne!(button.click, Click::Device);
+                assert!(button.rect.x >= 0. && button.rect.right() <= 640. && button.rect.bottom() <= 435.);
+                assert!(!buttons[..i].iter().any(|b| b.rect.overlaps(&button.rect)), "{}", button.text);
+                let hit = buttons.iter().position(|b| b.rect.contains(button.rect.center()));
+                assert_eq!(activation_index(true, true, hit, false, 0), Some(i));
+                assert_eq!(activation_index(false, true, Some(0), true, i), Some(i));
+            }
+        };
+        check_layout(&game);
+        for page in 0..BINDINGS.len().div_ceil(8) {
+            let buttons = controls_buttons(true, false, page);
+            check_layout(&buttons);
+            assert_eq!(buttons[0].click, Click::Row(page * 8));
+            assert!(buttons.iter().any(|b| b.click == Click::Reset));
+            assert!(buttons.iter().any(|b| b.click == Click::ControlsPage(-1)));
+            assert!(buttons.iter().any(|b| b.click == Click::ControlsPage(1)));
+        }
+        for (i, (row, _)) in game_rows(true).iter().enumerate() {
+            if row.slider(&draft, true).is_none() { continue; }
+            let rect = game[i].rect;
+            let bar = slider_bar(true, rect);
+            assert!(rect.contains(vec2(bar.x, bar.y)) && rect.contains(vec2(bar.right() + 8., bar.y + 15.)));
+            assert_eq!(slider_pointer(true, rect, vec2(bar.right(), bar.center().y)), Some(1.));
+            assert_eq!(slider_pointer(true, rect, rect.center()), None);
+        }
+    }
+
+    #[test]
+    fn vita_settings_reset_adjustments_and_language_apply() {
+        let mut draft = Preferences { always_run: true, ..Preferences::default() };
+        draft.bindings[4] = "None".into();
+        reset_controls(&mut draft, true, false);
+        assert_eq!(crate::input::vita_label(&draft.bindings[4]), "Cross");
+        assert_eq!(crate::input::vita_label(&draft.bindings[5]), "Square");
+        assert!(draft.always_run);
+        Deadzone.adjust(&mut draft, true, 1., &[]);
+        assert!((draft.pad_deadzone - 0.26).abs() < 1e-6);
+        Deadzone.drag(&mut draft, true, 0.);
+        assert_eq!(draft.pad_deadzone, 0.1);
+        Touch.drag(&mut draft, true, 1.);
+        assert_eq!(draft.sensitivity, 3.);
+        assert_eq!(draft.pad_sensitivity, 1.);
+        InvertTouch.adjust(&mut draft, true, 1., &[]);
+        assert!(draft.invert_mouse && !draft.invert_pad);
+        let installed = [PackLanguage::French, PackLanguage::Spanish];
+        for (dir, choice) in [(1., LanguageChoice::English), (1., LanguageChoice::French),
+                              (1., LanguageChoice::Spanish), (-1., LanguageChoice::French)] {
+            Language.adjust(&mut draft, true, dir, &installed);
+            assert_eq!(draft.language, choice);
+        }
+        assert_eq!(settings_saved(LanguageChoice::Auto, draft.language), "Settings saved - restart for language");
+        assert_eq!(settings_saved(LanguageChoice::French, draft.language), "Settings saved");
+        draft.language = LanguageChoice::Auto;
+        for choice in [LanguageChoice::English, LanguageChoice::Auto] {
+            Language.adjust(&mut draft, true, 1., &[]);
+            assert_eq!(draft.language, choice);
         }
     }
     const OFF: VideoPolicy = VideoPolicy { hide_pc: false, gamma: false };

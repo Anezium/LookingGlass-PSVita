@@ -2,6 +2,7 @@
 use crate::{assets::Assets, audio::step::VoiceRequest, bsp::Bsp};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 
@@ -19,17 +20,53 @@ fn voice_path(path: &str) -> bool {
         && path.len() < 256
 }
 
+/// The original text packs can contain Windows-1252 even within the same locale
+/// as valid UTF-8 files. Normalize typography the original bitmap fonts lack.
+pub(crate) fn decode_localized_text(bytes: &[u8]) -> Cow<'_, str> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text.trim_start_matches('\u{feff}')),
+        Err(_) => encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0,
+    };
+    fn substitute(c: char) -> Option<&'static str> {
+        Some(match c {
+            '‘' | '’' | '‚' => "'",
+            '“' | '”' | '„' => "\"",
+            '–' | '—' | '−' => "-",
+            '…' => "...",
+            '‹' => "<",
+            '›' => ">",
+            _ => return None,
+        })
+    }
+    let Some((offset, _)) = text.char_indices().find(|&(_, c)| substitute(c).is_some()) else {
+        return text;
+    };
+    let mut plain = String::with_capacity(text.len());
+    plain.push_str(&text[..offset]);
+    for c in text[offset..].chars() {
+        if let Some(replacement) = substitute(c) {
+            plain.push_str(replacement);
+        } else {
+            plain.push(c);
+        }
+    }
+    Cow::Owned(plain)
+}
+
 /// TLK is a quoted sound path followed by one or more plain-text lines.
 /// Windows-1252 and the game's CRCRLF newlines are handled before parsing.
 pub(crate) fn subtitles(bytes: &[u8]) -> BTreeMap<String, String> {
-    let (text, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    let text = decode_localized_text(bytes);
     let mut out = BTreeMap::<String, String>::new();
     let mut key = None;
     for line in text.replace('\r', "\n").lines().map(str::trim) {
         if line.is_empty() || line.starts_with("//") || line == "TALK" {
             continue;
         }
-        if let Some(path) = line.strip_prefix('"').and_then(|s| s.split('"').next()) {
+        if let Some(path) = line.strip_prefix('"').and_then(|s| s.split_once('"'))
+            .filter(|(path, rest)| rest.trim().is_empty() && path.to_ascii_lowercase().ends_with(".wav"))
+            .map(|(path, _)| path)
+        {
             let path = path.replace('\\', "/").to_lowercase();
             key = voice_path(&path).then_some(path);
         } else if let Some(key) = &key {
@@ -1422,9 +1459,19 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(
             parsed["sound/character/test.wav"],
-            "A test with \u{201c}quotes\u{201d}."
+            "A test with \"quotes\"."
         );
     }
+    #[test]
+    fn localized_subtitles_accept_utf8_and_cp1252_without_losing_accents() {
+        let parsed = subtitles(b"TALK\n\"sound/character/test.wav\"\n\x93Fran\xe7ais\x94: d\xe9j\xe0\x85\nGr\xfc\xdfe, gro\xdf\x96Espa\xf1ol: \xa1s\xed!\n");
+        let line = &parsed["sound/character/test.wav"];
+        assert_eq!(line, r#""Français": déjà... Grüße, groß-Español: ¡sí!"#);
+        assert_eq!(subtitles(format!("\"sound/character/test.wav\"\n{line}").as_bytes()), parsed);
+        assert!(!line.contains('\u{fffd}'));
+        assert_eq!(decode_localized_text("\u{feff}Écoute — sí…".as_bytes()), "Écoute - sí...");
+    }
+
     #[test]
     fn pause_skip_once_queue_and_deferred_exit() {
         let mut s = story();

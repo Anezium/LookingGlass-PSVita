@@ -742,12 +742,15 @@ fn run() -> Result<()> {
     first_start::check_or_exit(&o.data);
     vita_sim::initialize(&o.save_dir);
     #[cfg(feature = "vita_renderer")]
-    let (reopen, buffered, language) = {
+    let (reopen, buffered, override_pack) = {
         let config = render::vita_renderer::config();
         (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language)
     };
     #[cfg(not(feature = "vita_renderer"))]
-    let (reopen, buffered, language) = (false, false, None);
+    let (reopen, buffered, override_pack) = (false, false, None);
+    let preferences = preferences::Preferences::load();
+    let available_languages = Assets::available_languages(&o.data);
+    let language = preferences.language.resolve(override_pack, &available_languages, preferences::system_language);
     let mut assets = Assets::open_configured(&o.data, reopen, buffered, language)?;
     #[cfg(feature = "vita_renderer")]
     render::vita_renderer::config().warn_unknown_maps(&assets);
@@ -1760,7 +1763,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     // Box before Macroquad captures the future to avoid duplicate viewer storage.
-    let viewer_future = Box::pin(viewer::run(assets, o));
+    let viewer_future = Box::pin(viewer::run(assets, o, preferences, available_languages));
     macroquad::Window::from_config(viewer::config(), async move {
         if let Err(e) = viewer_future.await {
             eprintln!("Viewer failed: {e:#}");

@@ -10,6 +10,7 @@
   "sim_npc_queries": true,
   "sim_mechanism_state": true,
   "renderer": "vita",
+  "single_ambient_clip": true,
   "retained_maps": [
     "*"
   ],

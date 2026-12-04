@@ -1421,7 +1421,12 @@ mod save_deletion_tests {
     }
 }
 
-pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+pub async fn run(
+    mut assets: Assets,
+    mut options: Options,
+    preferences: crate::preferences::Preferences,
+    available_languages: Vec<crate::assets::PackLanguage>,
+) -> Result<()> {
     #[cfg(target_os="vita")]
     let mut r13_survey = crate::r13_survey::Survey::open(&mut options)?;
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -1451,7 +1456,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     }
     let mut escape_menu = crate::menu::Menu::load(&mut assets).context("Loading original menus")?;
     eprintln!("[lg/startup] menu done elapsed_ms={:.3}",startup.elapsed().as_secs_f64()*1000.);
-    let mut preferences = std::sync::Arc::new(crate::preferences::Preferences::load());
+    escape_menu.set_languages(preferences.language, available_languages);
+    let mut preferences = std::sync::Arc::new(preferences);
     let mut input = crate::input::Input::default();
     let mut weapon_buttons = crate::weapon_rules::Buttons::default();
     weapon_buttons.block();

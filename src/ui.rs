@@ -46,12 +46,17 @@ impl Canvas {
 
 pub struct BitmapFont {
     texture: Texture2D,
+    metrics: FontMetrics,
+    fallback: Option<Rc<BitmapFont>>,
+}
+
+pub(crate) struct FontMetrics {
     indices: Vec<i32>,
     glyphs: Vec<Rect>,
     height: f32,
 }
-impl BitmapFont {
-    pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
+impl FontMetrics {
+    pub(crate) fn load(assets: &mut Assets, name: &str) -> Result<Self> {
         let tokens = bsp::tokens(&String::from_utf8_lossy(
             &assets.read(&format!("fonts/{name}.ritualfont"))?,
         ))?;
@@ -100,7 +105,6 @@ impl BitmapFont {
             "Invalid glyph reference"
         );
         Ok(Self {
-            texture: load_texture(assets, &format!("gfx/2d/fonts/{name}.tga"))?,
             indices,
             glyphs,
             height: tokens
@@ -110,27 +114,49 @@ impl BitmapFont {
                 .clamp(1., 128.),
         })
     }
-    pub fn glyph(&self, c: char) -> Rect {
+    pub(crate) fn glyph(&self, c: char) -> Option<Rect> {
         let c = match c {
             '’' | '‘' => '\'',
             '“' | '”' => '"',
             '—' | '–' => '-',
             _ => c,
         };
-        let n = c as usize;
-        let i = self
-            .indices
-            .get(n)
-            .copied()
-            .unwrap_or(self.indices[b'?' as usize]);
-        if i < 0 {
-            Rect::default()
-        } else {
-            self.glyphs[i as usize]
-        }
+        let i = *self.indices.get(c as usize)?;
+        (i >= 0).then(|| self.glyphs[i as usize])
     }
+}
+
+impl BitmapFont {
+    pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
+        Ok(Self {
+            metrics: FontMetrics::load(assets, name)?,
+            texture: load_texture(assets, &format!("gfx/2d/fonts/{name}.tga"))?,
+            fallback: None,
+        })
+    }
+
+    fn glyph(&self, c: char) -> (&Texture2D, Rect, f32) {
+        if let Some(glyph) = self.metrics.glyph(c) {
+            return (&self.texture, glyph, 1.);
+        }
+        if let Some(font) = &self.fallback {
+            if let Some(glyph) = font.metrics.glyph(c) {
+                return (&font.texture, glyph, self.metrics.height / font.metrics.height);
+            }
+        }
+        let missing = if c as usize >= 256 {
+            self.metrics.glyph('?').unwrap_or_default()
+        } else { Rect::default() };
+        (&self.texture, missing, 1.)
+    }
+
+    fn advance(&self, c: char) -> f32 {
+        let (_, glyph, scale) = self.glyph(c);
+        glyph.w * scale
+    }
+
     pub fn width(&self, text: &str, size: f32) -> f32 {
-        text.chars().map(|c| self.glyph(c).w).sum::<f32>() * size / self.height
+        text.chars().map(|c| self.advance(c)).sum::<f32>() * size / self.metrics.height
     }
     pub fn left(&self, text: &str, x: f32, y: f32, size: f32, color: Color) {
         self.draw(
@@ -149,16 +175,16 @@ impl BitmapFont {
         self.draw(canvas, text, r, size, color);
     }
     pub fn draw(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color) {
-        let width: f32 = text.chars().map(|c| self.glyph(c).w).sum();
-        let scale = (size / self.height).min(r.w / width.max(1.));
+        let width: f32 = text.chars().map(|c| self.advance(c)).sum();
+        let scale = (size / self.metrics.height).min(r.w / width.max(1.));
         let mut x = r.x + (r.w - width * scale) * 0.5;
-        let y = r.y + (r.h - self.height * scale) * 0.5;
+        let y = r.y + (r.h - self.metrics.height * scale) * 0.5;
         for c in text.chars() {
-            let glyph = self.glyph(c);
+            let (texture, glyph, font_scale) = self.glyph(c);
             if glyph.w > 0. && glyph.h > 0. {
-                let dest = canvas.rect(Rect::new(x, y, glyph.w * scale, glyph.h * scale));
+                let dest = canvas.rect(Rect::new(x, y, glyph.w * font_scale * scale, glyph.h * font_scale * scale));
                 draw_texture_ex(
-                    &self.texture,
+                    texture,
                     dest.x,
                     dest.y,
                     color,
@@ -169,7 +195,7 @@ impl BitmapFont {
                     },
                 );
             }
-            x += glyph.w * scale;
+            x += glyph.w * font_scale * scale;
         }
     }
 }
@@ -183,7 +209,7 @@ pub fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
 
 pub struct Ui {
     resource: crate::render_snapshot::RenderVisit,
-    pub font: BitmapFont,
+    pub font: Rc<BitmapFont>,
     pub body: BitmapFont,
     pub courier: BitmapFont,
     left: Texture2D,
@@ -201,10 +227,15 @@ impl Ui {
         if let Some(ui) = SHARED.with(|s| s.borrow().upgrade()) {
             return Ok(ui);
         }
+        let font = Rc::new(BitmapFont::load(assets, "asrafel")?);
+        let mut body = BitmapFont::load(assets, "verdana-12")?;
+        // Verdana has no Latin-1 letters. Use the existing Asrafel atlas for
+        // those glyphs while preserving the original face for supported text.
+        body.fallback = Some(Rc::clone(&font));
         let ui = Rc::new(Self {
             resource: Default::default(),
-            font: BitmapFont::load(assets, "asrafel")?,
-            body: BitmapFont::load(assets, "verdana-12")?,
+            font,
+            body,
             courier: BitmapFont::load(assets, "courier-14")?,
             left: load_texture(assets, "ui/dialog/leftframe.tga")?,
             right: load_texture(assets, "ui/dialog/rightframe.tga")?,

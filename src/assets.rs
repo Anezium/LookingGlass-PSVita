@@ -60,7 +60,7 @@ pub struct Assets {
     paths: Vec<PathBuf>,
     /// `pk3_reopen_on_enodev`, also given to streamed entries.
     reopen: bool,
-    entries: BTreeMap<String, (usize, usize, u64, u32)>,
+    entries: PackIndex,
     pub base: PathBuf,
     content_fingerprint: Option<String>,
     art_read_cache: Option<ArtReadCache>,
@@ -69,7 +69,7 @@ pub struct Assets {
     pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackLanguage {
     French,
@@ -87,25 +87,38 @@ impl PackLanguage {
     }
 }
 
+type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
+
+fn corpus_fingerprint(entries: &PackIndex) -> String {
+    // Central-directory CRC/size metadata avoids decoding every asset at startup.
+    use sha2::{Digest, Sha256};
+    let start = std::time::Instant::now();
+    eprintln!("[lg/startup] corpus_identity begin entries={}", entries.len());
+    let mut hash = Sha256::new();
+    for (name, &(_, _, size, crc)) in entries {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(size.to_le_bytes());
+        hash.update(crc.to_le_bytes());
+    }
+    eprintln!("[lg/startup] corpus_identity done elapsed_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+    format!("{:x}", hash.finalize())
+}
+
 impl Assets {
-    /// Stable identity of the mounted, override-resolved corpus, independent of its folder.
-    /// Central-directory CRC/size metadata avoids decoding every asset at startup.
+    /// Save identity of the override-resolved base corpus, before any language overlay.
     pub fn fingerprint(&mut self) -> Result<String> {
-        if let Some(value)=&self.content_fingerprint { return Ok(value.clone()); }
-        let start=std::time::Instant::now();
-        eprintln!("[lg/startup] corpus_identity begin entries={}",self.entries.len());
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for (name, &(_, _, size, crc)) in &self.entries {
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(size.to_le_bytes());
-            hash.update(crc.to_le_bytes());
-        }
-        let value=format!("{:x}", hash.finalize());
-        self.content_fingerprint=Some(value.clone());
-        eprintln!("[lg/startup] corpus_identity done elapsed_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
-        Ok(value)
+        Ok(self.content_fingerprint.get_or_insert_with(|| corpus_fingerprint(&self.entries)).clone())
+    }
+
+    pub fn available_languages(base: &Path) -> Vec<PackLanguage> {
+        [PackLanguage::French, PackLanguage::German, PackLanguage::Spanish]
+            .into_iter()
+            .filter(|language| {
+                let path = base.join("loc").join(language.filename());
+                path.is_file() && fs::File::open(path).is_ok()
+            })
+            .collect()
     }
     /// The original mount, used by tests and tools; the game mounts through `open_configured`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -143,12 +156,17 @@ impl Assets {
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
+        let base_count = paths.len();
         if let Some(language) = language {
             paths.push(base.join("loc").join(language.filename()));
         }
         let mut entries = BTreeMap::new();
         let mut packs = Vec::new();
-        for path in &paths {
+        let mut content_fingerprint = None;
+        for (index, path) in paths.iter().enumerate() {
+            if index == base_count {
+                content_fingerprint = Some(corpus_fingerprint(&entries));
+            }
             let start=std::time::Instant::now();
             eprintln!("[lg/startup] pk3_open begin file={}",path.display());
             let file=pk3::Handle::open(path)?;
@@ -177,7 +195,7 @@ impl Assets {
             reopen,
             entries,
             base: base.to_path_buf(),
-            content_fingerprint: None,
+            content_fingerprint,
             art_read_cache: None,
             parsed_load: None,
             material_specs: None,
@@ -543,6 +561,54 @@ mod tests {
         eprintln!("[j6/proof] identity={reference_identity} resolved_names={}", reference_names.len());
         Ok(())
     }
+    #[test]
+    #[ignore = "requires the original FR/DE/ES data packs in LOOKING_GLASS_TEST_DATA"]
+    fn localized_tlk_glyph_coverage() -> Result<()> {
+        let base = PathBuf::from(std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?);
+        let mut english = Assets::open(&base)?;
+        let identity = english.fingerprint()?;
+        for (language, expected_tlk, expected_text) in [
+            (PackLanguage::French, 43, 0), (PackLanguage::German, 43, 1), (PackLanguage::Spanish, 44, 0),
+        ] {
+            let mut catalog = ZipArchive::new(File::open(base.join("loc").join(language.filename()))?)?;
+            let names: Vec<_> = catalog.file_names().map(normalize).collect();
+            let mut assets = Assets::open_configured(&base, false, false, Some(language))?;
+            assert_eq!(assets.fingerprint()?, identity);
+            let body = crate::ui::FontMetrics::load(&mut assets, "verdana-12")?;
+            let menu = crate::ui::FontMetrics::load(&mut assets, "asrafel")?;
+            for c in "Français Español".chars() {
+                assert!(menu.glyph(c).is_some(), "Menu glyph {c:?}");
+            }
+            let (mut tlk, mut txt, mut subtitles, mut accent_glyphs) = (0, 0, 0, 0);
+            for name in names {
+                if name.ends_with(".tlk") {
+                    tlk += 1;
+                } else if name.ends_with(".tlk.txt") {
+                    txt += 1;
+                } else {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                catalog.by_name(&name)?.read_to_end(&mut bytes)?;
+                assert_eq!(assets.read(&name)?, bytes);
+                let decoded = crate::story::decode_localized_text(&bytes);
+                assert!(!decoded.contains('\u{fffd}'), "{language:?} {name}: replacement character");
+                let lines = crate::story::subtitles(&bytes);
+                subtitles += lines.len();
+                for c in decoded.chars().chain(lines.values().flat_map(|line| line.chars())) {
+                    if c.is_whitespace() { continue; }
+                    let glyph = body.glyph(c).or_else(|| menu.glyph(c));
+                    assert!(glyph.is_some_and(|r| r.w > 0. && r.h > 0.), "{language:?} {name}: missing glyph {c:?}");
+                    accent_glyphs += usize::from(!c.is_ascii());
+                }
+            }
+            assert_eq!((tlk, txt), (expected_tlk, expected_text));
+            assert!(subtitles > 0 && accent_glyphs > 0);
+            println!("{language:?}: .tlk={tlk} .tlk.txt={txt} parsed_subtitles={subtitles} non_ascii_codepoints_checked={accent_glyphs} U+FFFD=0 missing_glyphs=0 fingerprint={identity}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn streaming_reports_crc_errors_and_can_be_dropped_early() -> Result<()> {
         use std::io::{Seek, SeekFrom};

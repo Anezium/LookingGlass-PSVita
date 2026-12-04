@@ -2,10 +2,10 @@
 
 The default preset uses miniquad `6f891804` button/look events and a VitaSDK
 analog read for movement magnitude.
-Fresh Vita preferences and untouched older desktop defaults get this layout.
-Custom bindings are preserved. To reset them, back up and remove only
-`ux0:data/alice/private/preferences.json` before launch, or use the supplied preset.
-No game data is changed.
+Fresh Vita preferences and untouched older desktop bindings get this layout.
+Custom bindings are preserved. Go to **Settings > Controls** to edit them or
+choose **Reset** then **Apply** to restore the Vita preset. Menu navigation
+stays fixed, even if you remap those buttons for gameplay.
 
 | Physical control | Gameplay | Backend event / host emulation |
 |---|---|---|
@@ -32,7 +32,7 @@ numbered toy shortcuts are unbound; all ten available toys can be cycled.
 
 On the host, launch with `LOOKING_GLASS_VITA_CONTROLS=1` and use the backend-event
 column. This applies the preset in memory without saving it automatically.
-Gameplay bindings remain editable through preferences. Menu keys remain fixed.
+Gameplay bindings remain editable in Settings > Controls. Menu keys remain fixed.
 Attack inputs must be released after menu/load boundaries, as on desktop.
 Console reachability (including swim/climb, all toys and cinematic skip) remains
 subject to the human protocol; a host check is not console acceptance.
@@ -40,7 +40,10 @@ subject to the human protocol; a host check is not console acceptance.
 Vita gameplay reads the analog stick through VitaSDK without changing miniquad's
 pin. A radial deadzone of 0.24 is remapped to 0..1; below 0.65 walks, at/above
 0.65 runs (about 73.4% raw deflection). Direction and magnitude are retained.
-Returning from a modal screen requires the stick to return to neutral first.
+Enable **Always Run** in **Settings > Game** to run at any deflection outside
+the stick deadzone. The same page has **Stick Deadzone**, **Touch Sensitivity**,
+and **Invert Touch**. Returning from a modal screen requires the stick to
+return to neutral first.
 Host keyboard emulation walks by default; an XInput stick exercises both speeds.
 Vita action prompts use physical button names, including D-pad directions.
 
@@ -49,5 +52,3 @@ Inside the chapter chooser Down scrolls; it cannot open inventory. Cross confirm
 the highlighted chapter and ignores its duplicate pointer event. Inventory
 confirmation uses the same guard, so Cross cannot select the stale cursor toy.
 Touch still works.
-The original preset is replaced only by resetting preferences or installing the
-supplied r2 preset after backing up custom preferences.
