@@ -803,9 +803,12 @@ pub(super) fn step_a_in_place(
                         "Swimming / Space rise / Ctrl dive / look and W to swim".into(),
                     ));
                 }
-                let liquid_damage = std::mem::take(&mut sim.player.liquid_damage);
                 sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
-                sim.stats.liquid_damage(liquid_damage, sim.player.immersion.kind);
+                let mut liquid_damage = 0.;
+                for (kind, amount) in sim.player.take_liquid_hits() {
+                    liquid_damage += amount;
+                    sim.stats.liquid_damage(amount, kind);
+                }
                 if sim.player.breath.hits != before_drowning {
                     audio_step.effect("sound/character/alice/choke1.wav", None);
                 }
