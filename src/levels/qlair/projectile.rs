@@ -92,7 +92,8 @@ impl Spec {
             {
                 Some("frozen") => DamageKind::Ice,
                 Some("eyebeam" | "electric") => DamageKind::Electric,
-                Some("on_fire" | "fire") => DamageKind::Fire,
+                Some("on_fire") => DamageKind::OnFire,
+                Some("fire") => DamageKind::Fire,
                 _ => DamageKind::Other,
             },
             explosion,

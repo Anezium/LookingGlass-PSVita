@@ -23,6 +23,14 @@ pub(super) enum Attack {
     Spore,
     Scream,
 }
+fn squeeze_damage(sanity: f32, incoming: f32) -> f32 {
+    ((sanity - 1.) / incoming).clamp(0., 10.)
+}
+
+fn queen2_body_damage(kind: DamageKind, damage: f32) -> f32 {
+    if kind == DamageKind::OnFire { 0. } else { damage }
+}
+
 pub(super) fn default_delay() -> f32 {
     1.5
 }
@@ -472,14 +480,22 @@ impl Queen {
                 self.saved.attack_variant = 0;
                 self.saved.attack_time = 0.;
                 self.saved.grabbed = false;
-            } else if self.saved.attack == Attack::Idle && self.random() < 0.15 {
+            } else if self.saved.queen1 > 0.
+                && self.saved.attack == Attack::Idle
+                && combat::pain::roll(&mut self.saved.random, h.damage, 10.)
+                && self.random() < 0.15
+            {
                 self.saved.attack = Attack::Pain;
                 self.saved.attack_variant = (self.random() * 3.) as u8;
                 self.saved.attack_time = 0.;
             }
         } else if self.saved.phase == Phase::Queen2 {
             if h.id == BASE + 1 {
-                self.saved.queen2 = (self.saved.queen2 - h.damage).max(0.);
+                let damage = queen2_body_damage(h.kind, h.damage);
+                if damage == 0. {
+                    return None;
+                }
+                self.saved.queen2 = (self.saved.queen2 - damage).max(0.);
             } else if (BASE + 2..BASE + 6).contains(&h.id) {
                 if h.kind == DamageKind::Blunderbuss {
                     return None;
@@ -720,7 +736,7 @@ impl Queen {
                     && self.saved.clock.floor() > (self.saved.clock - dt).floor()
                 {
                     f.damage +=
-                        ((c.stats.sanity() - 1.) / c.stats.difficulty.incoming()).clamp(0., 10.);
+                        squeeze_damage(c.stats.sanity(), c.stats.difficulty.incoming());
                 }
             }
             if matches!(self.saved.attack, Attack::SlamLeft | Attack::SlamRight)
@@ -986,4 +1002,25 @@ impl Queen {
 fn clear(w: &World, a: Vec3, b: Vec3) -> bool {
     let t = w.sweep(a, b, Vec3::ZERO);
     !t.start_solid && t.fraction == 1.
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn squeeze_is_ten_and_cannot_take_the_last_point_of_sanity() {
+        assert_eq!(squeeze_damage(100., 1.), 10.);
+        assert_eq!(squeeze_damage(6., 1.), 5.);
+        assert_eq!(squeeze_damage(1., 1.), 0.);
+        assert_eq!(squeeze_damage(8., 1.75) * 1.75, 7.);
+    }
+
+    #[test]
+    fn queen_body_rejects_status_only_not_fire_or_firesword() {
+        assert_eq!(queen2_body_damage(DamageKind::OnFire, 20.), 0.);
+        for kind in [DamageKind::Fire, DamageKind::FireSword, DamageKind::DemonFire] {
+            assert_eq!(queen2_body_damage(kind, 20.), 20.);
+        }
+    }
 }

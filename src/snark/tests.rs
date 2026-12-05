@@ -200,7 +200,7 @@ fn shots_obey_cover_and_acid_has_three_bounded_ticks() {
         let eye = vec3(150., 0., 20.);
         let a = run(&mut p, &pool(32), eye, 600);
         let b = run(&mut restored, &pool(32), eye, 600);
-        assert_eq!(a.damage, if kind == Kind::Fire { 25. } else { 20. });
+        assert_eq!(a.damage, if kind == Kind::Fire { 25. } else { 15. });
         assert_eq!(a.damage, b.damage);
         assert!(p.shots.is_empty() && p.acid.is_empty());
         assert_eq!(

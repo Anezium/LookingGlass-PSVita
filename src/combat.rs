@@ -2,6 +2,7 @@
 use crate::collision::World;
 use macroquad::prelude::*;
 pub(crate) mod navigation;
+pub(crate) mod pain;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
@@ -35,6 +36,8 @@ pub enum DamageKind {
     DemonElectric,
     DemonFire,
     DemonIce,
+    /// Periodic burn status, distinct from direct fire and Fire Sword damage.
+    OnFire,
 }
 impl DamageKind {
     pub fn is_demon(self) -> bool {
@@ -327,6 +330,12 @@ pub struct Guard {
     falling: f32,
     #[serde(default)]
     placed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pain_rng: Option<u32>,
+    #[serde(default)]
+    diamond_melee: bool,
+    #[serde(default)]
+    charging: bool,
 }
 impl Guard {
     pub fn validate_save(&self) -> anyhow::Result<()> {
@@ -359,6 +368,8 @@ impl Guard {
                 && self.accumulator.abs() < 0.01
                 && self.shots.len() <= 256
                 && self.feet.is_finite()
+                && (!self.diamond_melee || self.ranged && self.state == State::Attack)
+                && (!self.charging || !self.ranged && self.state == State::Chase)
                 && self.recoil.valid()
                 && (!self.frozen || self.health == 0.)
                 && self.home.is_finite()
@@ -400,6 +411,9 @@ impl Guard {
             accumulator: 0.,
             falling: 0.,
             placed: false,
+            pain_rng: None,
+            diamond_melee: false,
+            charging: false,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -421,12 +435,16 @@ impl Guard {
         } else if self.cut {
             self.cut_variant.clip()
         } else if self.ranged && self.state == State::Attack {
+            // The currently loaded resident/keep rigs only have this attack clip.
+            // Melee owns its own contact cue and never emits a bolt.
             "stand_attack"
         } else {
             self.state.clip()
         }
     }
     fn set_state(&mut self, state: State) {
+        self.diamond_melee = false;
+        self.charging = false;
         if self.state != state {
             self.state = state;
             self.time = 0.;
@@ -474,14 +492,21 @@ impl Guard {
             } else {
                 "sound/character/cardguard/club/death1.wav"
             })
-        } else {
-            // Repeated pellets do not endlessly restart the pain pose.
+        } else if self.state != State::Pain
+            && pain::roll(
+                self.pain_rng.get_or_insert_with(|| pain::placement_seed(self.home)),
+                damage,
+                if self.ranged { 35. } else { 25. },
+            )
+        {
             self.set_state(State::Pain);
             Some(if self.ranged {
                 "sound/character/cardguard/diamond/pain1.wav"
             } else {
                 "sound/character/cardguard/club/pain1.wav"
             })
+        } else {
+            None
         }
     }
     pub fn advance(&mut self, dt: f32, world: &World, eye: Vec3, timing: Timing) -> Feedback {
@@ -636,9 +661,10 @@ impl Guard {
             State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
             State::Attack => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                if !self.hit && self.time >= timing.hit {
+                let contact_time = if self.diamond_melee { 0.7 } else { timing.hit };
+                if !self.hit && self.time + 1e-6 >= contact_time {
                     self.hit = true;
-                    if self.ranged && visible {
+                    if self.ranged && !self.diamond_melee && visible {
                         let position = self.target(0).center;
                         self.shots.push(Bolt {
                             position,
@@ -647,9 +673,9 @@ impl Guard {
                         });
                         self.attacks += 1;
                     }
-                    if !self.ranged
+                    if (!self.ranged || self.diamond_melee)
                         && visible
-                        && distance <= 78. * self.scale + reach.x
+                        && distance <= (if self.diamond_melee { 110. } else { 78. }) * self.scale + reach.x
                         && delta.z.abs() < 55. * self.scale + reach.z
                         && delta
                             .truncate()
@@ -657,10 +683,10 @@ impl Guard {
                             .dot(vec2(self.yaw.cos(), self.yaw.sin()))
                             > 0.5
                     {
-                        out.strike(victim, 12., Vec3::ZERO, DamageKind::Other);
+                        out.strike(victim, if self.diamond_melee { 15. } else { 12. }, Vec3::ZERO, DamageKind::Other);
                     }
                 }
-                if self.time >= timing.attack {
+                if self.time >= timing.attack.max(contact_time) {
                     self.cooldown = 0.65;
                     self.set_state(State::Chase);
                 }
@@ -674,14 +700,23 @@ impl Guard {
                 {
                     if self.cooldown <= 0. {
                         self.set_state(State::Attack);
-                        out.sounds.push(if self.ranged {
-                            "sound/character/cardguard/diamond/stand_attack.wav"
-                        } else {
-                            "sound/character/cardguard/club/attack1.wav"
-                        });
+                        self.diamond_melee = self.ranged
+                            && distance < 100. * self.scale + reach.x
+                            && delta.z.abs() < 55. * self.scale + reach.z;
+                        if !self.diamond_melee {
+                            out.sounds.push(if self.ranged {
+                                "sound/character/cardguard/diamond/stand_attack.wav"
+                            } else {
+                                "sound/character/cardguard/club/attack1.wav"
+                            });
+                        }
                     }
                 } else if self.feet.distance(self.home) < 500. {
-                    let wish = delta.truncate().normalize_or_zero().extend(0.) * 95. * dt;
+                    if !self.ranged && distance > 150. {
+                        self.charging = true;
+                    }
+                    let speed = if self.charging { 224.2 } else { 95. };
+                    let wish = delta.truncate().normalize_or_zero().extend(0.) * speed * dt;
                     self.feet = walk(world, self.feet, wish, self.scale);
                 }
             }
@@ -993,10 +1028,10 @@ mod tests {
     fn death_cancels_attack_and_remains_dead_until_reset() {
         let mut g = Guard::new(Vec3::ZERO, 0., 1.);
         g.set_state(State::Attack);
-        g.hurt(20.);
-        assert_eq!(g.health, 35.);
+        g.hurt(25.);
+        assert_eq!(g.health, 30.);
         assert_eq!(g.state, State::Pain);
-        g.hurt(35.);
+        g.hurt(30.);
         assert_eq!(g.state, State::Dead);
         assert!(g.hurt(20.).is_none());
         for _ in 0..600 {
@@ -1008,6 +1043,47 @@ mod tests {
         }
         assert_eq!(g.time, 1.);
     }
+    #[test]
+    fn light_guard_pain_is_per_hit_and_seed_survives_restore() {
+        for ranged in [false, true] {
+            let mut g = Guard::new(Vec3::ZERO, 0., 1.);
+            g.ranged = ranged;
+            g.pain_rng = Some(0x5041_494e); // First two draws are above 0.5.
+            g.set_state(State::Attack);
+            let threshold = if ranged { 35. } else { 25. };
+            assert!(g.hurt(threshold / 2.).is_none());
+            let mut restored: Guard = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
+            assert!(g.hurt(threshold / 2.).is_none());
+            assert!(restored.hurt(threshold / 2.).is_none());
+            assert_eq!(g.state, State::Attack);
+            assert_eq!(restored.pain_rng, g.pain_rng);
+            restored.health = 55.;
+            assert!(restored.hurt(threshold).is_some());
+            assert_eq!(restored.state, State::Pain);
+        }
+    }
+
+    #[test]
+    fn diamond_melee_has_no_bolt_and_club_charges_from_approach() {
+        let w = floor();
+        let mut diamond = Guard::diamond(Vec3::ZERO, 0., 1.);
+        diamond.set_state(State::Chase);
+        let mut damage = 0.;
+        for _ in 0..100 {
+            damage += diamond.advance(1. / 120., &w, vec3(90., 0., 48.), timing()).damage;
+        }
+        assert_eq!(damage, 15.);
+        assert_eq!(diamond.attacks, 0);
+        assert!(diamond.shots.is_empty());
+
+        let mut club = Guard::new(Vec3::ZERO, 0., 1.);
+        club.set_state(State::Chase);
+        for _ in 0..36 {
+            club.advance(1. / 120., &w, vec3(330., 0., 48.), timing());
+        }
+        assert!(club.charging && club.feet.x > 63.);
+    }
+
     #[test]
     fn diamond_shots_agree_across_frame_rates_and_need_sight() {
         let world = floor();

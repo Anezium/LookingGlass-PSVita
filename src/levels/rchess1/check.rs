@@ -62,7 +62,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             });
         }
         ensure!(
-            o.saved.boss.used & 1 != 0
+            o.saved.boss.used & 4 != 0
                 && o.saved.boss.shots.len() <= 16
                 && o.saved.boss.beams.len() <= 4,
             "{hz}Hz King did not attack safely"
@@ -83,9 +83,10 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         println!("PASS King {hz}Hz attacks, resource limits, pause and restore");
     }
     for (hp, attack, mask) in [
-        (1300., battle::Action::Beam, 1),
-        (750., battle::Action::Grenade, 2),
-        (300., battle::Action::Diamond, 4),
+        (1300., battle::Action::Diamond, 4),
+        (1000., battle::Action::Diamond, 4),
+        (750., battle::Action::Beam, 1),
+        (300., battle::Action::Beam, 1),
     ] {
         let mut b = battle::Boss::new(o.data.points["r_king"]);
         b.health = hp;

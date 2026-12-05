@@ -75,6 +75,8 @@ pub struct Boojum {
     accumulator: f64,
     drift: f32,
     fall: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pain_rng: Option<u32>,
 }
 impl Boojum {
     pub fn validate_save(&self) -> Result<()> {
@@ -126,6 +128,7 @@ impl Boojum {
             accumulator: 0.,
             drift: delay,
             fall: 0.,
+            pain_rng: None,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -162,11 +165,17 @@ impl Boojum {
         if self.health == 0. {
             self.state(State::Dead);
             Some("sound/character/boojum/death.wav")
-        } else {
-            if self.state != State::Pain {
-                self.state(State::Pain);
-            }
+        } else if self.state != State::Pain
+            && combat::pain::roll(
+                self.pain_rng.get_or_insert_with(|| combat::pain::placement_seed(self.home)),
+                damage,
+                20.,
+            )
+        {
+            self.state(State::Pain);
             Some("sound/character/boojum/pain01.wav")
+        } else {
+            None
         }
     }
     pub fn clip(&self, timing: Timing) -> (&'static str, f32, bool) {
@@ -386,6 +395,17 @@ mod tests {
             death: 0.7,
         }
     }
+    #[test]
+    fn light_hits_do_not_force_scream_to_restart() {
+        let mut b = Boojum::new(Vec3::ZERO, 0.);
+        b.active = true;
+        b.state(State::Scream);
+        assert!(b.hit(1.).is_none());
+        assert_eq!(b.state, State::Scream);
+        assert!(b.hit(20.).is_some());
+        assert_eq!(b.state, State::Pain);
+    }
+
     #[test]
     fn dormant_paused_pain_and_dead_states_do_not_attack() {
         let world = World::fixture(&[]);

@@ -31,6 +31,29 @@ pub(super) struct Shot {
     pub id: u32,
     pub ended: Option<f32>,
 }
+impl Shot {
+    fn splash(&self, w: &World, target: Target, direct: Option<usize>, out: &mut Feedback) {
+        if direct == Some(target.id) {
+            return;
+        }
+        let (damage, radius) = if self.syringe { (90., 150.) } else { (40., 100.) };
+        let offset = target.center - self.at;
+        let distance = offset.length();
+        if distance >= radius {
+            return;
+        }
+        if distance >= radius * 0.25 {
+            let trace = w.sweep(self.at, target.center, Vec3::ZERO);
+            if trace.start_solid || trace.fraction < 1. {
+                return;
+            }
+        }
+        let falloff = 1. - distance / radius;
+        out.damage += damage * falloff;
+        out.impulse += offset.normalize_or_zero() * 100. * falloff;
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Boss {
     pub at: Vec3,
@@ -128,10 +151,7 @@ impl Boss {
             self.shots.clear();
             return;
         }
-        self.pain = (self.pain + h.damage).min(2600.);
-        if self.pain >= 75. && self.pain_wait == 0. {
-            self.pain = 0.;
-            self.pain_wait = 1.;
+        if self.action != Action::Pain && combat::pain::roll(&mut self.random, h.damage, 75.) {
             self.set(Action::Pain);
         }
     }
@@ -144,7 +164,7 @@ impl Boss {
         out: &mut Feedback,
     ) {
         let target = Target {
-            id: 0,
+            id: crate::dice::ALICE,
             center: eye - Vec3::Z * 20.,
             half: crate::collision::PLAYER_HALF,
         };
@@ -180,16 +200,20 @@ impl Boss {
                 next,
                 Vec3::splat(8.),
             );
-            if let Some((_, f)) = hit {
+            if let Some((id, f)) = hit {
                 s.at = s.at.lerp(next, f);
                 s.ended = Some(s.age);
                 out.damage += if s.syringe { 20. } else { 10. };
+                s.splash(w, target, Some(id), out);
             } else if wall.start_solid
                 || wall.fraction < 1.
                 || s.age >= if s.syringe { 5. } else { 3. }
             {
                 s.at = s.at.lerp(next, wall.fraction);
                 s.ended = Some(s.age);
+                if !wall.start_solid {
+                    s.splash(w, target, None, out);
+                }
             } else {
                 s.at = next;
             }
@@ -215,6 +239,7 @@ impl Boss {
         let duration = rig.duration(clip);
         let old = self.time;
         self.time += dt;
+        // Legacy save fields are read but no longer used as gameplay cooldowns.
         self.pain_wait = (self.pain_wait - dt).max(0.);
         for cue in rig.audio.between(
             clip,
@@ -435,5 +460,62 @@ impl Boss {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    fn shot(syringe: bool) -> Shot {
+        Shot { at: Vec3::ZERO, velocity: Vec3::X * 500., age: 0., syringe, id: 1, ended: None }
+    }
+
+    #[test]
+    fn syringe_and_cup_use_native_splash_radius_falloff_and_exclusion() {
+        let w = World::fixture(&[]);
+        let cover = World::fixture(&[(vec3(19., -10., -10.), vec3(21., 10., 10.))]);
+        for (syringe, radius, damage) in [(true, 150., 90.), (false, 100., 40.)] {
+            let s = shot(syringe);
+            let mut target = Target { id: crate::dice::ALICE, center: Vec3::X * radius * 0.5, half: Vec3::ONE };
+            let mut out = Feedback::default();
+            s.splash(&w, target, Some(target.id), &mut out);
+            s.splash(&cover, target, None, &mut out);
+            assert_eq!(out.damage, 0.);
+            s.splash(&w, target, None, &mut out);
+            assert_eq!(out.damage, damage * 0.5);
+            assert_eq!(out.impulse, Vec3::X * 50.);
+            target.center.x = radius;
+            s.splash(&w, target, None, &mut out);
+            assert_eq!(out.damage, damage * 0.5);
+        }
+    }
+
+    #[test]
+    fn direct_projectile_contacts_do_not_double_hit() {
+        let w = World::fixture(&[]);
+        for (syringe, direct) in [(true, 20.), (false, 10.)] {
+            let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+            b.shots.push(shot(syringe));
+            let mut out = Feedback::default();
+            b.projectile_step(STEP, &w, vec3(22., 0., 20.), false, &mut out);
+            assert_eq!(out.damage, direct);
+            assert!(b.shots[0].ended.is_some());
+        }
+    }
+
+    #[test]
+    fn hatter_accepts_full_pain_from_current_hit_without_legacy_cooldown() {
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.set(Action::Rocket);
+        b.random = 57;
+        let mut h = Hit { id: BASE, damage: 38., kind: crate::combat::DamageKind::Other, knockback: Vec3::ZERO };
+        b.hit(h);
+        b.hit(h);
+        assert_eq!(b.action, Action::Rocket);
+        h.damage = 75.;
+        b.pain_wait = 0.7;
+        b.hit(h);
+        assert_eq!(b.action, Action::Pain);
     }
 }

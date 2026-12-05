@@ -152,6 +152,12 @@ fn weapon_loop_id(namespace: usize, id: u32) -> usize {
 }
 
 impl Events {
+    /// Authored local-space translation for committed cannon shots in this update.
+    /// The caller rotates it with Alice's body yaw and sweeps her collision body.
+    pub fn blunderbuss_recoil_local(&self) -> Vec3 {
+        let shots = self.emissions.iter().filter(|e| e.weapon == 8 && e.fire).count();
+        heavy::BUSS_RECOIL_LOCAL * shots as f32
+    }
     pub fn attach_contacts(&mut self, mut anchors: impl FnMut(&[Transform]) -> [Transform; 3]) {
         for e in &mut self.emissions {
             if !e.pose.is_empty() {
@@ -2224,9 +2230,12 @@ impl Visuals {
                     anchors[0].translation,
                     direction,
                     self.first_person,
-                    8.,
+                    16.,
                 );
-                self.dice.throw(self.dice_count, origin, aimed);
+                let target = projectile::target(context, eye, direction)
+                    .and_then(|id| context.targets.iter().find(|target| target.id == id))
+                    .map(|target| target.center);
+                self.dice.throw_at(self.dice_count, origin, aimed, target);
                 return;
             }
             if weapon == 1 || p.alternate() {
@@ -3555,6 +3564,28 @@ mod tests {
         assert_eq!(n, 0);
         assert!(a.cooldowns[0] > 0.);
     }
+    #[test]
+    fn blunderbuss_reports_local_ska_displacement_only_at_paid_release() {
+        for alternate in [false, true] {
+            let mut a = test_actions();
+            a.selected = 8;
+            a.available[8] = true;
+            let mut s = crate::inventory::Stats::weapon_preview();
+            let mut deltas = Vec::new();
+            for frame in 0..120 {
+                let events = funded(&mut a, &mut s, 1. / 120., 8, (frame == 0).then_some(alternate));
+                let delta = events.blunderbuss_recoil_local();
+                if delta != Vec3::ZERO {
+                    assert!(frame >= 89);
+                    deltas.push(delta);
+                }
+                a.finish_frame();
+            }
+            assert_eq!(deltas, [vec3(-31.172_935, -11.666_984, 0.)]);
+            assert_eq!(s.will(), 1.);
+        }
+    }
+
     #[test]
     fn all_toy_rules_have_single_commits_including_delayed_buss_and_channels() {
         for toy in 0..10 {
