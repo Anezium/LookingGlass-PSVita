@@ -1,4 +1,6 @@
 //! Actor sight, memory and acquisition are separate from weapon traces.
+#[cfg(test)]
+mod server_frame_tests;
 use super::Target;
 use crate::collision::World;
 use macroquad::prelude::*;
