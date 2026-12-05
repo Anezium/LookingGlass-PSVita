@@ -312,7 +312,6 @@ pub struct Player {
     pub immersion: Immersion,
     pub swimming: bool,
     pub liquid_damage: f32,
-    #[serde(default)] liquid_clock: crate::powerups::LiquidClock,
     pub climbs: u64,
     pub climb_height: f32,
     pub climb_direction: Vec2,
@@ -380,9 +379,10 @@ impl Player {
     }
     pub fn new(feet: Vec3) -> Self {
         Self {
-            // Existing tapes and saves keep their driver. Opt in on a fresh
-            // host start until the asset-backed retail route gates all pass.
-            retail_motion: std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT").is_some_and(|v| v == "1"),
+            // Ship retail 1:1 locomotion by default on PS Vita; legacy saves keep
+            // their serialized flag, and host tests can opt in/out explicitly.
+            retail_motion: std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT")
+                .map_or(cfg!(target_os = "vita"), |v| v == "1"),
             air_speed: AIR_SPEED,
             jump_request: None,
             water_jump_ticks: 0,
@@ -419,7 +419,6 @@ impl Player {
             immersion: Immersion::default(),
             swimming: false,
             liquid_damage: 0.,
-            liquid_clock: Default::default(),
             climbs: 0,
             climb_height: 0.,
             climb_direction: Vec2::ZERO,

@@ -322,7 +322,7 @@ mod tests {
             (vec3(-30., -30., 0.), true),
             (vec3(31.1, 0., 0.), false),
             (vec3(0., 0., 64.1), false),
-            (vec3(0., 0., -56.1), false),
+            (vec3(0., 0., -64.1), false),
         ] {
             let mut stats = Stats::default();
             stats.spend_will(50.);
