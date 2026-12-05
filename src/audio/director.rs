@@ -33,10 +33,12 @@ struct Gain {
     duration: f32,
     previous: f32,
     scene: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    get_smart: bool,
 }
 impl Default for Gain {
     fn default() -> Self {
-        Self { from: 1., to: 1., previous: 1., elapsed: 0., duration: 0., scene: false }
+        Self { from: 1., to: 1., previous: 1., elapsed: 0., duration: 0., scene: false, get_smart: false }
     }
 }
 impl Gain {
@@ -60,6 +62,13 @@ impl Gain {
             self.ramp(self.previous);
         }
     }
+    fn get_smart(&mut self) {
+        if self.get_smart { return; }
+        self.get_smart = true;
+        // Start_GetSmart at fortress2.scr:836. The restore lines in the
+        // demonstration, reset, solve and skip paths are commented out.
+        self.ramp(0.3);
+    }
     fn valid(self) -> bool {
         [self.from, self.to, self.previous].into_iter().all(|v| (0. ..=1.).contains(&v))
             && (0. ..=30.).contains(&self.duration) && (0. ..=self.duration).contains(&self.elapsed)
@@ -71,6 +80,8 @@ pub(crate) struct SavedMusic {
     configured: Pair,
     published: Pair,
     action: f32,
+    #[serde(skip)]
+    pending_action: f32,
     gain: Gain,
 }
 
@@ -82,6 +93,7 @@ impl SavedMusic {
     pub(super) fn restore(mut self) -> Self {
         // Retail reapplies the stored configured pair through the mood setter.
         self.action = 0.;
+        self.pending_action = 0.;
         self.published = self.configured;
         self
     }
@@ -92,14 +104,19 @@ impl SavedMusic {
             self.configured = pair;
             self.published = pair;
             self.action = 0.;
+            self.pending_action = 0.;
         }
     }
     pub(super) fn scene(&mut self, active: bool) { self.gain.scene(active); }
+    pub(super) fn get_smart(&mut self) { self.gain.get_smart(); }
     pub(super) fn score(&mut self, value: f32) {
-        if value.is_finite() && value > 0. { self.action = (self.action + value).min(80.); }
+        if value.is_finite() && value > 0. {
+            self.pending_action = (self.pending_action + value).min(f32::MAX);
+        }
     }
     pub(super) fn advance(&mut self, dt: f32, mood_override: bool) -> Pair {
         if dt > 0. {
+            self.action = (self.action + std::mem::take(&mut self.pending_action)).min(f32::MAX);
             if mood_override || self.action < 15. {
                 self.published = self.configured;
             } else if self.action > 30. {
@@ -128,9 +145,9 @@ mod tests {
         assert_eq!(d.advance(0.25, false), Pair::ACTION);
         assert_eq!(d.advance(0.25, false), Pair::SUSPENSE);
         d.score(100.);
-        assert_eq!(d.action, 80.);
         assert_eq!(d.advance(0., false), Pair::SUSPENSE);
         assert_eq!(d.advance(0.25, true), Pair::SUSPENSE);
+        assert_eq!(d.action, 80., "The retail upper clamp follows decay, not score admission");
     }
 
     #[test]
@@ -152,5 +169,27 @@ mod tests {
         restored.scene(false);
         restored.advance(1., false);
         assert_eq!(restored.gain(), 0.875);
+    }
+
+    #[test]
+    fn get_smart_gain_is_latched_and_resumes_without_restarting() {
+        let mut d = SavedMusic::default();
+        d.get_smart();
+        d.advance(1., false);
+        assert_eq!(d.gain(), 0.65);
+        let mut loaded: SavedMusic = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        loaded.validate().unwrap();
+        loaded = loaded.restore();
+        loaded.get_smart(); // still in the puzzle when the visit resumes
+        loaded.advance(1., false);
+        assert!((loaded.gain() - 0.3).abs() < 1e-6);
+        // Scene exit, skip, and later puzzle phases issue no restore command.
+        loaded.scene(false);
+        loaded.advance(5., false);
+        assert!((loaded.gain() - 0.3).abs() < 1e-6);
+        assert_eq!(SavedMusic::default().gain(), 1.);
+        let mut legacy = serde_json::to_value(d).unwrap();
+        legacy["gain"].as_object_mut().unwrap().remove("get_smart");
+        assert!(!serde_json::from_value::<SavedMusic>(legacy).unwrap().gain.get_smart);
     }
 }

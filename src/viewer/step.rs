@@ -584,7 +584,7 @@ pub(super) fn step_a_in_place(
                     hud_ops.push(HudOp::Announce(message.into()));
                 }
                 if let Some(sound) = events.sound {
-                    audio_step.effect(sound, None);
+                    audio_step.interaction_sound(sim.interactions, sound);
                 }
                 scopes.census(crate::phase_census::Region::Movers);
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -1550,6 +1550,9 @@ pub(super) fn step_b_in_place(
         }
         for mut hit in sim.alice.take_hits() {
             hit.damage = sim.stats.weapon_hit_amount(hit);
+            // The dispatch below normalizes summoned damage kinds to their
+            // means of death. Keep the original attacker for music scoring.
+            let pain_for_music = hit;
             if sim.alice.hit_ice(hit) {
                 continue;
             }
@@ -1639,6 +1642,9 @@ pub(super) fn step_b_in_place(
                 continue;
             }
             if let Some((message, sound)) = sim.npcs.hit(hit) {
+                if message != "Shield blocked the hit" {
+                    audio_step.alice_inflicted_pain(pain_for_music);
+                }
                 hud_ops.push(HudOp::Announce(message.into()));
                 audio_step.effect(sound, Some(hit_origin));
             }

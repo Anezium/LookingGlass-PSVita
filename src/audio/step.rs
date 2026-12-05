@@ -29,7 +29,8 @@ pub(crate) enum AudioOp {
     },
     Animation(events::Cue),
     CombatScore(f32),
-    MusicScene { override_mood: bool, volume_ramp: bool },
+    MusicScene { override_mood: bool, volume_ramp: bool, get_smart: bool },
+    Speaker(&'static str),
     Voice(VoiceRequest),
     World {
         clocks: Vec<world::Clock>,
@@ -72,10 +73,17 @@ impl AudioStep {
         });
     }
 
-    pub fn feedback(&mut self, feedback: Feedback) {
-        if feedback.damage > 0. {
-            self.ops.push(AudioOp::CombatScore(feedback.damage * 0.25));
+    pub fn interaction_sound(&mut self, interactions: &Interactions, path: String) {
+        if interactions.beyond.is_some() {
+            if let Some(i) = crate::beyond::SOUNDS.iter().position(|&cue| cue == path) {
+                self.ops.push(AudioOp::Speaker(super::GET_SMART_SPEAKERS[i]));
+                return;
+            }
         }
+        self.effect(path, None);
+    }
+
+    pub fn feedback(&mut self, feedback: Feedback) {
         for (path, origin) in feedback.cue_sounds {
             self.effect(path, Some(origin));
         }
@@ -87,6 +95,15 @@ impl AudioStep {
         }
     }
 
+    pub fn alice_inflicted_pain(&mut self, hit: crate::combat::Hit) {
+        // fgame's Actor pain handler adds 1/4 of positive damage to the
+        // Player attacker. Summon damage and the receiver's aggregate damage
+        // are not Player-inflicted Actor pain.
+        if !hit.kind.is_demon() && hit.damage.is_finite() && hit.damage > 0. {
+            self.ops.push(AudioOp::CombatScore(hit.damage * 0.25));
+        }
+    }
+
     pub fn world(&mut self, interactions: &Interactions, mut loops: Vec<LoopCue>) {
         let clocks = world::collect(interactions, &mut loops);
         let mood = interactions.levels.iter().find_map(|s| s.ctl.music_mood());
@@ -95,6 +112,7 @@ impl AudioStep {
             volume_ramp: interactions.levels.iter().any(|slot| {
                 slot.reg.id == "funhouse" && slot.ctl.scene_id().is_some_and(|scene| scene != "Cat_Jack_Dialog")
             }),
+            get_smart: interactions.beyond.as_ref().is_some_and(|b| b.state.puzzle_started),
         });
         self.ops.push(AudioOp::World {
             clocks,
@@ -150,10 +168,12 @@ impl AudioStep {
                 AudioOp::Effect { path, origin: None } => audio.world_effect(&path),
                 AudioOp::Animation(cue) => audio.animation(cue),
                 AudioOp::CombatScore(score) => audio.director.score(score),
-                AudioOp::MusicScene { override_mood, volume_ramp } => {
+                AudioOp::MusicScene { override_mood, volume_ramp, get_smart } => {
                     audio.mood_override = override_mood;
                     audio.director.scene(volume_ramp);
+                    if get_smart { audio.director.get_smart(); }
                 }
+                AudioOp::Speaker(target) => audio.trigger_speaker(target),
                 AudioOp::Voice(VoiceRequest::Play {
                     path,
                     offset_seconds,
@@ -198,6 +218,65 @@ mod tests {
     use crate::audio::{output, Playback};
     use crate::collision::World;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn actor_pain_scores_the_player_attacker_not_aggregate_feedback() {
+        use crate::combat::{DamageKind, Hit};
+        let hit = Hit { id: 2, kind: DamageKind::Knife, damage: 60., knockback: Vec3::ZERO };
+        let mut step = AudioStep::default();
+        step.feedback(Feedback { damage: 100., ..Default::default() });
+        step.alice_inflicted_pain(Hit { kind: DamageKind::DemonFire, ..hit });
+        step.alice_inflicted_pain(Hit { damage: f32::NAN, ..hit });
+        assert!(step.ops.is_empty());
+        step.alice_inflicted_pain(hit);
+        step.alice_inflicted_pain(hit);
+        assert!(matches!(step.ops.as_slice(), [AudioOp::CombatScore(15.), AudioOp::CombatScore(15.)]));
+    }
+
+    #[test]
+    fn owned_get_smart_binds_start_gain_and_trigger_only_bsp_notes() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/fortress2.bsp")?)?;
+        let spec = crate::audio::level_spec(&mut assets, "fortress2", &map)?;
+        let script = assets.read("maps/fortress2.scr")?;
+        let script = std::str::from_utf8(&script)?;
+        let commands = script.lines().map(|line| line.split("//").next().unwrap().trim());
+        assert_eq!(commands.clone().filter(|l| l.starts_with("musicvolume(")).collect::<Vec<_>>(),
+            ["musicvolume( .3, 2 );"]);
+        assert!(!commands.clone().any(|l| l.starts_with("restoremusicvolume(")));
+        let (mut interactions, mut world, mut player) = crate::beyond::cinema_check::setup(
+            &mut assets, &map, crate::beyond::cinema::Beat::Demonstration,
+        )?;
+        let mut audio = Audio::new(true, None);
+        let (mixer, _source) = output::mixer();
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        audio.triggered = spec.triggered;
+        let mut step = AudioStep::default();
+        step.world(&interactions, Vec::new());
+        step.apply(&mut audio, &mut assets, &world);
+        audio.director.advance(1., true);
+        assert_eq!(audio.director.gain(), 0.65);
+        let mut story = crate::story::Story::load(&mut assets, "fortress2");
+        assert!(interactions.skip_cinematic(&map, &mut world, &mut player, &mut story)?);
+        step.world(&interactions, Vec::new());
+        for path in crate::beyond::SOUNDS { step.interaction_sound(&interactions, path.into()); }
+        step.apply(&mut audio, &mut assets, &world);
+        audio.director.advance(1., false);
+        assert!((audio.director.gain() - 0.3).abs() < 1e-6);
+        assert_eq!(audio.pending.len(), 3);
+        for (i, pending) in audio.pending.iter().enumerate() {
+            let target = super::super::GET_SMART_SPEAKERS[i];
+            assert!(commands.clone().any(|line| line == format!("trigger( \"${target}\" );")));
+            assert_eq!(pending.path, crate::beyond::SOUNDS[i]);
+            assert_eq!(pending.origin, Some(Vec3::new(2560., 896. - 64. * i as f32, 128.)));
+            assert_eq!(pending.distance.min, 10000.);
+        }
+        audio.release_level();
+        audio.trigger_speaker("gs_sound3a");
+        assert!(audio.pending.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn ordered_step_matches_direct_calls_at_admission_and_mix() -> anyhow::Result<()> {

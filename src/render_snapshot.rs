@@ -143,7 +143,7 @@ pub(crate) struct TailInput {
 #[derive(Clone, Copy)]
 pub(crate) struct ParticleInput {
     pub emitter: usize, pub position: Vec3, pub age: f32,
-    pub life: f32, pub size: f32, pub roll: f32,
+    pub life: f32, pub size: f32, pub roll: f32, pub variant: u8,
 }
 #[derive(Default)]
 pub(crate) struct DynamicInput {

@@ -1106,7 +1106,9 @@ struct Speaker {
 struct LevelAudio {
     music: BTreeMap<String, Music>,
     speakers: Vec<Speaker>,
+    triggered: BTreeMap<String, Vec<Speaker>>,
 }
+const GET_SMART_SPEAKERS: [&str; 3] = ["gs_sound3a", "gs_sound4a", "gs_sound5a"];
 
 // Small data-only lexer: quoted paths may contain spaces; // starts a comment outside quotes.
 fn words(line: &str) -> Result<Vec<String>> {
@@ -1233,10 +1235,16 @@ fn speaker_spec(
         .map(|s| s.parse::<u32>())
         .transpose()?
         .unwrap_or(0);
-    // Untoggled trigger-only speakers must remain silent without their level scripts.
     if !random && flags & 1 == 0 {
         return Ok(None);
     }
+    read_speaker(p, random, sound_key)
+}
+fn read_speaker(
+    p: &BTreeMap<String, String>,
+    random: bool,
+    sound_key: &str,
+) -> Result<Option<Speaker>> {
     let Some(path) = p.get(sound_key) else {
         return Ok(None);
     };
@@ -1342,6 +1350,15 @@ fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> 
             if let Some(mut s) = speaker_spec(p, class == "sound_randomspeaker", "noise")? {
                 let relocated = relocate_speaker(assets, &mut s);
                 add_map_speaker(&mut level.speakers, s, relocated);
+            } else if class == "sound_speaker"
+                && p.get("spawnflags").is_none_or(|f| f == "0")
+            {
+                if let Some(target) = p.get("targetname").filter(|n| !n.is_empty()) {
+                    if let Some(mut spec) = read_speaker(p, false, "noise")? {
+                        relocate_speaker(assets, &mut spec);
+                        level.triggered.entry(target.clone()).or_default().push(spec);
+                    }
+                }
             }
         }
     }
@@ -1686,6 +1703,17 @@ pub struct LoopCue {
     pub path: &'static str,
     pub origin: Vec3,
 }
+fn authored_loop_mix(cue: &LoopCue) -> Option<(f32, spatial::Range)> {
+    let (volume, minimum) = match cue.path {
+        // Both king ball variants declare the same loop parameters.
+        "sound/character/chess_piece/king/king_ball_loop.wav" => (0.6, 64.),
+        // Queen blaster carries a projectile-age clock, unlike the Alice mallet
+        // projectile using the same sample. Its three clips all specify this mix.
+        "sound/weapon/mallet/mallet_ball_loop.wav" if cue.clock.is_some() => (0.3, 512.),
+        _ => return None,
+    };
+    Some((volume, spatial::Range::from_min(minimum)))
+}
 struct Loop {
     clock: Option<f32>,
     path: &'static str,
@@ -1716,6 +1744,7 @@ pub struct Audio {
     played_mood: Option<Mood>,
     mood_override: bool,
     emitters: Vec<Emitter>,
+    triggered: BTreeMap<String, Vec<Speaker>>,
     effects: Vec<Effect>,
     pending: Vec<Request>,
     missing: BTreeSet<String>,
@@ -1886,6 +1915,7 @@ impl Audio {
             played_mood: None,
             mood_override: false,
             emitters: Vec::new(),
+            triggered: BTreeMap::new(),
             effects: Vec::new(),
             pending: Vec::new(),
             missing: BTreeSet::new(),
@@ -1973,6 +2003,7 @@ impl Audio {
         self.acoustic_clock = 0.;
         self.room = 0.;
         self.emitters.clear();
+        self.triggered.clear();
         self.effects.clear();
         self.clips = vec![None; 4];
         self.world_clips.clear();
@@ -1983,6 +2014,7 @@ impl Audio {
     }
     fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) -> Result<()> {
         let spec = level_spec(assets, name, map)?;
+        self.triggered = spec.triggered;
         if assets.contains("global/sound0.txt") {
             self.sound_defaults = spatial::Defaults::parse(&String::from_utf8_lossy(&assets.read("global/sound0.txt")?))?;
         }
@@ -2291,6 +2323,18 @@ impl Audio {
     pub fn world_effect_at(&mut self, path: &str, origin: Vec3) {
         self.queue(path, Some(origin), 1.);
     }
+    fn trigger_speaker(&mut self, target: &str) {
+        if self.playback.is_none() { return; }
+        let Some(speakers) = self.triggered.get(target) else { return; };
+        for speaker in speakers.iter().take(128usize.saturating_sub(self.pending.len())) {
+            self.pending.push(Request {
+                path: speaker.path.clone(),
+                origin: Some(speaker.origin),
+                volume: speaker.volume,
+                distance: spatial::Range::from_min(speaker.radius),
+            });
+        }
+    }
     pub fn animation(&mut self, cue: events::Cue) {
         // Health changes choose the context-appropriate cry even when Alice is
         // swimming, in first person, or attacking without a pain animation.
@@ -2494,7 +2538,10 @@ impl Audio {
             return;
         };
         for cue in cues.into_iter().take(32) {
-            let volume = if cue.path == "sound/weapon/staff/beam_loop.wav" {
+            let authored = authored_loop_mix(&cue);
+            let volume = if let Some((volume, _)) = authored {
+                volume
+            } else if cue.path == "sound/weapon/staff/beam_loop.wav" {
                 0.8
             } else if matches!(
                 cue.path,
@@ -2546,7 +2593,7 @@ impl Audio {
                             acoustics,
                             origin: Some(cue.origin),
                             volume,
-                            distance: self.sound_defaults.cue(cue.path).0,
+                            distance: authored.map_or_else(|| self.sound_defaults.cue(cue.path).0, |(_, range)| range),
                             obstruction: 0.,
                         },
                     },
@@ -4005,6 +4052,34 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn owned_controller_loop_ranges_override_only_the_authored_call() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        for (model, path, volume, minimum, declarations) in [
+            ("prj_kingball", "sound/character/chess_piece/king/king_ball_loop.wav", 0.6, 64., 1),
+            ("prj_kingballseek", "sound/character/chess_piece/king/king_ball_loop.wav", 0.6, 64., 1),
+            ("prj_queen1_blaster1", "sound/weapon/mallet/mallet_ball_loop.wav", 0.3, 512., 3),
+        ] {
+            let source = assets.read(&format!("models/{model}.tik"))?;
+            let rows = crate::materials::lines(std::str::from_utf8(&source)?);
+            let cue = LoopCue { clock: Some(0.), id: 0, path, origin: Vec3::ZERO };
+            let authored = authored_loop_mix(&cue).unwrap();
+            assert_eq!(authored, (volume, spatial::Range::from_min(minimum)));
+            let authored_rows = rows.iter().filter(|row| row.get(1).is_some_and(|s| s == "loopsound"));
+            assert_eq!(authored_rows.clone().count(), declarations);
+            for row in authored_rows {
+                assert_eq!(row[2], path);
+                assert_eq!(row[3].parse::<f32>()?, volume);
+                assert_eq!(row[4].parse::<f32>()?, minimum);
+            }
+            if model == "prj_queen1_blaster1" {
+                assert!(authored_loop_mix(&LoopCue { clock: None, ..cue }).is_none());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn speaker_speech_is_never_ranked_as_ambience() {
         #[cfg(feature="native_timing")]

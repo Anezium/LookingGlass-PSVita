@@ -78,6 +78,7 @@ struct EmissionSpec {
     accel: [Range; 3],
     forward: f32,
     image: String,
+    alternate_sprites: Vec<String>,
     random_roll: bool,
     sphere: bool,
     start_off: bool,
@@ -119,6 +120,15 @@ impl Spec {
         self.visual.growth_compounds = true;
     }
 }
+impl EmissionSpec {
+    fn sprite_variant(&self, seed: u32) -> u8 {
+        if self.alternate_sprites.is_empty() { return 0; }
+        // Keep sprite choice independent of the RNG stream for trajectory and
+        // life. The saved/rebuilt attached birth retains the same choice.
+        let hash = (seed ^ seed.rotate_right(11)).wrapping_mul(0x9e3779b9);
+        (hash % (self.alternate_sprites.len() as u32 + 1)) as u8
+    }
+}
 impl VisualSpec {
     /// Radius of a billboard this old, from the spawned radius.
     fn grown(&self, size: f32, age: f32) -> f32 {
@@ -150,6 +160,7 @@ impl Default for EmissionSpec {
             accel: [Range::default(); 3],
             forward: 0.,
             image: String::new(),
+            alternate_sprites: Vec::new(),
             random_roll: false,
             sphere: false,
             start_off: false,
@@ -244,7 +255,12 @@ fn parse(text: &str) -> Vec<Spec> {
                 emission.image = t
                     .get(1)
                     .map(|v| v.trim_end_matches(".spr").into())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                emission.alternate_sprites.clear();
+                if t.get(1).is_some_and(|s| s.ends_with(".spr")) {
+                    emission.alternate_sprites.extend(t[2..].iter().take(15)
+                        .filter_map(|s| s.strip_suffix(".spr").map(str::to_owned)));
+                }
             }
             "scale" => emission.size = Range::fixed(n(1).unwrap_or(0.3)),
             "scalemin" => emission.size.low = n(1).unwrap_or(emission.size.low),
@@ -510,7 +526,7 @@ struct EmitterSim {
     scale: f32,
     spec: EmissionSpec,
     light_style: Option<light_style::Style>,
-    light_color: Option<Vec3>,
+    light_rgba: Option<Vec4>,
     carry: f32,
     enabled: bool,
     animation_enabled: Option<bool>,
@@ -522,8 +538,47 @@ struct EmitterVisual {
     upload_identities: Vec<u64>,
     stage: crate::materials::Stage,
     additive: bool,
+    alternate_sprites: Vec<Option<SpriteVisual>>,
     #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
     diagnostic: EmitterDiagnostic,
+}
+
+#[derive(Clone)]
+struct SpriteVisual {
+    textures: Vec<Texture2D>,
+    upload_identities: Vec<u64>,
+    stage: crate::materials::Stage,
+    additive: bool,
+}
+
+struct SpriteRef<'a> {
+    textures: &'a [Texture2D],
+    upload_identities: &'a [u64],
+    stage: &'a crate::materials::Stage,
+    additive: bool,
+}
+
+fn load_sprite(
+    assets: &mut Assets,
+    image: &str,
+    materials: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+) -> Result<SpriteVisual> {
+    let stage = materials.get(image).and_then(|s| s.stages.first()).cloned()
+        .unwrap_or_else(|| crate::materials::Stage { images: vec![image.to_owned()], ..Default::default() });
+    let mut textures = Vec::new();
+    let mut upload_identities = Vec::new();
+    for frame in &stage.images {
+        let Some(path) = texture::resolve(assets, frame, materials) else { continue; };
+        let shared = texture::decode_upload_shared_full(assets, &path)?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        crate::sim_maps::probe::draw_query::label_texture(shared.texture.raw_miniquad_id(), &path);
+        #[cfg(feature = "vita_renderer")]
+        crate::render_fx::retained::note_particle_texture_zero_alpha(&shared.texture, shared.zero_alpha);
+        upload_identities.push(shared.upload_identity);
+        textures.push(shared.texture);
+    }
+    let additive = matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd);
+    Ok(SpriteVisual { textures, upload_identities, stage, additive })
 }
 
 #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -539,11 +594,31 @@ impl EmitterVisual {
         let _ = id;
         Self {
             spec: spec.visual, textures, upload_identities, stage, additive,
+            alternate_sprites: Vec::new(),
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             diagnostic: EmitterDiagnostic {
                 id, name: spec.emission.name.clone(), image: spec.emission.image.clone(),
             },
         }
+    }
+    fn load_alternates(&mut self, assets: &mut Assets, spec: &EmissionSpec,
+        materials: &std::collections::BTreeMap<String, texture::MaterialSpec>) -> Result<()> {
+        for image in &spec.alternate_sprites {
+            let sprite = load_sprite(assets, image, materials)?;
+            self.alternate_sprites.push(
+                (!sprite.textures.is_empty() && sprite.textures.len() == sprite.stage.images.len()).then_some(sprite));
+        }
+        Ok(())
+    }
+    fn sprite(&self, variant: u8) -> SpriteRef<'_> {
+        if variant != 0 {
+            if let Some(Some(s)) = self.alternate_sprites.get(usize::from(variant) - 1) {
+                return SpriteRef { textures: &s.textures, upload_identities: &s.upload_identities,
+                    stage: &s.stage, additive: s.additive };
+            }
+        }
+        SpriteRef { textures: &self.textures, upload_identities: &self.upload_identities,
+            stage: &self.stage, additive: self.additive }
     }
 }
 struct AnimationBinding {
@@ -596,10 +671,11 @@ struct Puff {
     size: f32,
     roll: f32,
     emitter: usize,
+    variant: u8,
 }
 impl Puff {
     fn render_input(&self)->crate::render_snapshot::ParticleInput {
-        crate::render_snapshot::ParticleInput{emitter:self.emitter,position:self.position,age:self.age,life:self.life,size:self.size,roll:self.roll}
+        crate::render_snapshot::ParticleInput{emitter:self.emitter,position:self.position,age:self.age,life:self.life,size:self.size,roll:self.roll,variant:self.variant}
     }
 }
 /// Borrowed serial fallback or owned snapshot values; neither iterator allocates.
@@ -853,7 +929,7 @@ impl SteamSim {
     /// bursts are replayed on loading, and paused clocks never advance emission.
     pub fn animate(&mut self, clock: f32) {
         for emitter in &mut self.emitters {
-            emitter.light_color = emitter.light_style.as_ref().map(|s| s.sample(clock));
+            emitter.light_rgba = emitter.light_style.as_ref().map(|s| s.rgba(clock, light_style::End::Wrap));
         }
         for binding in &self.animations {
             let visual = binding.events.visual(
@@ -892,12 +968,15 @@ impl SteamSim {
             .iter()
             .filter(|e| e.enabled)
             .filter_map(|e| {
-                e.spec.light.map(|light| light.at(
-                    e.origin + sampled(e.spec.offset, &mut 1) * e.scale
-                        + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
-                    e.light_color.unwrap_or(light.color),
-                    light.radius * e.scale,
-                ))
+                e.spec.light.map(|light| {
+                    let rgba = e.light_rgba.unwrap_or_else(|| light.color.extend(1.));
+                    light.at(
+                        e.origin + sampled(e.spec.offset, &mut 1) * e.scale
+                            + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
+                        rgba.truncate(),
+                        (light.radius * rgba.w) * e.scale,
+                    )
+                })
             })
             .collect()
     }
@@ -1111,39 +1190,15 @@ impl Steam {
                     point += rotation * *offset * scale;
                     axes *= m.tag_rotations[tag][0];
                 }
-                let stage = specs
-                    .get(&spec.emission.image)
-                    .and_then(|s| s.stages.first())
-                    .cloned()
-                    .unwrap_or_else(|| crate::materials::Stage {
-                        images: vec![spec.emission.image.clone()],
-                        ..Default::default()
-                    });
-                let mut textures = Vec::new();
-                let mut upload_identities = Vec::new();
-                for frame in &stage.images {
-                    let Some(path) = texture::resolve(assets, frame, &specs) else {
-                        continue;
-                    };
-                    let shared = texture::decode_upload_shared_full(assets, &path)?;
-                    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-                    crate::sim_maps::probe::draw_query::label_texture(shared.texture.raw_miniquad_id(), &path);
-                    #[cfg(feature = "vita_renderer")]
-                    crate::render_fx::retained::note_particle_texture_zero_alpha(&shared.texture, shared.zero_alpha);
-                    upload_identities.push(shared.upload_identity);
-                    textures.push(shared.texture);
-                }
+                let SpriteVisual { stage, textures, upload_identities, additive } =
+                    load_sprite(assets, &spec.emission.image, &specs)?;
                 if spec.emission.light.is_none()
                     && (textures.len() != stage.images.len() || textures.is_empty())
                 {
                     continue;
                 }
-                let additive = matches!(
-                    stage.blend,
-                    crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd
-                );
                 let light_style = light_style::Style::load(assets, &spec.emission.light_style)?;
-                let light_color = light_style.as_ref().map(|s| s.sample(0.));
+                let light_rgba = light_style.as_ref().map(|s| s.rgba(0., light_style::End::Wrap));
                 if model == "lantern.tik" {
                     // The source sprite is 16 pixels, not the legacy 64-pixel baseline.
                     let factor = textures.first().map_or(1., |t| t.width() / 64.);
@@ -1152,7 +1207,9 @@ impl Steam {
                 }
                 spec.true_bubble_size(textures.first().map(Texture2D::width));
                 let enabled = !spec.emission.start_off;
-                visuals.push(EmitterVisual::new(id, &spec, textures, upload_identities, stage, additive));
+                let mut visual = EmitterVisual::new(id, &spec, textures, upload_identities, stage, additive);
+                visual.load_alternates(assets, &spec.emission, &specs)?;
+                visuals.push(visual);
                 emitters.push(EmitterSim {
                     id,
                     pickup: e.get("classname").is_some_and(|c| c.to_ascii_lowercase().starts_with("item_")),
@@ -1165,7 +1222,7 @@ impl Steam {
                     scale,
                     spec: spec.emission,
                     light_style,
-                    light_color,
+                    light_rgba,
                     // One ten-second pixie is alive from entry, then replaced.
                     carry: if model == "lantern.tik" { 1. } else { 0. },
                     enabled,
@@ -1343,6 +1400,7 @@ impl SteamSim {
                         0.
                     },
                     emitter: index,
+                    variant: e.spec.sprite_variant(self.seed),
                 });
             }
         }
@@ -1506,6 +1564,7 @@ impl SteamSim {
                         0.
                     },
                     emitter: index,
+                    variant: e.spec.sprite_variant(self.seed),
                 });
             }
         }
@@ -1558,7 +1617,7 @@ impl<'a> SteamDraw<'a> {
             if direction.is_none() && crate::render_fx::world_puff_batches_active()
                 && crate::render::vita_renderer::config().attached_puff_batches
                 && (crate::sim_maps::fx_attached_persist()
-                    || self.puffs.iter().all(|p| self.art.emitters[p.emitter].additive))
+                    || self.puffs.iter().all(|p| self.art.emitters[p.emitter].sprite(p.variant).additive))
             {
                 self.art.quads.borrow_mut().prepare_attached(self.puffs, &self.art.emitters, camera);
                 return;
@@ -1577,7 +1636,7 @@ impl<'a> SteamDraw<'a> {
         crate::sim_maps::count("fx_funnel_registered_raw", order.len() as u64);
         crate::render_fx::world_puff_quads(order.iter().map(|&(i, _)| {
             let p = self.puffs.at(i);
-            let e = &self.art.emitters[p.emitter];
+            let e = self.art.emitters[p.emitter].sprite(p.variant);
             // Stage::frame is 0 for at most one image, whatever the age.
             let frame = if e.stage.images.len() <= 1 { 0 } else { e.stage.frame(p.age) };
             (quads.raw_ref(i).unwrap(), e.textures.get(frame).cloned(), e.upload_identities.get(frame).copied(),
@@ -1587,31 +1646,32 @@ impl<'a> SteamDraw<'a> {
     }
     pub fn draw_one(&self, index: usize, camera: Vec3, direction: Vec3) {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
+        let p = self.puffs.at(index);
+        let sprite = self.art.emitters[p.emitter].sprite(p.variant);
+        let blend = if sprite.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha };
         #[cfg(feature="vita_renderer")]
         if crate::render_fx::retained_active() && crate::render::vita_renderer::config().particle_producer_reuse {
+            let frame = sprite.stage.frame(p.age);
             if let Some(vertices) = self.art.quads.borrow().raw_quad(index) {
                 crate::sim_maps::count("fx_funnel_registered_raw", 1);
-                let e = &self.art.emitters[self.puffs.at(index).emitter];
-                crate::render_fx::world_puff_quad_identified(vertices, e.textures.get(e.stage.frame(self.puffs.at(index).age)).cloned(), e.upload_identities.get(e.stage.frame(self.puffs.at(index).age)).copied(),
-                    if e.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha });
+                crate::render_fx::world_puff_quad_identified(vertices, sprite.textures.get(frame).cloned(),
+                    sprite.upload_identities.get(frame).copied(), blend);
                 return;
             }
             if let Some(geometry) = self.art.quads.borrow().geometry(index) {
                 crate::sim_maps::count("fx_funnel_registered_publication", 1);
-                let e = &self.art.emitters[self.puffs.at(index).emitter];
-                crate::render_fx::effect_geometry_identified(geometry, e.textures.get(e.stage.frame(self.puffs.at(index).age)).cloned(), e.upload_identities.get(e.stage.frame(self.puffs.at(index).age)).copied(),
-                    if e.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha });
+                crate::render_fx::effect_geometry_identified(geometry, sprite.textures.get(frame).cloned(),
+                    sprite.upload_identities.get(frame).copied(), blend);
                 return;
             }
         }
         crate::sim_maps::count("fx_funnel_registered_legacy", 1);
-        let e = &self.art.emitters[self.puffs.at(index).emitter];
         #[cfg(feature="vita_renderer")]
-        if !crate::render_fx::retained_active(){gl_use_material(&self.art.materials[usize::from(e.additive)]);}
+        if !crate::render_fx::retained_active(){gl_use_material(&self.art.materials[usize::from(sprite.additive)]);}
         #[cfg(not(feature="vita_renderer"))]
-        gl_use_material(&self.art.materials[usize::from(e.additive)]);
+        gl_use_material(&self.art.materials[usize::from(sprite.additive)]);
         let mesh = self.puff_mesh(index, camera, direction);
-        crate::render_fx::effect(&mesh, if e.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha });
+        crate::render_fx::effect(&mesh, blend);
     }
     fn puff_mesh(&self, index: usize, camera: Vec3, direction: Vec3) -> Mesh {
         let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
@@ -1641,8 +1701,10 @@ impl<'a> SteamDraw<'a> {
             normal: Vec4::ZERO,
         })
         .collect();
-        Mesh::new(crate::mesh::MeshData { upload_identity: e.upload_identities.get(e.stage.frame(p.age)).copied(), surface: None, vertices, indices: vec![0, 1, 2, 0, 2, 3],
-            texture: e.textures.get(e.stage.frame(p.age)).cloned() })
+        let sprite = e.sprite(p.variant);
+        let frame = sprite.stage.frame(p.age);
+        Mesh::new(crate::mesh::MeshData { upload_identity: sprite.upload_identities.get(frame).copied(), surface: None, vertices, indices: vec![0, 1, 2, 0, 2, 3],
+            texture: sprite.textures.get(frame).cloned() })
 
     }
 }
@@ -1999,37 +2061,15 @@ impl Attached {
         let mut emitters = Vec::new();
         let mut visuals = Vec::new();
         for mut spec in definitions {
-            let stage = materials
-                .get(&spec.emission.image)
-                .and_then(|s| s.stages.first())
-                .cloned()
-                .unwrap_or_else(|| crate::materials::Stage {
-                    images: vec![spec.emission.image.clone()],
-                    ..Default::default()
-                });
-            let mut textures = Vec::new();
-            let mut upload_identities = Vec::new();
-            for frame in &stage.images {
-                let Some(path) = texture::resolve(assets, frame, materials) else {
-                    continue;
-                };
-                let shared = texture::decode_upload_shared_full(assets, &path)?;
-                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-                crate::sim_maps::probe::draw_query::label_texture(shared.texture.raw_miniquad_id(), &path);
-                #[cfg(feature = "vita_renderer")]
-                crate::render_fx::retained::note_particle_texture_zero_alpha(&shared.texture, shared.zero_alpha);
-                upload_identities.push(shared.upload_identity);
-                textures.push(shared.texture);
-            }
+            let SpriteVisual { stage, textures, upload_identities, additive } =
+                load_sprite(assets, &spec.emission.image, materials)?;
             if textures.is_empty() || textures.len() != stage.images.len() {
                 continue;
             }
-            let additive = matches!(
-                stage.blend,
-                crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd
-            );
             spec.true_bubble_size(textures.first().map(Texture2D::width));
-            visuals.push(EmitterVisual::new(0, &spec, textures, upload_identities, stage, additive));
+            let mut visual = EmitterVisual::new(0, &spec, textures, upload_identities, stage, additive);
+            visual.load_alternates(assets, &spec.emission, materials)?;
+            visuals.push(visual);
             emitters.push(EmitterSim {
                 id: 0,
                 pickup: false,
@@ -2042,7 +2082,7 @@ impl Attached {
                 scale: 1.,
                 spec: spec.emission,
                 light_style: None,
-                light_color: None,
+                light_rgba: None,
                 carry: 0.,
                 enabled: true,
                 animation_enabled: None,
@@ -2130,7 +2170,8 @@ impl Attached {
         serde_json::json!(order.into_iter().map(|(i, _)| {
             let p = &self.steam.sim.puffs[i];
             let mesh = self.steam.live_draw().puff_mesh(i, camera, (p.position - camera).normalize_or_zero());
-            serde_json::json!({"emitter": p.emitter, "blend_add": self.steam.art.emitters[p.emitter].additive,
+            serde_json::json!({"emitter": p.emitter, "blend_add": self.steam.art.emitters[p.emitter].sprite(p.variant).additive,
+                "variant": p.variant,
                 "birth_age_life_size_roll": ([p.age, p.life, p.size, p.roll].map(f32::to_bits)),
                 "vertices": mesh.vertices.iter().map(|v| (v.position.to_array().map(f32::to_bits), v.uv.to_array().map(f32::to_bits), v.color)).collect::<Vec<_>>(),
                 "indices": mesh.indices})
@@ -2239,6 +2280,7 @@ impl Attached {
                     size: slot.size * scale,
                     roll: slot.roll,
                     emitter: index,
+                    variant: e.spec.sprite_variant(slot.seed),
                 });
             }
         }
@@ -2303,6 +2345,7 @@ impl Attached {
                 let mut seed =
                     birth.wrapping_add(1).wrapping_mul(0x9e3779b9) ^ ((index as u32 + 1) * 7919);
                 let life = e.spec.life.sample(&mut seed);
+                let variant = e.spec.sprite_variant(seed);
                 let elapsed = age - at;
                 if elapsed >= life {
                     continue;
@@ -2340,6 +2383,7 @@ impl Attached {
                         0.
                     },
                     emitter: index,
+                    variant,
                 });
             }
         }
@@ -2539,7 +2583,7 @@ pub(crate) mod tests {
         steam.sim.emitters[0].spec.constrain = None;
         steam.sim.puffs.push(Puff { sweep: PuffSweep::default(), position: Vec3::ZERO,
             constraint_center: Vec3::ZERO, velocity: Vec3::X * 20., accel: Vec3::ZERO,
-            age: 0., life: 5., size: 1., roll: 0., emitter: 0 });
+            age: 0., life: 5., size: 1., roll: 0., emitter: 0, variant: 0 });
         let config = Config { puff_sweep_every: 3, ..Config::default() };
         steam.sim.update_clocks_config(0.05,0.05,Vec3::ZERO,&world,&config);
         steam.sim.update_clocks_config(0.05,0.05,Vec3::ZERO,&world,&config);
@@ -2607,6 +2651,7 @@ pub(crate) mod tests {
                         size: 2.,
                         roll: 0.,
                         emitter: i % 4,
+                        variant: 0,
                     }
                 })
                 .collect();
@@ -2798,7 +2843,7 @@ pub(crate) mod tests {
                             ..EmissionSpec::default()
                         },
                         light_style: None,
-                        light_color: None,
+                        light_rgba: None,
 
                         carry: 0.,
                         enabled: true,
@@ -2896,6 +2941,62 @@ pub(crate) mod tests {
         assert_eq!(death[0].emission.tag.as_deref(), Some("tag_head"));
         assert!(burst_specs(text, Some("idle"), 0.05).is_empty());
         assert_eq!(burst_specs(text, None, 0.05).len(), 2);
+    }
+
+    #[test]
+    fn alternate_sprites_are_stable_across_attached_birth_reconstruction() {
+        let text = "animations\n{\nidle a.tan\n{\nclient\n{\nfirst originspawn\n(\nmodel fire.spr orange.spr yellow.spr\ncount 24\nlife 1\n)\n}\n}\n}";
+        let mut definitions = burst_specs(text, Some("idle"), 0.05);
+        assert_eq!(definitions.len(), 1);
+        let spec = definitions.pop().unwrap().emission;
+        assert_eq!(spec.image, "fire");
+        assert_eq!(spec.alternate_sprites, ["orange", "yellow"]);
+        let mut original = attached_fixture(1);
+        original.steam.sim.emitters[0].spec = spec.clone();
+        let mut rebuilt = attached_fixture(1);
+        rebuilt.steam.sim.emitters[0].spec = spec;
+        let pose = |_, _: Option<&str>| crate::skeletal::Transform {
+            translation: Vec3::Z, rotation: Quat::IDENTITY,
+        };
+        for &clock in &[0., 0.5, 0.2, 1.] {
+            crate::sim_maps::with_fx_attached_persist(false, || original.sample(clock, 1., pose, |_, _, on| on));
+            crate::sim_maps::with_fx_attached_persist(true, || rebuilt.sample(clock, 1., pose, |_, _, on| on));
+            let variants = |a: &Attached| a.steam.sim.puffs.iter()
+                .map(|p| p.render_input().variant).collect::<Vec<_>>();
+            let result = variants(&original);
+            assert_eq!(result, variants(&rebuilt));
+            if clock < 1. {
+                assert_eq!(result.len(), 24);
+                assert!([0, 1, 2].into_iter().all(|variant| result.contains(&variant)));
+            } else {
+                assert!(result.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn owned_sprite_lists_preserve_jabberwock_and_queen_variants() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let materials = crate::texture::read_materials(&mut assets)?;
+        for (model, emitter, expected) in [
+            ("prj_jabberwock_breath", "smoker", &["gsmoke5", "gsmoke6", "gsmoke7", "gsmoke8"][..]),
+            ("prj_jabberwock_breath", "origemit", &["rfire5", "rfire6", "rfire7", "rfire8"][..]),
+            ("fx_queenlight", "sparkle_drip3", &["meta", "bam_t"][..]),
+        ] {
+            let bytes = assets.read(&format!("models/{model}.tik"))?;
+            let spec = parse(&String::from_utf8_lossy(&bytes)).into_iter()
+                .find(|s| s.emission.name == emitter).unwrap().emission;
+            let sprites: Vec<_> = std::iter::once(spec.image.as_str())
+                .chain(spec.alternate_sprites.iter().map(String::as_str)).collect();
+            assert_eq!(sprites, expected, "{model}/{emitter}");
+            for name in sprites {
+                let stage = &materials.get(name).unwrap().stages[0];
+                assert!(stage.images.iter().all(|frame| texture::resolve(&assets, frame, &materials).is_some()),
+                    "Unresolved owned sprite {name}");
+            }
+        }
+        Ok(())
     }
     #[test]
     fn attached_events_movement_pause_restore_and_total_budget() {
@@ -3000,6 +3101,28 @@ dlight .5 .5 1 32 viewlensflare additive
         )
         .is_empty());
     }
+
+    #[test]
+    fn placed_emitters_sample_rgb_and_radius_alpha_on_the_same_clock() {
+        let mut attached = attached_fixture(1);
+        let e = &mut attached.steam.sim.emitters[0];
+        e.spec.light = Some(EmitterLight {
+            color: Vec3::ONE, radius: 300., flags: crate::lighting::ClientFlags::parse([]),
+        });
+        e.light_style = light_style::Style::from_indexed("RazGamBazAza");
+        e.enabled = true;
+        e.scale = 2.;
+        for (clock, radius) in [(0., 600.), (0.025, 300.), (0.075, 0.)] {
+            attached.steam.animate(clock);
+            let light = attached.steam.lights()[0];
+            assert!((light.radius - radius).abs() < 1e-4);
+            if clock == 0. {
+                assert_eq!(light.color, Vec3::ZERO);
+            } else {
+                assert!(light.color.x > light.color.y);
+            }
+        }
+    }
     #[test]
     fn moving_attachment_only_moves_new_puffs_and_preserves_disabled_state() {
         use crate::{entity::Id, skeletal::Transform};
@@ -3022,7 +3145,7 @@ dlight .5 .5 1 32 viewlensflare additive
                     ..EmissionSpec::default()
                 },
                 light_style: None,
-                light_color: None,
+                light_rgba: None,
 
                 carry: 0.,
                 enabled: true,
@@ -3104,7 +3227,7 @@ dlight .5 .5 1 32 viewlensflare additive
     /// puff with image 0, whatever its age.
     #[cfg(feature="vita_renderer")]
     #[test]
-    fn raw_attached_set_uses_each_puffs_animated_stage_frame() {
+    fn raw_attached_set_uses_each_puffs_sprite_variant_and_animated_stage_frame() {
         let mut a = attached_fixture(1);
         let first = crate::render_fx::test_support::texture(91);
         let second = crate::render_fx::test_support::texture(92);
@@ -3113,10 +3236,17 @@ dlight .5 .5 1 32 viewlensflare additive
             e.textures = vec![first.clone(), second.clone()];
             e.stage.images = vec!["first".into(), "second".into()];
             e.stage.fps = 7.;
+            e.alternate_sprites.push(Some(SpriteVisual {
+                textures: vec![crate::render_fx::test_support::texture(93)],
+                upload_identities: vec![],
+                stage: crate::materials::Stage { images: vec!["alternate".into()], ..Default::default() },
+                additive: true,
+            }));
             let emission = &mut a.steam.sim.emitters[0].spec;
             emission.rate = 30.;
             emission.life = Range { low: 0.7, high: 1.1 };
             emission.start_off = false;
+            emission.alternate_sprites.push("alternate".into());
         }
         let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
             translation: Vec3::ZERO, rotation: Quat::IDENTITY };
@@ -3126,11 +3256,13 @@ dlight .5 .5 1 32 viewlensflare additive
         let camera = vec3(17., -23., 8.);
         let order: Vec<_> = a.steam.sim.puffs.iter().enumerate()
             .map(|(i, p)| (i, p.position.distance_squared(camera))).collect();
-        let frames: std::collections::BTreeSet<_> = order.iter()
-            .map(|&(i, _)| a.steam.art.emitters[a.steam.sim.puffs[i].emitter].stage.frame(a.steam.sim.puffs[i].age))
-            .collect();
-        assert_eq!(frames.into_iter().collect::<Vec<_>>(), vec![0, 1],
-            "the fixture must hold puffs on both stage frames");
+        let frames: std::collections::BTreeSet<_> = order.iter().map(|&(i, _)| {
+            let p = &a.steam.sim.puffs[i];
+            let sprite = a.steam.art.emitters[p.emitter].sprite(p.variant);
+            (p.variant, sprite.stage.frame(p.age))
+        }).collect();
+        assert_eq!(frames.into_iter().collect::<Vec<_>>(), vec![(0, 0), (0, 1), (1, 0)],
+            "the fixture must cover both primary animation frames and the alternate sprite");
         crate::render_fx::test_support::begin_direct(camera, Vec3::Z, 0., crate::render_fx::Appearance::default());
         crate::sim_maps::with_fx_attached_persist(true, || {
             a.steam.prepare_quads(camera, None);
@@ -3140,7 +3272,7 @@ dlight .5 .5 1 32 viewlensflare additive
         assert_eq!(registered.len(), order.len());
         for (slot, &(i, _)) in registered.iter().zip(&order) {
             let p = &a.steam.sim.puffs[i];
-            let e = &a.steam.art.emitters[p.emitter];
+            let e = a.steam.art.emitters[p.emitter].sprite(p.variant);
             let frame = e.stage.frame(p.age);
             assert_eq!(slot.2.as_ref(), e.textures.get(frame),
                 "puff {i} age {} asked for stage frame {frame}", p.age);
@@ -3358,7 +3490,7 @@ mod snapshot_render_tests {
     #[test]
     fn captured_world_puffs_survive_live_mutation_and_retire_on_restore() {
         let mut steam=super::tests::world_test_steam();
-        steam.sim.puffs.push(Puff{sweep:Default::default(),position:Vec3::X,constraint_center:Vec3::ZERO,velocity:Vec3::Y,accel:Vec3::ZERO,age:0.2,life:1.,size:2.,roll:0.3,emitter:0});
+        steam.sim.puffs.push(Puff{sweep:Default::default(),position:Vec3::X,constraint_center:Vec3::ZERO,velocity:Vec3::Y,accel:Vec3::ZERO,age:0.2,life:1.,size:2.,roll:0.3,emitter:0,variant:0});
         let visit = crate::render_snapshot::RenderVisit::default().id();
         assert!(!steam.extract_render_input(visit).1);
         steam.sim.puffs[0].position = Vec3::Z;

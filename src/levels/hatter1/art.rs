@@ -1,5 +1,6 @@
 use super::*;
 use crate::npc::Puppet;
+use crate::particles::light_style::{End, Style};
 pub(super) struct Art {
     alice: Puppet,
     hare: Puppet,
@@ -9,6 +10,7 @@ pub(super) struct Art {
     cat: Puppet,
     levers: Vec<crate::weapons::Prop>,
     machine: crate::weapons::Prop,
+    dormouse_style: Option<Style>,
 }
 impl Art {
     pub fn load(a: &mut Assets) -> Result<Self> {
@@ -51,11 +53,45 @@ impl Art {
                 .map(|n| crate::weapons::Prop::load_animation(a, "lever", n, &specs))
                 .collect::<Result<_>>()?,
             machine: crate::weapons::Prop::load_animation(a, "obj_door_machine01", "run", &specs)?,
+            dormouse_style: load_dormouse_style(a)?,
         })
     }
 }
+fn load_dormouse_style(assets: &mut Assets) -> Result<Option<Style>> {
+    let text = assets.read("maps/hatter1.scr")?;
+    let text = std::str::from_utf8(&text)?;
+    let samples = text.split_once("void Dormouse_Thread()")
+        .and_then(|(_, tail)| tail.split_once("setlightstyle( 0,"))
+        .and_then(|(_, tail)| tail.split_once(';'))
+        .and_then(|(call, _)| call.split('"').nth(1));
+    Ok(samples.and_then(Style::from_indexed))
+}
+
+fn dormouse_beam_age(hare: Option<f32>, clock: f32) -> Option<f32> {
+    let elapsed = clock - hare? - 2.1; // 0.1 setup + 1.5 wait + 0.5 wand sweep.
+    if elapsed < 0. { return None; }
+    let phase = elapsed % 8.;
+    (phase < 1.).then_some(phase)
+}
+
+fn dormouse_beam_light(at: Vec3, style: &Style, clock: f32) -> crate::lighting::Light {
+    let rgba = style.rgba(clock, End::Wrap);
+    // The style replaces packed RGB and scales the packed radius.
+    let mut light = crate::lighting::Light::server_projectile(at, Vec3::ONE, 500.);
+    light.color = rgba.truncate();
+    light.radius *= rgba.w;
+    light
+}
+
 impl LevelArt for Art {
     fn snapshot_effects_empty(&self)->bool {true}
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Clockwork>().unwrap();
+        if dormouse_beam_age(o.saved.hare, o.saved.age).is_none() { return; }
+        if let (Some(style), Some(at)) = (&self.dormouse_style, o.points.get("dormouse_beam_light")) {
+            out.push(dormouse_beam_light(at.translation, style, o.saved.age));
+        }
+    }
     fn story_pose(&mut self, s: &Story) {
         self.alice.mouth(s.mouth(&["alice", "fakeplayer"]));
         self.hare.mouth(s.mouth(&["hare_actor1"]));
@@ -130,11 +166,12 @@ impl LevelArt for Art {
         );
         drop(electric_consumer);
         self.mouse.atmosphere(atmo, camera);
-        let electric_consumer = self.mouse.electric_consumer(o.saved.hare.map_or(0., |t| { let phase=(o.saved.age-t).rem_euclid(8.); if phase < 1. { 1. - phase } else { 0. } }));
+        let mouse_beam = dormouse_beam_age(s.hare, s.age);
+        let electric_consumer = self.mouse.electric_consumer(mouse_beam.map_or(0., |age| 1. - age));
         self.mouse.draw(
             if matches!(line, Some(1 | 9)) {
                 "giveustea"
-            } else if line == Some(3) || s.hare.is_some_and(|a| (s.age - a).rem_euclid(8.) < 1.) {
+            } else if line == Some(3) || mouse_beam.is_some() {
                 "idle_base_twich"
             } else {
                 "idle_base"
@@ -194,8 +231,8 @@ impl LevelArt for Art {
         let o = l.downcast_ref::<Clockwork>().unwrap();
         if let Some(t) = o.saved.hare {
             let phase = (o.saved.age - t).rem_euclid(8.);
-            if phase < 1. {
-                self.mouse.draw_electric(1. - phase);
+            if let Some(age) = dormouse_beam_age(Some(t), o.saved.age) {
+                self.mouse.draw_electric(1. - age);
             }
             if (3. ..4.).contains(&phase) {
                 self.hare.draw_electric(4. - phase);
@@ -208,4 +245,28 @@ impl LevelArt for Art {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_dormouse_style_is_gated_to_the_post_hare_pulse() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/hatter1.bsp")?)?;
+    let script = assets.read("maps/cinematics/hatter1_cinematics.scr")?;
+    let active = std::str::from_utf8(&script)?.lines()
+        .filter(|l| l.trim() == "thread Dormouse_Thread();").count();
+    assert_eq!(active, 2, "Both watched and skipped scenes must start the thread");
+    let o = Clockwork::load(&mut assets, &map)?;
+    let at = o.point("dormouse_beam_light").translation;
+    assert_eq!(at, vec3(-7592., 4424., 152.));
+    let style = load_dormouse_style(&mut assets)?.unwrap();
+    assert!(dormouse_beam_age(None, 30.).is_none());
+    for (time, on) in [(12.09, false), (12.11, true), (13.09, true), (13.11, false), (20.11, true)] {
+        assert_eq!(dormouse_beam_age(Some(10.), time).is_some(), on);
+    }
+    let light = dormouse_beam_light(at, &style, 12.125);
+    assert_eq!((light.position, light.radius), (at, 496.));
+    assert_ne!(light.color, dormouse_beam_light(at, &style, 12.15).color);
+    Ok(())
 }
