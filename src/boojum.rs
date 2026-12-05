@@ -69,6 +69,10 @@ pub struct Boojum {
     pub waves: Vec<Wave>,
     pub attacks: u32,
     pub shots: u32,
+    #[serde(default = "default_vision")]
+    pub(crate) vision: f32,
+    #[serde(default)]
+    perception: combat::perception::Perception,
     home: Vec3,
     wait: f32,
     next_shot: usize,
@@ -78,6 +82,7 @@ pub struct Boojum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pain_rng: Option<u32>,
 }
+fn default_vision() -> f32 { 3000. }
 impl Boojum {
     pub fn validate_save(&self) -> Result<()> {
         anyhow::ensure!(
@@ -88,6 +93,8 @@ impl Boojum {
                 && self.waves.len() <= 256
                 && self.feet.is_finite()
                 && self.recoil.valid()
+                && (1. ..=4000.).contains(&self.vision)
+                && self.perception.valid()
                 && (0. ..=crate::electric::LIFE).contains(&self.electric)
                 && (!self.frozen || self.health == 0.)
                 && self.home.is_finite()
@@ -122,6 +129,8 @@ impl Boojum {
             waves: Vec::new(),
             attacks: 0,
             shots: 0,
+            vision: default_vision(),
+            perception: combat::perception::Perception::seeded(feet.x.to_bits() as usize),
             home: feet,
             wait: delay,
             next_shot: 0,
@@ -244,23 +253,26 @@ impl Boojum {
             return;
         }
         let center = self.target(0).center;
-        let (eye, notarget, _) = self.opponents.aim(
+        let (eye, notarget, victim) = self.opponents.aim(
             world,
             center,
             eye,
             self.notarget,
             self.state == State::Scream,
         );
-        let delta = eye - center;
+        let seen = self.perception.update(dt, world, center, self.yaw,
+            combat::perception::Vision::new(self.vision, 270.),
+            &[Target { id: victim, center: eye, half: Vec3::ZERO }][..usize::from(!notarget)], None);
+        let watch = seen.last_seen.unwrap_or(center);
+        let delta = watch - center;
         let distance = delta.length();
-        let sight = world.sweep(center, eye, Vec3::splat(0.5));
-        let visible = !notarget && !sight.start_solid && sight.fraction >= 1. && distance < 1200.;
+        let visible = seen.visible;
         let angle = delta.y.atan2(delta.x);
         let turn = (angle - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
-        if !notarget {
+        if seen.last_seen.is_some() {
             self.yaw += turn.clamp(-4. * dt, 4. * dt);
-        } else if self.state == State::Scream {
+        } else if notarget && self.state == State::Scream {
             self.state(State::Fly);
             self.wait = 0.35;
         }
@@ -281,7 +293,7 @@ impl Boojum {
                     let muzzle = center + Vec3::Z * 15.;
                     self.waves.push(Wave {
                         position: muzzle,
-                        direction: (eye - muzzle).normalize_or_zero(),
+                        direction: (seen.last_seen.unwrap_or(eye) - muzzle).normalize_or_zero(),
                         age: 0.,
                         speed: if big { 900. } else { 600. },
                         damage: if big { 7. } else { 2. },
@@ -318,8 +330,8 @@ impl Boojum {
                             0.
                         }
                         + side * 45.
-                        + Vec3::Z * ((eye.z + 30. - center.z) * 2.).clamp(-65., 65.)
-                } else if !notarget && distance < 1200. {
+                        + Vec3::Z * ((watch.z + 30. - center.z) * 2.).clamp(-65., 65.)
+                } else if seen.last_seen.is_some() {
                     direction * 100.
                 } else {
                     (self.home - self.feet).normalize_or_zero() * 50.
@@ -429,6 +441,18 @@ mod tests {
         }
         assert_eq!(b.shots, 0);
         assert_eq!(b.health, 0.);
+    }
+    #[test]
+    fn authored_sight_range_and_fov_control_acquisition() {
+        let world = World::fixture(&[]);
+        for (x, vision, moved) in [(2400., 3000., true), (-2400., 3000., false),
+            (3400., 3000., false), (3400., 4000., true)] {
+            let mut b = Boojum::new(Vec3::ZERO, 0.);
+            b.active = true;
+            b.vision = vision;
+            b.advance(0.1, &world, Vec3::X * x, timing());
+            assert_eq!(b.feet.x > 0., moved);
+        }
     }
     #[test]
     fn notarget_stops_pursuit_turning_and_unreleased_screams_then_resumes() {

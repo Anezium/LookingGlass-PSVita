@@ -121,6 +121,41 @@ fn fists_are_separate_swept_projectiles_and_do_not_retarget_a_missing_summon() {
     assert_eq!(q.fists[0].direction, Vec3::X);
 }
 #[test]
+fn fist_splash_starts_at_impact_and_excludes_the_direct_victim() {
+    let mut p = clock();
+    p.opponents.summon = Some(Target {
+        id: crate::dice::SUMMON, center: vec3(25., 45., 48.), half: Vec3::splat(12.),
+    });
+    p.fists.push(Fist { serial: 1, position: vec3(0., 0., 48.), direction: Vec3::X, age: 0.,
+        victim: crate::dice::ALICE });
+    let mut out = Feedback::default();
+    for _ in 0..30 { p.projectiles(&floor(), vec3(62., 0., 68.), &mut out); }
+    assert_eq!(out.damage, 10.);
+    assert_eq!(out.summon_hits.len(), 1);
+    assert!((10. ..15.).contains(&out.summon_hits[0].damage));
+    assert!(p.fists.is_empty());
+}
+
+#[test]
+fn fire_clips_can_repeat_twice_and_reset_steam_contact_masks() {
+    for phase in [Phase::FistFire, Phase::SteamFire] {
+        let mut p = clock();
+        p.set(phase);
+        p.random = (0..10000).find(|seed| {
+            let roll = |x: u32| x.wrapping_mul(1664525).wrapping_add(1013904223);
+            roll(*seed) % 100 < 15 && roll(roll(*seed)) % 100 < 15
+        }).unwrap();
+        for _ in 0..2 {
+            p.time = 1.;
+            p.steam_hits = 3;
+            p.step(&floor(), vec3(320., 0., 48.), &Clips, &mut Feedback::default());
+            assert_eq!(p.phase, phase);
+            assert_eq!(p.time, 0.);
+            assert_eq!(p.steam_hits, 0);
+        }
+    }
+}
+#[test]
 fn mass_pain_threshold_frozen_and_normal_deaths_preserve_outcome() {
     let mut p = clock();
     p.random = 57;

@@ -67,6 +67,9 @@ impl Resident {
             "c_boojum" => {
                 ensure!(spawn.scale == 1., "Unsupported scaled Boojum placement");
                 let mut b = boojum::Boojum::new(spawn.origin, 0.);
+                if name == "fortress2" && spawn.name == "boojum3" {
+                    b.vision = 4000.;
+                }
                 b.yaw = spawn.yaw;
                 b.active = true;
                 Body::Boojum(b)
@@ -264,8 +267,8 @@ impl Resident {
             Body::Wildlife(b) => b.target(id),
         }
     }
-    pub fn grade(&self) -> crate::loot::Grade {
-        match &self.body {
+    pub fn grade(&self) -> Option<crate::loot::Grade> {
+        Some(match &self.body {
             Body::Card(b) => {
                 if b.kind == crate::cards::Kind::Heart {
                     crate::loot::Grade::Large
@@ -280,7 +283,7 @@ impl Resident {
                     crate::loot::Grade::Medium
                 }
             }
-            Body::Snark(_) => crate::loot::Grade::Medium,
+            Body::Snark(b) => return snark_grade(b.kind),
             Body::Wildlife(b) => {
                 if b.kind == crate::wildlife::Kind::Phantom {
                     crate::loot::Grade::Large
@@ -297,6 +300,12 @@ impl Resident {
                     crate::loot::Grade::Medium
                 }
             }
+        })
+    }
+    pub fn death_finalized(&self) -> bool {
+        match &self.body {
+            Body::Ladybug(b) => b.death_finalized(),
+            _ => self.health() <= 0.,
         }
     }
     pub fn validate(&self, spawn: &Spawn) -> Result<()> {
@@ -780,4 +789,20 @@ fn diamond_timing(data: &ModelData) -> combat::Timing {
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_1"].duration(),
     }
+}
+fn snark_grade(kind: crate::snark::Kind) -> Option<crate::loot::Grade> {
+    use crate::{loot::Grade, snark::Kind};
+    match kind {
+        Kind::Water | Kind::BiteOnly => Some(Grade::Medium),
+        Kind::Fire => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_aquatic_snark_profiles_configure_mana() {
+    use crate::{loot::Grade, snark::Kind};
+    assert_eq!(snark_grade(Kind::Water), Some(Grade::Medium));
+    assert_eq!(snark_grade(Kind::BiteOnly), Some(Grade::Medium));
+    assert_eq!(snark_grade(Kind::Fire), None);
 }

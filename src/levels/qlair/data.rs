@@ -343,6 +343,8 @@ impl Data {
                 projectiles.insert(row[2].clone(), projectile::Spec::load(a, &row[2])?);
             }
         }
+        let fragment = crate::combat::projectile::ACID_FRAGMENT_MODEL;
+        projectiles.insert(fragment.into(), projectile::Spec::load(a, fragment)?);
         let emitters = map
             .entities
             .iter()

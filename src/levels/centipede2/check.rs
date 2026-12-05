@@ -259,12 +259,16 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     Ok(())
 }
 pub(super) fn route(a: &mut Assets) -> Result<()> {
+    let mut failures = Vec::new();
     for (difficulty, skip) in [
         (crate::powerups::Difficulty::Normal, false),
         (crate::powerups::Difficulty::Hard, true),
     ] {
-        route_one(a, difficulty, skip)?;
+        if let Err(error) = route_one(a, difficulty, skip) {
+            failures.push(format!("{} (skip={skip}): {error:#}", difficulty.name()));
+        }
     }
+    ensure!(failures.is_empty(), "Centipede route failures: {}", failures.join(" | "));
     Ok(())
 }
 pub(crate) fn drive(_a: &mut Assets, r: &mut crate::route::Route) -> Result<()> {
@@ -431,30 +435,29 @@ fn route_one(a: &mut Assets, difficulty: crate::powerups::Difficulty, skip: bool
     Ok(())
 }
 fn walk_goal(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
-    for tick in 0..2400 {
-        if r.interactions.scripted() {
+    // Resolve the permanent spike collider under each waypoint, then plan
+    // from the live footing. A held jump is too early on the long third gap.
+    let high = goal + Vec3::Z * 32.;
+    let floor = r.world.body_trace(high, goal - Vec3::Z * 18.);
+    ensure!(!floor.start_solid && floor.fraction < 1. && floor.normal.z > 0.65,
+        "No spike footing near {goal:?}");
+    let goal = high.lerp(goal - Vec3::Z * 18., floor.fraction);
+    for _ in 0..8 {
+        if r.interactions.scripted() || (r.player.grounded && r.player.feet.distance(goal) < 14.) {
             return Ok(());
         }
-        let d = goal - r.player.feet;
-        if d.truncate().length() < 10. && d.z.abs() < 18. && r.player.grounded {
-            return Ok(());
-        }
-        let wish = d.truncate().normalize_or_zero() * (d.truncate().length() / 60.).min(1.);
-        let jump = r.player.ledge.is_some()
-            || r.player.grounded && d.z > 24. && d.truncate().length() < 330.;
-        r.tick(Controls {
-            wish,
-            jump,
-            run: true,
-            ..Default::default()
-        })?;
-        if tick % 240 == 0 {
-            println!(
-                "    walk {:?} ledge={} grounded={}",
-                r.player.feet,
-                r.player.ledge.is_some(),
-                r.player.grounded
-            );
+        let path = crate::route::Route::plan(&r.world, &r.player, goal, 12.)
+            .map_err(|n| anyhow::anyhow!("No grounded spike path to {goal:?} from {:?} ({n} states)", r.player.feet))?;
+        for (input, expected) in path {
+            for tick in 0..24 {
+                r.tick(Controls { jump: input.jump && tick == 0, ..input })?;
+                if r.interactions.scripted() {
+                    return Ok(());
+                }
+            }
+            if expected.distance(r.player.feet) > 3. {
+                break;
+            }
         }
     }
     anyhow::bail!(

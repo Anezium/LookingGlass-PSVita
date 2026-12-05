@@ -60,6 +60,12 @@ pub struct Boss {
     choice_wait: f32,
 }
 impl Boss {
+    fn flight_done(&self, range: f32, height: f32, movement_done: bool) -> bool {
+        self.time >= if self.family == 1 { 15. } else { 10. }
+            || (range < 150. && height.abs() < 200.)
+            || movement_done
+    }
+
     pub fn new(id: usize, family: usize, mini: bool, p: Transform) -> Self {
         Self {
             id,
@@ -479,7 +485,7 @@ impl Boss {
                 }
             }
             Action::Fly => {
-                let desired = (aim * 180.
+                let desired = (aim * 200.
                     + Vec3::Z * ((eye.z + 160. - self.at.z) * 2.).clamp(-160., 160.))
                     * STEP;
                 let tr = w.sweep(
@@ -487,8 +493,10 @@ impl Boss {
                     self.target().center + desired,
                     self.target().half,
                 );
-                self.at += desired * tr.fraction;
-                if self.time >= 10. || (distance < 150. && delta.z.abs() < 200.) {
+                if !tr.start_solid {
+                    self.at += desired * tr.fraction;
+                }
+                if self.flight_done(distance, delta.z, tr.start_solid || tr.fraction <= 0.001) {
                     self.set(Action::FallReady);
                 }
             }
@@ -501,21 +509,12 @@ impl Boss {
                 let delta = self.velocity * STEP;
                 let body = self.target();
                 let tr = w.sweep(body.center, body.center + delta, body.half);
-                self.at += delta * tr.fraction;
-                if tr.fraction < 1. && tr.normal.z > 0.65 && self.time > 0.2 {
-                    let ground_eye = eye - Vec3::Z * 56.;
-                    let d = ground_eye - self.at;
-                    let ray = w.sweep(
-                        self.at + Vec3::Z * 16.,
-                        ground_eye + Vec3::Z * 16.,
-                        Vec3::ZERO,
-                    );
-                    if d.length() < 300. && !ray.start_solid && ray.fraction >= 1. {
-                        // Native radiusattack -> RadiusDamage: linear distance falloff.
-                        let fraction = 1. - d.length() / 300.;
-                        out.damage += 50. * fraction;
-                        out.impulse += (d.normalize_or_zero() * 180. + Vec3::Z * 200.) * fraction;
-                    }
+                if !tr.start_solid { self.at += delta * tr.fraction; }
+                if tr.fraction < 1. && tr.normal.z > 0.65 && self.time >= 0.2 {
+                    let victim = Target { id: crate::dice::ALICE, center: eye - Vec3::Z * 56.,
+                        half: crate::collision::PLAYER_HALF };
+                    combat::splash(&combat::Context { world: w, targets: &[victim] },
+                        self.at, None, 300., 50., 50., DamageKind::Other, out);
                     self.quake = if self.family == 0 { 3. } else { 2.5 };
                     self.attacks |= 8;
                     self.set(Action::Impact);
@@ -602,6 +601,21 @@ impl Funhouse {
 #[cfg(test)]
 mod pain_parity {
     use super::*;
+
+    #[test]
+    fn dee_and_dum_close_and_timeout_gates_are_independent() {
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        for (family, timeout) in [(0, 10.), (1, 15.)] {
+            let mut s = Boss::new(1, family, true, pose);
+            s.time = timeout - 0.01;
+            assert!(!s.flight_done(150., 0., false));
+            assert!(!s.flight_done(149., 200., false));
+            assert!(s.flight_done(149., -199., false));
+            assert!(s.flight_done(300., 300., true));
+            s.time = timeout;
+            assert!(s.flight_done(300., 300., false));
+        }
+    }
 
     #[test]
     fn miniature_threshold_differs_from_full_size_while_air_is_ineligible() {

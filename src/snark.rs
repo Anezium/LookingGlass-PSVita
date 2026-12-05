@@ -667,7 +667,6 @@ impl Snark {
                 "Invalid Snark projectile"
             );
         }
-        ids.clear();
         for a in &self.acid {
             ensure!(
                 self.kind == Kind::Water
@@ -699,6 +698,27 @@ mod acid_parity {
             let mut out = Feedback::default();
             snark.projectiles(&w, eye, &mut out);
             assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 10. } else { 0. }, "step {step}");
+        }
+        assert!(snark.acid.is_empty());
+    }
+
+    #[test]
+    fn staggered_contacts_keep_independent_acid_ticks_after_restore() {
+        let w = World::fixture(&[]);
+        let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
+        let eye = vec3(32., 0., 20.);
+        for step in 0..=105 {
+            if matches!(step, 0 | 15) {
+                snark.shots.push(Shot { serial: step + 1, position: Vec3::ZERO, direction: Vec3::X, age: 0. });
+            }
+            if step == 20 {
+                snark = serde_json::from_slice(&serde_json::to_vec(&snark).unwrap()).unwrap();
+                snark.validate().unwrap();
+                assert_eq!(snark.acid.len(), 2);
+            }
+            let mut out = Feedback::default();
+            snark.projectiles(&w, eye, &mut out);
+            assert_eq!(out.damage, if matches!(step, 30 | 45 | 60 | 75 | 90 | 105) { 5. } else { 0. });
         }
         assert!(snark.acid.is_empty());
     }

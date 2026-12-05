@@ -12,7 +12,7 @@ use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const STEP: f32 = 1. / 120.;
-pub const HEALTH: f32 = 39.; // Source health 1039, death sequence starts at 1000.
+pub const HEALTH: f32 = 39.; // Effective health above the strict raw 1000 death selector.
 pub const SOUNDS: [&str; 6] = [
     "sound/character/ladybug/attack_bomb.wav",
     "sound/character/ladybug/pain_center.wav",
@@ -21,7 +21,7 @@ pub const SOUNDS: [&str; 6] = [
     "sound/character/ladybug/death_land.wav",
     "sound/character/ladybug/acorn_explode.wav",
 ];
-pub const CLIPS: [&str; 9] = [
+pub const CLIPS: [&str; 10] = [
     "idle",
     "fly_normal_acorn",
     "fly_normal",
@@ -29,6 +29,7 @@ pub const CLIPS: [&str; 9] = [
     "pain_center_acorn",
     "pain_center",
     "death_hit",
+    "death_hit_acorn",
     "death_air",
     "death_land",
 ];
@@ -73,6 +74,7 @@ impl Timing {
         let attack = read("attack_bomb")?;
         let release = attack.frame_time * 10.;
         let death = read("death_hit")?;
+        let armed_death = read("death_hit_acorn")?;
         ensure!(
             release < attack.duration(),
             "Ladybug release exceeds animation"
@@ -81,7 +83,7 @@ impl Timing {
             attack: attack.duration(),
             release,
             muzzle: skeleton.global_pose(&attack.sample(release, false))[tag].translation * d.scale,
-            death_muzzle: skeleton.global_pose(&death.sample(0., false))[tag].translation * d.scale,
+            death_muzzle: skeleton.global_pose(&armed_death.sample(0., false))[tag].translation * d.scale,
             pain: read("pain_center")?.duration(),
             death: death.duration(),
         })
@@ -134,10 +136,17 @@ pub struct Ladybug {
     route: Vec<Vec3>,
     waypoint: usize,
     navigation: Navigator,
-    reload: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_death: Option<bool>,
+    #[serde(default)]
+    armed_death: bool,
+    #[serde(default)]
+    death_finalized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_wait: Option<f32>,
     released: bool,
-    memory: f32,
-    last_seen: Vec3,
+    #[serde(default)]
+    perception: combat::perception::Perception,
     falling: f32,
     landed: Option<f32>,
     accumulator: f64,
@@ -165,10 +174,12 @@ impl Ladybug {
             route,
             waypoint: 0,
             navigation: Navigator::default(),
-            reload: 0.,
+            pending_death: None,
+            armed_death: false,
+            death_finalized: false,
+            return_wait: None,
             released: false,
-            memory: 0.,
-            last_seen: feet,
+            perception: combat::perception::Perception::seeded(feet.x.to_bits() as usize),
             falling: 0.,
             landed: None,
             accumulator: 0.,
@@ -186,9 +197,10 @@ impl Ladybug {
                 && (!self.frozen || self.health == 0.)
                 && self.yaw.is_finite()
                 && (0.0..=1e8).contains(&self.time)
-                && (0.0..=3.).contains(&self.reload)
-                && (0.0..=5.).contains(&self.memory)
-                && self.last_seen.is_finite()
+                && self.pending_death.is_none_or(|_| self.state == State::Attack)
+                && (!self.armed_death && !self.death_finalized || self.state == State::Dead)
+                && self.return_wait.is_none_or(|t| self.state == State::Return && (0. ..=1.).contains(&t))
+                && self.perception.valid()
                 && self.waypoint < self.route.len().max(1)
                 && self.accumulator.is_finite()
                 && self.accumulator.abs() < 0.01
@@ -232,6 +244,7 @@ impl Ladybug {
         self.state = state;
         self.time = 0.;
         self.released = false;
+        self.return_wait = None;
         self.navigation.reset();
     }
     pub fn hit_attack(&mut self, hit: combat::Hit) -> Option<&'static str> {
@@ -239,30 +252,45 @@ impl Ladybug {
             self.recoil.hit(hit.knockback, 150.);
             crate::electric::hit(&mut self.electric, hit);
         }
-        let was_alive = self.health > 0.;
-        let sound = self.hit(hit.damage);
-        if was_alive && self.health == 0. && hit.kind == combat::DamageKind::Ice {
-            self.frozen = true;
-            Some("sound/character/shared/freeze_death.wav")
-        } else {
-            sound
-        }
+        self.apply_damage(hit.damage, hit.kind.means() == combat::DamageKind::Ice)
     }
     pub fn hit(&mut self, damage: f32) -> Option<&'static str> {
+        self.apply_damage(damage, false)
+    }
+    fn apply_damage(&mut self, damage: f32, ice: bool) -> Option<&'static str> {
         if self.health <= 0. || !damage.is_finite() || damage <= 0. {
             return None;
         }
-        self.health = (self.health - damage).max(0.);
-        if self.health == 0. {
-            self.enter(State::Dead);
-            Some(SOUNDS[2])
-        } else {
+        if self.pending_death.is_some() {
+            return None;
+        }
+        let lethal = damage > self.health;
+        // The exact boundary is still alive. Keep zero reserved for finalized deaths.
+        self.health = (self.health - damage).max(f32::MIN_POSITIVE);
+        if lethal {
+            if self.state == State::Attack {
+                self.pending_death = Some(ice);
+                None
+            } else {
+                Some(self.die(ice))
+            }
+        } else if self.state != State::Attack {
             if self.state != State::Pain {
                 self.enter(State::Pain);
             }
             Some(SOUNDS[1])
+        } else {
+            None
         }
     }
+    fn die(&mut self, ice: bool) -> &'static str {
+        self.health = 0.;
+        self.frozen = ice;
+        self.armed_death = self.carrying;
+        self.enter(State::Dead);
+        if ice { "sound/character/shared/freeze_death.wav" } else { SOUNDS[2] }
+    }
+    pub(crate) fn death_finalized(&self) -> bool { self.death_finalized }
     pub fn clip(&self, timing: Timing) -> (&'static str, f32, bool) {
         if self.frozen {
             return ("death_frozen", self.time.min(0.05), false);
@@ -278,10 +306,12 @@ impl Ladybug {
                 self.time,
                 false,
             ),
+            State::Dead if self.time < timing.death => {
+                (if self.armed_death { "death_hit_acorn" } else { "death_hit" }, self.time, false)
+            }
             State::Dead if self.landed.is_some() => {
                 ("death_land", self.time - self.landed.unwrap(), false)
             }
-            State::Dead if self.time < timing.death => ("death_hit", self.time, false),
             State::Dead => ("death_air", self.time - timing.death, true),
             _ => (
                 if self.carrying {
@@ -363,8 +393,6 @@ impl Ladybug {
         drop(_npc_section);
         let previous = self.time;
         self.time += STEP;
-        self.reload = (self.reload - STEP).max(0.);
-        self.memory = (self.memory - STEP).max(0.);
         let body = self.target(0);
         if self.state == State::Dead {
             if self.carrying {
@@ -388,24 +416,23 @@ impl Ladybug {
                     out.sounds.push(SOUNDS[4]);
                 }
             }
+            let air_start = if self.frozen { 0. } else { timing.death };
+            if self.time >= air_start && (self.landed.is_some() || self.time >= air_start + 3.) {
+                self.death_finalized = true;
+            }
             return;
         }
-        let (eye, notarget, _) = self.opponents.aim(
+        let (eye, notarget, victim) = self.opponents.aim(
             world,
             body.center,
             eye,
             self.notarget,
             self.state == State::Attack,
         );
-        let sees =
-            !notarget && body.center.distance(eye) < 2048. && visible(world, body.center, eye);
-        if sees {
-            self.last_seen = eye;
-            self.memory = 5.;
-        }
-        if notarget {
-            self.memory = 0.;
-        }
+        let observed = self.perception.update(STEP, world, body.center, self.yaw,
+            combat::perception::Vision::new(2048., 360.),
+            &[Target { id: victim, center: eye, half: Vec3::ZERO }][..usize::from(!notarget)], None);
+        let sees = observed.visible;
         match self.state {
             State::Pain => {
                 if self.time >= timing.pain {
@@ -418,47 +445,56 @@ impl Ladybug {
             }
             State::Attack => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                if notarget && !self.released {
-                    self.enter(State::Patrol);
-                    return;
-                }
                 if !self.released && self.time >= timing.release {
                     self.released = true;
-                    self.reload = 2.;
                     self.drop_acorn(world, timing.muzzle);
                 }
                 if self.time >= timing.attack {
-                    self.enter(State::Return);
+                    self.carrying = false;
+                    if let Some(ice) = self.pending_death.take() {
+                        out.sounds.push(self.die(ice));
+                    } else {
+                        self.enter(State::Return);
+                    }
                 }
             }
             _ => {
-                let pursue = self.carrying && self.memory > 0.;
+                let pursue = self.carrying && observed.last_seen.is_some();
                 let patrol = if self.patrol_started {
                     self.route.get(self.waypoint).copied().unwrap_or(self.home)
                 } else {
                     self.home
                 } + Vec3::Z * 32. * self.scale;
                 let goal = if pursue {
-                    self.last_seen + Vec3::Z * 192.
+                    observed.last_seen.unwrap_or(body.center) + Vec3::Z * 192.
                 } else {
                     patrol
                 };
                 let next_state = if pursue {
                     State::Chase
-                } else if self.carrying {
-                    State::Patrol
                 } else {
-                    State::Return
+                    match self.state {
+                        State::Chase => State::Return,
+                        State::Patrol if self.time >= 30. => State::Return,
+                        phase => phase,
+                    }
                 };
                 if self.state != next_state {
                     self.enter(next_state);
+                }
+                if let Some(wait) = &mut self.return_wait {
+                    *wait = (*wait + STEP).min(1.);
+                    if *wait >= 1. {
+                        self.enter(State::Patrol);
+                    }
+                    return;
                 }
                 let next = self.navigation.advance(
                     world,
                     body.center,
                     goal,
                     body.half,
-                    if pursue { 240. } else { 180. },
+                    if pursue { 240. } else if self.state == State::Return { 300. } else { 180. },
                     STEP,
                 );
                 let delta = if next.distance(body.center) > 0.01 {
@@ -475,21 +511,16 @@ impl Ladybug {
                 }
                 self.feet += next - body.center;
                 if !pursue && next.distance(patrol) < 24. {
-                    if !self.carrying && self.reload == 0. {
-                        self.carrying = true;
-                        self.enter(State::Patrol);
+                    if self.state == State::Return {
+                        self.return_wait = Some(0.);
                     }
                     if self.patrol_started && !self.route.is_empty() {
                         self.waypoint = (self.waypoint + 1) % self.route.len();
                     }
                 }
-                let horizontal = (self.feet - eye).truncate().length();
-                let height = self.target(0).center.z - eye.z;
                 if sees
                     && self.carrying
-                    && self.reload == 0.
-                    && horizontal < 80.
-                    && (120.0..=260.).contains(&height)
+                    && self.target(0).center.distance(eye) < 286.
                 {
                     self.enter(State::Attack);
                     out.sounds.push(SOUNDS[0]);
@@ -716,7 +747,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
             damage += bug.advance(1. / hz as f32, &world, eye, timing).damage;
         }
         ensure!(
-            bug.drops > 0 && damage > 0.,
+            bug.drops == 1 && damage > 0.,
             "Ladybug never hit the school-following area target: drops={} damage={damage}",
             bug.drops
         );
@@ -1011,7 +1042,7 @@ mod tests {
         serde_json::to_value(b).unwrap()
     }
     #[test]
-    fn bomb_drop_damage_and_reload_are_fixed_step_and_dodgeable() {
+    fn bomb_is_single_use_across_patrol_return_and_is_dodgeable() {
         let world = floor();
         let eye = Vec3::Z * 60.;
         let mut results = vec![];
@@ -1021,7 +1052,8 @@ mod tests {
             for _ in 0..hz * 8 {
                 damage += b.advance(1. / hz as f32, &world, eye, timing()).damage;
             }
-            assert!(b.drops >= 2 && damage > 40.);
+            assert_eq!(b.drops, 1);
+            assert!(damage > 0. && !b.carrying);
             results.push((b.drops, damage));
         }
         assert_eq!(results[0], results[1]);
@@ -1040,30 +1072,33 @@ mod tests {
         assert_eq!(damage, 0.);
     }
     #[test]
-    fn pain_interrupts_attack_and_death_drops_only_the_carried_bomb() {
+    fn strict_death_selector_waits_for_bomb_animation_end() {
         let world = floor();
         let mut b = bug();
         for _ in 0..20 {
             b.advance(STEP, &world, Vec3::Z * 60., timing());
         }
         assert_eq!(b.state, State::Attack);
-        b.hit(10.);
-        assert_eq!(b.state, State::Pain);
+        b.hit(HEALTH);
+        assert!(b.health > 0.);
+        assert_eq!(b.state, State::Attack);
+        assert!(b.pending_death.is_none());
+        b.hit(0.01);
+        assert_eq!(b.pending_death, Some(false));
         let frozen = json(&b);
+        b = serde_json::from_value(frozen.clone()).unwrap();
+        b.validate_save(&bug()).unwrap();
         b.advance(0., &world, Vec3::ZERO, timing());
         assert_eq!(frozen, json(&b));
-        for _ in 0..30 {
-            b.advance(STEP, &world, Vec3::Z * 60., timing());
-        }
         assert_eq!(b.drops, 0);
-        b.hit(29.);
-        assert_eq!(b.health, 0.);
         let mut landed = 0;
         for _ in 0..600 {
             let f = b.advance(STEP, &world, Vec3::Z * 60., timing());
             landed += f.sounds.iter().filter(|&&s| s == SOUNDS[4]).count();
         }
         assert_eq!(b.drops, 1);
+        assert_eq!(b.health, 0.);
+        assert_eq!(b.state, State::Dead);
         assert!(!b.carrying);
         assert_eq!(landed, 1);
         assert!(b.landed.is_some() && b.feet.z >= -0.1);
@@ -1111,7 +1146,7 @@ mod tests {
         b.route.push(Vec3::ZERO);
         assert!(b.validate_save(&original).is_err());
         b = a;
-        b.reload = f32::NAN;
+        b.return_wait = Some(f32::NAN);
         assert!(b.validate_save(&original).is_err());
     }
     #[test]
@@ -1119,7 +1154,8 @@ mod tests {
         let world = floor();
         let original = bug();
         let mut a = original.clone();
-        a.hit(HEALTH);
+        a.hit(HEALTH + 0.01);
+        assert!(!a.death_finalized());
         let mut b: Ladybug = serde_json::from_value(json(&a)).unwrap();
         b.validate_save(&original).unwrap();
         for _ in 0..600 {
@@ -1129,6 +1165,7 @@ mod tests {
             assert_eq!(json(&a), json(&b));
         }
         assert_eq!(b.drops, 1);
+        assert!(b.death_finalized());
         assert!(b.landed.is_some() && b.acorns.is_empty());
     }
 }

@@ -106,6 +106,7 @@ pub struct Timing {
     intro_tracks: Vec<crate::fortress::spline::Spline>,
     pub clips: BTreeMap<String, (f32, f32)>,
     death_focus: Vec<Vec3>,
+    muzzles: [Vec3; 2],
 }
 impl Timing {
     fn load(a: &mut Assets) -> Result<Self> {
@@ -113,6 +114,7 @@ impl Timing {
         let s = Skeleton::parse(&a.read(&format!("{}/{}", d.path, d.model))?)?;
         let mut clips = BTreeMap::new();
         let mut death_focus = Vec::new();
+        let mut muzzles = [Vec3::ZERO; 2];
         for name in [
             "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
@@ -122,6 +124,15 @@ impl Timing {
                 .get(name)
                 .with_context(|| format!("Duchess animation missing: {name}"))?;
             let c = Animation::parse(&a.read(&format!("{}/{file}", d.path))?, s.bones.len())?;
+            if let Some((index, tag, frame)) = match name {
+                "attack_4" => Some((0, "tag_barrel", 7.)),
+                "attack_2" => Some((1, "tag_pigbaby", 21.)),
+                _ => None,
+            } {
+                let tag = s.bones.iter().position(|b| b.name == tag)
+                    .with_context(|| format!("Duchess projectile tag {tag} missing"))?;
+                muzzles[index] = s.global_pose(&c.sample(frame * c.frame_time, false))[tag].translation * d.scale;
+            }
             if name == "death" {
                 let head = s
                     .bones
@@ -159,6 +170,7 @@ impl Timing {
             clips,
             death_focus,
             intro_tracks,
+            muzzles,
         })
     }
     fn duration(&self, action: Action) -> f32 {
@@ -769,6 +781,7 @@ impl Duchess {
         out
     }
     fn step(&mut self, world: &World, player: &mut Player, out: &mut Feedback) {
+        let old_clock = self.state.clock;
         self.state.clock += STEP;
         self.state.wait = (self.state.wait - STEP).max(0.);
         self.state.dodge_wait = (self.state.dodge_wait - STEP).max(0.);
@@ -792,7 +805,7 @@ impl Duchess {
         let mut impacts = Vec::new();
         self.state.shots.retain_mut(|s| {
             let next = s.position + s.velocity * STEP;
-            if let Some((id, _)) = combat::contact(
+            if let Some((id, toi)) = combat::contact(
                 &combat::Context {
                     world,
                     targets: &bodies,
@@ -808,38 +821,27 @@ impl Duchess {
                     combat::DamageKind::Other,
                 );
                 if s.pig {
-                    impacts.push(s.position);
+                    impacts.push((s.position.lerp(next, toi), Some(id)));
                 }
                 return false;
             }
             let t = world.sweep(s.position, next, Vec3::splat(8.));
             s.position = s.position.lerp(next, t.fraction);
             if s.pig && (t.start_solid || t.fraction < 1. || s.age + STEP >= 3.) {
-                impacts.push(s.position + t.normal * 0.5);
+                impacts.push((s.position + t.normal * 0.5, None));
             }
             s.age += STEP;
             t.fraction >= 1. && !t.start_solid && s.age < 3.
         });
-        for pos in impacts {
+        for (pos, direct) in impacts {
             self.state.bursts.push(Burst {
                 position: pos,
                 age: 0.,
             });
             out.spatial_sounds
                 .push(("sound/character/duchess/pig_explode.wav", pos));
-            for target in &bodies {
-                let delta = target.center - pos;
-                let strength = (1. - delta.length() / 400.).max(0.);
-                let sight = world.sweep(pos, target.center, Vec3::ZERO);
-                if strength > 0. && !sight.start_solid && sight.fraction >= 1. {
-                    out.strike(
-                        target.id,
-                        15. * strength,
-                        delta.normalize_or_zero() * 400. * strength,
-                        combat::DamageKind::Other,
-                    );
-                }
-            }
+            combat::splash(&combat::Context { world, targets: &bodies }, pos, direct,
+                400., 15., 400., combat::DamageKind::Other, out);
         }
         if notarget {
             return;
@@ -907,8 +909,8 @@ impl Duchess {
                 if self.state.cue == 0 && self.state.clock >= when {
                     self.state.cue = 1;
                     if visible {
-                        let p = self.state.feet
-                            + vec3(self.state.yaw.cos() * 34., self.state.yaw.sin() * 34., 80.);
+                        let p = self.state.feet + Quat::from_rotation_z(self.state.yaw)
+                            * self.timing.muzzles[usize::from(pig)];
                         self.state.shots.push(Shot {
                             position: p,
                             velocity: (eye - Vec3::Z * 16. - p).normalize_or_zero()
@@ -924,9 +926,14 @@ impl Duchess {
                 }
             }
             Action::Smack => {
-                if self.state.cue == 0 && self.state.clock >= self.timing.frame(Action::Smack, 9.) {
-                    self.state.cue = 1;
+                let valid_frame = (9..=12).any(|frame| {
+                    let at = self.timing.frame(Action::Smack, frame as f32);
+                    old_clock < at && self.state.clock >= at
+                });
+                let victim_bit = if victim == crate::dice::SUMMON { 2 } else { 1 };
+                if valid_frame && self.state.cue & victim_bit == 0 {
                     if visible && distance < 125. && (delta.z).abs() < 80. {
+                        self.state.cue |= victim_bit;
                         out.strike(
                             victim,
                             15.,
@@ -1809,6 +1816,7 @@ mod tests {
                 intro_tracks: vec![],
                 clips,
                 death_focus: vec![Vec3::Z * 100.],
+                muzzles: [vec3(34., 0., 80.); 2],
             },
             objects: vec![],
             groups: vec![],
@@ -1880,12 +1888,26 @@ mod tests {
                 d.step(&floor(), &mut p, &mut f);
             }
             if pig {
-                assert!(f.damage > 70. && f.damage <= 85.);
+                assert_eq!(f.damage, 70.);
+                assert_eq!(d.state.bursts.len(), 1);
+                assert!(d.state.bursts[0].position.x > 0.);
             } else {
                 assert_eq!(f.damage, 25.);
             }
             assert!(d.state.shots.is_empty());
         }
+    }
+    #[test]
+    fn smack_can_miss_at_nine_and_hit_at_ten_but_not_repeat_on_same_victim() {
+        let mut d = boss();
+        d.action(Action::Smack);
+        let mut p = Player::new(vec3(200., 0., 0.));
+        let mut f = Feedback::default();
+        for _ in 0..56 { d.step(&floor(), &mut p, &mut f); }
+        assert_eq!(f.damage, 0.);
+        p.feet.x = 90.;
+        for _ in 0..20 { d.step(&floor(), &mut p, &mut f); }
+        assert_eq!(f.damage, 15.);
     }
     #[test]
     fn interrupted_grab_releases_control_and_toss_resumes_physics() {

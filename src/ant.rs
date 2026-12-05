@@ -58,6 +58,7 @@ pub const CORPORAL: &[&str] = &[
     "walk_medium",
     "retreat_1",
     "attack_1",
+    "attack_2",
     "attack_3",
     "pain1",
     "pain2",
@@ -92,6 +93,7 @@ pub enum Phase {
     Chase,
     Retreat,
     Melee,
+    Saber,
     Ready,
     Fire,
     Recover,
@@ -225,6 +227,7 @@ impl Ant {
             Phase::Chase => "walk_medium",
             Phase::Retreat => "retreat_1",
             Phase::Melee => "attack_1",
+            Phase::Saber => "attack_2",
             Phase::Ready if self.corporal => "attack_3",
             Phase::Ready => "attack_3_idle_2fire",
             Phase::Fire if self.corporal => "attack_3",
@@ -320,6 +323,7 @@ impl Ant {
         let _gravity_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
         let half = HALF * self.scale;
         self.feet += self.recoil.step(dt, world, self.target(0));
+        let before = self.time;
         self.time += dt;
         self.falling = (self.falling + 800. * dt).min(800.);
         let body = self.target(0);
@@ -432,7 +436,7 @@ impl Ant {
             self.target(0).center,
             player_eye,
             self.notarget,
-            matches!(self.phase, Phase::Melee | Phase::Ready | Phase::Fire),
+            matches!(self.phase, Phase::Melee | Phase::Saber | Phase::Ready | Phase::Fire),
         );
         let mut delta = eye - self.target(0).center;
         let distance = delta.truncate().length();
@@ -455,7 +459,7 @@ impl Ant {
         if !visible && pursuing {
             delta = self.last_seen.unwrap_or(eye) - self.target(0).center;
         }
-        if pursuing && !matches!(self.phase, Phase::Melee | Phase::Fire | Phase::Pain) {
+        if pursuing && !matches!(self.phase, Phase::Melee | Phase::Saber | Phase::Fire | Phase::Pain) {
             let difference = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
@@ -465,14 +469,12 @@ impl Ant {
             vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero()) > 0.7;
         let duration = data.duration(self.model(), self.clip());
         match self.phase {
-            Phase::Melee => {
+            Phase::Melee | Phase::Saber => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                if !self.fired
-                    && self.time
-                        >= data.frame(self.model(), "attack_1")
-                            * if self.corporal { 13. } else { 15. }
-                {
-                    self.fired = true;
+                let saber = self.phase == Phase::Saber;
+                let frames: &[f32] = if saber { &[9.] } else if self.corporal { &[13., 14., 15.] } else { &[15.] };
+                let frame_time = data.frame(self.model(), self.clip());
+                if !self.fired && frames.iter().any(|frame| before < frame * frame_time && self.time >= frame * frame_time) {
                     if visible
                         && distance < 120. * self.scale
                         && delta.z.abs() < 72. * self.scale
@@ -480,11 +482,12 @@ impl Ant {
                             .dot(delta.truncate().normalize_or_zero())
                             > 0.5
                     {
+                        self.fired = true;
                         out.strike(
                             victim,
-                            20.,
-                            delta.normalize_or_zero() * 50.,
-                            DamageKind::Other,
+                            if saber { 15. } else { 20. },
+                            delta.normalize_or_zero() * if self.corporal && !saber { 150. } else { 50. },
+                            if self.corporal { DamageKind::Impale } else { DamageKind::Other },
                         );
                     }
                 }
@@ -539,7 +542,11 @@ impl Ant {
                     && distance < 110. * self.scale
                     && delta.z.abs() < 72. * self.scale
                 {
-                    self.set(Phase::Melee);
+                    let attack = if self.corporal {
+                        self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if self.random < (1 << 31) { Phase::Melee } else { Phase::Saber }
+                    } else { Phase::Melee };
+                    self.set(attack);
                 } else if visible
                     && facing
                     && (self.phase == Phase::Idle || self.time >= duration)
@@ -575,6 +582,7 @@ impl Ant {
             self.detour.valid() && self.variant < 3
                 && self.scale.is_finite()
                 && self.sight_range.is_none_or(|r| r.is_finite() && (1. ..=10000.).contains(&r))
+                && (self.corporal || self.phase != Phase::Saber)
                 && (0.01..=10.).contains(&self.scale)
                 && self.memory.is_finite()
                 && (0. ..=3.).contains(&self.memory)
@@ -1008,6 +1016,31 @@ mod tests {
             assert_eq!(out.damage, 20.);
             a.validate().unwrap();
         }
+    }
+    #[test]
+    fn corporal_late_mandible_contact_and_saber_have_distinct_cues() {
+        let mut ant = Ant::new(1, true, Vec3::Z * 0.1, 0.);
+        ant.set(Phase::Melee);
+        let world = floor();
+        let mut out = Feedback::default();
+        let step = 1. / 120.;
+        let frame = Clips.frame(ant.model(), ant.clip());
+        while ant.time < 13. * frame {
+            ant.update(step, &world, vec3(500., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 0.);
+        while ant.time < 15. * frame + step {
+            ant.update(step, &world, vec3(75., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 20.);
+        assert!(out.impulse.x > 140.);
+        let mut out = Feedback::default();
+        ant.set(Phase::Saber);
+        while ant.time < 9. * frame {
+            ant.update(step, &world, vec3(75., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 15.);
+        assert!(out.impulse.x < 51.);
     }
     #[test]
     fn pursuit_and_attacks_match_at_30_60_144_hz() {

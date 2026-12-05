@@ -3,7 +3,7 @@
 use crate::{
     ant::Timing,
     collision::World,
-    combat::{DamageKind, Feedback, Hit, Opponents, Recoil, Target},
+    combat::{perception::{Perception, Vision}, DamageKind, Feedback, Hit, Opponents, Recoil, Target},
 };
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
@@ -151,6 +151,8 @@ pub struct Beam {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Piece {
     pub kind: Kind,
+    #[serde(default)]
+    pub(crate) white: bool,
     pub active: bool,
     pub suppressed: bool,
     pub spawn_delay: Option<f32>,
@@ -171,8 +173,8 @@ pub struct Piece {
     recoil: Recoil,
     accumulator: f32,
     pub(crate) falling: f32,
-    pub(crate) memory: f32,
-    last_seen: Vec3,
+    #[serde(default)]
+    perception: Perception,
     block_cooldown: f32,
     random: u32,
 }
@@ -180,6 +182,7 @@ impl Piece {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
         Self {
             kind,
+            white: false,
             active: true,
             suppressed: false,
             spawn_delay: None,
@@ -199,14 +202,17 @@ impl Piece {
             recoil: Recoil::default(),
             accumulator: 0.,
             falling: 0.,
-            memory: 0.,
-            last_seen: feet,
+            perception: Perception::seeded(seed),
             block_cooldown: 0.,
             random: seed as u32,
         }
     }
     pub fn target(&self, id: usize) -> Target {
-        let half = self.kind.half() * self.scale;
+        let half = if self.white && self.kind == Kind::Pawn {
+            vec3(16., 16., 32.)
+        } else {
+            self.kind.half()
+        } * self.scale;
         Target {
             id,
             center: self.feet + Vec3::Z * half.z,
@@ -372,6 +378,18 @@ impl Piece {
         data: &impl Timing,
         out: &mut Feedback,
     ) {
+        self.update_duel(dt, world, eye, &[], None, data, out);
+    }
+    pub(crate) fn update_duel(
+        &mut self,
+        dt: f32,
+        world: &World,
+        player_eye: Vec3,
+        opponents: &[Target],
+        forced: Option<Target>,
+        data: &impl Timing,
+        out: &mut Feedback,
+    ) {
         if !dt.is_finite() || dt <= 0. || self.suppressed {
             return;
         }
@@ -389,10 +407,11 @@ impl Piece {
                 }
                 continue;
             }
-            self.step(world, eye, data, out);
+            self.step(world, player_eye, opponents, forced, data, out);
         }
     }
-    fn step(&mut self, world: &World, eye: Vec3, data: &impl Timing, out: &mut Feedback) {
+    fn step(&mut self, world: &World, eye: Vec3, opponents: &[Target], forced: Option<Target>,
+        data: &impl Timing, out: &mut Feedback) {
         let dt = 1. / 120.;
         self.time += dt;
         self.block_cooldown = (self.block_cooldown - dt).max(0.);
@@ -429,38 +448,28 @@ impl Piece {
             }
             return;
         }
+        let center = self.target(0).center;
         let player_eye = eye;
-        let (eye, notarget, victim) = self.opponents.aim(
-            world,
-            self.target(0).center,
-            eye,
-            self.notarget,
-            matches!(
-                self.phase,
-                Phase::Melee | Phase::Beam | Phase::Charge | Phase::ChargeHit
-            ),
-        );
-        let delta = eye - self.target(0).center;
+        // Alice's eye is a sight sample, not the physical projectile victim.
+        let mut candidates = Vec::with_capacity(opponents.len() + 2);
+        candidates.extend_from_slice(opponents);
+        if !self.white {
+            if !self.notarget { candidates.push(Target { id: crate::dice::ALICE, center: player_eye,
+                half: crate::collision::PLAYER_HALF }); }
+            candidates.extend(self.opponents.summon);
+        }
+        let sight = self.perception.update(dt, world, center, self.yaw,
+            Vision::new(if self.white && self.kind != Kind::Pawn { 1200. } else { 800. }, 150.),
+            &candidates, forced);
+        let eye = sight.target.map_or(center, |t| t.center);
+        let delta = eye - center;
         let distance = delta.truncate().length();
-        let sight = world.sweep(self.target(0).center, eye, Vec3::splat(0.5));
-        let visible =
-            !notarget && delta.length() < 800. && !sight.start_solid && sight.fraction >= 1.;
-        if visible {
-            self.memory = 3.;
-            self.last_seen = eye;
-        } else {
-            self.memory = (self.memory - dt).max(0.);
-        }
-        if notarget {
-            self.memory = 0.;
-        }
-        let pursuing = visible || self.memory > 0.;
-        let toward = if visible {
-            delta
-        } else {
-            self.last_seen - self.target(0).center
-        };
-        if pursuing && !matches!(self.phase, Phase::Pain | Phase::Block | Phase::BlockEnd) {
+        let visible = sight.visible;
+        let pursuing = sight.target.is_some();
+        let toward = if visible || (forced.is_some() && sight.visible_ignoring_fov) { delta }
+            else { sight.last_seen.unwrap_or(center) - center };
+        if toward.truncate().length_squared() > 0.1
+            && !matches!(self.phase, Phase::Pain | Phase::Block | Phase::BlockEnd) {
             let turn = (toward.y.atan2(toward.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
@@ -468,7 +477,7 @@ impl Piece {
         }
         let facing =
             vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero()) > 0.6;
-        let reach = if self.kind == Kind::Pawn { 85. } else { 100. } * self.scale;
+        let reach = if self.kind == Kind::Pawn { 80. } else { 100. };
         match self.phase {
             Phase::Melee | Phase::ChargeHit | Phase::Beam => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
@@ -486,14 +495,16 @@ impl Piece {
                     if self.phase == Phase::Beam {
                         // Source beam lifetime/range/damage. Clip the visual to the same sweep used for contact.
                         let from = self.feet + Vec3::Z * 72. * self.scale;
-                        let end = from + (eye - from).normalize_or_zero() * 500.;
+                        let end = eye;
                         let wall = world.sweep(from, end, Vec3::splat(1.));
                         if visible && facing && !wall.start_solid {
-                            let bodies = self.opponents.bodies(player_eye);
+                            for body in candidates.iter_mut().filter(|t| t.id == crate::dice::ALICE) {
+                                body.center = player_eye - Vec3::Z * 20.;
+                            }
                             let contact = crate::combat::contact(
                                 &crate::combat::Context {
                                     world,
-                                    targets: &bodies,
+                                    targets: &candidates,
                                 },
                                 from,
                                 end,
@@ -507,28 +518,29 @@ impl Piece {
                             if let Some((id, _)) = contact {
                                 out.strike(
                                     id,
-                                    8.,
-                                    (eye - from).normalize_or_zero() * 12.,
-                                    DamageKind::Electric,
+                                    8., Vec3::ZERO, DamageKind::Other,
                                 );
                             }
                             out.spatial_sounds
                                 .push(("sound/character/chess_piece/bishop/attack_2.wav", from));
                         }
-                    } else if visible
+                    } else if let Some(target) = sight.target.filter(|target| visible
                         && facing
                         && distance < reach + 12.
                         && delta.z.abs() < 72. * self.scale
-                    {
+                        && {
+                            let clear = world.sweep_except(center, eye, Vec3::ZERO, Some(target.id));
+                            !clear.start_solid && clear.fraction >= 1.
+                        }) {
                         out.strike(
-                            victim,
+                            target.id,
                             match self.kind {
                                 Kind::Pawn => 20.,
                                 Kind::Knight => 10.,
                                 _ => 15.,
                             },
-                            delta.normalize_or_zero() * 45.,
-                            DamageKind::Other,
+                            delta.normalize_or_zero() * 2.,
+                            DamageKind::Impale,
                         );
                         out.spatial_sounds.push((
                             match self.kind {
@@ -542,7 +554,11 @@ impl Piece {
                     }
                 }
                 if self.time >= duration {
-                    self.set(Phase::Chase);
+                    if self.kind == Kind::Pawn && visible && delta.length() < 80. {
+                        self.set(Phase::Melee);
+                    } else {
+                        self.set(Phase::Chase);
+                    }
                 }
             }
             Phase::Charge => {
@@ -567,14 +583,12 @@ impl Piece {
             Phase::Idle | Phase::Chase if pursuing => {
                 if self.phase == Phase::Idle && self.kind == Kind::Knight {
                     self.set(Phase::Ready);
-                } else if visible && facing && distance <= reach && delta.z.abs() < 72. * self.scale
+                } else if visible && facing && delta.length() < reach
                 {
                     self.set(Phase::Melee);
                 } else if visible
                     && facing
                     && self.kind == Kind::Bishop
-                    && distance <= 500.
-                    && self.time >= 0.35
                 {
                     self.set(Phase::Beam);
                 } else if visible
@@ -596,8 +610,6 @@ impl Piece {
                             data.speed(self.kind.model(), self.clip()) * dt,
                             true,
                         );
-                    } else if !visible {
-                        self.memory = 0.;
                     }
                     // Loop the rendered clip, but retain the short attack decision timer.
                     self.time = self.time.min(10.);
@@ -618,7 +630,7 @@ impl Piece {
                 world,
                 self.feet,
                 Quat::from_rotation_z(*angle) * direction * step * self.scale,
-                self.kind.half() * self.scale,
+                self.target(0).half,
             );
             if next.truncate().distance_squared(self.feet.truncate()) > 0.0001 {
                 self.feet = next;
@@ -642,8 +654,7 @@ impl Piece {
                 && (self.health == 0.) == (self.phase == Phase::Dead)
                 && (!self.frozen || self.health == 0.)
                 && self.recoil.valid()
-                && self.last_seen.is_finite()
-                && (0. ..=3.).contains(&self.memory)
+                && self.perception.valid()
                 && (0. ..=2.).contains(&self.block_cooldown)
                 && (0. ..=800.).contains(&self.falling)
                 && (0. ..=0.01).contains(&self.accumulator)
@@ -652,7 +663,7 @@ impl Piece {
                 && self.beam.as_ref().is_none_or(|b| self.kind == Kind::Bishop
                     && b.from.is_finite()
                     && b.to.is_finite()
-                    && b.from.distance(b.to) <= 501.
+                    && b.from.distance(b.to) <= 1400.
                     && (0. ..=0.125).contains(&b.age))
                 && (!matches!(self.phase, Phase::Ready | Phase::Block | Phase::BlockEnd)
                     || self.kind == Kind::Knight)
