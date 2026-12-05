@@ -13,8 +13,63 @@ pub struct Light {
     pub only_models: bool,
     pub flare: bool,
 }
+/// These are client renderer flags, not the server entity render-effect bits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientFlags(u8);
+impl ClientFlags {
+    pub(crate) fn parse<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(tokens.into_iter().fold(0, |flags, token| flags | match token {
+            "lensflare" => 1,
+            "viewlensflare" => 2,
+            "additive" => 4,
+            "onlylightents" => 8,
+            _ => 0,
+        }))
+    }
+    pub(crate) fn flare(self) -> bool { self.0 & 3 != 0 }
+    pub(crate) fn only_models(self) -> bool { self.0 & 8 != 0 }
+    pub(crate) fn additive(self) -> bool { self.0 & 4 != 0 }
+}
+
+impl Light {
+    /// Round-trip through the server entity representation, not the client FX representation.
+    pub(crate) fn server_projectile(position: Vec3, color: Vec3, radius: f32) -> Self {
+        Self {
+            position,
+            color: (color.clamp(Vec3::ZERO, Vec3::ONE) * 255.).floor() / 255.,
+            radius: (radius / 8.).clamp(0., 255.).trunc() * 8.,
+            only_models: false,
+            flare: false,
+        }
+    }
+    pub(crate) fn client(position: Vec3, color: Vec3, radius: f32) -> Self {
+        Self { position, color, radius, only_models: false, flare: false }
+    }
+}
+/// CPU reference for the retail projection. The Vita single-pass shader remains bounded.
+#[cfg(test)]
+fn projected_vertex(delta: Vec3, normal: Vec3, radius: f32) -> (Vec2, u8) {
+    let n = normal.abs();
+    let xy = if n.z >= n.x.max(n.y) { vec2(delta.x, delta.y) }
+        else if n.y >= n.x { vec2(delta.x, delta.z) } else { vec2(delta.y, delta.z) };
+    let k = 0.75 / radius;
+    let uv = Vec2::splat(0.5) + k * xy;
+    let modulation = ((radius - delta.dot(normal).abs()) * (1.333333373 * k)).clamp(0., 1.);
+    (uv, (255. * modulation) as u8)
+}
+
+#[cfg(test)]
+fn projected_blend(base: Vec3, light: Vec3, flags: ClientFlags) -> Vec3 {
+    let scale = if flags.additive() { Vec3::ONE - base } else { base };
+    (base + scale * light).min(Vec3::ONE)
+}
+
+struct Published {
+    models: Vec<Light>,
+    world: Vec<Light>,
+}
 thread_local! {
-    static LIGHTS: RefCell<Vec<Light>> = const {RefCell::new(Vec::new())};
+    static LIGHTS: RefCell<Published> = const { RefCell::new(Published { models: Vec::new(), world: Vec::new() }) };
     static SHADOW: RefCell<Option<Texture2D>> = const {RefCell::new(None)};
     static FLARE: RefCell<Option<Texture2D>> = const {RefCell::new(None)};
     static CROQUET: RefCell<Vec<Light>> = const {RefCell::new(Vec::new())};
@@ -23,6 +78,7 @@ thread_local! {
 /// never installs lights or retains World. This serial boundary is not Send proof.
 pub(crate) struct Selection {
     lights: Vec<Light>,
+    world_lights: Vec<Light>,
     candidates: usize,
     sweeps: usize,
     reused: usize,
@@ -31,10 +87,10 @@ pub(crate) struct Selection {
 }
 impl Selection {
     pub(crate) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.lights.len() * std::mem::size_of::<Light>()
+        std::mem::size_of::<Self>() + (self.lights.len() + self.world_lights.len()) * std::mem::size_of::<Light>()
     }
     pub(crate) fn capacity_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.lights.capacity() * std::mem::size_of::<Light>()
+        std::mem::size_of::<Self>() + (self.lights.capacity() + self.world_lights.capacity()) * std::mem::size_of::<Light>()
     }
 }
 pub fn select(lights: Vec<Light>, eye: Vec3, world: &World) {
@@ -53,7 +109,7 @@ pub(crate) fn resolve(lights: Vec<Light>, eye: Vec3, world: &World) -> Selection
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
     let started = std::time::Instant::now();
     let mut reused = 0;
-    let (lights, candidates, sweeps) = select_visible(lights, eye, limit, early, |l| {
+    let (lights, world_lights, candidates, sweeps) = select_streams(lights, eye, limit, early, |l| {
         if crate::sim_maps::lights_static_cache() {
             let (visible, hit) = world.light_visible_cached(eye, l.position);
             reused += usize::from(hit);
@@ -66,7 +122,7 @@ pub(crate) fn resolve(lights: Vec<Light>, eye: Vec3, world: &World) -> Selection
         } else { world.sweep(eye, l.position, Vec3::ZERO).fraction >= 0.995 }
     });
     let sweeps = sweeps - reused;
-    Selection { lights, candidates, sweeps, reused,
+    Selection { lights, world_lights, candidates, sweeps, reused,
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
     }
@@ -77,7 +133,7 @@ pub(crate) fn resolve(lights: Vec<Light>, eye: Vec3, world: &World) -> Selection
 /// region, as the inline selection path always did.
 pub(crate) fn publish(selection: Selection) {
     let _census = crate::phase_census::span(crate::phase_census::Region::Lights);
-    let Selection { lights, candidates, sweeps, reused,
+    let Selection { lights, world_lights, candidates, sweeps, reused,
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         elapsed_ms,
     } = selection;
@@ -99,16 +155,27 @@ pub(crate) fn publish(selection: Selection) {
     }
     #[cfg(all(not(target_os="vita"),not(feature="vita_renderer")))]
     let _ = (candidates,sweeps);
-    LIGHTS.with(|v| *v.borrow_mut() = lights);
+    LIGHTS.with(|v| *v.borrow_mut() = Published { models: lights, world: world_lights });
 }
-fn select_visible(mut lights: Vec<Light>, eye: Vec3, limit: usize, early: bool,
-    mut visible: impl FnMut(&Light) -> bool) -> (Vec<Light>, usize, usize) {
+#[cfg(test)]
+fn select_visible(lights: Vec<Light>, eye: Vec3, limit: usize, early: bool,
+    visible: impl FnMut(&Light) -> bool) -> (Vec<Light>, usize, usize) {
+    let (lights, _, candidates, sweeps) = select_streams(lights, eye, limit, early, visible);
+    (lights, candidates, sweeps)
+}
+fn select_streams(mut lights: Vec<Light>, eye: Vec3, limit: usize, early: bool,
+    mut visible: impl FnMut(&Light) -> bool) -> (Vec<Light>, Vec<Light>, usize, usize) {
     lights.retain(|l| {
         l.position.is_finite() && l.color.is_finite() && l.radius > 0. && l.radius <= 8192.
     });
     lights.sort_by(|a, b| score(*b, eye).total_cmp(&score(*a, eye)));
     lights.truncate(32);
     let candidates = lights.len();
+    // A receiver can be visible even when the light origin is behind a pillar
+    // or in the floor. Camera line-of-sight belongs to the model/flare route,
+    // not to world receiver selection.
+    let world_lights = lights.iter().filter(|l| !l.only_models && l.color != Vec3::ZERO)
+        .take(limit).copied().collect();
     let mut sweeps = 0;
     let mut successes = 0;
     lights.retain(|l| {
@@ -119,17 +186,18 @@ fn select_visible(mut lights: Vec<Light>, eye: Vec3, limit: usize, early: bool,
         accepted
     });
     lights.truncate(limit);
-    (lights, candidates, sweeps)
+    (lights, world_lights, candidates, sweeps)
 }
 
 fn score(light: Light, eye: Vec3) -> f32 {
     light.radius / (light.position.distance(eye) + light.radius)
 }
 pub(crate) fn fixture_lights(lights: Vec<Light>) {
-    LIGHTS.with(|v| *v.borrow_mut() = lights.into_iter().take(8).collect());
+    let lights: Vec<_> = lights.into_iter().take(8).collect();
+    LIGHTS.with(|v| *v.borrow_mut() = Published { world: lights.clone(), models: lights });
 }
 pub(crate) fn count() -> usize {
-    LIGHTS.with(|l| l.borrow().len())
+    LIGHTS.with(|l| l.borrow().models.len())
 }
 pub fn uniforms() -> Vec<UniformDesc> {
     (0..8)
@@ -163,7 +231,8 @@ pub(crate) fn fragment_slots(source: &str, slots: usize) -> String {
 }
 pub fn apply(material: &Material, model: bool, enabled: bool) {
     LIGHTS.with(|lights| {
-        let lights = lights.borrow();
+        let selected = lights.borrow();
+        let lights = if model { &selected.models } else { &selected.world };
         for i in 0..8 {
             let light = lights
                 .get(i)
@@ -183,7 +252,8 @@ pub fn apply(material: &Material, model: bool, enabled: bool) {
 #[cfg(feature = "vita_renderer")]
 pub(crate) fn packed(model: bool, enabled: bool) -> [[f32; 4]; 16] {
     LIGHTS.with(|lights| {
-        let lights = lights.borrow();
+        let selected = lights.borrow();
+        let lights = if model { &selected.models } else { &selected.world };
         let mut result = [[0.; 4]; 16];
         for i in 0..8 {
             if let Some(l) = lights
@@ -339,7 +409,7 @@ pub fn flares(eye: Vec3, direction: Vec3) {
         return;
     };
     LIGHTS.with(|lights| {
-        for l in lights.borrow().iter().filter(|l| l.flare) {
+        for l in lights.borrow().models.iter().filter(|l| l.flare) {
             let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
             let up = right.cross(direction).normalize_or_zero();
             let r = l.radius.clamp(8., 48.);
@@ -462,8 +532,8 @@ mod tests {
         select(lights, Vec3::ZERO, &World::fixture(&[]));
         LIGHTS.with(|l| {
             let l = l.borrow();
-            assert_eq!(l.len(), 8);
-            assert_eq!(l[0].position, Vec3::ZERO);
+            assert_eq!(l.models.len(), 8);
+            assert_eq!(l.models[0].position, Vec3::ZERO);
         });
     }
     #[test]
@@ -479,10 +549,41 @@ mod tests {
         publish(input);
         LIGHTS.with(|lights| {
             let lights = lights.borrow();
-            assert_eq!(lights.len(), 1);
-            assert_eq!(lights[0].position, light.position);
-            assert!(lights[0].flare);
+            assert_eq!(lights.models.len(), 1);
+            assert_eq!(lights.models[0].position, light.position);
+            assert!(lights.models[0].flare);
         });
+    }
+    #[test]
+    fn world_receivers_are_not_starved_by_model_slots_or_camera_occlusion() {
+        let model = Light { only_models: true, ..Light::client(Vec3::ZERO, Vec3::ONE, 32.) };
+        let world = Light::client(Vec3::X * 4., Vec3::ONE, 32.);
+        let (models, receivers, _, _) =
+            select_streams(vec![model, model, world], Vec3::ZERO, 2, true, |l| l.only_models);
+        assert!(models.iter().all(|l| l.only_models));
+        assert_eq!(receivers.len(), 1);
+        assert_eq!(receivers[0].position, world.position);
+    }
+    #[test]
+    fn retail_projection_uses_plane_distance_dominant_axis_and_blend_bit() {
+        let (uv, color) = projected_vertex(vec3(1., 2., -4.), Vec3::Z, 8.);
+        assert_eq!(uv, vec2(0.59375, 0.6875));
+        assert_eq!(color, 127);
+        assert_eq!(projected_vertex(vec3(-4., 1., 2.), Vec3::X, 8.), (uv, color));
+        assert_eq!(projected_vertex(Vec3::Z * 9., Vec3::Z, 8.).1, 0);
+        let b = Vec3::splat(0.25);
+        let s = Vec3::splat(0.5);
+        assert_eq!(projected_blend(b, s, ClientFlags::parse(["1"])), Vec3::splat(0.375));
+        assert_eq!(projected_blend(b, s, ClientFlags::parse(["additive"])), Vec3::splat(0.625));
+    }
+    #[test]
+    fn server_pack_truncates_high_bytes_and_keeps_client_radius_unquantized() {
+        let pack = |r| Light::server_projectile(Vec3::ZERO, vec3(3., 0.5, -1.), r);
+        assert_eq!(pack(7.99).radius, 0.);
+        assert_eq!(pack(8.).radius, 8.);
+        assert_eq!(pack(3000.).radius, 2040.);
+        assert_eq!(pack(150.).color, vec3(1., 127. / 255., 0.));
+        assert_eq!(Light::client(Vec3::ZERO, Vec3::ONE, 125.).radius, 125.);
     }
     #[test]
     fn opaque_wall_rejects_light_and_flare() {
@@ -504,7 +605,7 @@ mod tests {
 
 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
 pub(crate) fn selected_bits() -> Vec<Vec<u32>> {
-    LIGHTS.with(|lights| lights.borrow().iter().map(|l| {
+    LIGHTS.with(|lights| lights.borrow().models.iter().map(|l| {
         let mut bits = l.position.to_array().map(f32::to_bits).to_vec();
         bits.extend(l.color.to_array().map(f32::to_bits));
         bits.extend([l.radius.to_bits(), u32::from(l.only_models), u32::from(l.flare)]);

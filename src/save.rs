@@ -231,6 +231,7 @@ impl Game {
             "Saved campaign is too large"
         );
         for (key, level) in &self.campaign.levels {
+            if let Some(music) = &level.story.music { music.validate()?; }
             ensure!(
                 *key == level.key()
                     && crate::interaction::destination(&level.map).is_some()

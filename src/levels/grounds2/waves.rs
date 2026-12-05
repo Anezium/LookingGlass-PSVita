@@ -33,6 +33,13 @@ impl Actor {
             electric: 0.,
         }
     }
+    pub(super) fn bolt_lights(&self, out: &mut Vec<crate::lighting::Light>) {
+        if self.spawned {
+            out.extend(self.body.shots.iter().map(|bolt| {
+                crate::lighting::Light::server_projectile(bolt.position, vec3(1., 0.2, 0.2), 150.)
+            }));
+        }
+    }
     fn launch(&mut self, velocity: Vec3, w: &World) {
         self.spawned = true;
         let feet = self.body.feet;

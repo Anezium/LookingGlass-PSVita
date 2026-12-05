@@ -49,6 +49,8 @@ pub(super) struct Boss {
     pub time: f32,
     pub malfunctions: u8,
     pub shots: Vec<Shot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) impact_fx: Vec<super::art::ImpactFx>,
     pub serial: u32,
     pub repeats: u8,
     random: u32,
@@ -65,6 +67,7 @@ impl Boss {
             time: 0.,
             malfunctions: 0,
             shots: vec![],
+            impact_fx: vec![],
             serial: 0,
             repeats: 0,
             random: 0x4a77e2,
@@ -165,6 +168,8 @@ impl Boss {
             center: eye - Vec3::Z * 20.,
             half: crate::collision::PLAYER_HALF,
         };
+        let fx = &mut self.impact_fx;
+        super::art::ImpactFx::advance(fx, dt, stopped);
         self.shots.retain_mut(|s| {
             if stopped && !s.syringe {
                 return true;
@@ -214,6 +219,9 @@ impl Boss {
                 }
             } else {
                 s.at = next;
+            }
+            if s.ended.is_some() {
+                super::art::ImpactFx::record(fx, s);
             }
             true
         });
@@ -466,6 +474,7 @@ impl Boss {
             },
             "Invalid death sequence"
         );
+        super::art::ImpactFx::validate(&self.impact_fx)?;
         let mut ids = std::collections::BTreeSet::new();
         for s in &self.shots {
             ensure!(

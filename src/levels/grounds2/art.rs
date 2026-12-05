@@ -63,6 +63,12 @@ impl Art {
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        for actor in &level.downcast_ref::<Royale>().unwrap().saved.actors {
+            actor.bolt_lights(out);
+        }
+    }
+
     fn draw(
         &mut self,
         l: &dyn LevelController,
@@ -156,5 +162,31 @@ impl LevelArt for Art {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+    #[test]
+    fn royale_bolts_are_packed_and_survive_the_shooter() {
+        let mut actor = super::super::waves::Actor::new(Transform {
+            translation: Vec3::ZERO, rotation: Quat::IDENTITY,
+        }, 0);
+        actor.body.shots.push(crate::cards::Shot {
+            serial: 1, position: Vec3::X, direction: Vec3::Y, age: 0.2, victim: 0,
+        });
+        let mut out = Vec::new();
+        actor.bolt_lights(&mut out);
+        assert!(out.is_empty());
+        actor.spawned = true;
+        actor.body.health = 0.;
+        actor.bolt_lights(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].position, out[0].radius, out[0].color), (Vec3::X, 144., vec3(1., 0.2, 0.2)));
+        out.clear();
+        actor.body.shots.clear();
+        actor.bolt_lights(&mut out);
+        assert!(out.is_empty());
     }
 }

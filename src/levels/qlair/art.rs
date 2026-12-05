@@ -9,6 +9,8 @@ pub(super) struct Art {
     essence: crate::loot_art::Art,
     particles: BTreeMap<String, crate::particles::Attached>,
     effects: effects::Art,
+    impact_lights: crate::particles::model_lights::ModelLights,
+    magic_lights: crate::particles::model_lights::ModelLights,
 }
 impl Art {
     pub fn load(a: &mut Assets, o: &Queen) -> Result<Self> {
@@ -98,6 +100,8 @@ impl Art {
         Ok(Self {
             ui: crate::ui::Ui::load(a)?,
             effects: effects::Art::load(a, o)?,
+            impact_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)?,
+            magic_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queenlight", "rise", false)?,
             puppets,
             props,
             essence: crate::loot_art::Art::load(a, &specs)?,
@@ -132,7 +136,23 @@ impl Art {
         }
     }
 }
+fn is_blaster_impact(model: &str, age: f32) -> bool {
+    model == "fx_queen1blaster_splode" && (0. ..0.5).contains(&age)
+}
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let q = level.downcast_ref::<Queen>().unwrap();
+        let s = &q.saved;
+        for impact in s.impacts.iter().filter(|i| is_blaster_impact(&i.model, i.age)) {
+            self.impact_lights.append(Transform { translation: impact.at, rotation: Quat::IDENTITY }, impact.age, out);
+        }
+        // The airborne blaster's light emitter is startoff, and its light/nolight clips
+        // toggle the *trail* emitters only. No unconditional flight light here.
+        if s.phase == Phase::Birth && (16. ..q.data.pull_end()).contains(&s.time) {
+            self.magic_lights.append(q.data.points["alice_magic_power"], s.time - 16., out);
+        }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         for (name, actor) in [
             ("alice", "alice"),
@@ -615,4 +635,12 @@ fn capture_hud(
         _ => return,
     };
     paint.boss( "QUEEN OF HEARTS", remaining);
+}
+
+#[cfg(test)]
+#[test]
+fn queen_impact_light_matches_only_the_blaster_explosion_lifetime() {
+    assert!(is_blaster_impact("fx_queen1blaster_splode", 0.));
+    assert!(!is_blaster_impact("prj_queen1_blaster1", 0.25));
+    assert!(!is_blaster_impact("fx_queen1blaster_splode", 0.5));
 }

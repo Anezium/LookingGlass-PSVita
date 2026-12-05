@@ -12,6 +12,7 @@ pub(super) struct Art {
     spit: Option<Attached>,
     serial: u32,
     mark: Texture2D,
+    light_style: Option<crate::particles::light_style::Style>,
 }
 impl Art {
     pub fn load(a: &mut Assets, o: &Centipede) -> Result<Self> {
@@ -40,6 +41,7 @@ impl Art {
             ui: crate::ui::Ui::load(a)?,
             actors,
             mark,
+            light_style: crate::particles::light_style::Style::load(a, "gfx/light/centipede_lighting.tga")?,
             essence: crate::loot_art::Art::load(a, &specs)?,
             acid: Some(Prop::load(a, "prj_centipede_spit", &specs)?),
             acid_fx: Attached::load(a, "prj_centipede_spit", &specs)?,
@@ -55,7 +57,30 @@ impl Art {
         })
     }
 }
+fn centipede_light_phase(clip: &str, time: f32, frame: f32) -> Option<crate::particles::light_style::End> {
+    use crate::particles::light_style::End;
+    match clip {
+        "pain_front" => Some(End::Wrap),
+        "pain_rise_front" | "pain_rise_right" | "pain_rise_big" => Some(End::Hold),
+        "attack_crush" | "attack_pseudocrush" if time < 24. * frame => Some(End::Wrap),
+        _ => None,
+    }
+}
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Centipede>().unwrap();
+        let b = &o.saved.battle;
+        // Replace the controller's earlier weak-spot proxy with the emitted origin light.
+        out.clear();
+        if o.saved.phase != Phase::Fight { return; }
+        let clip = b.clip();
+        if let Some(end) = centipede_light_phase(clip, b.time, o.data.boss().frame(clip)) {
+            let rgba = self.light_style.as_ref().map(|s| s.rgba(b.time, end));
+            let (color, radius) = rgba.map_or((vec3(1., 0.2, 0.2), 250.), |v| (v.truncate(), 250. * v.w));
+            out.push(crate::lighting::Light::client(b.pose.translation, color, radius));
+        }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         self.actors
             .get_mut("alice")
@@ -304,4 +329,16 @@ fn capture_hud(
             (6 - o.saved.battle.hits) as f32 / 6.,
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn centipede_origin_light_does_not_follow_the_weak_spot_or_flora_reveal() {
+    for clip in ["idle_yawn", "idle_snarl", "idle_base", "attack_spit"] {
+        assert!(centipede_light_phase(clip, 0., 0.05).is_none());
+    }
+    assert!(centipede_light_phase("pain_front", 0., 0.05).is_some());
+    assert!(centipede_light_phase("pain_rise_big", 0., 0.05).is_some());
+    assert!(centipede_light_phase("attack_crush", 23. * 0.05, 0.05).is_some());
+    assert!(centipede_light_phase("attack_crush", 24. * 0.05, 0.05).is_none());
 }

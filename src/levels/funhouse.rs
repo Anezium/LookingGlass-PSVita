@@ -67,6 +67,8 @@ struct Saved {
     stand: Option<f32>,
     floor: Option<f32>,
     fight: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    tweedle_music: bool,
     bosses: Vec<battle::Boss>,
     minis: Vec<battle::Boss>,
     serial: usize,
@@ -213,6 +215,7 @@ impl Funhouse {
                 stand: None,
                 floor: None,
                 fight: false,
+                tweedle_music: false,
                 bosses,
                 minis: vec![],
                 serial: 0,
@@ -240,13 +243,59 @@ impl Funhouse {
     fn begin(&mut self, kind: Kind) {
         if self.saved.scene.is_none() {
             self.saved.scene = Some(Scene::new(kind));
+            self.saved.tweedle_music |= kind == Kind::Tweedles;
         }
     }
     fn elapsed(&self, t: Option<f32>, duration: f32) -> f32 {
         t.map_or(0., |t| ((self.saved.time - t) / duration).clamp(0., 1.))
     }
 }
+fn is_false(value: &bool) -> bool { !value }
+
+fn tweedle_mood(scene: Option<Kind>, arena_started: bool) -> Option<&'static str> {
+    (arena_started || scene == Some(Kind::Tweedles)).then_some("suspense")
+}
+
+#[cfg(test)]
+#[test]
+fn tweedle_intro_music_latches_through_watch_and_skip_handoff() {
+    assert_eq!(tweedle_mood(Some(Kind::Gas), false), None);
+    assert_eq!(tweedle_mood(Some(Kind::Tweedles), false), Some("suspense"));
+    // Both scene exits commit the arena latch in finish_scene.
+    assert_eq!(tweedle_mood(None, true), Some("suspense"));
+    assert_eq!(tweedle_mood(Some(Kind::Hatter), true), Some("suspense"));
+}
+
+#[cfg(test)]
+#[test]
+fn owned_funhouse_handoffs_keep_suspense_after_the_intro() {
+    let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE") else { return; };
+    let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+    let map = Bsp::parse(&assets.read("maps/funhouse.bsp").unwrap()).unwrap();
+    for skip in [false, true] {
+        let mut owner = Funhouse::load(&mut assets, &map).unwrap();
+        let mut world = World::from_bsp(&map).unwrap();
+        world.set_dynamic(owner.colliders());
+        let mut player = Player::new(owner.data.points["funhouse_start1"].translation);
+        owner.finish_scene(&map, &mut world, &mut player).unwrap();
+        owner.saved.gas = true;
+        owner.event(Kind::Tweedles.id()).unwrap();
+        assert_eq!(owner.music_mood(), Some("suspense"));
+        if skip {
+            assert!(owner.skip(&map, &mut world, &mut player, &mut Story::default()).unwrap());
+        } else {
+            owner.dialogue_complete(Kind::Tweedles.id());
+            for _ in 0..15 { owner.advance_scene(0.05, &map, &mut world, &mut player).unwrap(); }
+        }
+        assert!(owner.saved.scene.is_none() && owner.saved.fight);
+        assert_eq!(owner.music_mood(), Some("suspense"));
+    }
+}
+
 impl LevelController for Funhouse {
+    fn music_mood(&self) -> Option<&'static str> {
+        tweedle_mood(self.saved.scene.as_ref().map(|s| s.kind), self.saved.tweedle_music || self.saved.fight || self.saved.exit.committed)
+    }
     fn id(&self) -> &'static str {
         "funhouse"
     }

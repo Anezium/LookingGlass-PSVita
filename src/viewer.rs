@@ -83,6 +83,7 @@ struct Entered {
 /// whole group on every kind of level change, including the Tab/console chooser.
 #[derive(Default)]
 struct LevelArt {
+    indexed_lights: crate::particles::indexed_lights::IndexedLights,
     snapshot_visit: crate::render_snapshot::RenderVisit,
     fortress: Option<crate::fortress::cinema::Art>,
     village: Option<crate::village::cinema::Art>,
@@ -304,6 +305,7 @@ impl LevelArt {
         i: &Interactions,
         cat: bool,
     ) -> Result<()> {
+        self.indexed_lights = crate::particles::indexed_lights::IndexedLights::load(assets, &scene.map)?;
         if i.fortress.is_some() && self.fortress.is_none() {
             self.fortress = Some(crate::fortress::cinema::Art::load(assets)?);
         }
@@ -557,6 +559,16 @@ impl LevelArt {
                     assert!(art.effects_snapshot(camera, atmosphere));
                 }
             }
+        }
+    }
+
+    fn append_lights(&self, interactions: &Interactions, lights: &mut Vec<crate::lighting::Light>) {
+        for (index, slot) in interactions.levels.iter().enumerate() {
+            let mut owned = slot.ctl.lights();
+            if let Some(Some(art)) = self.levels.get(index) {
+                art.effect_lights(&*slot.ctl, &mut owned);
+            }
+            lights.extend(owned);
         }
     }
 
@@ -1135,7 +1147,7 @@ struct SnapshotInputs {
 fn snapshot_inputs(
     level_art: &mut LevelArt, npcs: &mut crate::npc::Npcs, alice: &mut Character,
     steam: &mut crate::particles::Steam, power_art: &mut crate::powerups::Art,
-    pickup_input: &mut crate::powerups::PickupInput, aim_pointer: &mut crate::targeting::Pointer,
+    pickup_input: &mut crate::powerups::PickupInput, pickup_lights: &crate::particles::model_lights::PickupLights, aim_pointer: &mut crate::targeting::Pointer,
     dynamic_input: &mut crate::render_snapshot::DynamicInput,
     wave_input: &mut Vec<crate::render_snapshot::WaveInput>,
     handoff_return: &mut crate::render_snapshot::HandoffReturn, handoff_minimum_frame: &mut u64,
@@ -1147,7 +1159,7 @@ fn snapshot_inputs(
     current: usize, entry_spawn: Option<&str>, frame: u64, snapshot_log: bool, steam_visit: u64,
     world_only: bool, third_person: bool, flying: bool, pand_cinematic: bool,
     scripted_camera_none: bool, menu: bool, inventory_menu: bool, console_open: bool,
-    pickup_clock: f32,
+    pickup_clock: f32, environment_clock: f32,
 ) -> SnapshotInputs {
     // Shared transform/view input. Particle and pickup consumers now own
     // their dedicated arenas; do not duplicate their old census payloads.
@@ -1169,7 +1181,10 @@ fn snapshot_inputs(
         let mut lights = steam.lights();
         lights.extend(alice.lights());
         lights.extend(npcs.lights());
-        for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
+        level_art.append_lights(interactions, &mut lights);
+        level_art.indexed_lights.append(&interactions.event_world, &dynamic_input.transforms, environment_clock, &mut lights);
+        let visit = save::visit_key(&maps[current], entry_spawn);
+        pickup_lights.append(pickups, stats, &visit, pickup_clock, &mut lights);
         let selection = crate::lighting::resolve(lights, camera, world);
         if let Some(timing) = timing {
             let (us, allocations) = timing.finish();
@@ -1864,6 +1879,7 @@ pub async fn run(
             restore_install_yield!($($guards)?);
             skip_scene = crate::cinematic::Skip::default();
             audio.load(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+            if let Some(music) = level.story.music { audio.restore_music(&mut assets, music); }
             audio.install_story_voices(&mut story, &maps[current]);
             install_timing.mark("audio_load");
             scene.prepare_level_gpu();
@@ -2098,6 +2114,7 @@ pub async fn run(
         #[cfg(feature = "native_timing")]
         timing_ready!(crate::native_timing::Reason::Fresh);
     }
+    let pickup_lights = crate::particles::model_lights::PickupLights::load(&mut assets)?;
     let mut preview_throttle = crate::frame_profile::PreviewThrottle::default();
     #[cfg(target_os = "vita")]
     let mut bench_camera: Option<(Vec3, Vec3, bool)> = None;
@@ -2109,7 +2126,11 @@ pub async fn run(
                 entry: entry_spawn.clone(),
                 interactions: $interactions,
                 npcs: npcs.snapshot(),
-                story: story.snapshot(),
+                story: {
+                    let mut presentation = story.snapshot();
+                    presentation.music = Some(audio.music_snapshot());
+                    presentation
+                },
                 hints: hints.snapshot(),
                 environment_clock,
                 pickup_clock,
@@ -4831,6 +4852,9 @@ interactions
         let snapshot_log = crate::render::vita_renderer::config().snapshot_log_enabled();
         #[cfg(not(feature="vita_renderer"))]
         let snapshot_log = false;
+        // The retail server samples the player view origin, even when a third-person
+        // or cinematic camera is positioned elsewhere.
+        let liquid_screen = crate::render_snapshot::LiquidScreenBlend::capture(&world, player.eye(), &scene.map);
         let hud_snapshot_timing = snapshot_log.then(SnapshotTiming::start);
         let hud_snapshot = snapshot_enabled.then(|| crate::render_snapshot::HudInput {
             visit: level_art.snapshot_visit.id(),
@@ -4904,13 +4928,13 @@ interactions
         let steam_visit = level_art.snapshot_visit.id();
         let snapshot_input = if snapshot_enabled {
             snapshot_inputs(
-                &mut level_art, &mut npcs, &mut alice, &mut steam, &mut power_art, &mut pickup_input,
+                &mut level_art, &mut npcs, &mut alice, &mut steam, &mut power_art, &mut pickup_input, &pickup_lights,
                 &mut aim_pointer, &mut dynamic_input, &mut wave_input, &mut handoff_return,
                 &mut handoff_minimum_frame, &mut snapshot_frames, &mut snapshot_rejected,
                 &interactions, &story, &hints, &scene.atmosphere, &world_camera, camera, target, direction,
                 &world, &targets, &player, &stats, &pickups, &maps, current, entry_spawn.as_deref(),
                 frame, snapshot_log, steam_visit, world_only, third_person, flying, pand_cinematic,
-                scripted_camera.is_none(), menu, inventory_menu, console.open, pickup_clock,
+                scripted_camera.is_none(), menu, inventory_menu, console.open, pickup_clock, environment_clock,
             )
         } else {
             if snapshots_were_enabled {
@@ -5004,6 +5028,7 @@ interactions
         let captured_hud_view = snapshot_world_free.then(|| HudView::capture(&input));
         if spike_world_reads { crate::spike_log::world_last_read(); }
         let lag_free = lag_dispatch && worker_complete && snapshot_world_free && active && focused
+            && !liquid_screen.visible() // the retained lag tail does not carry a pre-HUD blend
             && stats.alive() && !paused && !menu && !inventory_menu && !console.open && !console_input
             && !lag_control::mute_fences_lag(normal_key, audio.settings.muted)
             && context_before == (menu, inventory_menu, console.open, paused)
@@ -5134,7 +5159,10 @@ interactions
             let mut lights = steam.lights();
             lights.extend(alice.lights());
             lights.extend(npcs.lights());
-            for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
+            level_art.append_lights(&interactions, &mut lights);
+            level_art.indexed_lights.append(&interactions.event_world, transforms, environment_clock, &mut lights);
+            let visit = save::visit_key(&maps[current], entry_spawn.as_deref());
+            pickup_lights.append(&pickups, &stats, &visit, pickup_clock, &mut lights);
             Some(lights)
         };
         #[cfg(target_os = "vita")]
@@ -5520,6 +5548,7 @@ interactions
         let mut hud_path=crate::phase_census::span(crate::phase_census::Region::HudDraw);
         crate::phase_census::count_under(crate::phase_census::Region::Hud,crate::phase_census::Counter::HudDraw,1);
         set_default_camera();
+        liquid_screen.draw();
         let hud_timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Hud);
         #[cfg(feature = "vita_renderer")]
         let mut hud_submitted = false;

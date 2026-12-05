@@ -372,3 +372,23 @@ pub(crate) async fn hud_resource_check(assets: &mut crate::assets::Assets) -> an
     println!("PASS snapshot HUD: exact primitives, retired/recreated resource rejection");
     Ok(())
 }
+
+/// Resolved screen-space liquid blend. Capture before the render fence and
+/// composite over the 3-D scene, leaving HUD and subtitles untinted.
+pub(crate) struct LiquidScreenBlend(Vec4);
+impl LiquidScreenBlend {
+    pub(crate) fn capture(world: &crate::collision::World, eye: Vec3, map: &crate::bsp::Bsp) -> Self {
+        let contents = world.liquid_at(eye);
+        if contents & (0x08 | 0x20) == 0 || world.sweep(eye, eye, Vec3::ZERO).start_solid {
+            return Self(Vec4::ZERO);
+        }
+        Self(crate::environment::LiquidScreenColors::from_worldspawn(&map.entities).for_contents(contents))
+    }
+    pub(crate) fn visible(&self) -> bool { self.0.w > 0. }
+    pub(crate) fn draw(&self) {
+        let rgba = self.0;
+        if rgba.w > 0. {
+            draw_rectangle(0., 0., screen_width(), screen_height(), Color::new(rgba.x, rgba.y, rgba.z, rgba.w));
+        }
+    }
+}

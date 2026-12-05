@@ -268,3 +268,59 @@ mod tests {
         assert!(literal_farplane("setfarplane( color, distance );").is_none());
     }
 }
+
+/// The player screen blend is separate from view-space distance fog.
+#[derive(Clone, Copy)]
+pub(crate) struct LiquidScreenColors {
+    water: Vec4,
+    lava: Vec4,
+}
+impl Default for LiquidScreenColors {
+    fn default() -> Self {
+        // Player blend globals initialized at fgame 0x10101cfe–0x10101d45.
+        Self { water: vec4(0., 0., 1., 0.1), lava: vec4(1., 0.3, 0.3, 0.6) }
+    }
+}
+impl LiquidScreenColors {
+    pub(crate) fn from_worldspawn(entities: &[BTreeMap<String, String>]) -> Self {
+        let mut out = Self::default();
+        let Some(world) = entities.first() else { return out; };
+        for (color, alpha, blend) in [
+            ("watercolor", "wateralpha", &mut out.water),
+            ("lavacolor", "lavaalpha", &mut out.lava),
+        ] {
+            let rgb = world.get(color).and_then(|s| crate::interaction::vector(s))
+                .filter(|rgb| rgb.is_finite()).map(|rgb| rgb.clamp(Vec3::ZERO, Vec3::ONE))
+                .unwrap_or(blend.truncate());
+            let alpha = world.get(alpha).and_then(|s| s.parse::<f32>().ok())
+                .filter(|a| a.is_finite()).map_or(blend.w, |a| a.clamp(0., 1.));
+            *blend = rgb.extend(alpha);
+        }
+        out
+    }
+
+    pub(crate) fn for_contents(self, contents: i32) -> Vec4 {
+        // The player-eye point query rejects solid, then gives lava precedence
+        // over water. Slime has no associated fullscreen blend here.
+        if contents & 1 != 0 { Vec4::ZERO }
+        else if contents & 8 != 0 { self.lava }
+        else if contents & 32 != 0 { self.water }
+        else { Vec4::ZERO }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn liquid_screen_blend_has_independent_rgba_and_rejects_dry_or_slime() {
+    let entities = [BTreeMap::from([
+        ("watercolor".into(), "0.2 0.5 0.7".into()),
+        ("wateralpha".into(), "0.25".into()),
+        ("lavaalpha".into(), "NaN".into()),
+    ])];
+    let colors = LiquidScreenColors::from_worldspawn(&entities);
+    assert_eq!(colors.for_contents(0x20), vec4(0.2, 0.5, 0.7, 0.25));
+    assert_eq!(colors.for_contents(0x20 | 8), vec4(1., 0.3, 0.3, 0.6));
+    for contents in [0, 0x20 | 1, 0x10] {
+        assert_eq!(colors.for_contents(contents), Vec4::ZERO);
+    }
+}

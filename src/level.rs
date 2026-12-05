@@ -509,6 +509,8 @@ pub trait LevelArt: Any {
     ) {
     }
     fn story_pose(&mut self, _story: &Story) {}
+    /// Asset-backed controller effects are sampled before any draw/culling, from saved causes.
+    fn effect_lights(&self, _level: &dyn LevelController, _out: &mut Vec<crate::lighting::Light>) {}
     /// Optional complete registered-art schema. Default families stay serial.
     fn extract_snapshot(&mut self, _level: &dyn LevelController, _story: &Story) -> (usize, bool) { (0, false) }
     /// The simulation half of this art's snapshot, when the capture reads no art. Such an art
