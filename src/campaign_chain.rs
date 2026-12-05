@@ -46,7 +46,7 @@ use crate::{
     assets::Assets,
     bsp::Bsp,
     campaign,
-    campaign_route::LEGS,
+    campaign_route::{Leg, LEGS},
     inventory::{Catalog, Stats},
     powerups::Difficulty,
     route::{Checkpoint, Metrics, Route},
@@ -68,6 +68,33 @@ const PROBE_TICKS: usize = 600;
 /// How long before its exit the windowed companions' pre-exit save is taken (1 s at 120 Hz).
 const PRE_EXIT_TICKS: usize = 120;
 const VISIT_FORMAT: &str = "campaign-chain-visit";
+
+// The opening-leg diagnostic has its own eight-leg contract. The strict chain
+// continues into the Pool with the same live Route, including the save probes.
+const POOL_LEGS: [Leg; 2] = [
+    Leg {
+        map: "potears1",
+        entry: None,
+        exit: ("potears2", Some("potears2_start1")),
+        portals: 0,
+        slime: 0,
+        drive: crate::pool::route::drive,
+        optional: None,
+    },
+    Leg {
+        map: "potears2",
+        entry: None,
+        exit: ("potears3", Some("potears3_start1")),
+        portals: 0,
+        slime: 0,
+        drive: crate::levels::potears2::drive_route,
+        optional: None,
+    },
+];
+
+fn recorded_leg(index: usize) -> Option<&'static Leg> {
+    LEGS.get(index).or_else(|| POOL_LEGS.get(index.checked_sub(LEGS.len())?))
+}
 
 /// A named way through the chain: the legs that take their optional body, a collect-or-skip
 /// choice. The base variant is the chain proper; the others run from the entrance of the first leg
@@ -376,7 +403,8 @@ fn drive_to(
     live.stop_at_exit = true;
     live.freeze_at(tick);
     // The drive stops early when the route freezes; only an unfrozen route has something to say.
-    let driven = LEGS[index].body(optional)(&mut live);
+    let driven = recorded_leg(index).context("Missing recorded leg for save probe")?
+        .body(optional)(&mut live);
     ensure!(
         live.frozen() && live.transition.is_none(),
         "Driven again, the leg did not reach tick {tick} before its exit: it ended at tick {} ({})",
@@ -648,7 +676,7 @@ fn run_segment(
             seg.reached = true;
             break;
         }
-        let Some(leg) = LEGS.get(i) else {
+        let Some(leg) = recorded_leg(i) else {
             seg.frontier = frontier_here(
                 "no driver",
                 "driver",
@@ -1599,13 +1627,23 @@ mod tests {
         assert_eq!(names.len(), 39);
     }
     #[test]
+    fn pool_legs_follow_the_school_return_on_the_authored_chain() {
+        for i in [8, 9] {
+            let leg = recorded_leg(i).unwrap();
+            assert_eq!(campaign::route()[i], (leg.map, leg.entry));
+            assert_eq!(campaign::visit_index(leg.exit.0, leg.exit.1), Some(i + 1));
+            assert_eq!((leg.portals, leg.slime), (0, 0));
+        }
+    }
+
+    #[test]
     fn variants_name_legs_that_have_an_optional_body() {
         assert_eq!(VARIANTS[0].name, "base");
         assert!(VARIANTS[0].optional.is_empty());
         for variant in &VARIANTS[1..] {
             for &leg in variant.optional {
                 assert!(
-                    LEGS.get(leg).is_some_and(|l| l.optional.is_some()),
+                    recorded_leg(leg).is_some_and(|l| l.optional.is_some()),
                     "{} names leg {leg}",
                     variant.name
                 );
