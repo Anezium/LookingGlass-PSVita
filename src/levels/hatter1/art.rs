@@ -53,7 +53,8 @@ impl Art {
                 .map(|n| crate::weapons::Prop::load_animation(a, "lever", n, &specs))
                 .collect::<Result<_>>()?,
             machine: crate::weapons::Prop::load_animation(a, "obj_door_machine01", "run", &specs)?,
-            dormouse_style: load_dormouse_style(a)?,
+            dormouse_style: crate::particles::model_lights::optional(
+                "Dormouse beam light style", load_dormouse_style(a)),
         })
     }
 }
@@ -268,5 +269,18 @@ fn owned_dormouse_style_is_gated_to_the_post_hare_pulse() -> Result<()> {
     let light = dormouse_beam_light(at, &style, 12.125);
     assert_eq!((light.position, light.radius), (at, 496.));
     assert_ne!(light.color, dormouse_beam_light(at, &style, 12.15).color);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unreadable_dormouse_script_drops_only_the_beam_style() -> Result<()> {
+    use crate::particles::model_lights::{fixture_assets, optional};
+    for (tag, files) in [("dormouse-missing", &[][..]), ("dormouse-bytes", &[("maps/hatter1.scr", &b"\xff\xfe\x00"[..])][..])] {
+        let (mut assets, root) = fixture_assets(tag, files)?;
+        assert!(load_dormouse_style(&mut assets).is_err());
+        assert!(optional("Dormouse beam light style", load_dormouse_style(&mut assets)).is_none());
+        std::fs::remove_dir_all(root)?;
+    }
     Ok(())
 }

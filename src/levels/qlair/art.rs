@@ -1,6 +1,6 @@
 use super::*;
 use crate::{npc::Puppet, weapons::Prop};
-use crate::particles::model_lights::SkeletalLights;
+use crate::particles::model_lights::{optional, ModelLights, SkeletalLights};
 use std::collections::BTreeMap;
 pub(super) struct Art {
     ui: std::rc::Rc<crate::ui::Ui>,
@@ -10,9 +10,9 @@ pub(super) struct Art {
     essence: crate::loot_art::Art,
     particles: BTreeMap<String, crate::particles::Attached>,
     effects: effects::Art,
-    impact_lights: crate::particles::model_lights::ModelLights,
-    magic_lights: crate::particles::model_lights::ModelLights,
-    alice_halo_lights: crate::particles::model_lights::ModelLights,
+    impact_lights: ModelLights,
+    magic_lights: ModelLights,
+    alice_halo_lights: ModelLights,
     actor_lights: QueenLights,
 }
 impl Art {
@@ -103,10 +103,11 @@ impl Art {
         Ok(Self {
             ui: crate::ui::Ui::load(a)?,
             effects: effects::Art::load(a, o)?,
-            impact_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)?,
-            magic_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queenlight", "rise", false)?,
-            alice_halo_lights: crate::particles::model_lights::ModelLights::load(a, "alice_halo", "idle", true)?,
-            actor_lights: QueenLights::load(a, &o.data)?,
+            impact_lights: optional("Queen blaster impact lights",
+                ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)),
+            magic_lights: optional("Queen magic lights", ModelLights::load(a, "fx_queenlight", "rise", false)),
+            alice_halo_lights: optional("Alice halo lights", ModelLights::load(a, "alice_halo", "idle", true)),
+            actor_lights: QueenLights::load(a, &o.data),
             puppets,
             props,
             essence: crate::loot_art::Art::load(a, &specs)?,
@@ -143,24 +144,22 @@ impl Art {
 }
 const LIGHT_RIGS: [&str; 3] = ["c_q2_body", "c_q2_halo", "c_q2_t02"];
 
+#[derive(Default)]
 struct QueenLights([SkeletalLights; 3]);
 
 impl QueenLights {
-    fn load(assets: &mut Assets, data: &data::Data) -> Result<Self> {
-        let load = |assets: &mut Assets, model: &str| {
+    /// Each rig's lights fall back on their own. The rigs themselves are
+    /// essential and already loaded with the Queen's data.
+    fn load(assets: &mut Assets, data: &data::Data) -> Self {
+        Self(LIGHT_RIGS.map(|model| {
             let rig = &data.rigs[model];
-            SkeletalLights::load(assets, model, &rig.events,
+            optional(format_args!("Queen {model} lights"), SkeletalLights::load(assets, model, &rig.events,
                 rig.clips.iter().map(|(key, anim)| {
                     // Body attack windows (including exit) must not restart an
                     // emitter while the final pose is still being held.
                     (key.as_str(), anim.duration(), anim.frame_time, model != "c_q2_body")
-                }))
-        };
-        Ok(Self([
-            load(assets, LIGHT_RIGS[0])?,
-            load(assets, LIGHT_RIGS[1])?,
-            load(assets, LIGHT_RIGS[2])?,
-        ]))
+                })))
+        }))
     }
 
     fn append(&self, queen: &Queen, out: &mut Vec<crate::lighting::Light>) {
@@ -712,7 +711,7 @@ fn owned_queen_strobes_follow_visit_time_and_body_clip_gates() -> Result<()> {
     let mut assets = Assets::open(std::path::Path::new(&base))?;
     let map = Bsp::parse(&assets.read("maps/qlair.bsp")?)?;
     let mut queen = Queen::load(&mut assets, &map)?;
-    let lights = QueenLights::load(&mut assets, &queen.data)?;
+    let lights = QueenLights::load(&mut assets, &queen.data);
     let style = Style::load(&mut assets, "gfx/light/ls_strobe.tga")?.unwrap();
     let mut out = Vec::new();
     lights.append(&queen, &mut out);

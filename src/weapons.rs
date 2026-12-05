@@ -177,6 +177,36 @@ impl Events {
         }
     }
 }
+/// A pain clip's length is combat timing and its pose is cosmetic. A missing,
+/// malformed or retimed clip is replaced by a clip of the authored length that
+/// poses no bone and moves no root, so Alice still loads, keeps her current
+/// pose, and pain lasts exactly as long.
+fn load_pain_clip(assets: &mut Assets, p: PainClip, bones: usize) -> Animation {
+    let path = format!("models/alice/{}.ska", p.model());
+    let loaded = assets.read(&path).and_then(|bytes| Animation::parse(&bytes, bones)).and_then(|clip| {
+        ensure!((clip.duration() - p.duration()).abs() < 1e-5,
+            "changed timing: {} s instead of {} s", clip.duration(), p.duration());
+        Ok(clip)
+    });
+    loaded.unwrap_or_else(|e| {
+        eprintln!("[lg/weapons] Alice pain animation {path} fallback to a timing-only clip: {e:#}");
+        timing_only_pain_clip(p)
+    })
+}
+
+fn timing_only_pain_clip(p: PainClip) -> Animation {
+    Animation {
+        frames: vec![crate::skeletal::Frame {
+            pose: Vec::new(),
+            delta: Vec3::ZERO,
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        }],
+        frame_time: p.duration(),
+        distance: 0.,
+    }
+}
+
 fn attack_root_delta(clip: &Animation, from: f32, to: f32) -> Vec3 {
     let start = from / clip.frame_time;
     let end = to / clip.frame_time;
@@ -403,13 +433,7 @@ impl Actions {
             .iter()
             .map(|name| Animation::parse(&assets.read(&format!("models/alice/{name}.ska"))?, bones))
             .collect::<Result<_>>()?;
-        let pain_clips = PainClip::ALL.iter()
-            .map(|p| {
-                let clip = Animation::parse(&assets.read(&format!("models/alice/{}.ska", p.model()))?, bones)?;
-                ensure!((clip.duration() - p.duration()).abs() < 1e-5, "Changed Alice pain animation timing");
-                Ok(clip)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let pain_clips = PainClip::ALL.iter().map(|&p| load_pain_clip(assets, p, bones)).collect::<Vec<_>>();
         Ok(Self {
             clips: clips.into(),
             pain_clips: pain_clips.into(),
@@ -3501,6 +3525,71 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(s.will(), 92.);
     }
+    /// Drive one full-body front pain from a 23-point hit and return the tick
+    /// on which it releases movement, with the root motion it applied.
+    fn pain_release(pain_clips: Vec<Animation>) -> (usize, Vec3) {
+        let mut a = test_actions_with_bones(2);
+        a.pain_clips = pain_clips.into();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        stats.damage(23.);
+        let mut root = Vec3::ZERO;
+        for tick in 0..600 {
+            let e = funded(&mut a, &mut stats, 1. / 120., 0, None);
+            root += e.root_motion_local;
+            a.finish_frame();
+            if tick > 0 && stats.pain.current.is_none() {
+                return (tick, root);
+            }
+        }
+        panic!("pain never ended");
+    }
+
+    #[test]
+    fn bad_pain_clips_keep_the_authored_pain_length() -> Result<()> {
+        let (mut assets, root) = crate::particles::model_lights::fixture_assets("pain", &[
+            ("models/alice/pain_front.ska", b"SKAN\x03\0\0\0truncated"),
+        ])?;
+        let fallback: Vec<_> = PainClip::ALL.iter().map(|&p| load_pain_clip(&mut assets, p, 2)).collect();
+        std::fs::remove_dir_all(root)?;
+        for (clip, p) in fallback.iter().zip(PainClip::ALL) {
+            assert_eq!(clip.duration().to_bits(), p.duration().to_bits());
+            assert!(clip.sample(p.duration() * 0.5, false).is_empty());
+            assert_eq!(attack_root_delta(clip, 0., p.duration()), Vec3::ZERO);
+        }
+        // Against authored clips of the same lengths, pain releases on the same tick.
+        let authored = PainClip::ALL.iter().map(|p| {
+            let frames = (p.duration() / 0.05).round() as usize;
+            Animation {
+                frames: (0..frames).map(|_| crate::skeletal::Frame {
+                    pose: vec![Transform { translation: Vec3::Y, rotation: Quat::IDENTITY }; 2],
+                    delta: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ONE,
+                }).collect(),
+                frame_time: 0.05,
+                distance: 0.,
+            }
+        }).collect();
+        let (authored_tick, _) = pain_release(authored);
+        let (fallback_tick, fallback_root) = pain_release(fallback);
+        assert_eq!(fallback_tick, authored_tick);
+        assert_eq!(fallback_root, Vec3::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn retail_pain_clips_load_without_fallback() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        for p in PainClip::ALL {
+            // Version-3 SKAN stores its bone count at byte 80.
+            let bytes = assets.read(&format!("models/alice/{}.ska", p.model()))?;
+            let bones = u32::from_le_bytes(bytes[80..84].try_into()?) as usize;
+            let clip = load_pain_clip(&mut assets, p, bones);
+            assert!(clip.frames.len() > 1 && !clip.frames[0].pose.is_empty(), "{p:?}");
+            assert!((clip.duration() - p.duration()).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
     #[test]
     fn pain_interrupts_at_attack_exit_before_a_held_repeat_and_resumes_after_pose() {
         let mut a = test_actions();

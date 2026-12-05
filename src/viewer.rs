@@ -305,7 +305,8 @@ impl LevelArt {
         i: &Interactions,
         cat: bool,
     ) -> Result<()> {
-        self.indexed_lights = crate::particles::indexed_lights::IndexedLights::load(assets, &scene.map)?;
+        self.indexed_lights = crate::particles::model_lights::optional(
+            "indexed world lights", crate::particles::indexed_lights::IndexedLights::load(assets, &scene.map));
         if i.fortress.is_some() && self.fortress.is_none() {
             self.fortress = Some(crate::fortress::cinema::Art::load(assets)?);
         }
@@ -2114,7 +2115,7 @@ pub async fn run(
         #[cfg(feature = "native_timing")]
         timing_ready!(crate::native_timing::Reason::Fresh);
     }
-    let pickup_lights = crate::particles::model_lights::PickupLights::load(&mut assets)?;
+    let pickup_lights = crate::particles::model_lights::PickupLights::load(&mut assets);
     let mut preview_throttle = crate::frame_profile::PreviewThrottle::default();
     #[cfg(target_os = "vita")]
     let mut bench_camera: Option<(Vec3, Vec3, bool)> = None;

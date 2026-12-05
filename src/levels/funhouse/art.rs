@@ -35,7 +35,7 @@ impl Art {
             weapons.insert(n.into(), Prop::load(a, n, &materials)?);
         }
         Ok(Self {
-            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a)?,
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a),
             actors,
             weapons,
             grenade: Prop::load(a, "prj_grenade", &materials)?,

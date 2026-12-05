@@ -490,7 +490,7 @@ impl Guard {
     }
     pub(crate) fn step_with_paths(
         &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
-        graph: Option<&combat::navigation::pth::Graph>,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
@@ -655,14 +655,14 @@ impl Guard {
                     let half = self.target(0).half;
                     let dir = movement.with_z(0.).normalize_or_zero();
                     if self.phase != Phase::Flee {
-                        if let Some(graph) = graph {
+                        if let Some(paths) = paths {
                             let direct = combat::walk_body(world, self.feet, dir * stride, half);
                             if self.detour.has_waypoints() || direct == self.feet {
                                 let approach = self.feet + movement;
                                 let goal = world.actor_footing(approach, Vec3::Z * half.z, half, 128.);
                                 if let Some(goal) = goal {
                                     let next = self.detour.authored_step(
-                                        world, graph, self.feet, goal, half, stride, STEP,
+                                        world, paths, self.feet, goal, half, stride, STEP,
                                     );
                                     if next != self.feet {
                                         self.feet = next;

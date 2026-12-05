@@ -15,7 +15,7 @@ impl Art {
     pub fn load(a: &mut Assets) -> Result<Self> {
         let specs = crate::texture::read_materials(a)?;
         Ok(Self {
-            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a)?,
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a),
             alice: Puppet::load(a, "alice", ALICE, &specs)?,
             rabbit: Puppet::load(a, "c_whiterabbit", RABBIT, &specs)?,
             hatter: Puppet::load(a, "c_madhatter", HATTER, &specs)?,

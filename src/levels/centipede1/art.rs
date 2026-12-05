@@ -15,7 +15,7 @@ impl Art {
         boss.mouth_angle(45.);
         boss.surface_visible("material4", false);
         Ok(Self {
-            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a)?,
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a),
             boss,
             alice: Puppet::load(a, "alice", data::ALICE, &specs)?,
             input: None,
