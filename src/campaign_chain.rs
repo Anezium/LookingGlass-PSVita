@@ -788,7 +788,12 @@ fn run_segment(
                 });
             }
             Err(e) => {
-                let message = format!("{e:#}");
+                let feet = r.player.feet;
+                let end = feet - macroquad::prelude::Vec3::Z * 3.;
+                let contact = r.world.body_trace(feet, end);
+                let support = r.world.body_support(feet, end, contact);
+                let message = format!("{e:#}; {}; feet {feet:?}, velocity {:?}, grounded {}, support {support:?}, normal {:?}, immersion {:?}, audit {:?}",
+                    r.metrics(), r.player.velocity, r.player.grounded, contact.normal, r.player.immersion, r.audit);
                 println!("FAIL {message}");
                 if write {
                     write_visit(

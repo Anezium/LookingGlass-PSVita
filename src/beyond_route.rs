@@ -17,7 +17,7 @@ use crate::{
     movement::{Controls, FIXED_DT},
     route::{fight::THROW_RANGE, Route},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 
 /// A diagnostic line for `LOOKING_GLASS_ROUTE_TRACE=1` runs: where the route stands, what it has
@@ -230,24 +230,114 @@ const HALF_TICK: f32 = FIXED_DT / 2.;
 /// The period of the swing of the arches' steps, in seconds.
 const ARCH_BEAT: f32 = 4.;
 
-/// Wait for the flipping corridor's cycle to reach `phase` seconds. A phase that has only just
-/// gone by is taken as reached; a corridor that has not started is an error, because nothing
-/// is moving yet.
-fn wait_long(r: &mut Route, phase: f32) -> Result<()> {
-    let Some(now) = beyond(r).long_phase() else {
-        anyhow::bail!("The flipping corridor has not started");
-    };
-    let ahead = until_phase(now, phase - HALF_TICK, LONG_CYCLE);
-    if ahead > LONG_CYCLE - 0.25 {
-        return Ok(());
-    }
+/// Check the rider throughout a wait. A retry contact invalidates the entire
+/// crossing, including a waypoint already selected for the next tile.
+fn wait_long(r: &mut Route, phase: f32, support: Option<&str>) -> Result<()> {
+    let now = beyond(r)
+        .long_phase()
+        .context("The flipping corridor has not started")?;
+    let ahead = until_phase(now, phase, LONG_CYCLE);
+    let portals = r.teleports;
     let due = beyond(r).state.age + ahead;
-    wait_until(
-        r,
-        &format!("the corridor to reach {phase} s"),
-        ahead + 1.,
-        |r| beyond(r).state.age >= due,
+    let entry = r.player.feet;
+    for _ in 0..((ahead + 1.) / FIXED_DT).ceil() as usize {
+        if r.exited() {
+            return Ok(());
+        }
+        let standing = support.map_or_else(
+            || r.player.grounded && r.player.feet.distance(entry) < 24.,
+            |tile| beyond(r).platform_footing(tile, &r.player).1,
+        );
+        ensure!(
+            r.teleports == portals && standing,
+            "Lost {support:?} waiting for phase {phase} at {:?}, clock {:?}, portals {}",
+            r.player.feet,
+            beyond(r).long_phase(),
+            r.teleports
+        );
+        if beyond(r).state.age >= due {
+            return Ok(());
+        }
+        r.tick(Controls::default())?;
+    }
+    anyhow::bail!(
+        "Corridor clock stopped before {phase} at {:?}",
+        r.player.feet
     )
+}
+
+/// Try ordinary run-ups and jumps against the same moving brushes and rider
+/// transforms as the live corridor. Only replay a crossing that comes to rest
+/// on the intended tile. This also handles the slower retail air acceleration.
+fn try_cross(
+    r: &mut Route,
+    sim: &mut Beyond,
+    world: &mut crate::collision::World,
+    tile: Option<&str>,
+    goal: Vec3,
+) -> Result<bool> {
+    let fixed: Vec<_> = r.interactions.enabled_door_colliders().collect();
+    let initial = beyond(r).snapshot();
+    let portals = r.teleports;
+    for launch in std::iter::once(None).chain((0..110).step_by(2).map(Some)) {
+        sim.restore(&initial, &r.map)?;
+        world.copy_dynamic_from(&r.world);
+        let mut p = r.player.clone();
+        let mut inputs = Vec::new();
+        for tick in 0..360 {
+            let at = tile.map_or(goal, |name| sim.platform_footing(name, &p).0);
+            let d = (at - p.feet).truncate();
+            let speed = p.velocity.truncate();
+            let braking = if p.grounded { 1200. } else { 360. };
+            let desired = d.normalize_or_zero() * (2. * braking * d.length()).sqrt().min(320.);
+            let wish = if d.length() < 5. && p.grounded {
+                Vec2::ZERO
+            } else {
+                ((desired - speed) / 30.).clamp_length_max(1.)
+            };
+            let input = Controls {
+                wish,
+                run: true,
+                jump: launch == Some(tick),
+                ..Default::default()
+            };
+            sim.advance(FIXED_DT, &r.map, world, &mut p, &fixed)?;
+            p.tick(world, input);
+            inputs.push(input);
+            if p.feet.z < r.player.feet.z.min(goal.z) - 45. {
+                break;
+            }
+            if d.length() < 14.
+                && speed.length() < 18.
+                && p.grounded
+                && (p.feet.z - at.z).abs() < 3.
+                && tile.is_none_or(|name| sim.platform_footing(name, &p).1)
+            {
+                for input in inputs {
+                    if r.exited() {
+                        return Ok(true);
+                    }
+                    r.tick(input)?;
+                    ensure!(
+                        r.teleports == portals,
+                        "Retry portal during crossing to {tile:?}"
+                    );
+                }
+                ensure!(
+                    r.exited()
+                        || tile.map_or_else(
+                            || r.player.grounded && r.player.feet.distance(goal) < 20.,
+                            |name| beyond(r).platform_footing(name, &r.player).1,
+                        ),
+                    "Missed {tile:?} at {:?}, expected {:?}",
+                    r.player.feet,
+                    p.feet
+                );
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 /// The arches' steps swing on a four-second beat once they are up. Wait until the arch clock
 /// stands `beat` seconds into a beat, no earlier than `not_before`.
@@ -286,52 +376,6 @@ fn use_lever(r: &mut Route) -> Result<()> {
         use_pressed: true,
         ..Default::default()
     })
-}
-fn step(r: &mut Route, index: usize) -> Result<()> {
-    let approach = beyond(r).step_goal(index) - r.player.feet;
-    if approach.truncate().length() > 210. {
-        r.walk_xy(r.player.feet.truncate() + approach.truncate().normalize_or_zero() * 28.)?;
-    }
-    let mut previous = beyond(r).step_goal(index).z;
-    let mut launched = false;
-    for _ in 0..1200 {
-        let goal = beyond(r).step_goal(index);
-        let d = goal - r.player.feet;
-        let distance = d.truncate().length();
-        if distance < 16. && r.player.grounded && d.z.abs() < 3. {
-            println!("STEP {index} {:?}", r.player.feet);
-            return Ok(());
-        }
-        let jump = !launched
-            && r.player.grounded
-            && d.z < 110.
-            && goal.z < previous
-            && goal.z > 25.6 * (16 - index) as f32 + 80.;
-        if jump {
-            println!("LAUNCH {index} feet {:?} goal {goal:?}", r.player.feet);
-        }
-        if jump {
-            launched = true;
-        }
-        let wish = if launched {
-            let speed = (2. * 420. * distance).sqrt().min(320.) * 0.95;
-            if distance > 1. {
-                d.truncate().normalize_or_zero() * speed / 320.
-            } else {
-                -r.player.velocity.truncate() * 0.001
-            }
-        } else {
-            Vec2::ZERO
-        };
-        previous = goal.z;
-        r.tick(Controls {
-            wish,
-            run: true,
-            jump,
-            ..Default::default()
-        })?;
-    }
-    anyhow::bail!("Step {index} blocked at {:?}", r.player.feet)
 }
 pub fn check(assets: &mut Assets) -> Result<()> {
     let mut r = Route::new(assets, "fortress2", None)?;
@@ -418,26 +462,40 @@ fn corridor(r: &mut Route) -> Result<()> {
         r.walk_xy(vec2(3680.0, 3520.0))?;
         return Ok(());
     }
-    wait_long(r, 8.883)?;
-    r.walk(vec3(1800.0, 3380.0, -64.0), true)?;
-    wait_long(r, 12.300)?;
-    r.walk_xy(vec2(1880.0, 3392.0))?;
-    wait_long(r, 18.801)?;
-    r.walk(vec3(2100.0, 3380.0, -64.0), true)?;
-    wait_long(r, 27.794)?;
-    r.walk(vec3(2340.0, 3392.0, -64.0), true)?;
-    wait_long(r, 36.805)?;
-    r.walk_xy(vec2(2360.0, 3410.0))?;
-    r.navigate(vec3(2664.0, 3504.0, -64.0))?;
-    wait_long(r, 46.490)?;
-    r.walk_xy(vec2(2760.0, 3488.0))?;
-    wait_long(r, 55.954)?;
-    r.navigate(vec3(2980.0, 3456.0, -64.0))?;
-    wait_long(r, 66.552)?;
-    r.navigate(vec3(3150.0, 3580.0, -64.0))?;
-    wait_long(r, 75.341)?;
-    r.navigate(vec3(3350.0, 3560.0, -64.0))?;
-    r.navigate(vec3(3540.0, 3520.0, -64.0))?;
+    let mut sim = Beyond::load(&r.map)?;
+    let mut world = crate::collision::World::from_bsp(&r.map)?;
+    let mut support = None;
+    for (phase, tile) in [
+        (10., "longwalk1"),
+        (18.6, "longwalk4"),
+        (27.6, "longwalk1"),
+        (39.6, "longwalk3"),
+        (45.6, "longwalk1"),
+        (54.6, "longwalk4"),
+        (63.6, "longwalk1"),
+        (75.6, "longwalk3"),
+    ] {
+        wait_long(r, phase, support)?;
+        if r.exited() {
+            return Ok(());
+        }
+        let goal = beyond(r).platform_footing(tile, &r.player).0;
+        ensure!(
+            try_cross(r, &mut sim, &mut world, Some(tile), goal)?,
+            "No supported crossing to {tile} {goal:?} from {:?}, phase {:?}",
+            r.player.feet,
+            beyond(r).long_phase()
+        );
+        support = Some(tile);
+    }
+    if r.exited() {
+        return Ok(());
+    }
+    ensure!(
+        try_cross(r, &mut sim, &mut world, None, vec3(3540., 3520., -64.))?,
+        "No supported crossing to corridor exit from {:?}",
+        r.player.feet
+    );
     r.walk_xy(vec2(3680.0, 3520.0))?;
     Ok(())
 }
@@ -521,6 +579,9 @@ fn walkway(r: &mut Route) -> Result<()> {
     // what it drops pays for the rest of the fight: it goes first, before the club guards close in.
     snipe(r, "the bridge's Diamond", 5.)?;
     r.walk(vec3(2500.0, 896.0, 0.0), true)?;
+    // The bridge crossing can enter the waypoint radius while still in the air.
+    // The combat driver returns to its starting feet after collecting drops.
+    wait_until(r, "bridge landing", 2., |r| r.player.grounded)?;
     secure(r, "bridge", 1000., 900., 6.)?;
     r.navigate(vec3(2860.0, 896.0, 0.0))?;
     r.walk_xy(vec2(3160.0, 896.0))?;
@@ -536,25 +597,41 @@ fn arches(r: &mut Route) -> Result<()> {
     // The room is up when its clock passes 18.4 s; the steps then swing on a four-second beat.
     wait_arch(r, 3.39, 19.39)?;
     r.walk_xy(vec2(5280.0, -4040.0))?;
-    r.walk(vec3(5280.0, -3872.0, 42.0), true)?;
-    r.walk_xy(vec2(5280.0, -3830.0))?;
-    r.walk(vec3(5408.0, -3808.0, 90.0), true)?;
-    r.wait(1.0)?;
-    for index in [12, 11, 7, 6, 5, 3, 1] {
-        step(r, index)?;
+    let mut sim = Beyond::load(&r.map)?;
+    let mut world = crate::collision::World::from_bsp(&r.map)?;
+    for target in [
+        Some(15),
+        Some(14),
+        Some(12),
+        Some(11),
+        Some(7),
+        Some(6),
+        Some(5),
+        Some(3),
+        Some(1),
+        None,
+    ] {
+        let name = target.map(|i| format!("archstep{i}"));
+        let mut crossed = false;
+        // A full oscillation includes every takeoff/landing height pairing.
+        for _ in 0..=16 {
+            if r.exited() {
+                return Ok(());
+            }
+            let goal = target.map_or(vec3(5280., -2810., 576.), |i| beyond(r).step_goal(i));
+            if try_cross(r, &mut sim, &mut world, name.as_deref(), goal)? {
+                crossed = true;
+                break;
+            }
+            r.wait(0.25)?;
+        }
+        ensure!(
+            crossed,
+            "No supported jump to {target:?} from {:?}, arch clock {}",
+            r.player.feet,
+            beyond(r).arch_time()
+        );
     }
-    r.walk_xy(vec2(5280.0, -3040.0))?;
-    wait_arch(r, 1.78, 0.)?;
-    for _ in 0..18 {
-        r.tick(Controls {
-            wish: vec2(0.0, 1.0),
-            run: true,
-            jump: false,
-            use_pressed: false,
-            ..Default::default()
-        })?;
-    }
-    r.walk(vec3(5280.0, -2810.0, 576.0), true)?;
     r.walk_xy(vec2(5280.0, -2800.0))?;
     Ok(())
 }
@@ -566,7 +643,12 @@ fn return_doors(r: &mut Route) -> Result<()> {
     r.navigate(vec3(-544.0, 4200.0, 384.0))?;
     r.walk_xy(vec2(-544.0, 4070.0))?;
     r.walk_xy(vec2(-544.0, 3950.0))?;
-    r.walk_xy(vec2(-536.0, 3820.0))?;
+    // The shuffled doorway stands across a gap. Reach its raised sill
+    // with an actual supported jump before pressing through the exit brush.
+    r.navigate(vec3(-536., 3820., 400.))?;
+    if r.exited() || r.transition.is_some() {
+        return Ok(());
+    }
     portal(r, vec2(0.0, -1.0))
 }
 

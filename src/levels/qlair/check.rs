@@ -48,7 +48,7 @@ fn arena_camp(world: &World, origin: Vec3, axis: Vec2) -> Result<Vec3> {
         .or_else(|| floor(origin))
         .context("No broad fighting platform near essence")
 }
-fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump: bool) -> Vec2 {
+fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump: bool, run: bool) -> Vec2 {
     let q = owner(&r.interactions);
     let normal = vec2(-axis.y, axis.x);
     let choices = [
@@ -80,6 +80,7 @@ fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump:
                     Controls {
                         wish,
                         jump: jump && tick == 0,
+                        run,
                         ..Default::default()
                     },
                 );
@@ -186,11 +187,9 @@ fn recover_second_footing(world: &World, start: &Player, safe: Vec3, goal: Vec3)
 /// remainder of a planned jump into 23 more ticks of input toward the drop.
 fn navigate_second(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
     let feet = r.player.feet;
-    // The full Hard replay leaves the southwest fighting shelf just before
-    // a live volley. Land on the broad southern pedestal before the eastward
-    // jump, instead of using the exposed northeast tip as one long crossing.
-    if r.difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics
-        && feet.x < -220. && feet.y < 4080. && goal.x > 500. && goal.y > 4400.
+    // From the southwest shelf, land on the broad southern pedestal
+    // before taking the eastward jump under fire.
+    if feet.x < -220. && feet.y < 4080. && goal.x > 500. && goal.y > 4400.
     {
         let high = vec3(-132., 3796., 996.);
         let low = high - Vec3::Z * 140.;
@@ -852,12 +851,17 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             q.prepare_player(&mut r.stats, &mut r.player);
             println!("STAGED second-arena combat diagnostic");
         }
-        for _ in 0..if second { 0 } else { 1200 } {
+        let entry = r.player.feet;
+        // Walk from the spawn to the authored trigger at the throne-room door.
+        // Leave time for the initial drop and acceleration at the slower walk.
+        let entry_budget = ((-800. - entry.y).abs() / (64. * FIXED_DT)).ceil() as usize + 120;
+        for _ in 0..if second { 0 } else { entry_budget } {
             r.tick(Controls {
                 wish: Vec2::Y,
                 ..Default::default()
             })?;
-            if owner(&r.interactions).saved.phase == Phase::Queen1 {
+            if owner(&r.interactions).saved.phase != Phase::Corridor {
+                println!("Queen corridor contact from {entry:?} at {:?}, tick {}", r.player.feet, r.ticks);
                 break;
             }
         }
@@ -868,10 +872,12 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             "Actual corridor contact failed at {:?}",
             r.player.feet
         );
-        let mut corner = 0;
         let mut before_phase = Phase::Queen1;
         let queen1_camp = vec3(0., -790., 0.);
         let mut queen1_wish = Vec2::ZERO;
+        let mut east = true;
+        let mut reached_rear = false;
+        let retail = r.player.uses_retail_motion();
         for step in 0..120000 {
             ensure!(
                 r.ticks < 240000,
@@ -894,7 +900,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 );
                 break;
             }
-            if phase == Phase::Queen1
+            if !retail && phase == Phase::Queen1
                 && q.saved.essence_wait == 0.
                 && (r.stats.sanity() < 65. || r.stats.will() < 25.)
             {
@@ -922,7 +928,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                     r.stats.will(),
                     owner(&r.interactions).saved.queen1
                 );
-                corner = 0;
+                east = true;
                 continue;
             }
             if phase != before_phase {
@@ -933,7 +939,6 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                     r.stats.sanity()
                 );
                 before_phase = phase;
-                corner = 0;
                 if phase == Phase::Queen2 {
                     std::fs::write(
                         format!(
@@ -948,7 +953,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             if phase == Phase::Queen2 {
                 r.aim_at = Some(BASE + 1);
                 r.heavy_weapon = Some(7);
-                corner = owner(&r.interactions).saved.essence as usize;
+                let corner = owner(&r.interactions).saved.essence as usize;
                 let goals = [
                     vec3(-120., 3784., 984.),
                     vec3(960., 4896., 992.),
@@ -996,7 +1001,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                             ((goal.truncate() - r.player.feet.truncate()) / 30.
                                 - r.player.velocity.truncate() / 320.)
                                 .clamp_length_max(1.),
-                            jump,
+                            jump, false,
                         );
                         r.tick(Controls {
                             jump,
@@ -1018,7 +1023,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                         ((goal.truncate() - r.player.feet.truncate()) / 30.
                             - r.player.velocity.truncate() / 320.)
                             .clamp_length_max(1.),
-                        false,
+                        false, false,
                     );
                     r.tick(Controls {
                         wish,
@@ -1033,7 +1038,11 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 // there; the southern platform provides room to finish the fight.
                 let exposed_east = corner % 4 == 1
                     && difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics;
-                if corner % 4 == 3 || exposed_east {
+                // With enough charge for the final shots, crossing another
+                // exposed bridge adds risk without buying another volley.
+                let can_finish = owner(&r.interactions).saved.queen2 - 995.
+                    <= r.stats.will() * 12.5 * difficulty.outgoing();
+                if (corner % 4 == 3 || exposed_east) && (retail || !can_finish) {
                     continue;
                 }
                 let axis = if corner % 2 == 0 { Vec2::X } else { Vec2::Y };
@@ -1044,29 +1053,32 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 if owner(&r.interactions).saved.phase != Phase::Queen2 {
                     continue;
                 }
+                let width = if retail { 75. } else { 35. };
                 let mut strafe = 1.;
                 let mut wish = Vec2::ZERO;
+                let mut run = false;
                 for tick in 0..1800 {
                     if owner(&r.interactions).saved.phase != Phase::Queen2 {
                         break;
                     }
                     let from = r.player.feet.truncate() - camp.truncate();
-                    if from.dot(axis) * strafe > 35. {
+                    if from.dot(axis) * strafe > width {
                         strafe = -strafe;
                     }
                     let radial = from - axis * from.dot(axis);
                     if tick % 12 == 0 {
+                        run = retail && owner(&r.interactions).saved.projectiles.iter().any(|shot| shot.end.is_none());
                         wish = dodge(
                             &r,
                             camp,
                             axis,
                             (axis * strafe - radial / 40.).clamp_length_max(1.),
-                            false,
+                            false, run,
                         );
                     }
                     r.tick(Controls {
                         wish,
-                        run: false,
+                        run,
                         ..Default::default()
                     })
                     .with_context(|| {
@@ -1078,21 +1090,22 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                             owner(&r.interactions).saved.body.translation
                         )
                     })?;
-                    // Refill once a volley clears, unless the remaining Staff
-                    // charge can finish the body. Crossing a bridge at low health
-                    // is riskier than landing those last few hits from the camp.
+                    // Leave for the next live essence station before the camp
+                    // runs dry, unless the remaining Staff charge can finish.
                     let can_finish = owner(&r.interactions).saved.queen2 - 995.
                         <= r.stats.will() * 12.5 * difficulty.outgoing();
-                    if tick > 180
-                        && !can_finish
+                    let q = owner(&r.interactions);
+                    // On Hard the compatibility strafe can weather a volley
+                    // on this platform. Wait for its last projectile to clear
+                    // before committing the slower crossing.
+                    let can_leave = if !retail && difficulty == crate::powerups::Difficulty::Hard {
+                        q.saved.projectiles.is_empty() && q.saved.attack == battle::Attack::Idle
+                            && q.saved.part_attack.iter().all(Option::is_none)
+                    } else {
+                        q.saved.essence as usize != corner
+                    };
+                    if tick > 180 && !can_finish && can_leave
                         && (r.stats.will() < 10. || r.stats.sanity() < 65.)
-                        && owner(&r.interactions).saved.projectiles.is_empty()
-                        && owner(&r.interactions).saved.attack == battle::Attack::Idle
-                        && owner(&r.interactions)
-                            .saved
-                            .part_attack
-                            .iter()
-                            .all(Option::is_none)
                     {
                         break;
                     }
@@ -1106,20 +1119,29 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 );
                 continue;
             }
-            if phase == Phase::Queen1 && step % 12 == 0 {
-                // Fight on the approach platform. Predict actual body motion
-                // instead of holding a heading through each square corner.
-                let offset = r.player.feet.truncate() - queen1_camp.truncate();
-                if (corner == 0 && offset.x > 45.) || (corner == 1 && offset.x < -45.) {
-                    corner ^= 1;
+            if phase == Phase::Queen1 {
+                let feet = r.player.feet.truncate();
+                if retail {
+                    // Run across both essence stations while charges regenerate.
+                    // Grabs and ice aim at the position before the strafe.
+                    if (feet.y + 1408.).abs() < 15. { reached_rear = true; }
+                    if feet.x > 384. { east = false; }
+                    if feet.x < -384. { east = true; }
+                    let x = if !reached_rear { 0. } else if east { 404. } else { -404. };
+                    queen1_wish = (vec2(x, -1408.) - feet).normalize_or_zero();
+                } else if step % 12 == 0 {
+                    let offset = feet - queen1_camp.truncate();
+                    if offset.x > 45. { east = false; }
+                    if offset.x < -45. { east = true; }
+                    let strafe = if east { 0.6 } else { -0.6 };
+                    let preferred = vec2(strafe, -offset.y / 50.) - r.player.velocity.truncate() / 600.;
+                    queen1_wish = dodge(r, queen1_camp, Vec2::X, preferred.clamp_length_max(1.), false, false);
                 }
-                let strafe = if corner == 0 { 0.6 } else { -0.6 };
-                let preferred = vec2(strafe, -offset.y / 50.) - r.player.velocity.truncate() / 600.;
-                queen1_wish = dodge(r, queen1_camp, Vec2::X, preferred.clamp_length_max(1.), false);
             }
             r.aim_at = None;
             r.tick(Controls {
                 wish: if phase == Phase::Queen1 { queen1_wish } else { Vec2::ZERO },
+                run: retail,
                 ..Default::default()
             })
             .with_context(|| {

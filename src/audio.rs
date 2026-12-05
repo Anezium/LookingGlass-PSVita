@@ -2031,7 +2031,7 @@ impl Audio {
         #[cfg(not(feature = "vita_renderer"))]
         let summary_only = false;
         let mut alice_sounds = events::Model::load(assets, "models/alice.tik")?;
-        alice_sounds.retain(&crate::character::CLIPS.map(crate::character::sound_alias));
+        crate::character::retain_motion_sounds(&mut alice_sounds);
         let combat = if block::settings().combat_preload { combat_preload(map) } else { Vec::new() };
         // Preload authored emitters and core player cues. Global enemy/weapon
         // libraries belong to unrelated levels too; prepare() resolves those on
@@ -3745,7 +3745,7 @@ mod tests {
             let mut cache: BTreeMap<String, Option<Clip>> = BTreeMap::new();
             let mut cache_samples = 0usize;
             let mut alice_sounds = events::Model::load(assets, "models/alice.tik")?;
-            alice_sounds.retain(&crate::character::CLIPS.map(crate::character::sound_alias));
+            crate::character::retain_motion_sounds(&mut alice_sounds);
             let combat = if block::settings().combat_preload { combat_preload(map) } else { Vec::new() };
             for path in PICKUP_EFFECTS.iter().copied()
                 .chain(spec.speakers.iter().map(|s| s.path.as_str()))

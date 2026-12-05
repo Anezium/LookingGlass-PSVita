@@ -443,10 +443,15 @@ impl Battle {
                 out.spatial_sounds.push((*path, self.pose.translation));
             }
         }
-        for l in &mut self.larvae {
+        for (index, l) in self.larvae.iter_mut().enumerate() {
+            let before = out.damage;
             l.notarget = c.notarget;
             l.opponents.summon = None;
             l.step(c.world, c.player.feet + Vec3::Z * 32., d, out);
+            if out.damage > before {
+                crate::route::trace(|| format!("Centipede larva {index} {:?} at {:?}, Other damage {}, victim at {:?}",
+                    l.phase, l.feet, out.damage - before, c.player.feet));
+            }
         }
         self.projectile_step(c.world, c.player.feet + Vec3::Z * 32., out);
         let delta = c.player.feet - self.pose.translation;

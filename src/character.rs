@@ -100,6 +100,11 @@ pub(crate) fn sound_alias(clip: &str) -> &str {
         _ => clip,
     }
 }
+pub(crate) fn retain_motion_sounds(model: &mut crate::audio::events::Model) {
+    let aliases: Vec<_> = CLIPS.into_iter().map(sound_alias)
+        .chain(std::iter::once("run_jump")).collect();
+    model.retain(&aliases);
+}
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 enum Motion {
     Idle,
@@ -118,6 +123,7 @@ enum Motion {
     Hang,
     PullUp,
     Slide,
+    RunTakeoff,
 }
 impl Motion {
     fn index(self) -> usize {
@@ -148,6 +154,7 @@ struct Animator {
     scale: f32,
     sound_clip: Option<usize>,
     resume_audio: bool,
+    launch_cue: bool,
     sound_span: Option<(usize, crate::audio::events::Span)>,
     clips: Arc<[Animation]>,
     motion: Motion,
@@ -181,11 +188,12 @@ impl Animator {
     }
     fn restore(&mut self, s: &AnimatorSave) {
         let Self { last_feet, last_rope_length, fall_scale: _, scale: _, sound_clip, resume_audio,
-            sound_span, clips: _, motion, time, transition, previous, pose, jumps,
+            sound_span, launch_cue, clips: _, motion, time, transition, previous, pose, jumps,
             landings, large, unarmed: _, offset, previous_offset } = self;
         *last_feet = s.last_feet;
         *last_rope_length = s.last_rope_length;
         *sound_span = None;
+        *launch_cue = false;
         *sound_clip = None;
         *resume_audio = true;
         *motion = s.motion;
@@ -209,6 +217,7 @@ impl Animator {
             sound_clip: None,
             resume_audio: false,
             sound_span: None,
+            launch_cue: false,
             clips: clips.into(),
             motion: Motion::Idle,
             time: 0.,
@@ -230,6 +239,7 @@ impl Animator {
         self.sound_clip = None;
         self.resume_audio = false;
         self.sound_span = None;
+        self.launch_cue = false;
         self.motion = Motion::Idle;
         self.time = 0.;
         self.transition = 1.;
@@ -278,6 +288,7 @@ impl Animator {
         let old_clip = self.sound_clip;
         let old_time = self.time;
         let jump = player.jumps != self.jumps;
+        self.launch_cue |= jump && player.running_launch;
         let land = player.landings != self.landings;
         self.jumps = player.jumps;
         self.landings = player.landings;
@@ -303,13 +314,14 @@ impl Animator {
             } else {
                 Motion::Tread
             }
-        } else if player.jump_pose().is_some() {
-            Motion::Takeoff
+        } else if let Some((running, _)) = player.jump_pose() {
+            if running { Motion::RunTakeoff } else { Motion::Takeoff }
         } else if player.sliding && !jump {
             Motion::Slide
         } else if !player.grounded {
-            if jump
-                || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
+            let running_takeoff = (jump && player.running_launch) || old_motion == Motion::RunTakeoff;
+            if !running_takeoff && (jump
+                || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05))
             {
                 Motion::Takeoff
             } else {
@@ -346,7 +358,7 @@ impl Animator {
         }
         let index = match self.motion {
             Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().1,
-            Motion::Takeoff if player.jump_pose().is_some_and(|(running, _)| running) => 2,
+            Motion::RunTakeoff => 2,
             Motion::Slide => CLIPS.len() - 1,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
             Motion::Death => {
@@ -416,7 +428,7 @@ impl Animator {
             _ => self.motion.index(),
         };
         let entered = self.sound_clip != Some(index) && !self.resume_audio;
-        if entered && !matches!(self.motion, Motion::Takeoff) {
+        if entered && !matches!(self.motion, Motion::Takeoff | Motion::RunTakeoff) {
             self.previous.clone_from(&self.pose);
             self.previous_offset = self.offset;
             self.transition = 0.;
@@ -438,7 +450,7 @@ impl Animator {
                 self.time -= clip.duration();
             }
             hang.elapsed
-        } else if let Some((_, phase)) = player.jump_pose().filter(|_| self.motion == Motion::Takeoff) {
+        } else if let Some((_, phase)) = player.jump_pose().filter(|_| matches!(self.motion, Motion::Takeoff | Motion::RunTakeoff)) {
             phase
         } else if let Some((_, _, phase)) = authored.filter(|_| matches!(self.motion, Motion::Walk | Motion::Run)) {
             if phase + 1e-5 < self.time { phase + duration } else { phase }
@@ -568,9 +580,21 @@ impl Animator {
     }
 
     fn take_audio(&mut self, model: &crate::audio::events::Model, cues: &mut Vec<crate::audio::events::Cue>) {
+        if std::mem::take(&mut self.launch_cue) {
+            let clip = &self.clips[2];
+            cues.extend(model.between("run_jump", crate::audio::events::Span {
+                start: 0., end: clip.frame_time, duration: clip.duration(),
+                frame_time: clip.frame_time, looping: false, entered: true,
+            }));
+        }
         let Some((index, span)) = self.sound_span.take() else { return };
         for (index, span) in self.audio_spans(index, span) {
-            cues.extend(model.between(sound_alias(CLIPS[index]), span).into_iter().filter(|cue| {
+            let alias = if self.motion == Motion::RunTakeoff && index == 2 {
+                "run_jump"
+            } else {
+                sound_alias(CLIPS[index])
+            };
+            cues.extend(model.between(alias, span).into_iter().filter(|cue| {
                 // Immediate controller jump/landing contacts already own these cues.
                 !cue.path.ends_with("/jump.wav") && !cue.path.ends_with("/small_land.wav")
             }));

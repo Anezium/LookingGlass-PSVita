@@ -24,26 +24,35 @@ fn enter_portal(r: &mut Route) -> Result<()> {
     Ok(())
 }
 fn finish_exit(r: &mut Route) -> Result<()> {
+    let approach = r.player.feet;
+    let mut last_launch = None;
+    let mut goal = Vec3::ZERO;
     for t in 0..600 {
         let f = r.interactions.fortress.as_ref().unwrap();
-        let goal = if f.state.returning {
+        goal = if f.state.returning {
             f.trigger_pose("s1_changelevel", vec3(-3872., 3598., 488.))
                 .unwrap()
                 .0
         } else {
             vec3(-360., -2680., 132.)
         };
+        let before = (r.ticks, r.player.feet, r.player.jumps);
         r.tick(Controls {
             wish: (goal - r.player.feet).truncate().normalize_or_zero(),
             run: true,
             jump: t % 120 == 0,
             ..Default::default()
         })?;
+        if r.player.jumps != before.2 {
+            last_launch = Some((before.0, before.1));
+        }
         if r.transition.is_some() {
             return Ok(());
         }
     }
-    anyhow::bail!("Fortress exit not reached at {:?}", r.player.feet)
+    let fortress = &r.interactions.fortress.as_ref().unwrap().state;
+    anyhow::bail!("Fortress exit not reached from {approach:?} after 600 ticks, last launch {last_launch:?}, last target {goal:?}, feet {:?}, shutters {}, split {}",
+        r.player.feet, fortress.shutters, fortress.split)
 }
 fn state_checks(assets: &mut Assets) -> Result<()> {
     for entry in [None, Some("fortress1_start2")] {
@@ -133,9 +142,16 @@ pub fn drive_first(r: &mut Route) -> Result<()> {
     enter_portal(r)?;
     r.wait(1.0)?;
     go(r, vec3(-360.0, -2410.0, -192.0))?;
-    go(r, vec3(-400.0, -2240.0, -192.0))?;
-    r.clear(900.)?;
-    r.wait(12.0)?;
+    r.navigate(vec3(-400., -2240., -192.))?;
+    // This combat begins on the seam as the room splits. The approach
+    // coordinate can be over open air by the time the last guard falls.
+    crate::route::fight::clear_from(r, 900., false)?;
+    r.wait(12.)?;
+    if r.exited() { return Ok(()); }
+    // Climb the stairs on the far side, then cross the raised room.
+    r.navigate(vec3(-160., -1500., -192.))?;
+    r.navigate(vec3(-16., -1232., -80.))?;
+    r.navigate(vec3(-80., -1176., 32.))?;
     go(r, vec3(-448.0, -1810.0, 32.0))?;
     go(r, vec3(-30.0, -1900.0, 36.0))?;
     go(r, vec3(-20.0, -2190.0, 52.0))?;

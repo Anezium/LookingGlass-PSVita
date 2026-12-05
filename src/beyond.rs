@@ -107,6 +107,13 @@ struct Object {
     collider: Collider,
     pose: (Vec3, Quat),
 }
+impl Object {
+    fn under_rider(&self, player: &Player) -> bool {
+        let start = player.feet + PLAYER_CENTER;
+        let hit = self.collider.trace(start, start - Vec3::Z * 3., vec3(1., 1., PLAYER_HALF.z));
+        player.velocity.z <= 1. && !hit.start_solid && hit.fraction < 1. && hit.normal.z > 0.65
+    }
+}
 pub struct Beyond {
     cinema_data: Option<cinema::Data>,
     pub state: State,
@@ -181,6 +188,11 @@ impl Beyond {
     pub fn step_goal(&self, i: usize) -> Vec3 {
         let n = format!("archstep{i}");
         self.pose(&n, self.point(&n)).0 + Vec3::Z * 8.
+    }
+    /// Platform top centre and the narrow contact footprint used for rider carry.
+    pub fn platform_footing(&self, name: &str, player: &Player) -> (Vec3, bool) {
+        let o = self.objects.iter().find(|o| o.name == name).expect("authored platform");
+        (o.pose.0 + Vec3::Z * 8., player.grounded && o.under_rider(player))
     }
     /// Seconds since the room was raised, or -100 before it is (the arches' shared clock).
     pub fn arch_time(&self) -> f32 {
@@ -817,20 +829,7 @@ impl Beyond {
         let rider = self
             .objects
             .iter()
-            .find(|o| {
-                if !self.solid(&o.name) {
-                    return false;
-                }
-                let hit = o.collider.trace(
-                    player.feet + PLAYER_CENTER,
-                    player.feet + PLAYER_CENTER - Vec3::Z * 3.,
-                    vec3(1., 1., PLAYER_HALF.z),
-                );
-                player.velocity.z <= 1.
-                    && !hit.start_solid
-                    && hit.fraction < 1.
-                    && hit.normal.z > 0.65
-            })
+            .find(|o| self.solid(&o.name) && o.under_rider(player))
             .map(|o| (o.model, o.name.clone(), o.base, self.pose(&o.name, o.base)));
         self.state.age += dt.min(0.1);
         if let Some(c) = &mut self.state.cinema {

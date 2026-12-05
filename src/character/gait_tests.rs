@@ -19,7 +19,8 @@ fn retail_flat_floor_run_footsteps_and_lift_passenger() -> Result<()> {
             rig.bones.len(),
         )?);
     }
-    let sounds = events::Model::load(&mut assets, "models/alice.tik")?;
+    let mut sounds = events::Model::load(&mut assets, "models/alice.tik")?;
+    retain_motion_sounds(&mut sounds);
     let mut a = Animator::new(clips);
     a.unarmed = true;
     a.scale = def.scale;
@@ -119,13 +120,35 @@ fn retail_flat_floor_run_footsteps_and_lift_passenger() -> Result<()> {
 
     p.tick(&lift, Controls { jump: true, ..run });
     a.update(FIXED_DT, &p, true);
-    assert_eq!(a.motion, Motion::Takeoff);
-    for _ in 0..6 {
+    assert_eq!(a.motion, Motion::RunTakeoff);
+    // A vanished support cancels the request even if presentation was saved
+    // mid-anticipation. It should go straight to the falling family silently.
+    let saved = a.snapshot();
+    let mut cancelled = p.clone();
+    let empty = World::fixture(&[]);
+    cancelled.tick(&empty, run);
+    assert!(cancelled.jump_pose().is_none() && !cancelled.grounded);
+    a.restore(&saved);
+    a.update(FIXED_DT, &cancelled, true);
+    assert_eq!((a.motion, a.sound_clip), (Motion::Air, Some(4)));
+    a.take_audio(&sounds, &mut cues);
+    assert!(cues.is_empty());
+    a.restore(&saved);
+    for _ in 0..5 {
         p.tick(&lift, run);
         a.update(FIXED_DT, &p, true);
-        assert_eq!(a.motion, Motion::Takeoff);
+        assert_eq!(a.motion, Motion::RunTakeoff);
         a.take_audio(&sounds, &mut cues);
     }
+    assert_eq!(a.sound_clip, Some(2));
+    p.tick(&lift, run);
+    a.update(FIXED_DT, &p, true);
+    assert_eq!((a.motion, a.sound_clip), (Motion::Air, Some(4)));
+    assert!(p.running_launch);
+    a.take_audio(&sounds, &mut cues);
+    a.update(FIXED_DT * 0.5, &p, true);
+    a.take_audio(&sounds, &mut cues);
+    assert_eq!(cues.iter().filter(|c| c.path.ends_with("/jump2.wav")).count(), 1);
     assert_eq!(p.jumps, 1);
     assert!(!p.grounded && p.velocity.z > 0.);
     assert!(cues.iter().all(|c| !c.path.contains("/footstep")));

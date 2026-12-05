@@ -778,7 +778,7 @@ pub(super) fn step_a_in_place(
                         && before_grounded
                         && sim.player.immersion.level == 0
                         && !sim.input.running(preferences, held!(KeyCode::LeftShift)),
-                    jumped: sim.player.jumps > before_jumps,
+                    jumped: sim.player.jumps > before_jumps && !sim.player.running_launch,
                     landed: !sim.player.uses_retail_motion()
                         && sim.player.landings > before_landings && before_fall < -90.,
                 });

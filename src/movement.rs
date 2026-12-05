@@ -255,6 +255,8 @@ pub struct Player {
     air_speed: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jump_request: Option<JumpRequest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) running_launch: bool,
     #[serde(default)]
     water_jump_ticks: u16,
     #[serde(default)]
@@ -393,6 +395,7 @@ impl Player {
                 .map_or(cfg!(target_os = "vita"), |v| v == "1"),
             air_speed: AIR_SPEED,
             jump_request: None,
+            running_launch: false,
             water_jump_ticks: 0,
             gait_phase: 0.,
             gait_clip: None,
@@ -492,12 +495,16 @@ impl Player {
             }
             request.remaining -= 1;
             if request.remaining == 0 {
+                self.running_launch = request.running;
                 self.jump_request = None;
                 crate::route::trace(|| format!("jump impulse at {:?}", self.feet));
                 return true;
             }
         } else if input.jump {
             let running = !self.sliding && input.run && input.wish.length_squared() > 0.01;
+            // The takeoff alias restarts the run file at frame zero.
+            self.gait_clip = None;
+            self.gait_phase = 0.;
             self.jump_request = Some(JumpRequest {
                 remaining: jump_delay(running), running, support, from_slide: self.sliding,
             });
@@ -1253,6 +1260,7 @@ impl Player {
         self.velocity = forward * 150. + Vec3::Z * 600.;
         self.grounded = false;
         self.water_jump_ticks = 240;
+        self.running_launch = false;
         self.jumps += 1;
         true
     }

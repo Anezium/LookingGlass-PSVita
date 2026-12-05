@@ -299,6 +299,11 @@ fn safe_to_move(world: &World, player: &Player, wish: Vec2) -> bool {
 /// where the fight began so that the route's next straight leg starts from the spot it was
 /// written for.
 pub fn clear<A: Arena>(a: &mut A, radius: f32) -> Result<()> {
+    clear_from(a, radius, true)
+}
+
+/// Continue from the fight's live footing when the level moves its floor.
+pub(crate) fn clear_from<A: Arena>(a: &mut A, radius: f32, return_home: bool) -> Result<()> {
     let home = a.player().feet;
     let start = a.ticks();
     trace(|| format!("clear begins t{start} at {home:?} radius {radius}"));
@@ -402,7 +407,7 @@ pub fn clear<A: Arena>(a: &mut A, radius: f32) -> Result<()> {
         }
     }
     collect_drops(a, radius)?;
-    if a.ticks() > start {
+    if return_home && a.ticks() > start {
         return_to(a, home)?;
     }
     Ok(())

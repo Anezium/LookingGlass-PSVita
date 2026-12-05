@@ -1086,10 +1086,7 @@ impl Interactions {
             slot.ctl.traversal(&mut world.traversal);
         }
         world.set_dynamic(
-            self.doors
-                .iter()
-                .filter(|d| d.enabled && self.event_world.enabled(d.id))
-                .map(|d| d.collider.clone())
+            self.enabled_door_colliders()
                 .chain(self.platforms.iter().map(|p| p.2.clone()))
                 .chain(self.school.iter().flat_map(|s| s.colliders()))
                 .chain(self.gym.iter().flat_map(|g| g.colliders()))
@@ -1130,6 +1127,10 @@ impl Interactions {
             .chain(self.duchess.iter().flat_map(|g| g.transforms()))
             .chain(self.levels.iter().flat_map(|l| l.ctl.transforms()))
             .collect()
+    }
+    pub(crate) fn enabled_door_colliders(&self) -> impl Iterator<Item = Collider> + '_ {
+        self.doors.iter().filter(|d| d.enabled && self.event_world.enabled(d.id))
+            .map(|d| d.collider.clone())
     }
     pub fn advance_school(
         &mut self,

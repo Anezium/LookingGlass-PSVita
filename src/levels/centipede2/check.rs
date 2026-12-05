@@ -304,14 +304,17 @@ pub(crate) fn drive(_a: &mut Assets, r: &mut crate::route::Route) -> Result<()> 
             break;
         }
         let delta = (b.pose.translation - r.player.feet).truncate();
-        let wish = if delta.length() > 390. {
-            delta.normalize_or_zero()
-        } else if delta.length() < 350. {
-            -delta.normalize_or_zero()
+        let toward = delta.normalize_or_zero();
+        let radial = if b.action == battle::Action::Strike {
+            -1.
         } else {
-            Vec2::ZERO
+            ((delta.length() - 200.) / 90.).clamp(-1., 1.)
         };
-        r.aim_at = if b.weak(&o.data) {
+        let tangent = vec2(-toward.y, toward.x);
+        let wish = (toward * radial + tangent * 0.75).normalize_or_zero();
+        let weak = b.weak(&o.data);
+        let preparing = b.action == battle::Action::Ready;
+        r.aim_at = if weak || preparing {
             Some(BASE)
         } else {
             b.larvae
@@ -324,11 +327,16 @@ pub(crate) fn drive(_a: &mut Assets, r: &mut crate::route::Route) -> Result<()> 
                         .total_cmp(&b.feet.distance_squared(r.player.feet))
                 })
                 .map(|(i, _)| BASE + 100 + i)
-                .or(Some(BASE))
         };
-        r.tick(Controls {
-            wish,
-            ..Default::default()
+        // Keep the wand charged for the exposed tag. Firing into the
+        // armoured segments spends the supply needed for later windows.
+        r.hold_blade(!weak && !preparing);
+        r.ice_stream = weak || preparing;
+        let input = Controls { wish, run: true, ..Default::default() };
+        r.tick(input).with_context(|| {
+            let b = &owner(r).saved.battle;
+            format!("Fight tick {}, stage {}, hits {}, action {:?} {:.3}s, boss {:?}, grounded {}, velocity {:?}, Will {}",
+                r.ticks, b.stage, b.hits, b.action, b.time, b.pose.translation, r.player.grounded, r.player.velocity, r.stats.will())
         })?;
         let b = &owner(&r).saved.battle;
         if b.hits != hits {
