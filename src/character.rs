@@ -16,6 +16,8 @@ use macroquad::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 pub(crate) mod skinning;
+#[cfg(test)]
+mod gait_tests;
 pub(crate) fn skinning_bench_begin() {skinning::bench_begin();}
 pub(crate) fn skinning_bench_end() {skinning::bench_end();}
 
@@ -257,8 +259,16 @@ impl Animator {
         } else {
             Vec3::ZERO
         };
-        // A lift can carry the body while Alice stands still. Only her own
-        // controller velocity selects a gait; resolved travel still sets its pace.
+        // A lift can carry an idle body. Only a controller-owned root clip
+        // or Alice's own velocity can select a ground gait.
+        let authored = player.gait_pose().and_then(|(clip, phase)| {
+            let motion = match clip {
+                1 | 7 | 9 | 32 | 33 => Motion::Walk,
+                2 | 8 | 10 | 34..=36 => Motion::Run,
+                _ => return None,
+            };
+            Some((motion, clip, phase))
+        });
         let speed = if player.velocity.truncate().length() > 1. {
             displacement.truncate().length() / dt
         } else {
@@ -305,6 +315,8 @@ impl Animator {
             } else {
                 Motion::Air
             }
+        } else if let Some((motion, _, _)) = authored {
+            motion
         } else if speed > 1.
             || (dt < crate::movement::FIXED_DT
                 && player.velocity.truncate().length() > 1.
@@ -332,9 +344,8 @@ impl Animator {
                 0.
             };
         }
-        let authored = player.gait_pose();
         let index = match self.motion {
-            Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().0,
+            Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().1,
             Motion::Takeoff if player.jump_pose().is_some_and(|(running, _)| running) => 2,
             Motion::Slide => CLIPS.len() - 1,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
@@ -415,7 +426,9 @@ impl Animator {
         self.resume_audio = false;
         let clip = &self.clips[index];
         let duration = self.duration(index);
-        let preserve_stride = matches!(old_motion, Motion::Walk | Motion::Run)
+        // A new root clip starts at frame zero in the controller. Mapping the
+        // outgoing phase onto it would emit a spurious cycle of sound commands.
+        let preserve_stride = authored.is_none() && matches!(old_motion, Motion::Walk | Motion::Run)
             && matches!(self.motion, Motion::Walk | Motion::Run);
         if preserve_stride && old_clip.is_some_and(|old| old != index) {
             self.time = old_time / self.clips[old_clip.unwrap()].duration() * clip.duration();
@@ -427,7 +440,7 @@ impl Animator {
             hang.elapsed
         } else if let Some((_, phase)) = player.jump_pose().filter(|_| self.motion == Motion::Takeoff) {
             phase
-        } else if let Some((_, phase)) = authored.filter(|_| matches!(self.motion, Motion::Walk | Motion::Run)) {
+        } else if let Some((_, _, phase)) = authored.filter(|_| matches!(self.motion, Motion::Walk | Motion::Run)) {
             if phase + 1e-5 < self.time { phase + duration } else { phase }
         } else if matches!(self.motion, Motion::Walk | Motion::Run) {
             clip.advance_distance(
@@ -552,6 +565,16 @@ impl Animator {
             start = end;
         }
         spans
+    }
+
+    fn take_audio(&mut self, model: &crate::audio::events::Model, cues: &mut Vec<crate::audio::events::Cue>) {
+        let Some((index, span)) = self.sound_span.take() else { return };
+        for (index, span) in self.audio_spans(index, span) {
+            cues.extend(model.between(sound_alias(CLIPS[index]), span).into_iter().filter(|cue| {
+                // Immediate controller jump/landing contacts already own these cues.
+                !cue.path.ends_with("/jump.wav") && !cue.path.ends_with("/small_land.wav")
+            }));
+        }
     }
 }
 
@@ -1059,20 +1082,7 @@ impl AliceSim {
 
     pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
         let mut cues = self.acting.take_audio();
-        let Some((index, span)) = self.animator.sound_span.take() else {
-            return cues;
-        };
-        for (index, span) in self.animator.audio_spans(index, span) {
-            cues.extend(
-                self.sound_events
-                    .between(sound_alias(CLIPS[index]), span)
-                    .into_iter()
-                    .filter(|cue| {
-                        // Immediate controller jump/landing contacts already own these cues.
-                        !cue.path.ends_with("/jump.wav") && !cue.path.ends_with("/small_land.wav")
-                    }),
-            );
-        }
+        self.animator.take_audio(&self.sound_events, &mut cues);
         cues
     }
 
@@ -3706,6 +3716,30 @@ mod tests {
                 .collect(),
         )
     }
+    #[test]
+    fn authored_ground_motion_follows_the_controller_clip_between_physics_ticks() {
+        use crate::movement::{Controls, FIXED_DT};
+        let floor = World::fixture(&[(vec3(-512., -512., -32.), vec3(512., 512., 0.))]);
+        let mut a = animator();
+        for (weapon, back, walk, run) in [
+            (None, false, 1, 2), (Some(0), false, 7, 8), (Some(4), false, 9, 10),
+            (None, true, 32, 34), (Some(0), true, 32, 35), (Some(4), true, 33, 36),
+        ] {
+            let mut p = Player::retail(Vec3::Z * crate::collision::SKIN);
+            p.set_gait_context(0., 0., weapon, a.clips.clone());
+            a.reset(&p);
+            for (running, clip, motion) in [(false, walk, Motion::Walk), (true, run, Motion::Run)] {
+                let wish = if back { -Vec2::X } else { Vec2::X };
+                p.tick(&floor, Controls { wish, run: running, ..Default::default() });
+                assert_eq!(p.velocity, Vec3::ZERO);
+                a.update(FIXED_DT, &p, !running);
+                a.update(FIXED_DT * 0.5, &p, !running);
+                assert_eq!((a.motion, a.sound_clip), (motion, Some(clip)));
+                assert_eq!(p.gait_pose(), Some((clip, a.time)));
+            }
+        }
+    }
+
     #[test]
     fn walking_cadence_tracks_resolved_speed_in_every_equipment_pose() {
         for (unarmed, large, index) in [(true, false, 1), (false, false, 7), (false, true, 9)] {
