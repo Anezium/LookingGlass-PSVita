@@ -3227,7 +3227,7 @@ dlight .5 .5 1 32 viewlensflare additive
     /// puff with image 0, whatever its age.
     #[cfg(feature="vita_renderer")]
     #[test]
-    fn raw_attached_set_uses_each_puffs_animated_stage_frame() {
+    fn raw_attached_set_uses_each_puffs_sprite_variant_and_animated_stage_frame() {
         let mut a = attached_fixture(1);
         let first = crate::render_fx::test_support::texture(91);
         let second = crate::render_fx::test_support::texture(92);
@@ -3236,10 +3236,17 @@ dlight .5 .5 1 32 viewlensflare additive
             e.textures = vec![first.clone(), second.clone()];
             e.stage.images = vec!["first".into(), "second".into()];
             e.stage.fps = 7.;
+            e.alternate_sprites.push(Some(SpriteVisual {
+                textures: vec![crate::render_fx::test_support::texture(93)],
+                upload_identities: vec![],
+                stage: crate::materials::Stage { images: vec!["alternate".into()], ..Default::default() },
+                additive: true,
+            }));
             let emission = &mut a.steam.sim.emitters[0].spec;
             emission.rate = 30.;
             emission.life = Range { low: 0.7, high: 1.1 };
             emission.start_off = false;
+            emission.alternate_sprites.push("alternate".into());
         }
         let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
             translation: Vec3::ZERO, rotation: Quat::IDENTITY };
@@ -3249,11 +3256,13 @@ dlight .5 .5 1 32 viewlensflare additive
         let camera = vec3(17., -23., 8.);
         let order: Vec<_> = a.steam.sim.puffs.iter().enumerate()
             .map(|(i, p)| (i, p.position.distance_squared(camera))).collect();
-        let frames: std::collections::BTreeSet<_> = order.iter()
-            .map(|&(i, _)| a.steam.art.emitters[a.steam.sim.puffs[i].emitter].stage.frame(a.steam.sim.puffs[i].age))
-            .collect();
-        assert_eq!(frames.into_iter().collect::<Vec<_>>(), vec![0, 1],
-            "the fixture must hold puffs on both stage frames");
+        let frames: std::collections::BTreeSet<_> = order.iter().map(|&(i, _)| {
+            let p = &a.steam.sim.puffs[i];
+            let sprite = a.steam.art.emitters[p.emitter].sprite(p.variant);
+            (p.variant, sprite.stage.frame(p.age))
+        }).collect();
+        assert_eq!(frames.into_iter().collect::<Vec<_>>(), vec![(0, 0), (0, 1), (1, 0)],
+            "the fixture must cover both primary animation frames and the alternate sprite");
         crate::render_fx::test_support::begin_direct(camera, Vec3::Z, 0., crate::render_fx::Appearance::default());
         crate::sim_maps::with_fx_attached_persist(true, || {
             a.steam.prepare_quads(camera, None);
@@ -3263,7 +3272,7 @@ dlight .5 .5 1 32 viewlensflare additive
         assert_eq!(registered.len(), order.len());
         for (slot, &(i, _)) in registered.iter().zip(&order) {
             let p = &a.steam.sim.puffs[i];
-            let e = &a.steam.art.emitters[p.emitter];
+            let e = a.steam.art.emitters[p.emitter].sprite(p.variant);
             let frame = e.stage.frame(p.age);
             assert_eq!(slot.2.as_ref(), e.textures.get(frame),
                 "puff {i} age {} asked for stage frame {frame}", p.age);
