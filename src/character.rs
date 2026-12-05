@@ -19,7 +19,7 @@ pub(crate) mod skinning;
 pub(crate) fn skinning_bench_begin() {skinning::bench_begin();}
 pub(crate) fn skinning_bench_end() {skinning::bench_end();}
 
-pub(crate) const CLIPS: [&str; 37] = [
+pub(crate) const CLIPS: [&str; 38] = [
     "idle_base_01",
     "walk_nowep",
     "run_nowep",
@@ -57,6 +57,7 @@ pub(crate) const CLIPS: [&str; 37] = [
     "run_back_nowep",
     "run_back_smallwep",
     "run_back_bigwep",
+    "slide",
 ];
 
 const LAND_TIME: f32 = 0.6;
@@ -114,6 +115,7 @@ enum Motion {
     Airship,
     Hang,
     PullUp,
+    Slide,
 }
 impl Motion {
     fn index(self) -> usize {
@@ -132,11 +134,13 @@ impl Motion {
                 | Self::Cart
                 | Self::Airship
                 | Self::Hang
+                | Self::Slide
         )
     }
 }
 
 struct Animator {
+    fall_scale: f32,
     last_feet: Option<Vec3>,
     last_rope_length: Option<f32>,
     scale: f32,
@@ -174,7 +178,7 @@ impl Animator {
         }
     }
     fn restore(&mut self, s: &AnimatorSave) {
-        let Self { last_feet, last_rope_length, scale: _, sound_clip, resume_audio,
+        let Self { last_feet, last_rope_length, fall_scale: _, scale: _, sound_clip, resume_audio,
             sound_span, clips: _, motion, time, transition, previous, pose, jumps,
             landings, large, unarmed: _, offset, previous_offset } = self;
         *last_feet = s.last_feet;
@@ -196,6 +200,7 @@ impl Animator {
     fn new(clips: Vec<Animation>) -> Self {
         let pose = clips[6].sample(0., true);
         Self {
+            fall_scale: 1.,
             last_feet: None,
             last_rope_length: None,
             scale: 1.,
@@ -217,6 +222,7 @@ impl Animator {
         }
     }
     fn reset(&mut self, player: &Player) {
+        self.fall_scale = player.fatal_fall_scale();
         self.last_feet = Some(player.feet);
         self.last_rope_length = rope_length(player);
         self.sound_clip = None;
@@ -234,6 +240,7 @@ impl Animator {
     }
     fn update(&mut self, dt: f32, player: &Player, running: bool) {
         self.sound_span = None;
+        self.fall_scale = player.fatal_fall_scale();
         if dt <= 0. {
             return;
         }
@@ -288,6 +295,8 @@ impl Animator {
             }
         } else if player.jump_pose().is_some() {
             Motion::Takeoff
+        } else if player.sliding && !jump {
+            Motion::Slide
         } else if !player.grounded {
             if jump
                 || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
@@ -327,6 +336,7 @@ impl Animator {
         let index = match self.motion {
             Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().0,
             Motion::Takeoff if player.jump_pose().is_some_and(|(running, _)| running) => 2,
+            Motion::Slide => CLIPS.len() - 1,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
             Motion::Death => {
                 if player.immersion.level == 3 {
@@ -1155,7 +1165,7 @@ impl AliceSim {
             translation: feet + Vec3::Z * self.animator.offset,
             rotation: Quat::from_rotation_z(self.facing),
         };
-        input.scale = self.scale;
+        input.scale = self.scale * self.animator.fall_scale;
         input.face_time = self.face_time;
         input.alive = self.animator.motion != Motion::Death;
         input.water_time = self.animator.time;
@@ -1294,7 +1304,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         if skinning::overlap::gather_only() {
@@ -1315,7 +1325,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         self.material.bind_appearance(Appearance {
@@ -1330,7 +1340,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         if sim.animator.motion != Motion::Death {

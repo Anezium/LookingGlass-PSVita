@@ -283,6 +283,7 @@ pub struct Events {
     pub transition: Option<(String, Option<String>)>,
     pub teleport: Option<(Vec3, f32)>,
     pub damage: f32,
+    pub(crate) fatal_fall: bool,
 }
 impl Events {
     pub fn merge(&mut self, other: Self) {
@@ -300,6 +301,7 @@ impl Events {
             self.teleport = other.teleport;
         }
         self.damage = self.damage.max(other.damage);
+        self.fatal_fall |= other.fatal_fall;
     }
 }
 impl Interactions {
@@ -439,8 +441,7 @@ impl Interactions {
                 "trigger_hurt" => Some(TriggerKind::Hurt(
                     value(e, "setdamage", value(e, "damage", 10.)).clamp(0., 10000.),
                 )),
-                // Local TriggerFall callback emits KILLED_FALLING for the player.
-                // Implement its fatal outcome, not the original cinematic/timing.
+                // Distinct from ordinary impact scoring and out-of-world recovery.
                 "trigger_fall" => Some(TriggerKind::Fall),
 
                 "trigger_once" | "trigger_multiple" => (e.contains_key("thread")
@@ -1713,6 +1714,7 @@ impl Interactions {
                 t.cooldown = 0.2;
             }
             TriggerKind::Fall => {
+                events.fatal_fall = true;
                 events.damage = 10000.;
                 events.message = Some("Fatal fall / Enter to retry".into());
                 t.cooldown = 0.5;
@@ -2981,7 +2983,9 @@ pub(crate) mod tests {
         let before = vec3(32., 40., 0.);
         let after = vec3(32., 160., 0.);
         assert_eq!(i.triggers(0., before, after).damage, 0.);
-        assert!(i.triggers(0.1, before, after).damage >= 100.);
+        let event = i.triggers(0.1, before, after);
+        assert!(event.fatal_fall && event.damage >= 100.);
+        assert!(!i.triggers(0.1, before, after).fatal_fall);
         assert!(i.hazardous(vec3(32., 100., 0.)));
         assert!(!i.hazardous(before));
         i.reset_contacts();

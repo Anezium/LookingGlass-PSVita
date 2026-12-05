@@ -352,6 +352,34 @@ pub(super) fn step_a(
     (job, result)
 }
 
+fn apply_world_hazard(
+    stats: &mut crate::inventory::Stats, player: &mut Player, events: &interaction::Events,
+) -> bool {
+    if events.fatal_fall && stats.alive() {
+        player.begin_fatal_fall();
+        false
+    } else if events.damage > 0. {
+        stats.damage(events.damage);
+        true
+    } else {
+        false
+    }
+}
+
+fn advance_world_fall(
+    stats: &mut crate::inventory::Stats, player: &mut Player, world: &World, dt: f32,
+) {
+    let ended = player.advance_fatal_fall(world, dt);
+    if player.fatal_fall_frozen() {
+        stats.god = false;
+    }
+    if ended && stats.alive() {
+        // A placed fatal fall finishes with the script's explicit health
+        // change, not with ordinary damage subject to gameplay mitigation.
+        let _ = stats.set_health(0.);
+    }
+}
+
 /// Gameplay movement when its arm is active, followed by the common story suffix.
 pub(super) fn step_a_in_place(
     sim: &mut StepState<'_>,
@@ -404,7 +432,7 @@ pub(super) fn step_a_in_place(
         };
     }
     let result = (|| -> Result<_> {
-        if gameplay {
+        if gameplay && !sim.player.in_fatal_fall() {
             if !scripted_view && !bench {
                 #[cfg(target_os = "vita")]
                 sim.input
@@ -544,8 +572,7 @@ pub(super) fn step_a_in_place(
                     aim,
                     use_pressed && owner == UseOwner::World,
                 )?);
-                if events.damage > 0. {
-                    sim.stats.damage(events.damage);
+                if apply_world_hazard(sim.stats, sim.player, &events) {
                     hud_ops.push(HudOp::Announce("Hazard / Sanity lost".into()));
                 }
                 for event in events.story {
@@ -799,8 +826,7 @@ pub(super) fn step_a_in_place(
                 for event in &events.story {
                     sim.story.trigger(event);
                 }
-                if events.damage > 0. {
-                    sim.stats.damage(events.damage);
+                if apply_world_hazard(sim.stats, sim.player, &events) {
                     hud_ops.push(HudOp::Announce("Hazard / Sanity lost".into()));
                 }
                 if let Some(message) = events.message {
@@ -809,7 +835,9 @@ pub(super) fn step_a_in_place(
                 if let Some(sound) = events.sound {
                     audio_step.effect(sound, None);
                 }
-                if sim.stats.alive() {
+                if sim.player.in_fatal_fall() {
+                    pending_transition = None;
+                } else if sim.stats.alive() {
                     pending_transition = events.transition.or(pending_transition.take());
                     if let Some((feet, angle)) = events.teleport {
                         if sim.world.body_clear(feet) {
@@ -834,14 +862,16 @@ pub(super) fn step_a_in_place(
                         }
                     }
                 }
-                if !in_transport && recovery::outside_world(&sim.world, sim.player.feet) {
+                if !in_transport && !sim.player.in_fatal_fall()
+                    && recovery::outside_world(&sim.world, sim.player.feet)
+                {
                     sim.stats.damage(10000.);
                     pending_transition = None;
                     hud_ops.push(HudOp::Announce(
                         "Lost beyond the level / Enter to retry".into(),
                     ));
                 }
-                if sim.stats.alive() {
+                if sim.stats.alive() && !sim.player.in_fatal_fall() {
                     let dice_before = sim.stats.copies(6);
                     let rage_before = sim.stats.powers.rage;
                     if let Some(s) = &mut sim.interactions.school {
@@ -886,7 +916,8 @@ pub(super) fn step_a_in_place(
             && !console_input
             && focused
             && !*sim.flying
-            && sim.stats.alive();
+            && sim.stats.alive()
+            && !sim.player.in_fatal_fall();
         if simulate {
             scopes.census(crate::phase_census::Region::StoryWeapons);
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -1243,7 +1274,8 @@ pub(super) fn step_b_in_place(
         && !console_input
         && focused
         && !*sim.flying
-        && sim.stats.alive();
+        && sim.stats.alive()
+        && !sim.player.in_fatal_fall();
     if active && simulate {
         *sim.played = true;
         sim.stats.update_for_visit(dt, loot_visit);
@@ -1436,14 +1468,18 @@ pub(super) fn step_b_in_place(
             step.weapon_click = None;
             sim.weapon_buttons.block();
         }
-        if !sim.stats.alive() {
+        if !sim.stats.alive() || sim.player.in_fatal_fall() {
             if sim.alice.die() {
                 art_ops.push(ArtOp::ClearAliceEffects);
             }
         }
     } // simulation: combat, encounters and NPC poses
-    let death_animation =
-        !sim.stats.alive() && focused && !*sim.paused && !menu && !inventory_menu && !console_input;
+    let death_animation = (!sim.stats.alive() || sim.player.in_fatal_fall())
+        && focused && !*sim.paused && !menu && !inventory_menu && !console_input;
+    if simulate && death_animation && sim.player.in_fatal_fall() {
+        advance_world_fall(sim.stats, sim.player, &sim.world, dt);
+        *sim.pos = sim.player.eye();
+    }
     crate::spike_log::sim(crate::spike_log::Sim::Alice);
     #[cfg(target_os = "vita")]
     if simulate {
@@ -1944,12 +1980,13 @@ pub(super) fn step_b_in_place(
     let dynamic = crate::render_snapshot::DynamicInput {
         alice_feet: sim.player.feet,
         alice_visible: show_alice
+            && sim.player.fatal_fall_scale() > 0.
             && !sim
                 .interactions
                 .school
                 .as_ref()
                 .is_some_and(|s| s.cinematic()),
-        alice_shadow: show_alice && sim.stats.invisible <= 0.,
+        alice_shadow: show_alice && sim.player.fatal_fall_scale() > 0. && sim.stats.invisible <= 0.,
         alice_ghost: sim.stats.invisible > 0.,
         alice_effects: show_alice,
         environment_clock: *sim.environment_clock,
@@ -2021,6 +2058,29 @@ mod tests {
             }),
         });
         interactions
+    }
+
+    #[test]
+    fn fatal_volume_presents_before_committing_the_health_change() {
+        let mut stats = crate::inventory::Stats::for_level("gvillage", None);
+        let mut player = Player::new(Vec3::Z * 128.);
+        let world = World::fixture(&[]);
+        player.velocity.z = -120.;
+        stats.god = true;
+        let event = interaction::Events { damage: 10000., fatal_fall: true, ..Default::default() };
+        assert!(!apply_world_hazard(&mut stats, &mut player, &event));
+        assert!(player.in_fatal_fall() && stats.alive() && stats.god);
+        for _ in 0..2 {
+            advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        }
+        assert!(stats.alive() && !stats.god);
+        for _ in 0..39 {
+            advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        }
+        assert!(stats.alive() && player.fatal_fall_scale() > 0.);
+        advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        assert!(!stats.alive());
+        assert_eq!(player.fatal_fall_scale(), 0.);
     }
 
     #[test]
