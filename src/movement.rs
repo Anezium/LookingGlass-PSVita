@@ -1,4 +1,4 @@
-//! Fixed-step prototype movement. Parameters are provisional, not recovered Alice physics.
+//! Fixed-step movement with the PC dry-movement acceleration and step limits.
 use crate::collision::World;
 use crate::water::Immersion;
 #[cfg(test)]
@@ -9,12 +9,20 @@ pub const EYE_HEIGHT: f32 = 48.;
 pub const FIXED_DT: f32 = 1. / 120.;
 // Brisk walk: about two authored strides per second (51.3-51.7 units each).
 pub const WALK_SPEED: f32 = 104.;
-const STEP_HEIGHT: f32 = 18.;
+const RUN_SPEED: f32 = 320.;
+const STEP_HEIGHT: f32 = 31.;
+// Keep the port's established downhill snap. The PC step retry is not a
+// general downward snap, and reusing its height here would pull Alice off edges.
+const GROUND_SNAP: f32 = 20.;
 pub const GRAVITY: f32 = 800.;
-// Local Player jump event: half gravity in the ordinary, unpowered state.
-// Horizontal acceleration and animation timing remain provisional.
+// The PC animation event adds half gravity to the incoming vertical speed.
 const JUMP_SPEED: f32 = GRAVITY * 0.5;
-const GROUND_Z: f32 = 0.65;
+const GROUND_Z: f32 = 0.7;
+const GROUND_FRICTION: f32 = 6.;
+const STOP_SPEED: f32 = 50.;
+const GROUND_ACCEL: f32 = 10.;
+const AIR_ACCEL: f32 = 2.;
+const AIR_SPEED: f32 = 200.;
 /// Upright swimmer's shoulders are near 44 units; keep the eye just above water.
 pub const FLOAT_DEPTH: f32 = 44.;
 
@@ -475,19 +483,34 @@ impl Player {
         }
         let jump = input.jump && self.grounded;
         let wish = input.wish.clamp_length_max(1.);
-        let target = wish
-            * if input.run { 320. } else { WALK_SPEED }
-            * if self.tea { 2. } else { 1. }
-            * if self.immersion.level > 0 { 0.7 } else { 1. };
         let mut horizontal = self.velocity.truncate();
-        if self.knockback_time <= 0. && (self.grounded || wish.length_squared() > 0.) {
-            let acceleration = if self.grounded { 1800. } else { 420. };
-            horizontal += (target - horizontal).clamp_length_max(acceleration * FIXED_DT);
+        let dry = self.immersion.level == 0 && self.updraft_time <= 0.;
+        let power = if self.tea { 2. } else { 1. };
+        let ground_speed = if input.run { RUN_SPEED } else { WALK_SPEED };
+        if self.knockback_time <= 0. {
+            if dry {
+                if self.grounded && !jump {
+                    let cap = ground_speed * power;
+                    horizontal = ground_friction(horizontal, wish.length() * cap);
+                    horizontal = accelerate(horizontal, wish, cap, GROUND_ACCEL);
+                } else {
+                    horizontal = accelerate(horizontal, wish, AIR_SPEED * power, AIR_ACCEL);
+                }
+            } else if self.grounded || wish.length_squared() > 0. {
+                let speed = ground_speed * power * if self.immersion.level > 0 { 0.7 } else { 1. };
+                let acceleration = if self.grounded { 1800. } else { 420. };
+                horizontal += (wish * speed - horizontal).clamp_length_max(acceleration * FIXED_DT);
+            }
         }
         self.velocity.x = horizontal.x;
         self.velocity.y = horizontal.y;
         if jump {
-            self.velocity.z = JUMP_SPEED * if self.tea { 1.5 } else { 1. };
+            let impulse = JUMP_SPEED * if self.tea { 1.5 } else { 1. };
+            if dry {
+                self.velocity.z += impulse;
+            } else {
+                self.velocity.z = impulse;
+            }
             self.grounded = false;
             self.jumps += 1;
         } else if self.grounded {
@@ -516,15 +539,19 @@ impl Player {
         let start = self.feet;
         let velocity = self.velocity;
         let (mut next, mut next_velocity) = slide(world, start, velocity, FIXED_DT);
-        if was_ground && horizontal.length_squared() > 0.1 {
+        let intended = velocity.truncate() * FIXED_DT;
+        if was_ground && (next - start).truncate().distance_squared(intended) > 0.0001 {
             let up = world.body_trace(start, start + Vec3::Z * STEP_HEIGHT);
             if !up.start_solid && !up.all_solid && up.fraction > 0. {
                 let height = STEP_HEIGHT * up.fraction;
                 let raised = start + Vec3::Z * height;
                 let (step, step_velocity) = slide(world, raised, velocity, FIXED_DT);
-                let down = world.body_trace(step, step - Vec3::Z * (height + 2.));
+                // Include the normal footing probe below the retry. A tangent
+                // sweep can finish just outside the supporting plane's skin.
+                let descent = height + 2.;
+                let down = world.body_trace(step, step - Vec3::Z * descent);
                 if !down.start_solid && down.fraction < 1. && down.normal.z >= GROUND_Z {
-                    let step = step - Vec3::Z * (height + 2.) * down.fraction;
+                    let step = step - Vec3::Z * descent * down.fraction;
                     if (step - start).truncate().length_squared()
                         > (next - start).truncate().length_squared() + 0.0001
                     {
@@ -562,11 +589,7 @@ impl Player {
             self.velocity.z -= gravity * FIXED_DT * 0.5;
         }
         // Only supported walking follows small downward steps; airborne players keep their arc.
-        let distance = if was_ground && !jump {
-            STEP_HEIGHT + 2.
-        } else {
-            2.
-        };
+        let distance = if was_ground && !jump { GROUND_SNAP } else { 2. };
         let down = world.body_trace(self.feet, self.feet - Vec3::Z * distance);
         self.grounded = !down.start_solid
             && down.fraction < 1.
@@ -695,6 +718,35 @@ fn zero(n: &f32) -> bool {
 fn vec3_z(mut v: Vec3, z: f32) -> Vec3 {
     v.z = z;
     v
+}
+
+fn ground_friction(velocity: Vec2, requested_speed: f32) -> Vec2 {
+    let speed = velocity.length();
+    if speed == 0. || (requested_speed == 0. && speed < 1.) {
+        return Vec2::ZERO;
+    }
+    // Let a lightly tilted Vita stick move even when its speed cap is below
+    // the PC keyboard's stop-speed floor. Full input and coasting use 50.
+    let stop = if requested_speed > 0. {
+        STOP_SPEED.min(requested_speed)
+    } else {
+        STOP_SPEED
+    };
+    let drop = speed.max(stop) * GROUND_FRICTION * FIXED_DT;
+    velocity * ((speed - drop).max(0.) / speed)
+}
+
+fn accelerate(velocity: Vec2, wish: Vec2, cap: f32, rate: f32) -> Vec2 {
+    let magnitude = wish.length();
+    if magnitude == 0. {
+        return velocity;
+    }
+    let direction = wish / magnitude;
+    let speed = magnitude * cap;
+    // Cap only the component the input asks for. Don't brake an existing
+    // launch or erase velocity perpendicular to the requested direction.
+    let available = (speed - velocity.dot(direction)).max(0.);
+    velocity + direction * available.min(speed * rate * FIXED_DT)
 }
 
 fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
@@ -929,6 +981,127 @@ mod tests {
     }
     fn floor() -> World {
         World::fixture(&[(vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.))])
+    }
+    #[test]
+    fn dry_jump_arc_and_run_momentum_survive_releasing_the_run_modifier() {
+        let world = floor();
+        for (initial_x, wish, expected_reach) in
+            [(0., Vec2::ZERO, 0.), (RUN_SPEED, Vec2::X, 320.)]
+        {
+            let mut player = Player::spawn(&world, Vec3::Z * (EYE_HEIGHT + 0.04)).unwrap();
+            player.velocity.x = initial_x;
+            let start = player.feet;
+            let mut apex = 0_f32;
+            let mut landing_tick = 0;
+            for tick in 1..=130 {
+                player.tick(
+                    &world,
+                    Controls {
+                        wish,
+                        jump: tick == 1,
+                        ..Default::default()
+                    },
+                );
+                apex = apex.max(player.feet.z - start.z);
+                if player.grounded {
+                    landing_tick = tick;
+                    break;
+                }
+            }
+            assert!((apex - 100.).abs() < 0.05, "{apex}");
+            assert_eq!(landing_tick, 120);
+            assert!((player.feet.x - start.x - expected_reach).abs() < 0.05);
+            assert_eq!((player.jumps, player.landings), (1, 1));
+        }
+    }
+
+    #[test]
+    fn dry_takeoff_adds_impulse_and_air_acceleration_preserves_lateral_velocity() {
+        let world = floor();
+        let mut player = Player::spawn(&world, Vec3::Z * (EYE_HEIGHT + 0.04)).unwrap();
+        player.velocity = vec3(0., 80., -30.);
+        player.tick(
+            &world,
+            Controls {
+                wish: Vec2::X,
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!((player.velocity.x - 400. * FIXED_DT).abs() < 0.001);
+        assert_eq!(player.velocity.y, 80.);
+        assert!((player.velocity.z - (370. - 800. * FIXED_DT)).abs() < 0.001);
+        // A second input edge in midair is not a double jump.
+        player.tick(
+            &world,
+            Controls {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(player.jumps, 1);
+    }
+
+    #[test]
+    fn dry_ground_friction_matches_full_input_and_coasting_without_a_stick_dead_zone() {
+        assert_eq!(ground_friction(Vec2::X * 100., 104.), Vec2::X * 95.);
+        assert_eq!(ground_friction(Vec2::X * 20., 0.), Vec2::X * 17.5);
+        assert_eq!(ground_friction(Vec2::X * 0.5, 0.), Vec2::ZERO);
+        let world = floor();
+        let mut player = Player::spawn(&world, Vec3::Z * (EYE_HEIGHT + 0.04)).unwrap();
+        for _ in 0..120 {
+            player.tick(
+                &world,
+                Controls {
+                    wish: Vec2::X * 0.01,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!((player.velocity.x - 1.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn dry_slope_walkability_changes_at_point_seven() {
+        for (normal_z, walkable) in [(0.69_f32, false), (0.71_f32, true)] {
+            let slope = (1. - normal_z * normal_z).sqrt() / normal_z;
+            let world = World::slope_fixture(slope);
+            let eye = Vec3::Z * (EYE_HEIGHT + 15. * slope + 0.1);
+            let mut player = Player::spawn(&world, eye).unwrap();
+            assert_eq!(player.grounded, walkable);
+            player.tick(
+                &world,
+                Controls {
+                    jump: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(player.jumps, u64::from(walkable));
+        }
+    }
+
+    #[test]
+    fn automatic_step_can_clear_a_thirty_unit_riser_but_not_thirty_two() {
+        for (height, stepped) in [(30., true), (32., false)] {
+            let world = World::fixture(&[
+                (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
+                (vec3(50., -100., 0.), vec3(500., 100., height)),
+            ]);
+            let mut player = Player::spawn(&world, Vec3::Z * (EYE_HEIGHT + 0.04)).unwrap();
+            for _ in 0..90 {
+                player.tick(
+                    &world,
+                    Controls {
+                        wish: Vec2::X,
+                        ..Default::default()
+                    },
+                );
+                assert!(world.body_clear(player.feet));
+            }
+            assert!(player.grounded);
+            assert_eq!(player.feet.x > 50., stepped);
+            assert!((player.feet.z - if stepped { height } else { 0. }).abs() < 0.1);
+        }
     }
     #[test]
     fn brisk_walking_speed_and_running_are_stable() {

@@ -2528,9 +2528,13 @@ impl World {
     }
     #[cfg(test)]
     pub fn ramp_fixture() -> Self {
+        Self::slope_fixture(0.5)
+    }
+    #[cfg(test)]
+    pub fn slope_fixture(rise_per_unit: f32) -> Self {
         let mut world = Self::fixture(&[(vec3(-200., -300., -1000.), vec3(500., 300., 1000.))]);
         std::sync::Arc::get_mut(&mut world.static_geometry).unwrap().hulls[0].planes.push(Plane {
-            normal: vec3(-0.5, 0., 1.).normalize(),
+            normal: vec3(-rise_per_unit, 0., 1.).normalize(),
             distance: 0.,
         });
         world
