@@ -94,6 +94,42 @@ fn contact_occurs_once_at_authored_frame_and_stops_on_death() {
     }
 }
 #[test]
+fn forced_duel_hit_keeps_victim_and_recoil_even_with_alice_closer() {
+    let mut red = piece(Kind::Pawn);
+    let mut white = Piece::new(Kind::Pawn, Vec3::X * 65., 0., 1., 10);
+    white.white = true;
+    let foe = white.target(912);
+    assert_eq!(foe.half.x, 16.);
+    assert_eq!(red.target(0).half.x, 24.);
+    let mut out = Feedback::default();
+    for _ in 0..65 {
+        red.update_duel(1. / 120., &floor(), vec3(35., 0., 48.), &[foe], Some(foe), &Clips, &mut out);
+    }
+    assert_eq!(out.damage, 0.);
+    assert_eq!(out.actor_hits.len(), 1);
+    let hit = out.actor_hits[0];
+    assert_eq!((hit.id, hit.damage, hit.kind), (912, 20., DamageKind::Other));
+    assert!(hit.knockback.x > 40.);
+    white.hit(hit);
+    let old = white.feet;
+    tick(&mut white, &floor(), Vec3::ZERO, 1, 120);
+    assert!(white.feet.x > old.x);
+}
+
+#[test]
+fn bishop_tracking_reaches_beyond_the_raw_range_field_once() {
+    let mut bishop = piece(Kind::Bishop);
+    bishop.set(Phase::Beam);
+    let foe = Target { id: 912, center: vec3(680., 0., 54.), half: Vec3::splat(18.) };
+    let mut out = Feedback::default();
+    for _ in 0..100 {
+        bishop.update_duel(1. / 120., &floor(), Vec3::ZERO, &[foe], Some(foe), &Clips, &mut out);
+    }
+    assert_eq!(out.actor_hits.len(), 1);
+    assert_eq!((out.actor_hits[0].id, out.actor_hits[0].damage, out.actor_hits[0].kind),
+        (912, 8., DamageKind::Other));
+}
+#[test]
 fn knight_blocks_front_but_rear_energy_and_recovery_are_vulnerable() {
     let mut p = piece(Kind::Knight);
     let mut attack = hit(25., DamageKind::Knife);

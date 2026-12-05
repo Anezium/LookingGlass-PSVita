@@ -3,6 +3,8 @@ use crate::collision::World;
 use macroquad::prelude::*;
 pub(crate) mod navigation;
 pub(crate) mod pain;
+pub(crate) mod perception;
+pub(crate) mod projectile;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
@@ -28,6 +30,9 @@ pub enum DamageKind {
     Knife,
     Cards,
     Electric,
+    Poison,
+    Acid,
+    Impale,
     Fire,
     FireSword,
     Ice,
@@ -116,6 +121,33 @@ pub fn contact_box(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Opt
     let wall = ctx.world.sweep_except(start, end, half, Some(candidate.0));
     (!wall.start_solid && candidate.1 < wall.fraction).then_some(candidate)
 }
+/// Radius contact is independent of the direct hit. The inner region uses the
+/// native unconditional visibility gate, with a different fraction for Alice.
+pub(crate) fn splash(
+    ctx: &Context<'_>,
+    origin: Vec3,
+    direct: Option<usize>,
+    radius: f32,
+    damage: f32,
+    impulse: f32,
+    kind: DamageKind,
+    out: &mut Feedback,
+) {
+    if radius <= 0. || damage <= 0. { return; }
+    for body in ctx.targets {
+        if Some(body.id) == direct { continue; }
+        let delta = body.center - origin;
+        let distance = delta.length();
+        if distance >= radius { continue; }
+        let inner = if body.id == crate::dice::ALICE { 0.25 } else { 0.5 };
+        if distance >= radius * inner {
+            let wall = ctx.world.sweep_except(origin, body.center, Vec3::ZERO, Some(body.id));
+            if wall.start_solid || wall.fraction < 1. { continue; }
+        }
+        let falloff = 1. - distance / radius;
+        out.strike(body.id, damage * falloff, delta.normalize_or_zero() * impulse * falloff, kind);
+    }
+}
 pub(crate) fn segment_box(start: Vec3, end: Vec3, center: Vec3, half: Vec3) -> Option<f32> {
     let delta = end - start;
     let mut near: f32 = 0.;
@@ -197,6 +229,8 @@ pub struct Feedback {
     pub damage: f32,
     pub impulse: Vec3,
     pub summon_hits: Vec<Hit>,
+    #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), serde(skip_serializing_if = "Vec::is_empty"))]
+    pub(crate) actor_hits: Vec<Hit>,
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
 }
@@ -209,9 +243,11 @@ impl Feedback {
                 kind,
                 knockback: impulse / 2.5,
             });
-        } else {
+        } else if id == crate::dice::ALICE {
             self.damage += damage;
             self.impulse += impulse;
+        } else {
+            self.actor_hits.push(Hit { id, damage, kind, knockback: impulse });
         }
     }
 }

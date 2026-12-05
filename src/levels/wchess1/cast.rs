@@ -118,6 +118,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Actor>> {
                 e.get("scale").and_then(|s| s.parse().ok()).unwrap_or(1.),
                 BASE + id * 4 + instance,
             );
+            p.white = !red;
             p.active = class != "func_spawn" && name != "pawn_npc2";
             p.script_wait = !red || name == "red_knight_bully";
             result.push(Actor {
@@ -409,53 +410,26 @@ impl Realm {
                 .foe
                 .as_ref()
                 .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
-            let foe = forced.or_else(|| {
-                roster
-                    .iter()
-                    .filter(|r| {
-                        r.1 != a.white && r.2 && r.4 && r.3.center.distance(a.piece.feet) < 600.
-                    })
-                    .min_by(|x, y| {
-                        x.3.center
-                            .distance(a.piece.feet)
-                            .total_cmp(&y.3.center.distance(a.piece.feet))
-                    })
-            });
-            // Explicit duels win over proximity. Otherwise red pieces may choose Alice.
-            let foe = foe.filter(|f| {
-                a.white
-                    || forced.is_some()
-                    || f.3.center.distance(a.piece.feet) < c.player.eye().distance(a.piece.feet)
-            });
-            a.piece.notarget = if foe.is_some() {
-                false
-            } else {
-                c.notarget || a.white
-            };
-            a.piece.opponents.summon = if foe.is_none() && !a.white {
-                c.summon
-            } else {
-                None
-            };
+            let candidates: Vec<_> = roster.iter()
+                .filter(|r| r.1 != a.white && r.2 && r.4)
+                .map(|r| r.3)
+                .collect();
+            a.piece.white = a.white;
+            a.piece.notarget = c.notarget || a.white;
+            a.piece.opponents.summon = if a.white { None } else { c.summon };
             a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
             let mut f = Feedback::default();
-            a.piece.update(
+            a.piece.update_duel(
                 dt,
                 c.world,
-                foe.map_or(c.player.eye(), |f| f.3.center),
+                c.player.eye(),
+                &candidates,
+                forced.map(|f| f.3),
                 &self.data,
                 &mut f,
             );
-            if let Some(v) = foe {
-                if f.damage > 0. {
-                    hits.push(Hit {
-                        id: v.3.id,
-                        damage: f.damage,
-                        kind: DamageKind::Other,
-                        knockback: Vec3::ZERO,
-                    });
-                }
-            } else if !a.white {
+            hits.extend(f.actor_hits);
+            if !a.white {
                 out.damage += f.damage;
                 out.impulse += f.impulse;
                 out.summon_hits.extend(f.summon_hits);
@@ -463,7 +437,7 @@ impl Realm {
             out.sounds.extend(f.sounds);
             out.spatial_sounds.extend(f.spatial_sounds);
             if a.counted && a.piece.active && a.piece.health > 0. && !a.piece.script_wait {
-                let target = foe.map_or(c.player.eye(), |f| f.3.center);
+                let target = forced.map_or(c.player.eye(), |f| f.3.center);
                 let sight = c
                     .world
                     .sweep(a.piece.target(a.id()).center, target, Vec3::splat(0.5));
