@@ -127,8 +127,8 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(3.)?;
     println!("RETURN {:?} teleports {}", r.player.feet, r.teleports);
     r.walk_xy(vec2(-3600., 1100.))?;
-    r.walk_xy(vec2(-3600., 1700.))?;
-    r.navigate(vec3(-3800., 1900., -384.))?;
+    // Cross the return basin on a physics-input path. The old tape waded
+    // straight into a shoreline corner before it allowed the planner to steer.
     r.navigate(vec3(-3920., 2300., -280.))?;
     r.walk(vec3(-3968., 2560., -232.), false)?;
     r.walk(vec3(-3968., 2624., -232.), false)?;
@@ -151,4 +151,24 @@ pub fn drive(r: &mut Route) -> Result<()> {
         "Route missed Cards or combat"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_strict_chain_reaches_the_fortress_within_the_slime_budget() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let (legs, arrival) = crate::campaign_route::chain(
+            &mut assets, 0..2, crate::powerups::Difficulty::Normal, true, false,
+        )?;
+        let authored = &crate::campaign_route::LEGS[1];
+        assert!(legs[1].hazard_ticks <= authored.slime);
+        assert_eq!(legs[1].teleports, authored.portals);
+        assert!(arrival.world.body_clear(arrival.player.feet));
+        assert!(arrival.stats.copies(1) > 0);
+        Ok(())
+    }
 }
