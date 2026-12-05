@@ -33,10 +33,12 @@ struct Gain {
     duration: f32,
     previous: f32,
     scene: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    get_smart: bool,
 }
 impl Default for Gain {
     fn default() -> Self {
-        Self { from: 1., to: 1., previous: 1., elapsed: 0., duration: 0., scene: false }
+        Self { from: 1., to: 1., previous: 1., elapsed: 0., duration: 0., scene: false, get_smart: false }
     }
 }
 impl Gain {
@@ -59,6 +61,13 @@ impl Gain {
         } else {
             self.ramp(self.previous);
         }
+    }
+    fn get_smart(&mut self) {
+        if self.get_smart { return; }
+        self.get_smart = true;
+        // Start_GetSmart at fortress2.scr:836. The restore lines in the
+        // demonstration, reset, solve and skip paths are commented out.
+        self.ramp(0.3);
     }
     fn valid(self) -> bool {
         [self.from, self.to, self.previous].into_iter().all(|v| (0. ..=1.).contains(&v))
@@ -95,6 +104,7 @@ impl SavedMusic {
         }
     }
     pub(super) fn scene(&mut self, active: bool) { self.gain.scene(active); }
+    pub(super) fn get_smart(&mut self) { self.gain.get_smart(); }
     pub(super) fn score(&mut self, value: f32) {
         if value.is_finite() && value > 0. { self.action = (self.action + value).min(80.); }
     }
@@ -152,5 +162,27 @@ mod tests {
         restored.scene(false);
         restored.advance(1., false);
         assert_eq!(restored.gain(), 0.875);
+    }
+
+    #[test]
+    fn get_smart_gain_is_latched_and_resumes_without_restarting() {
+        let mut d = SavedMusic::default();
+        d.get_smart();
+        d.advance(1., false);
+        assert_eq!(d.gain(), 0.65);
+        let mut loaded: SavedMusic = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        loaded.validate().unwrap();
+        loaded = loaded.restore();
+        loaded.get_smart(); // still in the puzzle when the visit resumes
+        loaded.advance(1., false);
+        assert!((loaded.gain() - 0.3).abs() < 1e-6);
+        // Scene exit, skip, and later puzzle phases issue no restore command.
+        loaded.scene(false);
+        loaded.advance(5., false);
+        assert!((loaded.gain() - 0.3).abs() < 1e-6);
+        assert_eq!(SavedMusic::default().gain(), 1.);
+        let mut legacy = serde_json::to_value(d).unwrap();
+        legacy["gain"].as_object_mut().unwrap().remove("get_smart");
+        assert!(!serde_json::from_value::<SavedMusic>(legacy).unwrap().gain.get_smart);
     }
 }

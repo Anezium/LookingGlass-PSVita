@@ -556,7 +556,7 @@ pub(super) fn step_a_in_place(
                     hud_ops.push(HudOp::Announce(message.into()));
                 }
                 if let Some(sound) = events.sound {
-                    audio_step.effect(sound, None);
+                    audio_step.interaction_sound(sim.interactions, sound);
                 }
                 scopes.census(crate::phase_census::Region::Movers);
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]

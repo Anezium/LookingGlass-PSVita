@@ -1106,7 +1106,9 @@ struct Speaker {
 struct LevelAudio {
     music: BTreeMap<String, Music>,
     speakers: Vec<Speaker>,
+    triggered: BTreeMap<String, Vec<Speaker>>,
 }
+const GET_SMART_SPEAKERS: [&str; 3] = ["gs_sound3a", "gs_sound4a", "gs_sound5a"];
 
 // Small data-only lexer: quoted paths may contain spaces; // starts a comment outside quotes.
 fn words(line: &str) -> Result<Vec<String>> {
@@ -1233,10 +1235,16 @@ fn speaker_spec(
         .map(|s| s.parse::<u32>())
         .transpose()?
         .unwrap_or(0);
-    // Untoggled trigger-only speakers must remain silent without their level scripts.
     if !random && flags & 1 == 0 {
         return Ok(None);
     }
+    read_speaker(p, random, sound_key)
+}
+fn read_speaker(
+    p: &BTreeMap<String, String>,
+    random: bool,
+    sound_key: &str,
+) -> Result<Option<Speaker>> {
     let Some(path) = p.get(sound_key) else {
         return Ok(None);
     };
@@ -1342,6 +1350,15 @@ fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> 
             if let Some(mut s) = speaker_spec(p, class == "sound_randomspeaker", "noise")? {
                 let relocated = relocate_speaker(assets, &mut s);
                 add_map_speaker(&mut level.speakers, s, relocated);
+            } else if class == "sound_speaker"
+                && p.get("spawnflags").is_none_or(|f| f == "0")
+            {
+                if let Some(target) = p.get("targetname").filter(|n| !n.is_empty()) {
+                    if let Some(mut spec) = read_speaker(p, false, "noise")? {
+                        relocate_speaker(assets, &mut spec);
+                        level.triggered.entry(target.clone()).or_default().push(spec);
+                    }
+                }
             }
         }
     }
@@ -1716,6 +1733,7 @@ pub struct Audio {
     played_mood: Option<Mood>,
     mood_override: bool,
     emitters: Vec<Emitter>,
+    triggered: BTreeMap<String, Vec<Speaker>>,
     effects: Vec<Effect>,
     pending: Vec<Request>,
     missing: BTreeSet<String>,
@@ -1886,6 +1904,7 @@ impl Audio {
             played_mood: None,
             mood_override: false,
             emitters: Vec::new(),
+            triggered: BTreeMap::new(),
             effects: Vec::new(),
             pending: Vec::new(),
             missing: BTreeSet::new(),
@@ -1973,6 +1992,7 @@ impl Audio {
         self.acoustic_clock = 0.;
         self.room = 0.;
         self.emitters.clear();
+        self.triggered.clear();
         self.effects.clear();
         self.clips = vec![None; 4];
         self.world_clips.clear();
@@ -1983,6 +2003,7 @@ impl Audio {
     }
     fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) -> Result<()> {
         let spec = level_spec(assets, name, map)?;
+        self.triggered = spec.triggered;
         if assets.contains("global/sound0.txt") {
             self.sound_defaults = spatial::Defaults::parse(&String::from_utf8_lossy(&assets.read("global/sound0.txt")?))?;
         }
@@ -2290,6 +2311,18 @@ impl Audio {
     }
     pub fn world_effect_at(&mut self, path: &str, origin: Vec3) {
         self.queue(path, Some(origin), 1.);
+    }
+    fn trigger_speaker(&mut self, target: &str) {
+        if self.playback.is_none() { return; }
+        let Some(speakers) = self.triggered.get(target) else { return; };
+        for speaker in speakers.iter().take(128usize.saturating_sub(self.pending.len())) {
+            self.pending.push(Request {
+                path: speaker.path.clone(),
+                origin: Some(speaker.origin),
+                volume: speaker.volume,
+                distance: spatial::Range::from_min(speaker.radius),
+            });
+        }
     }
     pub fn animation(&mut self, cue: events::Cue) {
         // Health changes choose the context-appropriate cry even when Alice is
