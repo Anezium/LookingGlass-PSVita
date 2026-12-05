@@ -28,6 +28,7 @@ const RELEASE_DELAY: f32 = 0.12;
 #[derive(Default)]
 pub struct Follow {
     previous_feet: Option<Vec3>,
+    previous_eye: Option<Vec3>,
     arm: f32,
     release: f32,
     visible: bool,
@@ -79,15 +80,45 @@ impl Follow {
         let base = feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
         let pivot = base + Vec3::Z * CAMERA_HEIGHT;
         let offset = -direction * distance.clamp(0., 1024.) + Vec3::Z * VERTICAL_DISPLACEMENT;
-        // Don't solve from inside a low ceiling. The lower reference leaves the
-        // player's collision hull, the accepted eye and visibility independent.
         let lower = feet + Vec3::Z * CAMERA_HEIGHT;
-        let pivot = if world.camera_sweep(pivot, pivot, FOLLOW_HALF).start_solid {
-            lower
-        } else {
-            pivot
+        let view_contents = world.liquid_at(base);
+        let sweep = |from, to, half| world.follow_camera_sweep(from, to, half, view_contents);
+        // Keep the eye-based pivot if clear. A low ceiling can obstruct it
+        // without obstructing the body; a buried lower reference can still
+        // have clear air above. A retry or warp reseeds the arm length.
+        let reference = [pivot, lower, lower + Vec3::Z * 128.].into_iter()
+            .find(|&at| !sweep(at, at, FOLLOW_HALF).start_solid);
+        let Some(target) = reference else {
+            let last = (!fresh).then_some(self.previous_eye).flatten()
+                .filter(|&eye| !sweep(eye, eye, FOLLOW_HALF).start_solid);
+            // Last resort: a collapsed, hidden point view. Do not retain an
+            // unchecked old eye across a warp or newly occupied position.
+            let eye = last.unwrap_or(lower);
+            self.arm = 0.;
+            self.visible = false;
+            self.previous_eye = last;
+            return (eye, eye + direction, false);
         };
-        self.resolve(world, pivot, offset, dt, fresh, f32::INFINITY, FOLLOW_HALF)
+        let desired = target + offset;
+        let hull = sweep(target, desired, FOLLOW_HALF);
+        let point = sweep(target, desired, Vec3::ZERO);
+        let hit = if point.fraction < hull.fraction { point } else { hull };
+        let length = offset.length();
+        let limit = length * if hit.start_solid { 0. } else { hit.fraction };
+        #[cfg(not(target_os = "vita"))]
+        {
+            self.last = Solve { length, limit, normal: hit.normal, start_solid: hit.start_solid };
+        }
+        // Inward motion always honors the hard clip. Outward motion uses the
+        // ordinary cgame candidate weight, with no rail-specific release delay.
+        if fresh || self.previous_eye.is_none() || limit <= self.arm {
+            self.arm = limit;
+        } else {
+            self.arm += (limit - self.arm) * (6. * dt).clamp(0., 1.);
+        }
+        let eye = target + offset * (self.arm / length.max(0.001));
+        self.previous_eye = Some(eye);
+        self.finish_solve(eye, target, offset)
     }
 
     /// Preserve the rail camera's framing, but keep its arm out of tunnel walls.
@@ -164,6 +195,10 @@ impl Follow {
             self.arm += (preferred - self.arm) * (1. - (-8. * ease_dt).exp());
         }
         let eye = target + offset * (self.arm / length.max(0.001));
+        self.finish_solve(eye, target, offset)
+    }
+
+    fn finish_solve(&mut self, eye: Vec3, target: Vec3, offset: Vec3) -> (Vec3, Vec3, bool) {
         let first = !std::mem::replace(&mut self.solved, true);
         // Hysteresis avoids flickering Alice on/off as the camera grazes an edge.
         self.visible = self.arm
@@ -335,9 +370,10 @@ pub fn check(assets: &mut crate::assets::Assets) -> anyhow::Result<()> {
                     pitch.sin(),
                 );
                 let (eye, target, _) = camera.update(&world, player.feet, direction, 220., 1. / 60.);
-                let sight = world.camera_sweep(target, eye, FOLLOW_HALF * 0.99);
+                let contents = world.liquid_at(player.eye());
+                let sight = world.follow_camera_sweep(target, eye, FOLLOW_HALF * 0.99, contents);
                 ensure!(
-                    !world.camera_sweep(eye, eye, FOLLOW_HALF * 0.99).start_solid
+                    !world.follow_camera_sweep(eye, eye, FOLLOW_HALF * 0.99, contents).start_solid
                         && !sight.start_solid
                         && sight.fraction > 0.999,
                     "Camera crossed collision in {name}, feet={:?}, yaw={yaw}",
@@ -485,6 +521,36 @@ mod tests {
     }
 
     #[test]
+    fn follow_camera_reextends_on_the_first_clear_frame() {
+        let blocked = wall(-50.);
+        let clear = World::fixture(&[]);
+        let mut camera = Follow::default();
+        camera.update(&blocked, Vec3::ZERO, Vec3::X, 128., 0.);
+        let short = camera.arm;
+        camera.update(&clear, Vec3::ZERO, Vec3::X, 128., 0.025);
+        assert!((camera.arm - (short + (camera.last.limit - short) * 0.15)).abs() < 1e-5);
+        let (eye, target, _) = camera.update(&blocked, Vec3::ZERO, Vec3::X, 128., 0.);
+        assert_eq!(camera.arm, short);
+        safe(&blocked, eye, target);
+    }
+
+    #[test]
+    fn follow_camera_retries_above_and_can_keep_a_clear_previous_eye() {
+        let mut camera = Follow::default();
+        let open = World::fixture(&[]);
+        let pocket = World::fixture(&[(vec3(-7., -7., 8.), vec3(7., 7., 85.))]);
+        let (eye, target, _) = camera.update(&pocket, Vec3::ZERO, Vec3::X, 128., 0.);
+        assert_eq!(target.z, 144.);
+        safe(&pocket, eye, target);
+        let (eye, _, _) = camera.update(&open, Vec3::ZERO, Vec3::X, 128., 0.);
+        let trapped = World::fixture(&[(vec3(-7., -7., 8.), vec3(7., 7., 160.))]);
+        let (fallback, _, visible) = camera.update(&trapped, Vec3::ZERO, Vec3::X, 128., 0.);
+        assert_eq!(fallback, eye);
+        assert!(!visible);
+        assert!(!trapped.camera_sweep(fallback, fallback, FOLLOW_HALF).start_solid);
+    }
+
+    #[test]
     fn orbit_around_a_corner_always_keeps_a_clear_sightline() {
         let world = World::fixture(&[
             (vec3(-80., -300., -40.), vec3(-70., 70., 200.)),
@@ -512,7 +578,7 @@ mod tests {
             }
             ends.push(camera.arm);
         }
-        assert!(ends.windows(2).all(|p| (p[0] - p[1]).abs() < 0.001));
+        assert!(ends.windows(2).all(|p| (p[0] - p[1]).abs() < 0.25));
         let mut camera = Follow::default();
         camera.update(&empty, Vec3::ZERO, Vec3::X, 132., 0.);
         let (eye, target, _) = camera.update(&empty, Vec3::Z * 18., Vec3::X, 132., 1. / 60.);

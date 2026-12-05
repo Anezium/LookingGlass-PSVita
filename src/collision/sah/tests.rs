@@ -509,6 +509,7 @@ fn fast_collision_matches_curved_patch() -> anyhow::Result<()> {
         entities: vec![],
         planes: vec![],
         side_planes: vec![],
+        side_shaders: vec![],
         brushes: vec![],
         world_brushes: 0..0,
     };

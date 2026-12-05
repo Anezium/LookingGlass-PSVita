@@ -157,7 +157,7 @@ impl Hang {
     fn destination(&self, world: &World) -> Option<(Vec3, Vec3)> {
         let raised = vec3(self.start.x, self.start.y, self.top + 0.125);
         let end = raised + self.forward.extend(0.) * 28.;
-        let floor = world.body_trace(end, end - Vec3::Z * 2.);
+        let floor = world.ledge_pull_probe(end, end - Vec3::Z * 2.);
         if clear(world, self.start, raised)
             && clear(world, raised, end)
             && !floor.start_solid
@@ -175,7 +175,7 @@ impl Hang {
             let high =
                 vec3(self.start.x, self.start.y, self.top + 24.) + self.forward.extend(0.) * reach;
             let low = high - Vec3::Z * 42.;
-            let floor = world.body_trace(high, low);
+            let floor = world.ledge_pull_probe(high, low);
             if floor.start_solid || floor.all_solid || floor.fraction >= 1. || floor.normal.z < 0.65
             {
                 continue;

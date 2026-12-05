@@ -65,6 +65,7 @@ pub struct Bsp {
     pub world_surfaces: std::ops::Range<usize>,
     pub planes: Vec<Plane>,
     pub side_planes: Vec<usize>,
+    pub side_shaders: Vec<usize>,
     pub brushes: Vec<MapBrush>,
     pub world_brushes: std::ops::Range<usize>,
     pub world_min: Vec3,
@@ -226,13 +227,17 @@ impl Bsp {
                     distance: distance / length,
                 })
             }))?;
-        let side_planes = collect_exact(records(lumps[10], 8)?
-            .map(|s| {
-                let plane = count(s, 0)?;
-                ensure!(plane < planes.len(), "Invalid brush side plane");
-                ensure!(count(s, 4)? < shaders.len(), "Invalid brush side material");
-                Ok(plane)
-            }))?;
+        let sides = records(lumps[10], 8)?;
+        let mut side_planes = Vec::with_capacity(sides.len());
+        let mut side_shaders = Vec::with_capacity(sides.len());
+        for side in sides {
+            let plane = count(side, 0)?;
+            let shader = count(side, 4)?;
+            ensure!(plane < planes.len(), "Invalid brush side plane");
+            ensure!(shader < shaders.len(), "Invalid brush side material");
+            side_planes.push(plane);
+            side_shaders.push(shader);
+        }
         let brushes = collect_exact(records(lumps[11], 12)?
             .map(|s| {
                 let shader = count(s, 8)?;
@@ -302,6 +307,7 @@ impl Bsp {
             world_surfaces,
             planes,
             side_planes,
+            side_shaders,
             brushes,
             world_brushes,
             world_min,
@@ -566,6 +572,31 @@ mod tests {
     fn valid_empty_map() {
         assert!(Bsp::parse(&empty_map()).is_ok());
     }
+    #[test]
+    fn parses_side_shader_even_when_two_sides_share_a_plane() {
+        let mut b = empty_map();
+        let mut add = |lump: usize, bytes: &[u8]| {
+            let at = 12 + lump * 8;
+            let start = b.len();
+            b[at..at + 4].copy_from_slice(&(start as i32).to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+            start
+        };
+        add(0, &[0; 152]);
+        let mut plane = [0; 16];
+        plane[8..12].copy_from_slice(&1f32.to_le_bytes());
+        add(1, &plane);
+        let mut sides = [0; 16];
+        sides[12..16].copy_from_slice(&1i32.to_le_bytes());
+        let start = add(10, &sides);
+        let bsp = Bsp::parse(&b).unwrap();
+        assert_eq!(bsp.side_planes, [0, 0]);
+        assert_eq!(bsp.side_shaders, [0, 1]);
+        b[start + 12..start + 16].copy_from_slice(&2i32.to_le_bytes());
+        assert!(Bsp::parse(&b).unwrap_err().to_string().contains("side material"));
+    }
+
     #[test]
     fn validates_inline_models_and_fog_brush_references() {
         let mut b = empty_map();
