@@ -20,11 +20,11 @@ struct Source {
 }
 impl IndexedLights {
     pub(crate) fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
-        let names = |target: &str| map.entities.iter().any(|e| e.get("targetname").is_some_and(|s| s == target));
-        let key = [("cave_light1", "fortress1"), ("fd_dyn1", "fortress2"),
-            ("gym_dynamic1", "skool2"), ("theatre_dyn1", "skool1")]
-            .into_iter().find(|&(source, _)| names(source));
-        let Some((_, map_name)) = key else { return Ok(Self::default()); };
+        let map_name = ["fortress1", "fortress2", "skool1", "skool2"].into_iter().find(|map_name| {
+            map.entities.iter().filter_map(|e| e.get("targetname"))
+                .any(|target| reviewed(map_name, target).is_some())
+        });
+        let Some(map_name) = map_name else { return Ok(Self::default()); };
         let path = format!("maps/{map_name}.scr");
         if !a.contains(&path) { return Ok(Self::default()); }
         let bytes = a.read(&path)?;
@@ -95,6 +95,18 @@ fn reviewed(map: &str, name: &str) -> Option<(f32, u8, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_indexed_light_bindings_track_placed_targets_not_script_site_count() {
+        let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE") else { return; };
+        let mut a = Assets::open(std::path::Path::new(&base)).unwrap();
+        for (name, count) in [("fortress1", 1), ("fortress2", 2), ("skool1", 1), ("skool2", 3)] {
+            let map = Bsp::parse(&a.read(&format!("maps/{name}.bsp")).unwrap()).unwrap();
+            let lights = IndexedLights::load(&mut a, &map).unwrap();
+            assert_eq!(lights.sources.len(), count, "{name}");
+            assert!(lights.sources.iter().all(|s| lights.styles.contains_key(&s.style)), "{name}");
+        }
+    }
+
     #[test]
     fn only_audited_indexed_targets_are_bound_and_movers_have_distinct_owners() {
         assert_eq!(reviewed("fortress2", "fd_dyn10"), Some((192., 2, None)));
