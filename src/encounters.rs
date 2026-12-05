@@ -303,7 +303,10 @@ impl Encounters {
                     id: BASE + i,
                     feet,
                     grade,
-                    dead: health <= 0.,
+                    dead: match &a.enemy {
+                        Enemy::Ladybug(b) => b.death_finalized(),
+                        _ => health <= 0.,
+                    },
                 }
             })
             .collect()

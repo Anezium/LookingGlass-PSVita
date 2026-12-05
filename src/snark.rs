@@ -373,7 +373,6 @@ impl Snark {
                 if kind == Kind::Fire {
                     out.strike(id, 25., s.direction * 30., DamageKind::FireSword);
                 } else {
-                    self.acid.retain(|a| a.victim != id);
                     self.acid.push(Acid {
                         victim: id,
                         time: 0.,
@@ -639,7 +638,7 @@ impl Snark {
                 && self.rise_to.is_finite()
                 && self.tongue.is_none_or(|p| p.is_finite())
                 && self.shots.len() <= 4
-                && self.acid.len() <= 2,
+                && self.acid.len() <= 16,
             "Invalid Snark state"
         );
         ensure!(
@@ -668,12 +667,10 @@ impl Snark {
                 "Invalid Snark projectile"
             );
         }
-        ids.clear();
         for a in &self.acid {
             ensure!(
                 self.kind == Kind::Water
                     && matches!(a.victim, crate::dice::ALICE | crate::dice::SUMMON)
-                    && ids.insert(a.victim as u32)
                     && (0. ..1.).contains(&a.time)
                     && a.ticks < 3,
                 "Invalid Snark acid"
@@ -701,6 +698,27 @@ mod acid_parity {
             let mut out = Feedback::default();
             snark.projectiles(&w, eye, &mut out);
             assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 5. } else { 0. }, "step {step}");
+        }
+        assert!(snark.acid.is_empty());
+    }
+
+    #[test]
+    fn staggered_contacts_keep_independent_acid_ticks_after_restore() {
+        let w = World::fixture(&[]);
+        let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
+        let eye = vec3(32., 0., 20.);
+        for step in 0..=105 {
+            if matches!(step, 0 | 15) {
+                snark.shots.push(Shot { serial: step + 1, position: Vec3::ZERO, direction: Vec3::X, age: 0. });
+            }
+            if step == 20 {
+                snark = serde_json::from_slice(&serde_json::to_vec(&snark).unwrap()).unwrap();
+                snark.validate().unwrap();
+                assert_eq!(snark.acid.len(), 2);
+            }
+            let mut out = Feedback::default();
+            snark.projectiles(&w, eye, &mut out);
+            assert_eq!(out.damage, if matches!(step, 30 | 45 | 60 | 75 | 90 | 105) { 5. } else { 0. });
         }
         assert!(snark.acid.is_empty());
     }

@@ -4569,11 +4569,12 @@ impl NpcSim {
             .filter(|(_, a)| !self.registry_owns(a))
             .filter_map(|(id, a)| {
                 if let Some(p) = &a.resident {
+                    let grade = p.grade()?;
                     return p.active.then(|| crate::loot::Source {
                         id,
                         feet: p.position(),
-                        dead: p.health() <= 0.,
-                        grade: p.grade(),
+                        dead: p.death_finalized(),
+                        grade,
                     });
                 }
                 if let Some(p) = &a.clock {

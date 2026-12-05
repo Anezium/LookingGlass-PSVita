@@ -70,20 +70,41 @@ fn punch_extends_once_and_never_hits_through_cover() {
     assert_eq!(run(&mut g, &w, vec3(300., 0., 48.), 120).damage, 0.);
 }
 #[test]
-fn forms_cool_reheat_and_lock_during_attacks() {
+fn strict_ten_second_form_gates_and_lava_heals_once_per_second() {
     let mut g = actor();
     g.notarget = true;
-    run(&mut g, &floor(), Vec3::splat(10000.), 800);
+    run(&mut g, &floor(), Vec3::splat(10000.), 1200);
+    assert_eq!(g.form, 0);
+    run(&mut g, &floor(), Vec3::splat(10000.), 6);
     assert_eq!(g.form, 1);
-    run(&mut g, &floor(), Vec3::splat(10000.), 800);
+    run(&mut g, &floor(), Vec3::splat(10000.), 1206);
     assert_eq!(g.form, 2);
     let mut lava = floor();
     lava.add_liquid(vec3(-1000., -1000., 0.), vec3(1000., 1000., 20.), 8, None);
     g.set(Phase::Rock);
-    run(&mut g, &lava, Vec3::splat(10000.), 100);
+    g.health = 151.;
+    run(&mut g, &lava, Vec3::splat(10000.), 107);
+    assert_eq!(g.health, 151.);
+    run(&mut g, &lava, Vec3::splat(10000.), 1);
+    assert_eq!(g.health, 156.);
+    run(&mut g, &lava, Vec3::splat(10000.), 1092);
     assert_eq!(g.form, 2);
-    run(&mut g, &lava, Vec3::splat(10000.), 500);
+    assert_eq!(g.health, 200.);
+    run(&mut g, &lava, Vec3::splat(10000.), 6);
+    assert_eq!(g.form, 1);
+    run(&mut g, &lava, Vec3::splat(10000.), 1206);
     assert_eq!(g.form, 0);
+}
+
+#[test]
+fn crossing_medium_resets_form_dwell() {
+    let mut g = actor();
+    for in_lava in [false, true, false] {
+        for _ in 0..1199 {
+            g.advance_thermal(in_lava);
+        }
+        assert_eq!(g.form, 0);
+    }
 }
 #[test]
 fn fire_sword_immunity_pain_threshold_and_both_deaths() {
