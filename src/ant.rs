@@ -249,8 +249,10 @@ impl Ant {
         self.health = (self.health - hit.damage).max(0.);
         self.recoil.hit(hit.knockback, 100.);
         crate::electric::hit(&mut self.electric, hit);
-        // Repeated damage does not restart pain every frame and stunlock forever.
-        if self.phase != Phase::Pain || self.health == 0. {
+        let lethal = self.health == 0.;
+        let stagger = !lethal && self.phase != Phase::Pain
+            && crate::combat::pain::roll(&mut self.random, hit.damage, 20.);
+        if lethal || stagger {
             self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
             self.variant = self.random as usize % 3;
         }
@@ -258,16 +260,19 @@ impl Ant {
             self.frozen = hit.kind.means() == DamageKind::Ice;
             self.set(Phase::Dead);
             Some(self.sound(true))
-        } else {
-            if self.phase != Phase::Pain {
-                self.set(Phase::Pain);
-            }
+        } else if stagger {
+            self.set(Phase::Pain);
             Some(self.sound(false))
+        } else {
+            None
         }
     }
     fn sound(&self, death: bool) -> &'static str {
         let sounds = sounds(self.corporal);
         sounds[usize::from(death) * 3 + self.variant.min(2)]
+    }
+    fn retreat_health(&self) -> bool {
+        self.health < if self.corporal { 25. } else { 45. }
     }
     fn chance(&mut self) -> bool {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -527,7 +532,7 @@ impl Ant {
                 }
             }
             Phase::Idle | Phase::Chase if pursuing => {
-                if visible && self.health < 45. && distance < 400. && self.time > 0.5 {
+                if visible && self.retreat_health() && distance < 400. && self.time > 0.5 {
                     self.set(Phase::Retreat);
                 } else if visible
                     && facing
@@ -808,12 +813,34 @@ mod tests {
         serde_json::from_value::<Ant>(old).unwrap().validate().unwrap();
     }
     #[test]
+    fn corporal_retreats_below_25_and_musket_ant_below_45() {
+        for (corporal, boundary) in [(true, 25.), (false, 45.)] {
+            let mut a = Ant::new(1, corporal, Vec3::ZERO, 0.);
+            a.health = boundary;
+            assert!(!a.retreat_health());
+            a.health = boundary - 1.;
+            assert!(a.retreat_health());
+        }
+    }
+
+    #[test]
+    fn chip_damage_can_leave_the_ant_in_its_windup() {
+        let mut a = Ant::new(57, false, Vec3::ZERO, 0.);
+        a.set(Phase::Fire);
+        assert!(a.hit(hit(10., DamageKind::Other)).is_none());
+        assert!(a.hit(hit(10., DamageKind::Other)).is_none());
+        assert_eq!(a.phase, Phase::Fire);
+        assert!(a.hit(hit(20., DamageKind::Other)).is_some());
+        assert_eq!(a.phase, Phase::Pain);
+    }
+
+    #[test]
     fn scripted_ants_take_damage_without_starting_their_encounter() {
         let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
         a.script_wait = script_wait("centipede1", "ant_runner1");
         assert!(a.script_wait);
         assert_eq!(tick(&mut a, &floor(), vec3(75., 0., 48.), 5, 60).damage, 0.);
-        assert!(a.hit(hit(10., DamageKind::Other)).is_some());
+        assert!(a.hit(hit(20., DamageKind::Other)).is_some());
         assert_eq!(a.phase, Phase::Pain);
         let mut restored: Ant = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
         assert_eq!(
@@ -1021,7 +1048,7 @@ mod tests {
         for corporal in [false, true] {
             for kind in [DamageKind::Other, DamageKind::Ice] {
                 let mut a = Ant::new(1, corporal, Vec3::Z * 0.1, 0.);
-                assert!(a.hit(hit(10., DamageKind::Other)).is_some());
+                assert!(a.hit(hit(20., DamageKind::Other)).is_some());
                 a.time = 0.5;
                 a.hit(hit(10., DamageKind::Other));
                 assert_eq!(a.time, 0.5);

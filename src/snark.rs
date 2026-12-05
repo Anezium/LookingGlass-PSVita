@@ -340,8 +340,11 @@ impl Snark {
         let targets = self.opponents.bodies(eye);
         for acid in &mut self.acid {
             acid.time += STEP;
-            if acid.time >= 1. {
-                acid.time -= 1.;
+            // The native status ticks every five 20-Hz server frames.
+            if acid.time + 1e-7 >= 0.25 {
+                // Older saves can have nearly a second accumulated. Never
+                // catch up those old clocks by doing several ticks at once.
+                acid.time = 0.;
                 acid.ticks += 1;
                 if targets.iter().any(|t| t.id == acid.victim) {
                     out.strike(acid.victim, 5., Vec3::ZERO, DamageKind::Other);
@@ -367,17 +370,9 @@ impl Snark {
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             if let Some((id, _)) = hit {
-                out.strike(
-                    id,
-                    if kind == Kind::Fire { 25. } else { 5. },
-                    s.direction * 30.,
-                    if kind == Kind::Fire {
-                        DamageKind::FireSword
-                    } else {
-                        DamageKind::Other
-                    },
-                );
-                if kind != Kind::Fire {
+                if kind == Kind::Fire {
+                    out.strike(id, 25., s.direction * 30., DamageKind::FireSword);
+                } else {
                     self.acid.retain(|a| a.victim != id);
                     self.acid.push(Acid {
                         victim: id,
@@ -685,5 +680,28 @@ impl Snark {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod acid_parity {
+    use super::*;
+
+    #[test]
+    fn acid_contact_is_free_then_ticks_on_steps_30_60_and_90() {
+        let w = World::fixture(&[]);
+        let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
+        let eye = vec3(32., 0., 20.);
+        snark.shots.push(Shot { serial: 1, position: Vec3::ZERO, direction: Vec3::X, age: 0. });
+        let mut out = Feedback::default();
+        snark.projectiles(&w, eye, &mut out);
+        assert!(snark.shots.is_empty());
+        assert_eq!(out.damage, 0.);
+        for step in 1..=91 {
+            let mut out = Feedback::default();
+            snark.projectiles(&w, eye, &mut out);
+            assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 5. } else { 0. }, "step {step}");
+        }
+        assert!(snark.acid.is_empty());
     }
 }

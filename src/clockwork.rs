@@ -196,7 +196,6 @@ impl Automaton {
         self.health = (self.health - hit.damage).max(0.);
         self.opponents.demon |= hit.kind.is_demon();
         self.recoil.hit(hit.knockback, 500.);
-        self.pain = (self.pain + hit.damage).min(400.);
         self.memory = 3.;
         self.last_seen = self.feet - hit.knockback.normalize_or_zero() * 100.;
         if self.health == 0. {
@@ -211,8 +210,7 @@ impl Automaton {
                 ][self.variant],
             );
         }
-        if self.pain >= 65. && self.phase != Phase::Pain {
-            self.pain = 0.;
+        if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, 65.) {
             self.variant = (self.random() >> 16) as usize % 3;
             self.set(Phase::Pain);
             return Some(

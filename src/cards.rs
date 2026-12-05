@@ -370,9 +370,8 @@ impl Guard {
             self.set(Phase::Dead);
             return self.sound();
         }
-        self.pain += hit.damage;
-        if self.phase != Phase::Pain && (self.kind == Kind::Spade || self.pain >= 35.) {
-            self.pain = 0.;
+        let threshold = if self.kind == Kind::Spade { 20. } else { 35. };
+        if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, threshold) {
             self.variant = self.random() % 12;
             self.set(Phase::Pain);
             self.cooldown = 0.35;

@@ -98,6 +98,7 @@ fn knight_blocks_front_but_rear_energy_and_recovery_are_vulnerable() {
     let mut p = piece(Kind::Knight);
     let mut attack = hit(25., DamageKind::Knife);
     attack.knockback = -Vec3::X * 20.;
+    p.threatened(true);
     p.hit(attack);
     assert_eq!(p.health, 150.);
     assert_eq!(p.phase, Phase::BlockEnd);
@@ -105,6 +106,7 @@ fn knight_blocks_front_but_rear_energy_and_recovery_are_vulnerable() {
     assert_eq!(p.health, 125.);
     let mut p = piece(Kind::Knight);
     attack.knockback = Vec3::X * 20.;
+    p.threatened(true);
     p.hit(attack);
     assert_eq!(p.health, 125.);
     let mut p = piece(Kind::Knight);
@@ -188,4 +190,36 @@ fn malformed_states_are_rejected_before_clip_lookup() {
     p.variant = 0;
     p.feet.x = f32::NAN;
     assert!(p.validate().is_err());
+}
+
+#[test]
+fn knight_needs_active_guard_and_strict_45_degree_cone() {
+    for phase in [Phase::Idle, Phase::Chase, Phase::Block, Phase::BlockEnd] {
+        for degrees in [-46_f32, -45., -44., 0., 44., 45., 46.] {
+            let mut p = piece(Kind::Knight);
+            p.set(phase);
+            let angle = degrees.to_radians();
+            let mut attack = hit(10., DamageKind::Cards);
+            attack.knockback = -vec3(angle.cos(), angle.sin(), 0.);
+            p.hit(attack);
+            assert_eq!(p.health, if phase == Phase::Block && degrees.abs() < 45. { 150. } else { 140. },
+                "{phase:?}, {degrees} degrees");
+        }
+    }
+}
+
+#[test]
+fn chess_pieces_use_individual_pain_thresholds() {
+    for (kind, threshold) in [
+        (Kind::Pawn, 25.), (Kind::Knight, 50.), (Kind::Bishop, 90.), (Kind::Rook, 75.),
+    ] {
+        let mut p = piece(kind);
+        p.random = 57;
+        assert!(p.hit(hit(threshold * 0.5, DamageKind::Other)).is_none());
+        assert!(p.hit(hit(threshold * 0.5, DamageKind::Other)).is_none());
+        assert_eq!(p.phase, Phase::Idle);
+        p.health = kind.health(); // The Bishop's threshold exceeds its remaining health.
+        assert!(p.hit(hit(threshold, DamageKind::Other)).is_some());
+        assert_eq!(p.phase, Phase::Pain);
+    }
 }

@@ -313,19 +313,17 @@ impl Piece {
         self.opponents.demon |= hit.kind.is_demon();
         // Directional shield: the impact impulse travels toward the actor. Rear hits,
         // energy, splash and impacts lacking direction remain effective.
-        let front = hit
-            .knockback
-            .truncate()
-            .normalize_or_zero()
-            .dot(vec2(self.yaw.cos(), self.yaw.sin()))
-            < -0.5;
+        let incoming = -hit.knockback.truncate();
+        let ahead = incoming.dot(vec2(self.yaw.cos(), self.yaw.sin()));
+        // Compare with cos²(45°) = 1/2 without normalizing the impact vector.
+        let front = ahead > 0. && 2. * ahead * ahead > incoming.length_squared();
         let blockable = matches!(hit.kind.means(), DamageKind::Knife | DamageKind::Cards);
         if front
             && blockable
             && self.kind == Kind::Knight
             && !self.script_wait
-            && (self.phase == Phase::Block
-                || (self.block_cooldown == 0. && matches!(self.phase, Phase::Idle | Phase::Chase)))
+            && self.phase == Phase::Block
+            && self.time < 0.6
         {
             self.set(Phase::BlockEnd);
             self.block_cooldown = 2.;
@@ -333,13 +331,23 @@ impl Piece {
         }
         self.health = (self.health - hit.damage).max(0.);
         self.recoil.hit(hit.knockback, 100.);
-        if self.phase != Phase::Pain || self.health == 0. {
-            self.roll();
-        }
         if self.health == 0. {
+            self.roll();
             self.frozen = hit.kind.means() == DamageKind::Ice;
             self.set(Phase::Dead);
-        } else if self.phase != Phase::Pain {
+        } else {
+            let threshold = match self.kind {
+                Kind::Pawn => 25.,
+                Kind::Knight => 50.,
+                Kind::Bishop => 90.,
+                Kind::Rook => 75.,
+            };
+            if self.phase == Phase::Pain
+                || !crate::combat::pain::roll(&mut self.random, hit.damage, threshold)
+            {
+                return None;
+            }
+            self.roll();
             self.set(Phase::Pain);
         }
         Some(self.sound())

@@ -36,7 +36,8 @@ impl Grade {
         match self {
             Self::Small => 40.,
             Self::Medium => 20.,
-            _ => 10.,
+            Self::Large => 10.,
+            Self::Super => 5.,
         }
     }
     fn smaller(self) -> Option<Self> {
@@ -81,7 +82,8 @@ impl Loot {
                     && d.origin.is_finite()
                     && d.origin.abs().max_element() <= 100000.
                     && d.remaining > 0.
-                    && d.remaining <= d.grade.duration(),
+                    // Older saves may contain an already spawned ten-second Super drop.
+                    && d.remaining <= if d.grade == Grade::Super { 10. } else { d.grade.duration() },
                 "Invalid saved enemy drop"
             );
         }
@@ -239,6 +241,22 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn super_drop_steps_down_at_five_and_old_drops_remain_valid() {
+        let mut loot = Loot {
+            awarded: BTreeSet::from([1]),
+            drops: vec![Drop { id: 1, grade: Grade::Super, origin: Vec3::ZERO, remaining: 10. }],
+        };
+        loot.validate().unwrap();
+        assert_eq!(Grade::Super.duration(), 5.);
+        loot.drops[0].remaining = Grade::Super.duration();
+        loot.update(4.99);
+        assert_eq!(loot.drops[0].grade, Grade::Super);
+        loot.update(0.02);
+        assert_eq!(loot.drops[0].grade, Grade::Large);
+        assert!((loot.drops[0].remaining - 9.99).abs() < 1e-4);
+    }
+
     #[test]
     fn dropped_essence_is_reachable_from_a_step_after_reload() {
         let world = World::fixture(&[

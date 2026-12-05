@@ -123,11 +123,14 @@ fn fists_are_separate_swept_projectiles_and_do_not_retarget_a_missing_summon() {
 #[test]
 fn mass_pain_threshold_frozen_and_normal_deaths_preserve_outcome() {
     let mut p = clock();
+    p.random = 57;
     let mut h = hit(30., DamageKind::Knife);
     h.knockback = Vec3::X * 30.;
     p.hit(h);
     assert_eq!(p.phase, Phase::Idle);
     p.hit(hit(35., DamageKind::Cards));
+    assert_eq!(p.phase, Phase::Idle);
+    p.hit(hit(65., DamageKind::Cards));
     assert_eq!(p.phase, Phase::Pain);
     let v = p.variant;
     tick(&mut p, &floor(), Vec3::splat(10000.), 12, 120.);
