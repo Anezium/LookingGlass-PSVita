@@ -241,11 +241,24 @@ impl Ladybug {
         }
     }
     fn enter(&mut self, state: State) {
+        if state == State::Return && !self.route.is_empty() {
+            self.waypoint = (0..self.route.len()).min_by(|&a, &b| {
+                let distance = |i| self.spline_point(i).distance_squared(self.feet);
+                distance(a).total_cmp(&distance(b))
+            }).unwrap();
+        }
         self.state = state;
         self.time = 0.;
         self.released = false;
         self.return_wait = None;
         self.navigation.reset();
+    }
+    fn spline_point(&self, end: usize) -> Vec3 {
+        let to = self.route[end];
+        let from = self.route[(end + self.route.len() - 1) % self.route.len()];
+        let span = to - from;
+        if span.length_squared() < f32::EPSILON { return to; }
+        from + span * ((self.feet - from).dot(span) / span.length_squared()).clamp(0., 1.)
     }
     pub fn hit_attack(&mut self, hit: combat::Hit) -> Option<&'static str> {
         if self.health > 0. && hit.damage.is_finite() && hit.damage > 0. {
@@ -309,8 +322,10 @@ impl Ladybug {
             State::Dead if self.time < timing.death => {
                 (if self.armed_death { "death_hit_acorn" } else { "death_hit" }, self.time, false)
             }
-            State::Dead if self.landed.is_some() => {
-                ("death_land", self.time - self.landed.unwrap(), false)
+            State::Dead if self.death_finalized => {
+                let start = self.landed.unwrap_or(timing.death + 3.)
+                    .clamp(timing.death, timing.death + 3.);
+                ("death_land", (self.time - start).max(0.), false)
             }
             State::Dead => ("death_air", self.time - timing.death, true),
             _ => (
@@ -398,7 +413,7 @@ impl Ladybug {
             if self.carrying {
                 self.drop_acorn(world, timing.death_muzzle);
             }
-            if previous < timing.death && self.time >= timing.death && self.landed.is_none() {
+            if !self.frozen && previous < timing.death && self.time >= timing.death && self.landed.is_none() {
                 out.sounds.push(SOUNDS[3]);
             }
             if self.landed.is_none() {
@@ -410,15 +425,16 @@ impl Ladybug {
                 }
                 if hit.start_solid
                     || (hit.fraction < 1. && hit.normal.z > 0.5)
-                    || world.liquid_at(self.feet) != 0
                 {
                     self.landed = Some(self.time);
-                    out.sounds.push(SOUNDS[4]);
                 }
             }
             let air_start = if self.frozen { 0. } else { timing.death };
-            if self.time >= air_start && (self.landed.is_some() || self.time >= air_start + 3.) {
+            if !self.death_finalized && self.time >= air_start
+                && (self.landed.is_some() || self.time >= air_start + 3.)
+            {
                 self.death_finalized = true;
+                if !self.frozen { out.sounds.push(SOUNDS[4]); }
             }
             return;
         }
@@ -459,8 +475,12 @@ impl Ladybug {
                 }
             }
             _ => {
-                let pursue = self.carrying && observed.last_seen.is_some();
-                let patrol = if self.patrol_started {
+                let pursue = self.carrying && sees
+                    && (self.state != State::Return
+                        || self.return_wait.is_none() && self.time >= 12.);
+                let patrol = if self.state == State::Return && !self.route.is_empty() {
+                    self.spline_point(self.waypoint)
+                } else if self.patrol_started {
                     self.route.get(self.waypoint).copied().unwrap_or(self.home)
                 } else {
                     self.home
@@ -513,13 +533,11 @@ impl Ladybug {
                 if !pursue && next.distance(patrol) < 24. {
                     if self.state == State::Return {
                         self.return_wait = Some(0.);
-                    }
-                    if self.patrol_started && !self.route.is_empty() {
+                    } else if self.patrol_started && !self.route.is_empty() {
                         self.waypoint = (self.waypoint + 1) % self.route.len();
                     }
                 }
-                if sees
-                    && self.carrying
+                if pursue
                     && self.target(0).center.distance(eye) < 286.
                 {
                     self.enter(State::Attack);
@@ -1103,6 +1121,50 @@ mod tests {
         assert_eq!(landed, 1);
         assert!(b.landed.is_some() && b.feet.z >= -0.1);
         assert!(b.hit(10.).is_none());
+    }
+
+    #[test]
+    fn airborne_timeout_starts_the_landing_clip_and_cue_once() {
+        let mut world = World::fixture(&[]);
+        world.add_liquid(Vec3::splat(-2000.), Vec3::splat(2000.), 32, None);
+        let mut b = Ladybug::new(Vec3::Z * 300., 0., 1., vec![]);
+        b.die(false);
+        let timing = timing();
+        let mut land = 0;
+        for _ in 0..600 {
+            let feedback = b.advance(STEP, &world, Vec3::ZERO, timing);
+            land += feedback.sounds.iter().filter(|&&s| s == SOUNDS[4]).count();
+            if !b.death_finalized { assert_ne!(b.clip(timing).0, "death_land"); }
+        }
+        assert!(b.landed.is_none() && b.death_finalized);
+        assert_eq!(land, 1);
+        let (clip, age, _) = b.clip(timing);
+        assert_eq!(clip, "death_land");
+        assert!((age - (b.time - timing.death - 3.)).abs() < 0.00001);
+    }
+
+    #[test]
+    fn return_joins_the_nearest_path_segment_and_finishes_its_wait() {
+        let world = floor();
+        let mut b = Ladybug::new(vec3(0., 120., 240.), 0., 1.,
+            vec![vec3(-300., 0., 240.), vec3(300., 0., 240.)]);
+        b.patrol_started = true;
+        b.enter(State::Return);
+        for _ in 0..240 {
+            b.advance(STEP, &world, b.feet, timing());
+            if b.return_wait.is_some() { break; }
+            assert_eq!(b.state, State::Return);
+        }
+        assert!(b.return_wait.is_some() && b.feet.x.abs() < 1. && b.feet.y < 24.);
+        let at = b.feet;
+        for _ in 0..119 { b.advance(STEP, &world, at, timing()); }
+        assert_eq!(b.state, State::Return);
+        assert_eq!(b.feet, at);
+        for _ in 0..3 {
+            b.advance(STEP, &world, at, timing());
+            if b.state != State::Return { break; }
+        }
+        assert_eq!(b.state, State::Patrol);
     }
     #[test]
     fn bombs_and_blasts_cannot_damage_through_walls() {

@@ -5,6 +5,7 @@ use crate::{
     combat::{self, DamageKind},
 };
 const STEP: f32 = 1. / 120.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Action {
     Walk,
@@ -344,6 +345,33 @@ impl Battle {
             out.impulse += delta.with_z(0.).normalize_or_zero() * 200.;
         }
     }
+    fn stage_three_attack(&mut self, world: &World, enemy: Vec3, distance: f32) -> Action {
+        if distance >= 700. && self.roll(70) {
+            return Action::Spit;
+        }
+        // CAN_JUMP_TO_ENEMY uses a supported walk to the enemy. Probe with the same
+        // hull and step rules as the live actor, without moving it or drawing RNG.
+        let mut feet = self.pose.translation;
+        let steps = (distance / 32.).ceil().max(1.) as usize;
+        let stride = (enemy - feet).with_z(0.) / steps as f32;
+        for _ in 0..steps {
+            let next = combat::walk_body(world, feet, stride, Vec3::splat(96.));
+            if (next - feet - stride).truncate().length_squared() > 0.01 {
+                return Action::Spit;
+            }
+            feet = next;
+        }
+        if (enemy.z - feet.z).abs() > 18. { return Action::Spit; }
+        if distance >= 400. {
+            return if self.roll(40) { Action::Charge } else { Action::Walk };
+        }
+        match self.cycle {
+            0 => Action::Strike,
+            1 => Action::Ready,
+            _ => Action::Larvae,
+        }
+    }
+
     fn move_toward(&mut self, w: &World, delta: Vec3, speed: f32) {
         let dir = delta.with_z(0.).normalize_or_zero();
         for angle in [0., 0.65, -0.65, 1.1, -1.1] {
@@ -491,21 +519,15 @@ impl Battle {
                         .fraction
                         >= 0.99;
                     if sight {
-                        let action = if distance < 400. {
-                            if self.stage == 3 {
-                                match self.cycle {
-                                    0 => Action::Strike,
-                                    1 => Action::Ready,
-                                    _ => Action::Larvae,
-                                }
-                            } else if self.stage == 2 && distance >= 300. && !self.roll(75) {
+                        let action = if self.stage == 3 {
+                            self.stage_three_attack(c.world, c.player.feet, distance)
+                        } else if distance < 400. {
+                            if self.stage == 2 && distance >= 300. && !self.roll(75) {
                                 Action::Walk
                             } else {
                                 Action::Ready
                             }
-                        } else if self.stage == 3 && distance > 700. && self.roll(70) {
-                            Action::Spit
-                        } else if self.stage == 3 || self.stage == 2 && self.roll(20) {
+                        } else if self.stage == 2 && self.roll(20) {
                             Action::Charge
                         } else if self.stage == 1 && self.roll(20) {
                             Action::Ready
@@ -712,6 +734,20 @@ fn self_time_cross(old: f32, dt: f32, t: f32) -> bool {
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+
+    #[test]
+    fn stage_three_rejects_an_unsupported_path_before_drawing_for_charge() {
+        let start = Vec3::Z * 0.03125;
+        let mut battle = Battle::new(Transform { translation: start, rotation: Quat::IDENTITY });
+        let enemy = start + Vec3::X * 500.;
+        let gap = World::fixture(&[(vec3(-200., -200., -20.), vec3(200., 200., 0.))]);
+        let seed = battle.random;
+        assert_eq!(battle.stage_three_attack(&gap, enemy, 500.), Action::Spit);
+        assert_eq!(battle.random, seed);
+        let floor = World::fixture(&[(vec3(-200., -200., -20.), vec3(700., 200., 0.))]);
+        assert!(matches!(battle.stage_three_attack(&floor, enemy, 500.), Action::Charge | Action::Walk));
+        assert_eq!(battle.random, seed.wrapping_mul(1664525).wrapping_add(1013904223));
+    }
 
     fn spit() -> Battle {
         let mut b = Battle::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });

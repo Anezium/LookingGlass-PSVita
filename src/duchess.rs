@@ -531,7 +531,7 @@ impl Duchess {
             self.state.shots.clear();
             self.state.bursts.clear();
             Some("sound/character/duchess/death.wav")
-        } else if self.state.action != Action::Pain
+        } else if !matches!(self.state.action, Action::Pain | Action::Bite)
             && combat::pain::roll(&mut self.state.pain_rng, damage, 50.)
         {
             self.action(Action::Pain);
@@ -1987,14 +1987,24 @@ mod tests {
         assert_eq!(f.damage, 15.);
     }
     #[test]
-    fn interrupted_grab_releases_control_and_toss_resumes_physics() {
+    fn head_bite_accepts_damage_and_completes_each_cue_before_returning_to_chase() {
         let mut d = boss();
+        let world = floor();
+        let mut player = Player::new(Vec3::X * 65.);
+        let mut feedback = Feedback::default();
         d.action(Action::Bite);
         assert!(d.controlled());
-        d.hit(51.);
-        assert!(!d.controlled());
-        d.action(Action::Bite);
-        d.state.clock = 3.3;
+        let hit = d.hit_outcome(51.);
+        assert_eq!(hit.accepted, 51.);
+        assert_eq!(hit.sound, None);
+        assert!(d.controlled());
+        for _ in 0..500 {
+            d.step(&world, &mut player, &mut feedback);
+            if d.state.action != Action::Bite { break; }
+        }
+        assert_eq!(d.state.action, Action::Chase);
+        assert_eq!(feedback.damage, 15.);
+        assert!(player.velocity.z > 0.);
         assert!(!d.controlled());
     }
     #[test]
