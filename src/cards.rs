@@ -119,6 +119,13 @@ pub struct Shot {
     pub age: f32,
     pub victim: usize,
 }
+impl Shot {
+    pub(crate) fn light(&self) -> crate::lighting::Light {
+        // Heart and Spade projectile TIKs declare the same server dlight.
+        crate::lighting::Light::server_projectile(self.position, vec3(1., 0.2, 0.2), 150.)
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Impact {
     pub position: Vec3,
@@ -152,6 +159,8 @@ pub struct Guard {
     last_seen: Vec3,
     random: u32,
     serial: u32,
+    #[serde(default, skip_serializing_if = "combat::navigation::Detour::inactive")]
+    detour: combat::navigation::Detour,
 }
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -182,6 +191,7 @@ impl Guard {
             last_seen: feet,
             random: seed as u32,
             serial: 0,
+            detour: Default::default(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -476,6 +486,12 @@ impl Guard {
         });
     }
     pub fn step(&mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback) {
+        self.step_with_paths(world, eye, rig, out, None);
+    }
+    pub(crate) fn step_with_paths(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        graph: Option<&combat::navigation::pth::Graph>,
+    ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
         self.projectiles(world, eye, out);
@@ -636,13 +652,35 @@ impl Guard {
                 }
                 if movement.truncate().length() > 50. {
                     let stride = rig.speed(self.kind.model(), self.clip()) * STEP * self.scale;
+                    let half = self.target(0).half;
                     let dir = movement.with_z(0.).normalize_or_zero();
+                    if self.phase != Phase::Flee {
+                        if let Some(graph) = graph {
+                            let direct = combat::walk_body(world, self.feet, dir * stride, half);
+                            if self.detour.has_waypoints() || direct == self.feet {
+                                let approach = self.feet + movement;
+                                let goal = world.actor_footing(approach, Vec3::Z * half.z, half, 128.);
+                                if let Some(goal) = goal {
+                                    let next = self.detour.authored_step(
+                                        world, graph, self.feet, goal, half, stride, STEP,
+                                    );
+                                    if next != self.feet {
+                                        self.feet = next;
+                                        return;
+                                    }
+                                }
+                            }
+                            if direct != self.feet {
+                                self.feet = direct;
+                                return;
+                            }
+                        }
+                    } else {
+                        self.detour.clear();
+                    }
                     for angle in [0., 0.65, -0.65, 1.1, -1.1] {
                         let next = combat::walk_body(
-                            world,
-                            self.feet,
-                            Quat::from_rotation_z(angle) * dir * stride,
-                            self.target(0).half,
+                            world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half,
                         );
                         if (next - self.feet).truncate().length_squared() > 0.0001 {
                             self.feet = next;
@@ -734,7 +772,8 @@ impl Guard {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.feet.is_finite()
+            self.detour.valid()
+                && self.feet.is_finite()
                 && self.yaw.is_finite()
                 && (0.01..=10.).contains(&self.scale)
                 && (0. ..=self.kind.health()).contains(&self.health)

@@ -31,6 +31,7 @@ mod imp_spawns;
 mod magma_art;
 mod magma_check;
 mod route_threats;
+mod lights;
 mod resident;
 pub mod resident_check;
 mod resident_spawns;
@@ -372,6 +373,7 @@ struct ModelData {
     ambient_art_free: bool,
     card_cut: Option<crate::dismember::Recipe>,
     card_muzzle: Option<(usize, Vec3)>,
+    actor_light: Option<lights::ActorLight>,
     ladybug_timing: Option<crate::ladybug::Timing>,
     events: crate::animation_events::Model,
     def: crate::assets::Parsed<Definition>,
@@ -630,6 +632,10 @@ impl ModelData {
         let visual_radius = clips.values().flat_map(|a| &a.frames)
             .map(|f| f.min.abs().max(f.max.abs()).length())
             .fold(0., f32::max) + 128.;
+        let events = crate::animation_events::Model::load(assets, &path)?;
+        let actor_light = lights::ActorLight::load(
+            assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events,
+        )?;
         Ok(Self {
             mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
             visual_radius,
@@ -638,6 +644,7 @@ impl ModelData {
             mouth_rig: crate::facial::Rig::new(&skeleton, &Default::default()),
             ambient_art_free: false,
             card_muzzle,
+            actor_light,
             card_cut: if name == "cardguard_spade" {
                 Some(crate::dismember::card::recipe(assets)?)
             } else {
@@ -648,7 +655,7 @@ impl ModelData {
             } else {
                 None
             },
-            events: crate::animation_events::Model::load(assets, &path)?,
+            events,
             def,
             meta,
             skeleton,
@@ -2537,6 +2544,7 @@ pub(crate) struct NpcSim {
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
+    paths: Option<combat::navigation::pth::Graph>,
     clock_ambushes: Vec<clock_spawns::Ambush>,
     imp_ambushes: Vec<imp_spawns::Ambush>,
     chess_ambushes: Vec<chess_spawns::Ambush>,
@@ -2957,6 +2965,12 @@ impl Npcs {
         let mut models = Vec::new();
         let mut indices = BTreeMap::new();
         let unique: BTreeSet<_> = spawns.iter().map(|s| &s.model).collect();
+        let paths = if unique.iter().any(|model| crate::cards::Kind::from_model(model).is_some()) {
+            let path = format!("maps/{name}.pth");
+            if assets.contains(&path) {
+                combat::navigation::pth::Graph::parse(&assets.read(&path)?).ok()
+            } else { None }
+        } else { None };
         for model in unique {
             let mut extra = spawns
                 .iter()
@@ -3219,6 +3233,7 @@ impl Npcs {
                 garden,
                 actors,
                 resident_ambushes,
+                paths,
                 actor_world,
                 resident_initial,
                 chess_ambushes,
@@ -4211,12 +4226,13 @@ impl NpcSim {
             let _controller = profile::controller(kind, &world.npc_profile, true);
             actor.ground(dt, world, &self.models[actor.model].meta);
             if let Some(p) = &mut actor.resident {
-                p.update(
+                p.update_with_paths(
                     dt,
                     world,
                     eye,
                     self.models[actor.model].as_ref(),
                     &mut feedback,
+                    self.paths.as_ref(),
                 );
                 actor.yaw = p.yaw();
                 continue;
@@ -4436,13 +4452,7 @@ impl NpcSim {
                         resident::Body::Card(g) => g
                             .shots
                             .iter()
-                            .map(|s| crate::lighting::Light {
-                                position: s.position,
-                                color: vec3(1., 0.2, 0.2),
-                                radius: 150.,
-                                only_models: false,
-                                flare: false,
-                            })
+                            .map(crate::cards::Shot::light)
                             .collect::<Vec<_>>(),
                         resident::Body::Snark(g) if g.kind == crate::snark::Kind::Fire => g
                             .shots
@@ -4459,27 +4469,22 @@ impl NpcSim {
                     }),
             )
             .chain(self.actors.iter().filter_map(|a| {
-                let p = a.resident.as_ref()?;
-                let resident::Body::Card(g) = &p.body else {
-                    return None;
-                };
                 let data = self.models[a.model].as_ref();
-                if !p.active
-                    || g.kind != crate::cards::Kind::Heart
-                    || !(g.phase == crate::cards::Phase::Charge
-                        || (g.phase == crate::cards::Phase::Slam
-                            && g.time < 44. * data.clips[g.clip()].frame_time))
+                let light = data.actor_light.as_ref()?;
+                if self.scene_hidden.contains(&a.spawn.name)
+                    || self.registry_owns(a) || self.legacy_owns(a)
+                    || (a.spawn.hidden && !a.story_visible)
+                    || a.guide.as_ref().is_some_and(|g| !g.visible())
                 {
                     return None;
                 }
-                let tag = crate::clockwork::Rig::tag(data, g.clip(), g.time, "tag_barrel");
-                Some(crate::lighting::Light {
-                    position: g.feet + Quat::from_rotation_z(g.yaw) * tag.translation * g.scale,
-                    color: vec3(1., 0.2, 0.2),
-                    radius: 100.,
-                    only_models: false,
-                    flare: false,
-                })
+                if let Some(p) = &a.resident {
+                    return match &p.body {
+                        resident::Body::Card(g) if p.active => light.card(data, g),
+                        _ => None,
+                    };
+                }
+                light.torch(data, a)
             }))
             .collect()
     }
