@@ -515,6 +515,11 @@ impl State {
             if d.kind == 1 {
                 d.shield = 0.35;
             }
+            // D23: the catch-fire gate precedes the health debit.
+            if let Some(means) = FireMeans::from_hit(hit.kind) {
+                let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Alice };
+                self.ignition.try_start(Receiver::Actor, combat::blood_enabled(), means, source);
+            }
             d.recoil.hit(hit.knockback, [150., 200., 400.][d.kind]);
             d.health = (d.health - hit.damage).max(0.);
             if d.health == 0. {
@@ -522,10 +527,6 @@ impl State {
                 d.frozen = hit.kind.means() == combat::DamageKind::Ice;
                 d.set(Phase::Dead);
                 return;
-            }
-            if let Some(means) = FireMeans::from_hit(hit.kind) {
-                let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Alice };
-                self.ignition.try_start(Receiver::Actor, true, means, source);
             }
             if hit.damage >= [35., 40., 75.][d.kind] {
                 d.set(Phase::Pain);
@@ -547,6 +548,13 @@ impl State {
                 d.health > 0. && !matches!(d.phase, Phase::Appear | Phase::Dead | Phase::Vanish)
             })
             .map(Demon::target)
+    }
+    /// Live demon health while one is on the field.
+    pub fn summon_health(&self) -> Option<f32> {
+        self.demon
+            .as_ref()
+            .filter(|d| !matches!(d.phase, Phase::Dead | Phase::Vanish))
+            .map(|d| d.health)
     }
     pub fn ally_target(&self) -> Option<Target> {
         self.target()
@@ -1745,6 +1753,39 @@ mod tests {
     fn encoded(s: &State) -> serde_json::Value {
         serde_json::to_value(s).unwrap()
     }
+    /// D23 + D21: one fire hit on Alice and her demon starts two independent
+    /// burns. The demon's waits through Deadtime; Alice's does not.
+    #[test]
+    fn simultaneous_victims_burn_independently_across_deadtime_and_reload() {
+        use crate::powerups::reaction::FireSource;
+        let world = floor();
+        let ctx = Context { world: &world, targets: &[] };
+        let eye = Vec3::Z * 60.;
+        let hit = Hit { id: SUMMON, damage: 10., kind: combat::DamageKind::FireSword, knockback: Vec3::ZERO };
+        let mut s = demon(1);
+        let mut alice = crate::inventory::Stats::default();
+        s.hit(hit);
+        alice.weapon_damage(Hit { id: crate::dice::ALICE, ..hit });
+        assert_eq!(s.ignition.source(), Some(FireSource::Alice));
+        assert_eq!(s.demon.as_ref().unwrap().health, 90.);
+        assert_eq!(alice.sanity(), 90.);
+        // Time stopped for 0.2 s: the shifted demon burn waits.
+        for _ in 0..24 {
+            s.advance_timed(STEP, false, &ctx, eye, &data());
+        }
+        alice.update(0.2);
+        assert_eq!(s.demon.as_ref().unwrap().health, 90.);
+        assert!((alice.sanity() - 89.4).abs() < 1e-4);
+        // Save inside the stop, then thaw on both copies.
+        let mut restored: State = serde_json::from_value(encoded(&s)).unwrap();
+        for _ in 0..6 {
+            s.advance_timed(STEP, true, &ctx, eye, &data());
+            restored.advance_timed(STEP, true, &ctx, eye, &data());
+        }
+        assert!((s.demon.as_ref().unwrap().health - 89.7).abs() < 1e-4);
+        assert_eq!(encoded(&s), encoded(&restored));
+    }
+
     #[test]
     fn watch_freezes_summons_and_their_bolts_but_thrown_dice_keep_rolling() {
         let world = floor();

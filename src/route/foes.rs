@@ -51,8 +51,9 @@ impl Route {
             n.activate_levels(&self.interactions.levels);
             n.notarget(self.stats.ignores_alice());
             n.level_patrols(&self.interactions.levels);
+            n.victim_health(crate::snark::VictimHealth { alice: Some(self.stats.sanity()), summon: None });
             let f = n.update(if busy {0.} else {dt}, &self.world, self.player.eye());
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }
@@ -88,7 +89,7 @@ impl Route {
                 )
             });
         }
-        self.stats.damage(feedback.damage);
+        self.stats.feedback_damage(&feedback);
         self.player.knockback(feedback.impulse);
         self.damage += feedback.damage;
         for event in events.story {
@@ -118,7 +119,7 @@ impl Route {
         for g in &mut self.guards {
             g.notarget = ignored;
             let f = g.advance(world_dt, &self.world, eye, timing);
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }

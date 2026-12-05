@@ -61,6 +61,141 @@ impl DamageKind {
         }
     }
 }
+/// `com_blood`. Retail defaults it on; with it off nothing catches fire.
+static BLOOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn blood_enabled() -> bool {
+    BLOOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The preference owner binds this to the `com_blood` setting.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_blood(on: bool) {
+    BLOOD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Who a contact is credited to. Retail keeps the attacker apart from the
+/// entity that delivered the damage: a summoned demon's strike is not the
+/// Player's, even though Alice threw the dice. Actor and world attackers
+/// join when their producers publish contacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attacker {
+    Alice,
+    Summon,
+}
+
+/// The entity class that delivered a contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inflictor {
+    /// A swing, bite or touch by the attacker's own body.
+    Body,
+    /// A launched projectile, including fragments and thrown blades.
+    Projectile,
+    /// Radius damage from an explosion or burst.
+    Blast,
+    /// Older producers that flattened the contact before this contract.
+    Unknown,
+}
+
+/// C3 contact: one delivery of damage to one victim, as the attacker's
+/// simulation published it. It is independent of any receiver's sound.
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    pub victim: usize,
+    pub attacker: Attacker,
+    /// Published for the C3 consumers still to land (marks, noise, AI);
+    /// no shipping receiver reads it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub inflictor: Inflictor,
+    /// Means of damage as delivered, before summon kinds collapse to means of death.
+    pub kind: DamageKind,
+    /// Requested amount after skill scaling, before the receiver's gates.
+    pub damage: f32,
+    pub knockback: Vec3,
+    /// World contact point and the surface normal facing the attacker, when known.
+    pub point: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    /// BSP surface flags at the contact. Zero for a body contact, and zero
+    /// until a world-contact producer publishes them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub surface_flags: u32,
+}
+impl Contact {
+    /// Alice's weapons credit demon kinds to the summon and every other kind to Alice.
+    pub fn from_alice(hit: Hit, inflictor: Inflictor) -> Self {
+        Self {
+            victim: hit.id,
+            attacker: if hit.kind.is_demon() { Attacker::Summon } else { Attacker::Alice },
+            inflictor,
+            kind: hit.kind,
+            damage: hit.damage,
+            knockback: hit.knockback,
+            point: None,
+            normal: None,
+            surface_flags: 0,
+        }
+    }
+    pub fn at(mut self, point: Vec3, normal: Vec3) -> Self {
+        if point.is_finite() {
+            self.point = Some(point);
+        }
+        if let Some(n) = normal.try_normalize() {
+            self.normal = Some(n);
+        }
+        self
+    }
+    /// The legacy receiver input. Receivers that predate the contract take this.
+    pub fn hit(&self) -> Hit {
+        Hit { id: self.victim, damage: self.damage, kind: self.kind, knockback: self.knockback }
+    }
+}
+
+/// What the receiver did with a contact. Acceptance and sentient pain are
+/// facts of the receiver's state, never inferred from a returned sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HitOutcome {
+    /// Health actually removed.
+    pub accepted: f32,
+    /// A living sentient receiver took positive damage through its pain handler.
+    pub pain: bool,
+    /// A shield, armour or immunity refused the damage.
+    pub blocked: bool,
+    pub sound: Option<&'static str>,
+}
+impl HitOutcome {
+    /// Receivers that report only a sound: before C3 a sound meant accepted pain.
+    /// Kept for controllers that have no silent or audible-but-blocked branch.
+    pub fn from_sound(damage: f32, sound: Option<&'static str>) -> Self {
+        Self {
+            accepted: if sound.is_some() { damage } else { 0. },
+            pain: sound.is_some(),
+            blocked: false,
+            sound,
+        }
+    }
+    /// Health removal with a measured before/after pair.
+    pub fn debit(before: f32, after: f32, sound: Option<&'static str>) -> Self {
+        let accepted = (before - after).max(0.);
+        Self { accepted, pain: accepted > 0., blocked: false, sound }
+    }
+    pub fn blocked(sound: Option<&'static str>) -> Self {
+        Self { accepted: 0., pain: false, blocked: true, sound }
+    }
+    /// fgame `10021f20`: positive Actor pain adds a quarter of the damage to
+    /// the Player attacker's combat score. Summons, blocks and refused hits add nothing.
+    pub fn music_score(&self, contact: &Contact) -> f32 {
+        if self.pain
+            && !self.blocked
+            && contact.attacker == Attacker::Alice
+            && !contact.kind.is_demon()
+            && contact.damage.is_finite()
+            && contact.damage > 0.
+        {
+            contact.damage * 0.25
+        } else {
+            0.
+        }
+    }
+}
+
 /// Velocity imparted by damage, kept independently of AI steering and saved.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Recoil {
@@ -233,8 +368,24 @@ pub struct Feedback {
     pub(crate) actor_hits: Vec<Hit>,
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
+    /// Typed strikes on Alice whose means can ignite her. Their amounts are
+    /// also in `damage`, so a merge that predates this field debits the same total.
+    #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), serde(skip_serializing_if = "Vec::is_empty"))]
+    pub(crate) player_hits: Vec<Hit>,
 }
 impl Feedback {
+    /// Merge another owner's feedback, keeping every typed field.
+    pub(crate) fn absorb(&mut self, f: Feedback) {
+        self.will_drain += f.will_drain;
+        self.cue_sounds.extend(f.cue_sounds);
+        self.damage += f.damage;
+        self.impulse += f.impulse;
+        self.summon_hits.extend(f.summon_hits);
+        self.actor_hits.extend(f.actor_hits);
+        self.sounds.extend(f.sounds);
+        self.spatial_sounds.extend(f.spatial_sounds);
+        self.player_hits.extend(f.player_hits);
+    }
     pub fn strike(&mut self, id: usize, damage: f32, impulse: Vec3, kind: DamageKind) {
         if id == crate::dice::SUMMON {
             self.summon_hits.push(Hit {
@@ -246,6 +397,9 @@ impl Feedback {
         } else if id == crate::dice::ALICE {
             self.damage += damage;
             self.impulse += impulse;
+            if damage.is_finite() && damage > 0. && crate::powerups::reaction::FireMeans::from_hit(kind).is_some() {
+                self.player_hits.push(Hit { id, damage, kind, knockback: impulse });
+            }
         } else {
             self.actor_hits.push(Hit { id, damage, kind, knockback: impulse });
         }

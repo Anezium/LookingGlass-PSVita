@@ -11,9 +11,11 @@ pub(crate) enum FireSource {
     Alice,
     Demon,
     Actor(usize),
+    /// A hostile actor whose producer publishes the means but not its identity.
+    Enemy,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FireMeans {
     Lava,
     Fire,
@@ -24,16 +26,21 @@ pub(crate) enum FireMeans {
 }
 
 impl FireMeans {
+    /// The six catch-fire means of fgame's damage dispatch. Lava arrives
+    /// through the liquid clock, not a weapon kind. No producer in the port
+    /// publishes `fire_blockable` yet; it keeps its own probability row.
     pub(crate) fn from_hit(kind: DamageKind) -> Option<Self> {
         Some(match kind {
             DamageKind::Fire => Self::Fire,
             DamageKind::Blunderbuss => Self::Cannon,
             DamageKind::FireSword | DamageKind::DemonFire => Self::FireSword,
+            // The Eyestaff beam and comet carry `meansofdeath eyebeam`.
+            DamageKind::EyeStaff => Self::EyeBeam,
             _ => return None,
         })
     }
 
-    fn probability(self) -> f32 {
+    pub(crate) fn probability(self) -> f32 {
         match self {
             Self::Lava | Self::Cannon | Self::FireSword => 1.,
             Self::EyeBeam => 0.05,
@@ -79,6 +86,9 @@ struct Fire {
 }
 
 impl Ignition {
+    /// Start a burn when the gate passes. `com_blood` and the strict draw
+    /// `(rand & 32767) / 32768 < p` come before every immunity gate, so a
+    /// refused hit still consumes the draw.
     pub(crate) fn try_start(
         &mut self, receiver: Receiver, blood: bool, means: FireMeans, source: FireSource,
     ) {
@@ -140,6 +150,11 @@ impl Ignition {
 
     pub(crate) fn burning(&self) -> bool {
         self.active.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source(&self) -> Option<FireSource> {
+        self.active.as_ref().map(|fire| fire.source)
     }
 }
 
@@ -244,6 +259,16 @@ impl PainState {
         self.cooldown = 0.;
     }
 
+    /// Port guard for REVIEW-W2 P2-4: a ledge or script hold resets the action
+    /// layer, so a pain already playing on it ends there and cannot lock
+    /// movement after the hold. A pain requested during the hold has not
+    /// started; it waits for the action layer. The reaction cooldown stays.
+    pub(crate) fn release_for_hold(&mut self) {
+        if self.current.is_some_and(|p| p.elapsed > 0.) {
+            self.current = None;
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (0. ..=2.5).contains(&self.cooldown)
             && self.current.is_none_or(|p| (0. ..=p.clip.duration() + 1e-5).contains(&p.elapsed))
@@ -276,6 +301,51 @@ mod tests {
         assert_eq!(actor.advance(0.05, Liquid::Dry, Receiver::Actor).next().unwrap().damage, 0.3);
         assert!(actor.advance(10., Liquid::Dry, Receiver::Actor).count() > 0);
         assert!(!actor.burning());
+    }
+
+    /// A seed whose next CRT draw is exactly `draw`.
+    fn seed_for(draw: u32) -> u32 {
+        (0..u32::MAX).find(|s| crate::dice::crt_draw(&mut s.clone()) == draw).unwrap()
+    }
+
+    #[test]
+    fn catch_fire_gate_is_a_strict_unit_threshold_behind_com_blood() {
+        for (means, p) in [
+            (FireMeans::Lava, 1.), (FireMeans::Cannon, 1.), (FireMeans::FireSword, 1.),
+            (FireMeans::Fire, 0.2), (FireMeans::FireBlockable, 0.2), (FireMeans::EyeBeam, 0.05),
+        ] {
+            assert_eq!(means.probability(), p);
+            // `(rand & 32767) / 32768 < p`: the last draw below p ignites, the first at or above does not.
+            let first_refused = (p * 32768_f32).ceil() as u32;
+            let start = |draw: u32, blood: bool| {
+                let mut b = Ignition { active: None, seed: seed_for(draw) };
+                b.try_start(Receiver::Actor, blood, means, FireSource::Alice);
+                b.burning()
+            };
+            assert!(start(first_refused - 1, true), "{means:?} below its threshold");
+            if first_refused <= 32767 {
+                assert!(!start(first_refused, true), "{means:?} at its threshold");
+            }
+            assert!(!start(0, false), "{means:?} with com_blood off");
+        }
+        assert_eq!(FireMeans::from_hit(DamageKind::EyeStaff), Some(FireMeans::EyeBeam));
+        assert_eq!(FireMeans::from_hit(DamageKind::DemonFire), Some(FireMeans::FireSword));
+        assert_eq!(FireMeans::from_hit(DamageKind::Knife), None);
+        assert_eq!(FireMeans::from_hit(DamageKind::OnFire), None, "a burn never re-ignites itself");
+    }
+
+    #[test]
+    fn active_fire_keeps_its_first_attacker_until_expiry() {
+        let mut b = Ignition::default();
+        b.try_start(Receiver::Actor, true, FireMeans::FireSword, FireSource::Actor(4));
+        b.try_start(Receiver::Actor, true, FireMeans::Cannon, FireSource::Alice);
+        assert_eq!(b.source(), Some(FireSource::Actor(4)));
+        let ticks: Vec<_> = b.advance(10., Liquid::Dry, Receiver::Actor).collect();
+        assert!(ticks.iter().all(|t| t.source == FireSource::Actor(4) && t.damage == 0.3));
+        assert!(!b.burning());
+        // A later hit after expiry may start a new fire with its own attacker.
+        b.try_start(Receiver::Actor, true, FireMeans::Cannon, FireSource::Alice);
+        assert_eq!(b.source(), Some(FireSource::Alice));
     }
 
     #[test]

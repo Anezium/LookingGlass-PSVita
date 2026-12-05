@@ -24,6 +24,15 @@ pub(super) enum Kind {
     Comet,
     Cannon,
 }
+impl Kind {
+    /// D21: `fx_eyestaff_spiral` (`ignore_deadtime 0`), `prj_eyestaff_comet`
+    /// and `prj_blunderbuss` all opt out of the Deadtime shift.
+    pub(super) fn deadtime(self) -> crate::powerups::Deadtime {
+        match self {
+            Self::Spiral | Self::Comet | Self::Cannon => crate::powerups::Deadtime::Exempt,
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub(super) struct Shot {
     pub id: u32,
@@ -258,7 +267,7 @@ impl State {
         ctx: &Context<'_>,
         owner: Target,
         pose: Transform,
-        _stopped: bool,
+        stopped: bool,
         mut wallet: Option<&mut Stats>,
     ) -> Events {
         let mut out = Events::default();
@@ -293,6 +302,9 @@ impl State {
                 }
             }
             for p in &mut self.shots {
+                if p.kind.deadtime().waits(stopped) {
+                    continue;
+                }
                 let t = step.min(p.life() - p.age).max(0.);
                 let end = p.position + p.velocity * t as f32;
                 let half = if p.kind == Kind::Cannon {

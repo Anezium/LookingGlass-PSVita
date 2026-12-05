@@ -455,6 +455,7 @@ impl Realm {
                 out.damage += f.damage;
                 out.impulse += f.impulse;
                 out.summon_hits.extend(f.summon_hits);
+                out.player_hits.extend(f.player_hits);
             }
             out.sounds.extend(f.sounds);
             out.spatial_sounds.extend(f.spatial_sounds);

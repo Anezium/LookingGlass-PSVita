@@ -3268,6 +3268,9 @@ impl Npcs {
     pub fn summon(&mut self, target: Option<combat::Target>) {
         self.sim.summon(target)
     }
+    pub fn victim_health(&mut self, health: crate::snark::VictimHealth) {
+        self.sim.victim_health(health)
+    }
     pub fn provoke_summon(&mut self, id: usize) {
         self.sim.provoke_summon(id)
     }
@@ -4326,6 +4329,7 @@ impl NpcSim {
                 );
                 actor.yaw = guard.yaw;
                 feedback.summon_hits.extend(events.summon_hits);
+                feedback.player_hits.extend(events.player_hits);
                 feedback.damage += events.damage;
                 feedback.impulse += events.impulse;
                 feedback.spatial_sounds.extend(
@@ -4529,6 +4533,14 @@ impl NpcSim {
         for (id, actor) in self.actors.iter_mut().enumerate() {
             if let Some(p) = &mut actor.chess {
                 p.threatened(threatens(&p.target(id)));
+            }
+        }
+    }
+    /// Health of the bodies Snark acid can hold, for the HP < 1 cutoff (D30).
+    pub fn victim_health(&mut self, health: crate::snark::VictimHealth) {
+        for p in self.actors.iter_mut().filter_map(|a| a.resident.as_mut()) {
+            if let resident::Body::Snark(b) = &mut p.body {
+                b.victim_health = health;
             }
         }
     }

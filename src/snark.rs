@@ -117,6 +117,24 @@ pub struct Shot {
     pub direction: Vec3,
     pub age: f32,
 }
+/// Live health of the bodies an acid glob can stick to, supplied by the
+/// owning scene before each step. `None` means the scene did not publish it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VictimHealth {
+    pub alice: Option<f32>,
+    pub summon: Option<f32>,
+}
+impl VictimHealth {
+    fn of(&self, id: usize) -> Option<f32> {
+        if id == crate::dice::ALICE {
+            self.alice
+        } else if id == crate::dice::SUMMON {
+            self.summon
+        } else {
+            None
+        }
+    }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Acid {
     victim: usize,
@@ -149,6 +167,9 @@ pub struct Snark {
     fall: f32,
     rise_to: f32,
     ranged_tongue: bool,
+    /// D30 input; not saved because the scene republishes it every frame.
+    #[serde(skip)]
+    pub victim_health: VictimHealth,
 }
 impl Snark {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -176,6 +197,7 @@ impl Snark {
             fall: 0.,
             rise_to: feet.z,
             ranged_tongue: false,
+            victim_health: VictimHealth::default(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -338,6 +360,12 @@ impl Snark {
         tally!("snark_projectile_calls", 1);
         tally!("snark_projectile_target_scans", 1);
         let targets = self.opponents.bodies(eye);
+        let health = self.victim_health;
+        // D30: fgame `0x100ffe3e`-`0x100ffeab` ends an attachment whose victim
+        // is dead or below one point of health, without a further pulse.
+        let living = |id: usize| {
+            targets.iter().any(|t| t.id == id) && health.of(id).is_none_or(|h| h >= 1.)
+        };
         for acid in &mut self.acid {
             acid.time += STEP;
             // The native status ticks every five 20-Hz server frames.
@@ -346,13 +374,12 @@ impl Snark {
                 // catch up those old clocks by doing several ticks at once.
                 acid.time = 0.;
                 acid.ticks += 1;
-                if targets.iter().any(|t| t.id == acid.victim) {
+                if living(acid.victim) {
                     out.strike(acid.victim, 5., Vec3::ZERO, DamageKind::Other);
                 }
             }
         }
-        self.acid
-            .retain(|a| a.ticks < 3 && targets.iter().any(|t| t.id == a.victim));
+        self.acid.retain(|a| a.ticks < 3 && living(a.victim));
         let kind = self.kind;
         self.shots.retain_mut(|s| {
             let end = s.position + s.direction * kind.speed() * STEP;

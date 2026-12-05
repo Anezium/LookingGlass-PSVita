@@ -140,6 +140,65 @@ pub struct State {
     pub stopped: f32,
     pub recharge: f32,
 }
+/// D21 Deadtime eligibility of one owner's deadlines and animation clock.
+///
+/// fgame `10066b40` handles `ignore_deadtime [flag]` with an inverted-sense
+/// field: no argument or `0` keeps the entity out of the queue shift that
+/// fgame `100927d0`-`10092934` applies when the Watch stops time. Every
+/// authored use in the retail archives is one of those two forms. An owner
+/// with no `ignore_deadtime` line is shifted: its deadlines wait for thaw.
+/// The client `no_deadtime` emitter directive is a different clock and does
+/// not decide gameplay eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deadtime {
+    /// Deadlines and animation wait while time is stopped.
+    Shifted,
+    /// `ignore_deadtime` or `ignore_deadtime 0`: keeps running on real time.
+    Exempt,
+}
+impl Deadtime {
+    /// Policy from the argument of an `ignore_deadtime` line.
+    #[cfg(test)]
+    pub fn from_ignore_deadtime(argument: Option<&str>) -> Self {
+        match argument.map(str::trim) {
+            None | Some("") => Self::Exempt,
+            Some(a) if a.parse::<f32>().is_ok_and(|v| v == 0.) => Self::Exempt,
+            Some(_) => Self::Shifted,
+        }
+    }
+    /// Seconds this owner advances in a frame of `real` seconds whose
+    /// unfrozen portion is `world` (zero while stopped, the thawed tail on expiry).
+    pub fn advance(self, real: f32, world: f32) -> f32 {
+        match self {
+            Self::Exempt => real,
+            Self::Shifted => world.clamp(0., real.max(0.)),
+        }
+    }
+    /// Whole-step owners: true when a step must wait while time is stopped.
+    pub fn waits(self, stopped: bool) -> bool {
+        self == Self::Shifted && stopped
+    }
+}
+
+/// Live owners and their authored policy, checked against the retail TIKIs
+/// by `deadtime_classes_follow_retail_ignore_deadtime_lines`.
+#[cfg(test)]
+pub(crate) const DEADTIME_CLASSES: &[(&str, &str, Deadtime)] = &[
+    ("Alice and her burn", "models/alice.tik", Deadtime::Exempt),
+    ("thrown knife", "models/prj_knife.tik", Deadtime::Exempt),
+    ("playing card", "models/w_playingcard.tik", Deadtime::Exempt),
+    ("card carrier", "models/prj_cardmirv.tik", Deadtime::Exempt),
+    ("croquet ball", "models/croquetball.tik", Deadtime::Exempt),
+    ("jacks", "models/prj_jacks.tik", Deadtime::Exempt),
+    ("jack bomb fuse", "models/prj_jackbomb.tik", Deadtime::Exempt),
+    ("thrown dice", "models/w_throwndice.tik", Deadtime::Exempt),
+    ("Eyestaff comet", "models/prj_eyestaff_comet.tik", Deadtime::Exempt),
+    ("Blunderbuss shot", "models/prj_blunderbuss.tik", Deadtime::Exempt),
+    ("Hatter syringe", "models/prj_syringe.tik", Deadtime::Exempt),
+    ("Hatter teacup", "models/prj_teacup.tik", Deadtime::Shifted),
+    ("Demon Dice demon and its burn", "models/c_demon_normal.tik", Deadtime::Shifted),
+];
+
 /// World-owned events resume only after the actual Watch expiry inside
 /// this frame. Player-owned callbacks can subdivide the same real-time slice.
 pub(crate) struct WatchFrame {
@@ -532,6 +591,42 @@ impl Art {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ignore_deadtime_without_argument_or_zero_opts_out_of_the_shift() {
+        for (argument, expected) in [
+            (None, Deadtime::Exempt),
+            (Some(""), Deadtime::Exempt),
+            (Some("0"), Deadtime::Exempt),
+            (Some(" 0.0 "), Deadtime::Exempt),
+            (Some("1"), Deadtime::Shifted),
+        ] {
+            assert_eq!(Deadtime::from_ignore_deadtime(argument), expected, "{argument:?}");
+        }
+        // A frame of 0.1 s whose last 0.04 s is after thaw.
+        assert_eq!(Deadtime::Exempt.advance(0.1, 0.04), 0.1);
+        assert_eq!(Deadtime::Shifted.advance(0.1, 0.04), 0.04);
+        assert_eq!(Deadtime::Shifted.advance(0.1, 0.), 0.);
+        assert!(Deadtime::Shifted.waits(true) && !Deadtime::Exempt.waits(true));
+        assert!(!Deadtime::Shifted.waits(false));
+    }
+
+    #[test]
+    fn deadtime_classes_follow_retail_ignore_deadtime_lines() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        for (owner, tik, expected) in DEADTIME_CLASSES {
+            let text = String::from_utf8_lossy(&assets.read(tik)?).into_owned();
+            let authored = text.lines().find_map(|line| {
+                let line = line.split("//").next().unwrap_or("").trim();
+                let mut words = line.split_whitespace();
+                (words.next() == Some("ignore_deadtime")).then(|| words.next().map(str::to_owned))
+            });
+            let policy = authored.map_or(Deadtime::Shifted, |a| Deadtime::from_ignore_deadtime(a.as_deref()));
+            assert_eq!(policy, *expected, "{owner}: {tik}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn watch_thaws_at_the_tail_of_a_subdivided_frame() {
         let clock = super::WatchFrame::new(0.1, 0.02);

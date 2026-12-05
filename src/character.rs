@@ -891,6 +891,12 @@ impl AliceSim {
                 .update(dt, false, false, &mut self.actions.pose, &self.upper);
             self.acting.update(dt, false, false, false, weapon.selected);
             self.actions.reset(&self.animator.pose);
+            // The held body drops the action layer, and pain plays on that layer.
+            // A pain requested on grip or script entry, or restored from a save
+            // taken there, must not outlive the hold as a movement lock.
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.pain.release_for_hold();
+            }
             self.visuals.cancel_staff();
             if player.script_motion > 0 {
                 self.facing = player.script_facing;
@@ -1124,6 +1130,10 @@ impl AliceSim {
         self.visuals.dice.ally_target()
     }
 
+    pub fn summon_health(&self) -> Option<f32> {
+        self.visuals.dice.summon_health()
+    }
+
     pub fn dismiss_summon(&mut self) {
         self.visuals.dice.dismiss();
     }
@@ -1137,6 +1147,10 @@ impl AliceSim {
     }
 
     pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
+        self.take_contacts().iter().map(crate::combat::Contact::hit).collect()
+    }
+
+    pub fn take_contacts(&mut self) -> Vec<crate::combat::Contact> {
         std::mem::take(&mut self.visuals.hits)
     }
 
@@ -1876,6 +1890,10 @@ impl Character {
         self.sim.ally_target()
     }
 
+    pub fn summon_health(&self) -> Option<f32> {
+        self.sim.summon_health()
+    }
+
     pub fn dismiss_summon(&mut self) {
         self.sim.dismiss_summon()
     }
@@ -1890,6 +1908,10 @@ impl Character {
 
     pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
         self.sim.take_hits()
+    }
+
+    pub fn take_contacts(&mut self) -> Vec<crate::combat::Contact> {
+        self.sim.take_contacts()
     }
 
     pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {

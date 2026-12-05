@@ -198,7 +198,7 @@ pub async fn render(assets: &mut Assets) -> Result<()> {
             projectile::advance(
                 &mut continuation.projectiles,
                 1. / 60.,
-                false,
+                1. / 60.,
                 &context,
                 None,
             );

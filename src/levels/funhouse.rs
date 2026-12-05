@@ -600,15 +600,18 @@ impl LevelController for Funhouse {
         self.targets().iter().any(|t| t.id == id)
     }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
+        self.hit_outcome(&crate::combat::Contact::from_alice(h, crate::combat::Inflictor::Unknown)).sound
+    }
+    fn hit_outcome(&mut self, c: &crate::combat::Contact) -> crate::combat::HitOutcome {
         if !self.saved.fight || self.scripted() {
-            return None;
+            return Default::default();
         }
         self.saved
             .bosses
             .iter_mut()
             .chain(&mut self.saved.minis)
-            .find(|b| b.id == h.id)?
-            .hit(h)
+            .find(|b| b.id == c.victim)
+            .map_or_else(Default::default, |b| b.hit_outcome(c.hit()))
     }
     fn combat(&mut self, c: &mut crate::level::Combat<'_>) -> Feedback {
         self.fight_step(c)

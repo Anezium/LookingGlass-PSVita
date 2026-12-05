@@ -370,6 +370,7 @@ impl Encounters {
                 Enemy::Ladybug(b) => b.advance(dt, world, eye, self.ladybug.unwrap()),
             };
             out.summon_hits.extend(f.summon_hits);
+            out.player_hits.extend(f.player_hits);
             out.damage += f.damage;
             out.impulse += f.impulse;
             let origin = match &a.enemy {
