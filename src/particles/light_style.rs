@@ -27,7 +27,7 @@ impl Style {
                 .collect(),
         )
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "vita_renderer"))]
     pub(super) fn sample(&self, clock: f32) -> Vec3 {
         self.rgba(clock, End::Wrap).truncate()
     }
