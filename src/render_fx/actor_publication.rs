@@ -26,6 +26,99 @@ struct Bank { key:Option<Key>, last_used:u64, slots:[Option<Rc<prepared::Geometr
 /// built on the game thread after a successful drain, into the placeholder at `group`.
 /// Game-thread only: the Rc<Surface> and captured draw values never reach a worker.
 struct Deferred { group:usize, bank:usize, slot:usize, surface:Rc<Surface>, camera:Vec3, time:f32, appearance:Appearance, limit:usize, vertices:usize, dropped_layers:u64 }
+/// Retired game-thread mesh storage. No worker address, actor/texture handle or
+/// old layer state is kept. The visit reset drops the pool along with the banks.
+#[derive(Default)]
+struct LayerScratch {
+    buffers: Vec<(Vec<Vertex>, Vec<u16>)>,
+    bytes: usize,
+    used: bool,
+}
+impl LayerScratch {
+    const MAX_BUFFERS: usize = 32;
+    const MAX_BYTES: usize = 512 * 1024;
+
+    fn take(&mut self, vertices: usize, indices: usize) -> (Vec<Vertex>, Vec<u16>) {
+        let fit = self.buffers.iter().rposition(|(v, i)| v.capacity() >= vertices && i.capacity() >= indices);
+        let Some(slot) = fit else { return Default::default() };
+        let (v, i) = self.buffers.swap_remove(slot);
+        self.bytes -= Self::capacity(&v, &i);
+        (v, i)
+    }
+
+    fn capacity(vertices: &Vec<Vertex>, indices: &Vec<u16>) -> usize {
+        vertices.capacity() * std::mem::size_of::<Vertex>() + indices.capacity() * std::mem::size_of::<u16>()
+    }
+
+    fn recycle(&mut self, p: &mut Pass) {
+        let bytes = Self::capacity(&p.mesh.vertices, &p.mesh.indices);
+        if bytes == 0 || bytes > Self::MAX_BYTES - self.bytes || self.buffers.len() == Self::MAX_BUFFERS { return; }
+        let (mut vertices, mut indices) = (std::mem::take(&mut p.mesh.vertices), std::mem::take(&mut p.mesh.indices));
+        vertices.clear();
+        indices.clear();
+        self.bytes += bytes;
+        self.buffers.push((vertices, indices));
+    }
+}
+
+/// The deferred caller proved fast material-free rendering, unit entity opacity,
+/// no timed effect and no fade. Keep the same vertex arithmetic and layer order
+/// as layer_passes for that exact subset, filling only retired private buffers.
+#[allow(clippy::too_many_arguments)]
+fn deferred_passes(
+    scratch: &mut LayerScratch, out: &mut Vec<Pass>, vertices: &[Vertex], indices: &[u16],
+    surface: &Rc<Surface>, camera: Vec3, time: f32, appearance: Appearance, limit: usize,
+) {
+    scratch.used = true;
+    for layer in surface.layers.iter().take(limit) {
+        let (mut layer_vertices, mut layer_indices) = scratch.take(vertices.len(), indices.len());
+        layer_vertices.extend_from_slice(vertices);
+        layer_indices.extend_from_slice(indices);
+        let stage = &layer.stage;
+        let frame = if stage.images.is_empty() { 0 } else { stage.frame(time) };
+        let mut mesh = Mesh::new(crate::mesh::MeshData {
+            upload_identity: layer.upload_identities.get(frame).copied().flatten(),
+            surface: Some(surface.clone()), vertices: layer_vertices, indices: layer_indices,
+            texture: Some(layer.textures[frame].clone()),
+        });
+        for v in &mut mesh.vertices {
+            if !stage.environment && stage.dot_alpha.is_none() {
+                if !stage.mods.is_empty() || stage.vector_uv.is_some() {
+                    v.uv = stage.view_uv(v.uv, v.position, Vec3::ZERO, camera, time);
+                }
+                let opacity = if stage.vertex_alpha { v.color[3] as f32 / 255. } else { 1. };
+                v.color[3] = (255. * 1. * opacity.clamp(0., 1.)) as u8;
+            } else {
+                let n = v.normal.truncate().normalize_or_zero();
+                v.uv = stage.view_uv(v.uv, v.position, n, camera, time);
+                v.color[3] = (255. * 1. * stage.opacity(n, (camera - v.position).normalize_or_zero(), v.color[3])) as u8;
+            }
+        }
+        out.push(super::pass_at(mesh, stage, true, !stage.identity, appearance, time)
+            .expect("deferred layers require retained material-free submission"));
+    }
+}
+
+/// Only after all consumers have submitted. Shared or GPU-owned publications
+/// keep their independent lifetime. A one-layer packet that merged may already
+/// have changed owner and is deliberately not recovered here.
+pub(super) fn recycle_deferred(groups: &mut [Group], limit: usize) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let scratch = &mut state.layer_scratch;
+        if !scratch.used { return; }
+        for group in groups {
+            if scratch.buffers.len() == LayerScratch::MAX_BUFFERS { break; }
+            for p in &mut group.passes {
+                if p.model && !p.effect && p.geometry.is_none() && p.gpu_skin.is_none()
+                    && p.mesh.surface.as_ref().is_some_and(|s| s.layers.iter().take(limit).any(|l| !actor_cache::simple(&l.stage))) {
+                    scratch.recycle(p);
+                }
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 struct State {
     banks:Vec<Bank>, lookup:HashMap<Key,usize>,
@@ -33,6 +126,7 @@ struct State {
     /// (group, bank, slot, vertex charge) of direct groups that receive geometry in complete().
     pending:Vec<(usize,usize,usize,usize)>,
     deferred:Vec<Deferred>,
+    layer_scratch: LayerScratch,
     held:Vec<Group>, held_puffs:Vec<retained::world_puffs::Puff>,
     /// True after hold() moves this frame's actor groups out of FRAME.
     /// Failed cleanup must touch that owner, not a later world group.
@@ -791,7 +885,8 @@ fn prepare_deferred(mesh:&Mesh,cpu:Arc<SkinSurface>,unchanged:bool,instance:u64,
             let transparent=surface.transparent||f.depth_read_only;
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::character::skinning::census::register(f.groups.len());
-            f.groups.push(Group {ant_dead: super::corpse_triangles::active(),glow_cpu_bounded:false,passes:Vec::new(),transparent});group
+            let passes = f.group_pool.pop().unwrap_or_default();
+            f.groups.push(Group {ant_dead: super::corpse_triangles::active(),glow_cpu_bounded:false,passes,transparent});group
         });
         s.deferred.push(Deferred {group,bank,slot,surface,camera,time,appearance,limit,vertices:n,dropped_layers:dropped_layers as u64});
         // The placeholder is committed. Refusal returned before this and left the
@@ -831,7 +926,10 @@ pub(crate) fn complete() {
                 let (group,limit,surface,camera,time,appearance)=(d.group,d.limit,d.surface.clone(),d.camera,d.time,d.appearance);
                 // A read-only view of the published slot; passes own their copies.
                 let geometry=s.banks[d.bank].slots[d.slot].as_ref().unwrap().clone();
-                let passes=super::layer_passes(&geometry.vertices,&geometry.indices,&surface,camera,time,1.,appearance,true,None,limit);
+                let mut passes = std::mem::take(&mut s.held[group].passes);
+                debug_assert!(passes.is_empty());
+                deferred_passes(&mut s.layer_scratch, &mut passes, &geometry.vertices, &geometry.indices,
+                    &surface, camera, time, appearance, limit);
                 assert_eq!(passes.len(),limit,"deferred layer placeholder without its passes");
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 {
@@ -1216,6 +1314,44 @@ mod tests {
         let layers=stages.into_iter().map(|s|(Stage {images:vec!["a".into()],..s},vec![super::super::test_support::texture(78)])).collect();
         (base.clone(),super::super::test_support::register(&base,layers,false))
     }
+    #[test]
+    fn deferred_layer_buffers_reuse_without_allocating_or_changing_packets() {
+        let (_, surface) = test_surface(vec![
+            Stage { environment: true, vertex_alpha: true, ..Stage::default() },
+            Stage { blend: crate::materials::Blend::DoubleFilter, dot_alpha: Some(Vec2::ONE), ..Stage::default() },
+        ]);
+        let vertices = vec![Vertex::new(1., -0., 3., 0.1, 0.2, Color::new(0.7, 0.6, 0.2, 0.5)); 3];
+        let indices = [1, 0, 2];
+        let camera = vec3(3., -2., 4.);
+        super::super::test_support::begin_direct(camera, Vec3::X, 0., Appearance::default());
+        let mut scratch = LayerScratch::default();
+        let mut passes = Vec::new();
+        for (frame, time) in [0., 0.2, 0.1].into_iter().enumerate() {
+            let appearance = Appearance { ghost: frame % 2 == 0, dissolve: time, power: 1. };
+            let reference = super::super::layer_passes(&vertices, &indices, &surface, camera, time,
+                1., appearance, true, None, 2);
+            let allocs = (frame > 0).then(crate::kernel_alloc::Scope::begin);
+            deferred_passes(&mut scratch, &mut passes, &vertices, &indices, &surface, camera, time, appearance, 2);
+            if let Some(allocs) = allocs { assert_eq!(allocs.finish(), 0); }
+            assert_eq!(passes.len(), reference.len());
+            for (p, r) in passes.iter_mut().zip(&reference) {
+                assert!(retained::state_cache::vertices_equal(&p.mesh.vertices, &r.mesh.vertices));
+                assert_eq!(p.mesh.indices, r.mesh.indices);
+                assert_eq!(p.mesh.texture, r.mesh.texture);
+                assert_eq!(p.blend_index, r.blend_index);
+                assert_eq!(p.gain.to_array().map(f32::to_bits), r.gain.to_array().map(f32::to_bits));
+                assert_eq!(p.appearance.ghost, r.appearance.ghost);
+                assert_eq!(p.appearance.dissolve.to_bits(), r.appearance.dissolve.to_bits());
+                assert_eq!(p.appearance.power.to_bits(), r.appearance.power.to_bits());
+                assert_eq!(p.filter_fade.to_bits(), r.filter_fade.to_bits());
+                scratch.recycle(p);
+            }
+            passes.clear();
+            assert!(scratch.bytes <= LayerScratch::MAX_BYTES);
+        }
+        FRAME.with(|f| *f.borrow_mut() = Frame::default());
+    }
+
     #[test]
     fn deferral_needs_a_non_simple_layer_within_the_cap_positive_cap_and_full_opacity() {
         let env=Stage {environment:true,..Default::default()};

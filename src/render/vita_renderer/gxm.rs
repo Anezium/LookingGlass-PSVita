@@ -102,6 +102,12 @@ impl State {
         }
     }
     pub(crate) fn direct_used(&self) -> bool { self.mode.frame_way() == Way::Direct }
+    /// An uncaptured vitaGL world program is outside both 143-word layouts. Preserve
+    /// immutable records, but require a new capture before another direct draw.
+    pub(crate) fn foreign_world_program(&mut self) {
+        self.direct.forget();
+    }
+
     /// Once per world pass. True when this frame is a proof frame.
     pub(crate) fn proof_due(&mut self) -> bool {
         if !matches!(self.mode, Mode::Proof | Mode::ProofControl | Mode::ProofSabotage) { return false; }
@@ -217,7 +223,8 @@ pub(crate) struct Program { pub vertex: Layout, pub fragment: Layout, pub diffus
 impl Layout {
     /// Every slot lies inside the buffer, so `write` and `image` stay inside it.
     pub(crate) fn fits(&self) -> bool {
-        self.slots.iter().all(|s| u32::from(s.offset) + u32::from(s.words) * 4 <= self.size)
+        self.slots.iter().all(|s| u32::from(s.offset) + u32::from(s.words) * 4 <= self.size
+            && u32::from(s.first) + u32::from(s.words) <= 143)
     }
 }
 impl Program {
@@ -618,6 +625,31 @@ mod tests {
         let fields = vec![("A".to_string(), 0, 1)];
         assert!(!layout(&fields, 64, |_| Some(0x8000)).fits());
     }
+    #[test]
+    fn foreign_light_program_never_teaches_or_reuses_a_legacy_layout() {
+        let legacy = field_table(&super::super::shader::meta());
+        let lit = field_table(&super::super::shader::dlight_meta());
+        assert_eq!(&lit[..legacy.len()], legacy.as_slice());
+        assert_eq!(&lit[legacy.len()..], &[("WorldLightPos".into(), 143, 4), ("WorldLightColor".into(), 147, 4)]);
+        assert!(!layout(&lit, 32, |name| match name {
+            "WorldLightPos" => Some(0), "WorldLightColor" => Some(4), _ => None,
+        }).fits());
+
+        let mut state = State::new(Mode::Live, 1, &super::super::shader::meta());
+        let layout = program();
+        let baseline = capture(10, 500, 600, 12);
+        state.programs[1] = Some((baseline.vertex_program, baseline.fragment_program));
+        state.layouts[1] = Some(layout.clone());
+        state.direct.after_vitagl(&baseline, &layout, 6, true);
+        assert!(state.direct.known());
+        state.foreign_world_program();
+        assert!(!state.direct.known());
+        assert_eq!(state.layouts[1], Some(layout.clone()));
+        assert_eq!(state.programs[1], Some((baseline.vertex_program, baseline.fragment_program)));
+        state.direct.after_vitagl(&baseline, &layout, 6, true);
+        assert!(state.direct.known());
+    }
+
     #[test]
     fn after_a_refused_capture_nothing_goes_direct_until_vitagl_tells_again() {
         let p = program();

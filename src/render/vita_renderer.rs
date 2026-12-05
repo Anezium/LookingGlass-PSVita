@@ -10,6 +10,7 @@ mod pvs_cache;
 mod state_cache;
 mod submit;
 mod world_list;
+mod world_light;
 mod gxm;
 mod low_fog;
 mod draw_cuts;
@@ -38,6 +39,7 @@ const GATE_HOLD_FRAMES: u32 = 30;
 fn gate_enter_is_default(v: &f32) -> bool { v.to_bits() == GATE_ENTER_MS.to_bits() }
 fn gate_exit_is_default(v: &f32) -> bool { v.to_bits() == GATE_EXIT_MS.to_bits() }
 fn gate_hold_is_default(v: &u32) -> bool { *v == GATE_HOLD_FRAMES }
+fn is_zero_u8(v: &u8) -> bool { *v == 0 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +47,18 @@ pub enum Clocks {
     #[default]
     Max,
     Stock,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldLightmapMode {
+    #[default]
+    #[serde(rename = "legacy_2x")]
+    Legacy2x,
+    PcLm,
+}
+impl WorldLightmapMode {
+    fn is_legacy(&self) -> bool { *self == Self::Legacy2x }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -229,6 +243,15 @@ pub struct Config {
     /// Coalesce certified adjacent opaque ranges and reuse uninterrupted world-alpha state.
     /// Never changes the order of world groups or crosses an actor/FX callback. Default off.
     pub world_adjacent_batch: bool,
+    /// Opt-in direct world atlas sampling, with the original 2x clamp as the control.
+    #[serde(skip_serializing_if = "WorldLightmapMode::is_legacy")]
+    pub world_lightmap_mode: WorldLightmapMode,
+    /// PC BSP overbright bits for pc_lm. Zero preserves the authored bytes.
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub world_lightmap_overbright_bits: u8,
+    /// One spatially culled light, in the existing opaque draw, on VitaGL only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_dlight: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -927,6 +950,9 @@ impl Default for Config {
             world_material_sort: false,
             world_static_merge: false,
             world_adjacent_batch: false,
+            world_lightmap_mode: WorldLightmapMode::Legacy2x,
+            world_lightmap_overbright_bits: 0,
+            world_dlight: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -1293,6 +1319,11 @@ impl Config {
         ensure!(!self.world_shared_buffers || !self.world_static_merge,"world_shared_buffers excludes world_static_merge: its packing replaces the merge's keys and loses merges");
         ensure!(gxm::Mode::parse(&self.world_gxm).is_some(),"world_gxm must be off, shadow, live, proof, proof_control or proof_sabotage");
         ensure!(self.world_gxm=="off" || self.world_list_submit,"world_gxm requires world_list_submit");
+        ensure!(self.world_lightmap_overbright_bits <= 2, "world_lightmap_overbright_bits must be 0..2");
+        ensure!(self.world_lightmap_overbright_bits == 0 || !self.world_lightmap_mode.is_legacy(),
+            "world_lightmap_overbright_bits requires world_lightmap_mode=pc_lm");
+        ensure!(!self.world_dlight || !self.world_static_merge,
+            "world_dlight excludes world_static_merge; use certified world_adjacent_batch instead");
         ensure!(!self.world_adjacent_batch || (self.world_list_submit && self.world_shared_buffers),
             "world_adjacent_batch requires world_list_submit and world_shared_buffers");
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
@@ -1337,6 +1368,12 @@ fn is_default_cap_queue_depth(depth: &u8) -> bool { *depth == 2 }
 fn report_cadence(c: &Config) -> String {
     c.log_frame_time_every.filter(|&n| n > 0).map_or_else(|| "off".into(), |n| n.to_string())
 }
+impl Config {
+    pub(super) fn atlas_overbright(&self) -> u8 {
+        if self.world_lightmap_mode.is_legacy() { 0 } else { self.world_lightmap_overbright_bits }
+    }
+}
+
 /// The two startup records. The config record stays one JSON document after its tag, because
 /// the console auditors `json.loads` everything after `[lg/vita-renderer] config `.
 fn config_log_lines(c: &Config) -> [String; 2] {
@@ -1784,6 +1821,8 @@ struct Pending {
     /// `autosprite_live`: this pending holds re-faced sprite quads, packed into the map's
     /// sprite stream instead of the immutable buffers.
     sprite: Option<sprite_stream::PendingSprites>,
+    immutable: bool,
+    dlight_receiver: bool,
 }
 struct Group {
     base_element: i32,
@@ -1798,6 +1837,8 @@ struct Group {
     faces: Vec<usize>,
     dial_extra: bool,
     sprite_lite: bool,
+    immutable: bool,
+    dlight_receiver: bool,
     /// `world_alpha_lean`: the stage draws with the lean program of its blend class.
     lean: bool,
     liquid: bool,
@@ -2017,6 +2058,7 @@ pub struct Renderer {
     low_shader:Option<ShaderId>,
     low_pipelines: Vec<Pipeline>,
     fog_free: Option<(ShaderId, Vec<Pipeline>)>,
+    world_light: Option<world_light::Program>,
     fog_bounds: Vec<Option<Box<[low_fog::Bounds]>>>,
     sky_pipeline: Pipeline,
     sky_shader: ShaderId,
@@ -2341,6 +2383,9 @@ impl Renderer {
                     wave_normal,
                 };
                 let dial_stage = track_dial_extra && dial_extra_recipe(c, &recipe);
+                let immutable = !sprite && stream_batch != Some(bi) && b.animation.is_none()
+                    && !b.deforms.iter().any(Deform::moves_vertices);
+                let dlight_base = world_light::base_receiver(&recipe, immutable);
                 let texture_keys = layer
                     .textures
                     .iter()
@@ -2404,6 +2449,8 @@ impl Renderer {
                                     dial_extra,
                                     liquid,
                                     sprite: sprite.then(sprite_stream::PendingSprites::default),
+                                    immutable,
+                                    dlight_receiver: c.world_dlight && dlight_base && !liquid,
                                 });
                                 candidates.push(id);
                                 id
@@ -2412,6 +2459,8 @@ impl Renderer {
                         pending[id].dial_extra &= dial_extra;
                         {
                             let p = &mut pending[id];
+                            p.immutable &= immutable;
+                            p.dlight_receiver &= dlight_base && !liquid;
                             p.geometry.append(bi, b, source, face);
                             if stream_batch == Some(bi) {
                                 stream_group = Some(id);
@@ -2485,11 +2534,14 @@ impl Renderer {
         let shader_timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
         let _shader_name = crate::shader_cache::Name::new("retained-world");
         let mut resources = ConstructionResources::default();
+        let full_vertex = shader::vertex(c.water_normals);
+        let full_fragment = crate::environment::fragment(shader::FRAGMENT);
+        let full_fragment = shader::lightmap_fragment(&full_fragment, c.world_lightmap_mode);
         let shader = ctx
             .new_shader(
                 ShaderSource::Glsl {
-                    vertex: &shader::vertex(c.water_normals),
-                    fragment: &crate::environment::fragment(shader::FRAGMENT),
+                    vertex: &full_vertex,
+                    fragment: &full_fragment,
                 },
                 shader::meta(),
             )
@@ -2538,7 +2590,8 @@ impl Renderer {
             crate::frame_profile::shader_creation();
             let shader_timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
             let _shader_name = crate::shader_cache::Name::new(name);
-            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment }, shader::meta())?;
+            let calibrated = shader::lightmap_fragment(fragment, c.world_lightmap_mode);
+            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment: &calibrated }, shader::meta())?;
             resources.shaders.push(low);
             drop(shader_timing);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -2556,17 +2609,19 @@ impl Renderer {
             resources.pipelines.extend(pipelines.iter().copied());
             Ok((low, pipelines))
         };
-        let (low_shader, low_pipelines) = if c.quality == "low" {
-            let (vertex, fragment) = shader::low_fog_sources(c, volume_slots);
+        let low_sources = (c.quality == "low").then(|| shader::low_fog_sources(c, volume_slots));
+        let mut lit_sky_fade = None;
+        let (low_shader, low_pipelines) = if let Some((vertex, fragment)) = &low_sources {
             // Desktop builds its `SkyFade` backdrop for fortress1 alone; `sky_backdrop` is that test.
             let faded = (c.fortress1_sky_fade && scene.sky_backdrop.is_some()).then(|| {
-                let built = if c.fortress1_sky_fade_pixel {
-                    make_low("retained-world-low-sky-fade-pixel", &shader::vertex(c.water_normals),
-                        &shader::sky_fade_fragment(&shader::low_fragment(true)), alpha_fill::merge_blend())
+                let (name, vertex, fragment) = if c.fortress1_sky_fade_pixel {
+                    ("retained-world-low-sky-fade-pixel", full_vertex.as_ref(),
+                        shader::sky_fade_fragment(&shader::low_fragment(true)))
                 } else {
-                    make_low("retained-world-low-sky-fade", &vertex, &shader::sky_fade_fragment(&fragment),
-                        alpha_fill::merge_blend())
+                    ("retained-world-low-sky-fade", vertex.as_ref(), shader::sky_fade_fragment(fragment))
                 };
+                let built = make_low(name, vertex, &fragment, alpha_fill::merge_blend());
+                if c.world_dlight && built.is_ok() { lit_sky_fade = Some((vertex, fragment)); }
                 built.map_err(|e| eprintln!("[lg/vita-renderer] warning fortress1_sky_fade program failed, key off: {e:?}")).ok()
             }).flatten();
             if faded.is_some() {
@@ -2574,7 +2629,7 @@ impl Renderer {
             }
             let (shader, pipelines) = match faded {
                 Some(built) => built,
-                None => make_low("retained-world-low", &vertex, &fragment, (None, None))?,
+                None => make_low("retained-world-low", vertex, fragment, (None, None))?,
             };
             if c.low_fog { println!("[lg/vita-renderer] low_fog=on"); }
             (Some(shader), pipelines)
@@ -2582,6 +2637,30 @@ impl Renderer {
         let fog_free = if c.low_fog_skip {
             Some(make_low("retained-world-low-fog-free",
                 &shader::vertex(c.water_normals), &shader::low_fragment(false), (None, None))?)
+        } else { None };
+        let world_light = if c.world_dlight && !c.simple_dynamic_lights {
+            let (vertex, fragment, blend) = if let Some((vertex, fragment)) = &lit_sky_fade {
+                (*vertex, fragment.as_str(), alpha_fill::merge_blend())
+            } else if let Some((vertex, fragment)) = &low_sources {
+                (vertex.as_ref(), fragment.as_str(), (None, None))
+            } else {
+                (full_vertex.as_ref(), full_fragment.as_ref(), (None, None))
+            };
+            // Full is already calibrated above. Low keeps its original source for sky/fog generation.
+            let fragment = if low_sources.is_some() {
+                shader::lightmap_fragment(fragment, c.world_lightmap_mode)
+            } else { fragment.into() };
+            let _timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
+            match world_light::Program::new(ctx, &attributes, vertex, &fragment, blend) {
+                Ok(program) => {
+                    program.track(&mut resources);
+                    Some(program)
+                }
+                Err(error) => {
+                    eprintln!("[lg/vita-renderer] world_dlight key off: program refused at visit load: {error:?}");
+                    None
+                }
+            }
         } else { None };
         // A key whose program does not build is turned off with a warning; the frame stays whole.
         let mut alpha_fill = alpha_fill::State::off();
@@ -2827,6 +2906,9 @@ impl Renderer {
                 faces: p.geometry.faces,
                 dial_extra: p.dial_extra,
                 sprite_lite,
+                immutable: p.immutable,
+                dlight_receiver: p.dlight_receiver
+                    && p.geometry.vertices.iter().all(|v| v.lightmap[2] > 0.5),
                 lean,
                 liquid: p.liquid,
             });
@@ -2953,7 +3035,7 @@ impl Renderer {
             "parameter_recipes": parameter_recipes.len(),
             "world_cache_fixed_payload_bytes": groups.len() * (std::mem::size_of::<(u64,Option<(f32,Mat4)>)>() + std::mem::size_of::<Option<Mat4>>()) + parameter_recipes.len() * std::mem::size_of::<Parameter>(),
             "clusters":pvs.clusters.len(),"unique_cluster_lists":unique,"pipelines":16+low_pipelines.len(),"uniform_staging_capacity_bytes":groups.len()*std::mem::size_of::<Prepared>(),"dropped_layers":dropped_layers,
-            "frozen_ambient_models":frozen_models,"frozen_deforms":frozen_deforms,"dynamic_world_lights":0,"geometry_uploads_per_frame":0,"load_groups_ms":groups_ms,"load_recipes_ms":recipes_ms,"load_chunks_ms":chunks_ms,"source_chunks":source_chunks,"load_pipelines_upload_ms":upload_ms,"load_pvs_ms":pvs_ms,"load_total_ms":started.elapsed().as_secs_f64()*1000.,"pvs_cache_status":cache_status,"pvs_method":c.pvs_method});
+            "frozen_ambient_models":frozen_models,"frozen_deforms":frozen_deforms,"dynamic_world_lights":usize::from(world_light.is_some()),"geometry_uploads_per_frame":0,"load_groups_ms":groups_ms,"load_recipes_ms":recipes_ms,"load_chunks_ms":chunks_ms,"source_chunks":source_chunks,"load_pipelines_upload_ms":upload_ms,"load_pvs_ms":pvs_ms,"load_total_ms":started.elapsed().as_secs_f64()*1000.,"pvs_cache_status":cache_status,"pvs_method":c.pvs_method});
         println!("[lg/vita-renderer] loaded {inventory}");
         let extra_groups = groups.iter().filter(|g| g.recipe.rank >= c.max_layers).count();
         if !c.extra_layer_shaders.is_empty() {
@@ -3000,7 +3082,7 @@ impl Renderer {
             sprites,
             surface_stream,
             pipelines,
-            shader, low_shader, low_pipelines, fog_free, fog_bounds,
+            shader, low_shader, low_pipelines, fog_free, fog_bounds, world_light,
             sky_pipeline,
             sky_shader,
             sky_bindings,
@@ -3381,11 +3463,13 @@ impl Renderer {
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 if world_list::negative("world-list-swap-order") && list.items.len() > 12 { list.items.swap(5, 11); }
             } else {
-            let mut water_parameters: Vec<usize> = Vec::new();
+            let mut water_parameters = water_probe::in_window().then(Vec::new);
             for &(depth, id) in &self.alpha_order {
                 let g = &self.groups[id];
                 let liquid = g.liquid;
-                if liquid && !water_parameters.contains(&g.parameter) { water_parameters.push(g.parameter); }
+                if let Some(seen) = water_parameters.as_mut().filter(|_| liquid) {
+                    if !seen.contains(&g.parameter) { seen.push(g.parameter); }
+                }
                 let model = if reuse { self.models[id].unwrap() }
                     else { model_matrix(&g.recipe, time, transforms).unwrap() };
                 let build_started = if liquid { water_probe::tick() } else { None };
@@ -3430,7 +3514,9 @@ impl Renderer {
                 let texture = g.recipe.textures[g.recipe.stage.frame(time)].raw_miniquad_id();
                 self.prepared.push(Prepared { depth, group: id, texture, uniforms: u, indices: g.indices });
             }
-            water_probe::add_n(|f| &mut f.water_parameters, water_parameters.len() as u64);
+            if let Some(seen) = water_parameters {
+                water_probe::add_n(|f| &mut f.water_parameters, seen.len() as u64);
+            }
             }
             crate::light_profile::render_add(phase, RenderMetrics {
                 parameter_cpu_ns: parameters_started.elapsed().as_nanos() as u64, ..Default::default() });
@@ -3511,8 +3597,13 @@ impl Renderer {
             .saturating_sub(self.alpha_order.len()),
             ..Default::default()
         };
+        // The published light list has already been selected and collision-resolved. Snapshot
+        // once after world visibility, then share it with both proof trials and the real pass.
+        let lights = if !alpha && !fullbright && self.world_light.is_some() {
+            world_light::Snapshot::selected()
+        } else { None };
         #[cfg(target_os = "vita")]
-        if list_submit && self.gxm.proof_due() { self.proof_frame(scene, time); }
+        if list_submit && self.gxm.proof_due() { self.proof_frame(scene, time, lights.as_ref()); }
         if !alpha && config().sky && !scene.authored_sky && !config().diag_skip_sky {
             let _census_sky = crate::phase_census::span(crate::phase_census::Region::Sky);
             #[cfg(not(target_os = "vita"))]
@@ -3634,7 +3725,7 @@ impl Renderer {
         if list_submit {
             let mut counts = world_list::Counts::default();
             let submit_started = water_probe::tick();
-            self.submit_list(time, gxm::Pass::Frame, &mut totals, &mut counts, &mut previous_end, &mut between_ns, &mut between_calls);
+            self.submit_list(time, gxm::Pass::Frame, lights.as_ref(), &mut totals, &mut counts, &mut previous_end, &mut between_ns, &mut between_calls);
             water_probe::add(|f| &mut f.opaque_submit_time, submit_started);
             low_draws = counts.low_draws; pipeline_changes = counts.pipeline_changes; texture_changes = counts.texture_changes;
             applications = counts.applications; uniform_traffic = counts.uniform_traffic;
@@ -3651,13 +3742,19 @@ impl Renderer {
             let gl = unsafe { get_internal_gl() };
             let ctx = gl.quad_context;
             let low=!alpha && g.recipe.stage.alpha_test==0 && !self.low_pipelines.is_empty();
-            let skip_fog = low && self.fog_free.is_some() && prepared.indices == g.indices
+            let light = lights.as_ref().and_then(|lights| lights.for_group(g));
+            let skip_fog = light.is_none() && low && self.fog_free.is_some() && prepared.indices == g.indices
                 && low_fog::free(g, self.fog_bounds.get(prepared.group).and_then(Option::as_deref), u);
-            let (pipeline, program) = if skip_fog {
+            let (pipeline, program) = if light.is_some() {
+                (self.world_light.as_ref().unwrap().pipelines[g.recipe.cull], 0)
+            } else if skip_fog {
                 (self.fog_free.as_ref().unwrap().1[g.recipe.cull], low_fog::FOG_FREE_PROGRAM)
             } else if low { (self.low_pipelines[g.recipe.cull], 1) }
             else { (self.pipelines[pi], 0) };
-            let plan = if cache_enabled {
+            let plan = if light.is_some() {
+                cache = state_cache::Cache::new();
+                state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true }
+            } else if cache_enabled {
                 // World groups have one immutable VBO, one IBO and two images.
                 debug_assert_eq!(g.bindings.vertex_buffers.len(), 1);
                 debug_assert_eq!(g.bindings.images.len(), 2);
@@ -3679,7 +3776,10 @@ impl Renderer {
             if plan.bindings { ctx.apply_bindings(&g.bindings); applications[2] += 1; }
             totals.lap(0, &mut start);
             if plan.uniforms {
-                let traffic = self.field_uniforms[program].apply(ctx, u.values(), config().uniform_field_cache);
+                let traffic = if let Some(id) = light {
+                    self.world_light.as_mut().unwrap().apply(ctx, u, lights.as_ref().unwrap().payload(id),
+                        config().uniform_field_cache)
+                } else { self.field_uniforms[program].apply(ctx, u.values(), config().uniform_field_cache) };
                 applications[3] += 1;
                 uniform_traffic[0] += u64::from(traffic.calls > 0);
                 uniform_traffic[1] += traffic.bytes;
@@ -3693,13 +3793,16 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::draw_query::mark(
                 if alpha {"world_alpha"} else {"world_opaque"},
-                if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
+                if light.is_some() {"world_dlight"} else if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
                 g.recipe.blend, Some(prepared.group), g.recipe.stage.alpha_test,
                 g.recipe.stage.images.get(g.recipe.stage.frame(time)).map(String::as_str));
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::world_packet(prepared.group, g.base_element, prepared.indices, &texture, u.bits_ref(), low, pi);
             let class = if alpha { crate::gpu_timing::MASK_WORLD_ALPHA } else if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
-            if !crate::gpu_timing::masked(class) { ctx.draw(g.base_element, prepared.indices, 1); }
+            if !crate::gpu_timing::masked(class) {
+                ctx.draw(g.base_element, prepared.indices, 1);
+                if light.is_some() { count("vita_world_dlight_draws", 1); }
+            }
             totals.lap(2, &mut start);
             previous_end = start;
             if previous_pipeline != Some(pi) {
@@ -3797,9 +3900,9 @@ impl Renderer {
     }
     /// The opaque pass from dense records. `pass` says how: as the frame's own pass, per the key, or
     /// as one trial of a proof frame.
-    fn submit_list(&mut self, time: f32, pass: gxm::Pass, totals: &mut crate::frame_profile::Totals<3>, c: &mut world_list::Counts,
+    fn submit_list(&mut self, time: f32, pass: gxm::Pass, lights: Option<&world_light::Snapshot>, totals: &mut crate::frame_profile::Totals<3>, c: &mut world_list::Counts,
                    previous_end: &mut Option<std::time::Instant>, between_ns: &mut u64, between_calls: &mut u32) {
-        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, .. } = self;
+        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, world_light, .. } = self;
         let list = list.as_ref().unwrap();
         // One lookup a pass. Nothing below changes what the context points at.
         let gl = unsafe { get_internal_gl() };
@@ -3819,31 +3922,42 @@ impl Renderer {
             let first = position;
             let item = &list.items[first];
             let draw = &list.draws[item.group as usize];
-            let (end, indices) = if batch { list.adjacent_run(first, groups, projection) }
-                else { (first + 1, draw.indices) };
-            position = end;
-            if end > first + 1 { count("vita_world_adjacent_draws_saved", (end - first - 1) as u64); }
-            let low = draw.low;
             let group = &groups[item.group as usize];
-            let skip_fog = low && fog_free.is_some() && list.items[first..end].iter().all(|part| {
+            let light = lights.and_then(|lights| lights.for_group(group));
+            let low = draw.low;
+            let fog_free_for = |part: &world_list::Item| {
                 let id = part.group as usize;
                 let u = &parameters[list.draws[id].parameter as usize].uniforms;
                 low_fog::free(&groups[id], fog_bounds.get(id).and_then(Option::as_deref), u)
-            });
-            let (pipeline, program) = if skip_fog {
-                (fog_free.as_ref().unwrap().1[group.recipe.cull], low_fog::FOG_FREE_PROGRAM)
-            } else { (draw.pipeline, usize::from(low)) };
+            };
+            let check_fog = light.is_none() && low && fog_free.is_some();
+            let skip_fog = check_fog && fog_free_for(item);
+            let (end, indices) = if batch {
+                list.adjacent_run(first, groups, projection, |next, other| {
+                    lights.is_none_or(|lights| lights.for_group(other) == light)
+                        && (!check_fog || fog_free_for(next) == skip_fog)
+                })
+            } else { (first + 1, draw.indices) };
+            position = end;
+            if end > first + 1 { count("vita_world_adjacent_draws_saved", (end - first - 1) as u64); }
             let binding = (draw.vertex, draw.index, item.texture, draw.atlas);
-            let mut plan = planner.observe(pipeline, program, binding, item.uniforms);
+            let program = if skip_fog { low_fog::FOG_FREE_PROGRAM } else { usize::from(low) };
+            let (pipeline, mut plan) = if light.is_some() {
+                let pipeline = world_light.as_ref().unwrap().pipelines[group.recipe.cull];
+                (pipeline, planner.observe_external(pipeline, binding))
+            } else {
+                let pipeline = if skip_fog { fog_free.as_ref().unwrap().1[group.recipe.cull] } else { draw.pipeline };
+                (pipeline, planner.observe(pipeline, program, binding, item.uniforms))
+            };
             // The whole point of a class: a skipped write must be a write of equal bits.
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            {
+            if light.is_none() {
                 let storage = &mut last_written[program];
                 if plan.uniforms { *storage = Some(draw.parameter as usize); }
                 else { assert_eq!(parameters[storage.expect("a skip before any write")].bits, parameters[draw.parameter as usize].bits, "a uniform class skipped a different payload"); }
             }
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            if world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
+            if light.is_none() && world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
             drawn += 1;
             #[cfg(target_os = "vita")]
             state.note_draw(pass);
@@ -3854,7 +3968,7 @@ impl Renderer {
             let bits = &parameters[draw.parameter as usize].bits;
             let class = if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
             #[cfg(target_os = "vita")]
-            let direct = way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
+            let direct = light.is_none() && way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
                 && state.direct_draw(&mut real, item.group as usize, indices as u32, item.uniforms, low, bits, pass, drawn - 1);
             #[cfg(not(target_os = "vita"))]
             let direct = false;
@@ -3862,7 +3976,7 @@ impl Renderer {
                 // Reset vitaGL's view of the state when a raw draw could have preceded
                 // this one. Within a run of the alternate pipeline, every draw uses vitaGL.
                 #[cfg(target_os = "vita")]
-                if way == gxm::Way::Direct && (!skip_fog || plan.pipeline) {
+                if way == gxm::Way::Direct && (if light.is_some() { plan.pipeline } else { !skip_fog || plan.pipeline }) {
                     gxm::vita::uniforms_are_stale();
                     plan.bindings = true;
                     plan.uniforms = true;
@@ -3882,8 +3996,10 @@ impl Renderer {
             if low { c.low_draws += 1; }
             totals.lap(0, &mut start);
             if !direct && plan.uniforms {
-                let values = parameters[draw.parameter as usize].uniforms.values();
-                let traffic = field_uniforms[program].apply(ctx, values, true);
+                let uniforms = &parameters[draw.parameter as usize].uniforms;
+                let traffic = if let Some(id) = light {
+                    world_light.as_mut().unwrap().apply(ctx, uniforms, lights.unwrap().payload(id), true)
+                } else { field_uniforms[program].apply(ctx, uniforms.values(), true) };
                 c.applications[3] += 1;
                 c.uniform_traffic[0] += u64::from(traffic.calls > 0);
                 c.uniform_traffic[1] += traffic.bytes;
@@ -3894,7 +4010,7 @@ impl Renderer {
             {
                 if group.recipe.stage.blend != Blend::Opaque { crate::sim_maps::probe::world_order(item.group as usize, false); }
                 crate::sim_maps::probe::draw_query::mark("world_opaque",
-                    if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
+                    if light.is_some() {"world_dlight"} else if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
                     group.recipe.blend, Some(item.group as usize), group.recipe.stage.alpha_test,
                     group.recipe.stage.images.get(group.recipe.stage.frame(time)).map(String::as_str));
             }
@@ -3920,8 +4036,11 @@ impl Renderer {
                 // The raw route retains one layout for low world. Keep the
                 // alternate program in vitaGL; switching back forces a normal
                 // pipeline apply and a fresh capture before direct draws resume.
+                let capture_legacy = light.is_none() && !skip_fog && way != gxm::Way::Vitagl;
                 #[cfg(target_os = "vita")]
-                if !skip_fog && way != gxm::Way::Vitagl { gxm::vita::arm(); }
+                if capture_legacy { gxm::vita::arm(); }
+                #[cfg(not(target_os = "vita"))]
+                let _ = capture_legacy;
                 let ran = !dropped && !crate::gpu_timing::masked(class);
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 let (actual_base, actual_indices) = if end > first + 1 {
@@ -3936,10 +4055,16 @@ impl Renderer {
                     ctx.draw(actual_base, actual_indices, 1);
                 }
                 #[cfg(target_os = "vita")]
-                if !skip_fog && way != gxm::Way::Vitagl {
+                if capture_legacy {
                     let capture = gxm::vita::take();
                     // A masked draw called nothing, so there is nothing to learn from it.
                     if ran { state.after_vitagl(&capture, item.group as usize, draw.animated, draw.pipeline_class, low, indices as u32, item.uniforms, bits, way); }
+                }
+                if ran && light.is_some() {
+                    state.foreign_world_program();
+                    count("vita_world_dlight_draws", 1);
+                    #[cfg(target_os = "vita")]
+                    if way == gxm::Way::Direct && plan.pipeline { count("vita_world_dlight_interop_entries", 1); }
                 }
             }
             totals.lap(2, &mut start);
@@ -3966,7 +4091,7 @@ impl Renderer {
     /// compared. Animation cannot differ, so any difference is the path's. The frame then starts
     /// over on a clear of its own. Diagnostic arms only.
     #[cfg(target_os = "vita")]
-    fn proof_frame(&mut self, scene: &Scene, time: f32) {
+    fn proof_frame(&mut self, scene: &Scene, time: f32, lights: Option<&world_light::Snapshot>) {
         let bg = scene.atmosphere.background();
         let (x, y, w, h) = scale::target_rect();
         let clear = || PassAction::Clear { color: Some((bg.r, bg.g, bg.b, 1.)), depth: Some(1.), stencil: None };
@@ -3989,7 +4114,7 @@ impl Renderer {
             begin_3d_pass(clear());
             apply_world_viewport();
             let mut counts = world_list::Counts::default();
-            self.submit_list(time, pass, &mut totals, &mut counts, &mut end, &mut ns, &mut calls);
+            self.submit_list(time, pass, lights, &mut totals, &mut counts, &mut end, &mut ns, &mut calls);
             read(target);
         }
         self.gxm.proof_result(&a, &b);
@@ -4016,13 +4141,13 @@ impl Renderer {
         if self.alpha_fill.partner.is_empty() { self.alpha_fill.pairs.clear(); }
         else { alpha_fill::frame_pairs(&self.prepared, |p| (p.depth, p.group), &self.alpha_fill.partner, &mut self.alpha_fill.pairs); }
         let drop_filter = self.alpha_fill.drop_filter;
-        let world = self
-            .prepared
-            .iter()
-            .enumerate()
+        // Reuse the visibility/order allocation after alpha preparation. finish_world
+        // does not mutate it, but its draw callback needs the rest of the renderer.
+        let mut world = std::mem::take(&mut self.alpha_order);
+        world.clear();
+        world.extend(self.prepared.iter().enumerate()
             .filter(|&(id, _)| !self.alpha_fill.pairs.iter().any(|&(f, a)| id == if drop_filter { f } else { a }))
-            .map(|(id, p)| (p.depth, id))
-            .collect::<Vec<_>>();
+            .map(|(id, p)| (p.depth, id)));
         if !self.alpha_fill.partner.is_empty() { count("vita_world_alpha_merged_pairs", self.alpha_fill.pairs.len() as u64); }
         if self.alpha_fill.active() { self.alpha_fill.interrupt(); }
         let totals = std::cell::RefCell::new(crate::frame_profile::Totals::<3>::profile_only());
@@ -4239,6 +4364,8 @@ impl Renderer {
             water_probe::add(|f| &mut f.world_submit_time, probe_world);
         }, Some(&totals));
         self.prepared.clear();
+        world.clear();
+        self.alpha_order = world;
         self.fx_gpu = Some(gpu);
         water_probe::finish(probe_finish);
         result
@@ -4266,6 +4393,7 @@ impl Drop for Renderer {
             for pipeline in pipelines { ctx.delete_pipeline(pipeline); }
             ctx.delete_shader(shader);
         }
+        if let Some(program) = self.world_light.take() { program.delete(ctx); }
         ctx.delete_shader(self.shader);
         ctx.delete_shader(self.sky_shader);
         self.alpha_fill.delete(ctx);
@@ -6232,6 +6360,32 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn world_lighting_flags_are_independent_opt_ins_and_overbright_is_bounded() {
+        for c in [Config::default(), parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0] {
+            assert_eq!(c.world_lightmap_mode, WorldLightmapMode::Legacy2x);
+            assert_eq!(c.atlas_overbright(), 0);
+            assert!(!c.world_dlight);
+        }
+        for bits in 0..=2 {
+            let c = parse_runtime_config(format!(
+                r#"{{"world_lightmap_mode":"pc_lm","world_lightmap_overbright_bits":{bits},"world_dlight":true}}"#
+            ).as_bytes()).unwrap().0;
+            assert_eq!(c.world_lightmap_mode, WorldLightmapMode::PcLm);
+            assert_eq!(c.atlas_overbright(), bits);
+            assert!(c.world_dlight);
+        }
+        for bad in [
+            r#"{"world_lightmap_mode":"unclamped"}"#,
+            r#"{"world_lightmap_mode":"pc_lm","world_lightmap_overbright_bits":3}"#,
+            r#"{"world_lightmap_mode":"legacy_2x","world_lightmap_overbright_bits":1}"#,
+            r#"{"world_dlight":"on"}"#,
+            r#"{"world_dlight":true,"world_static_merge":true}"#,
+        ] {
+            assert!(parse_runtime_config(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn world_submission_keys_default_off_require_a_boolean_and_are_printed() {
         for key in ["world_pass_clock", "world_list_submit", "world_shared_buffers"] {

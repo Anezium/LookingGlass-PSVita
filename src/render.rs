@@ -105,6 +105,17 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// PC BSP upload normalization, before atlas filtering. Legacy and PC b=0 both upload
+/// authored bytes. On overflow, use the same divisor for all channels, truncating once.
+fn normalize_lightmap_rgb(rgb: [u8; 3], overbright: u8) -> [u8; 3] {
+    if overbright == 0 { return rgb; }
+    debug_assert!(overbright <= 2);
+    let shifted = rgb.map(|channel| u32::from(channel) << overbright);
+    let max = shifted.into_iter().max().unwrap();
+    if max <= 255 { shifted.map(|channel| channel as u8) }
+    else { shifted.map(|channel| (channel * 255 / max) as u8) }
+}
+
 /// FRAGMENT for an effect pass that is unlit, unclamped and uncut, with no dissolve, ghost,
 /// power tint or filter fade (`fx_lite`). For such a pass every removed line is a no-op in
 /// FRAGMENT: Lit=0 makes the lighting factor exactly 1, the packed lights are zero so
@@ -1868,6 +1879,14 @@ impl Scene {
         let specs = texture::read_materials(assets)?;
         let atmosphere = Atmosphere::load(assets, name, &map, &specs)?;
         timing.mark("lighting_material_specs_atmosphere");
+        #[cfg(feature = "vita_renderer")]
+        let (retained_world, selection_rule) = if allow_retained {
+            vita_renderer::config().selection(name)
+        } else { (false, "construction-fallback") };
+        #[cfg(not(feature = "vita_renderer"))]
+        let (retained_world, overbright) = (false, 0);
+        #[cfg(feature = "vita_renderer")]
+        let overbright = if retained_world { vita_renderer::config().atlas_overbright() } else { 0 };
         let count = map.lightmaps.len() / 49152;
         let cols = 8usize;
         let rows = count.div_ceil(cols).max(1);
@@ -1878,7 +1897,8 @@ impl Scene {
                 for x in 0..128 {
                     let src = i * 49152 + (y * 128 + x) * 3;
                     let dst = ((i / cols * 128 + y) * cols * 128 + i % cols * 128 + x) * 4;
-                    atlas[dst..dst + 3].copy_from_slice(&map.lightmaps[src..src + 3]);
+                    let rgb = map.lightmaps[src..src + 3].try_into().unwrap();
+                    atlas[dst..dst + 3].copy_from_slice(&normalize_lightmap_rgb(rgb, overbright));
                 }
             }
         }
@@ -1925,12 +1945,6 @@ impl Scene {
         let mut cache = BTreeMap::<String, Texture2D>::new();
         let mut missing = Vec::new();
         let mut batches = Vec::<Batch>::new();
-        #[cfg(feature = "vita_renderer")]
-        let (retained_world, selection_rule) = if allow_retained {
-            vita_renderer::config().selection(name)
-        } else { (false, "construction-fallback") };
-        #[cfg(not(feature = "vita_renderer"))]
-        let retained_world = false;
         #[cfg(feature = "vita_renderer")]
         println!("[lg/vita-renderer] selected map={name} renderer={} reason={}",
             if retained_world { "vita" } else { "legacy" },
@@ -3466,6 +3480,20 @@ pub async fn check_depth() -> Result<()> {
 #[cfg(test)]
 mod billboard_tests {
     use super::*;
+
+    #[test]
+    fn pc_lightmap_upload_preserves_authored_bytes_and_normalizes_shared_ratios() {
+        for byte in 0..=255 {
+            let rgb = [byte, 255 - byte, byte / 3];
+            assert_eq!(normalize_lightmap_rgb(rgb, 0), rgb);
+        }
+        assert_eq!(normalize_lightmap_rgb([64, 32, 0], 1), [128, 64, 0]);
+        assert_eq!(normalize_lightmap_rgb([0, 0, 0], 2), [0, 0, 0]);
+        assert_eq!(normalize_lightmap_rgb([180, 90, 45], 1), [255, 127, 63]);
+        assert_eq!(normalize_lightmap_rgb([45, 180, 90], 2), [63, 255, 127]);
+        assert_eq!(normalize_lightmap_rgb([255, 254, 253], 2), [255, 254, 253]);
+        assert_eq!(normalize_lightmap_rgb([127, 128, 0], 1), [253, 255, 0]);
+    }
 
     #[test]
     fn leading_lightmap_keeps_opaque_destination_before_clock_detail_and_glow() {
