@@ -8,7 +8,9 @@ use std::sync::Arc;
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Rule {
     kind: u8,
+    min_range: f32,
     range: f32,
+    alternate: Option<(u8, f32, f32)>,
 }
 const _: fn() = || {
     fn send<T: Send>() {}
@@ -19,21 +21,54 @@ impl Rule {
     fn read(text: &str) -> Result<Self> {
         let mut rule = Self {
             kind: 1,
+            min_range: 0.,
             range: 1000.,
+            alternate: None,
         };
-        for line in crate::materials::lines(text) {
-            match line[0].as_str() {
-                "reticle" => rule.kind = line.get(1).context("Missing reticle kind")?.parse()?,
-                "maxrange" => rule.range = line.get(1).context("Missing aim range")?.parse()?,
-                _ => {}
+        let lines = crate::materials::lines(text);
+        for alternate in [false, true] {
+            let mut selected = (rule.kind, rule.min_range, rule.range);
+            for line in lines.iter() {
+                let offset = usize::from(alternate);
+                if (line[0] == "alternate") != alternate {
+                    continue;
+                }
+                match line.get(offset).map(String::as_str) {
+                    Some("reticle") => selected.0 = line.get(offset + 1).context("Missing reticle kind")?.parse()?,
+                    Some("minrange") => selected.1 = line.get(offset + 1).context("Missing minimum aim range")?.parse()?,
+                    Some("maxrange") => selected.2 = line.get(offset + 1).context("Missing maximum aim range")?.parse()?,
+                    _ => {}
+                }
+            }
+            ensure!(
+                selected.0 <= 4 && (1. ..=30000.).contains(&selected.2)
+                    && (0. ..=selected.2).contains(&selected.1),
+                "Invalid aim marker rule"
+            );
+            if alternate {
+                if selected != (rule.kind, rule.min_range, rule.range) {
+                    rule.alternate = Some(selected);
+                }
+            } else {
+                (rule.kind, rule.min_range, rule.range) = selected;
             }
         }
-        ensure!(
-            rule.kind <= 4 && rule.range.is_finite() && (1. ..=30000.).contains(&rule.range),
-            "Invalid aim marker rule"
-        );
         Ok(rule)
     }
+    fn for_mode(mut self, alternate: bool) -> Self {
+        if alternate {
+            if let Some(fields) = self.alternate {
+                (self.kind, self.min_range, self.range) = fields;
+            }
+        }
+        self
+    }
+}
+
+pub(crate) fn weapon_autoaim(text: &str) -> bool {
+    crate::materials::lines(text).iter().any(|line| {
+        line[0] == "autoaim" && line.get(1).is_none_or(|value| value != "0")
+    })
 }
 
 fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -> Option<Vec3> {
@@ -49,6 +84,9 @@ fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -
         return None;
     }
     let fraction = combat::contact(ctx, eye, end, 0.).map_or(wall.fraction, |(_, f)| f);
+    if fraction * rule.range < rule.min_range {
+        return None;
+    }
     // Native endpoint markers float in front of the contact rather than z-fight
     // with its surface. A ray without contact still has a bounded marker.
     Some(eye.lerp(end, fraction * 0.9))
@@ -59,6 +97,7 @@ pub struct Sight {
     pub direction: Vec3,
     /// None suppresses the marker for menus, performances and unavailable weapons.
     pub weapon: Option<usize>,
+    pub alternate: bool,
 }
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Input { generation:u64, scene_visit:u64, point:Option<(usize,Rule,Vec3)> }
@@ -72,7 +111,7 @@ impl Input {
         scene_visit: u64,
     ) -> Self {
         let point = sight.weapon.and_then(|weapon| {
-            let rule = *rules.get(weapon)?;
+            let rule = rules.get(weapon)?.for_mode(sight.alternate);
             Some((weapon, rule, endpoint(ctx, sight.eye, sight.direction, rule)?))
         });
         Self { generation, scene_visit, point }
@@ -207,6 +246,7 @@ pub async fn render_check(assets: &mut Assets) -> Result<()> {
                         eye: vec3(0., 0., 48.),
                         direction: Vec3::X,
                         weapon,
+                        alternate: false,
                     },
                     0.1,
                     camera.position,
@@ -243,10 +283,12 @@ pub(crate) fn test_pure_capture(assets: &mut Assets) {
     let visit = crate::render_snapshot::RenderVisit::default().id();
     for (eye, direction) in [(Vec3::ZERO, Vec3::X), (Vec3::ZERO, Vec3::ZERO), (Vec3::X * 105., Vec3::X)] {
         for weapon in (0..=rules.len()).map(Some).chain([None]) {
-            let sight = || Sight { eye, direction, weapon };
-            let captured = Input::capture(&rules, &ctx, sight(), generation, visit);
-            assert_eq!(captured, pointer.resolve(&ctx, sight(), visit));
-            assert!(pointer.valid_input(&captured, visit));
+            for alternate in [false, true] {
+                let sight = || Sight { eye, direction, weapon, alternate };
+                let captured = Input::capture(&rules, &ctx, sight(), generation, visit);
+                assert_eq!(captured, pointer.resolve(&ctx, sight(), visit));
+                assert!(pointer.valid_input(&captured, visit));
+            }
         }
     }
 }
@@ -264,7 +306,9 @@ mod tests {
         };
         let rule = Rule {
             kind: 1,
+            min_range: 0.,
             range: 1000.,
+            alternate: None,
         };
         let wall = endpoint(&ctx, Vec3::ZERO, Vec3::X, rule).unwrap();
         assert!((wall.x - 90.).abs() < 0.1);
@@ -290,14 +334,25 @@ mod tests {
         );
     }
     #[test]
-    fn reads_primary_weapon_rules_without_using_alternate_or_comments() {
+    fn marker_modes_inherit_fields_and_use_authored_minimum_range() {
         let rule = Rule::read(
-            "// reticle 0\nreticle 2\nalternate reticle 3\nmaxrange 3000\nalternate maxrange 6000",
+            "// reticle 0\nreticle 2\nalternate reticle 3\nmaxrange 3000\nalternate maxrange 6000\nminrange 50\nalternate minrange 300",
         )
         .unwrap();
         assert_eq!(rule.kind, 2);
         assert_eq!(rule.range, 3000.);
+        let alt = rule.for_mode(true);
+        assert_eq!((alt.kind, alt.min_range, alt.range), (3, 300., 6000.));
+        let world = World::fixture(&[(vec3(100., -50., -50.), vec3(105., 50., 50.))]);
+        let ctx = combat::Context { world: &world, targets: &[] };
+        assert!(endpoint(&ctx, Vec3::ZERO, Vec3::X, rule).is_some());
+        assert!(endpoint(&ctx, Vec3::ZERO, Vec3::X, alt).is_none());
         assert_eq!(Rule::read("").unwrap().kind, 1);
         assert!(Rule::read("maxrange NaN").is_err());
+    }
+    #[test]
+    fn weapon_autoaim_requires_an_active_opt_in() {
+        assert!(!weapon_autoaim("//autoaim\n/*autoaim*/\nautoaim 0"));
+        assert!(weapon_autoaim("//autoaim 0\nautoaim"));
     }
 }

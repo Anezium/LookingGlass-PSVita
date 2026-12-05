@@ -23,6 +23,8 @@ impl Heavy {
         ctx: &CombatContext<'_>,
         stats: &mut crate::inventory::Stats,
     ) -> Vec<Hit> {
+        let (held, size) = actions.equipment();
+        stats.hold_weapon(if size > 0. { held } else { UNARMED });
         let pose = Transform {
             translation: eye,
             rotation: Quat::from_rotation_arc(Vec3::X, aim.normalize_or_zero()),

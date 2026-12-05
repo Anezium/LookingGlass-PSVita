@@ -86,6 +86,7 @@ fn rage_three_dice_force_king_and_failed_summons_refund_once() {
         s.throw(count,Vec3::Z*60.,Vec3::X);
         for d in &mut s.dice { d.pip=1; }
         s=serde_json::from_value(encoded(&s)).unwrap();
+        s.rage = true;
         for _ in 0..300 { s.advance(STEP,&ctx,Vec3::Z*60.,&data()); }
         assert_eq!(s.demon.as_ref().unwrap().kind,if count==3 {2}else{0});
     }
@@ -127,7 +128,7 @@ fn native_transform_clock_is_saved_and_on_time_without_waiting_for_rest() {
     assert!(s.throw(3, origin, Vec3::X));
     assert!((s.transform_at.unwrap() - 1.55).abs() < 1e-6);
     assert_eq!(s.dice[1].velocity, Vec3::X * 300.);
-    let targeted = launch_velocity(Vec3::ZERO, Vec3::X, Some(Vec3::X * 600.));
+    let targeted = launch_velocity(Vec3::ZERO, Vec3::X, Some(Vec3::X * 600.), default_gravity());
     assert!((targeted.length() - 600.).abs() < 0.001 && targeted.z > 0.);
     assert!((transform_delay(targeted) - 3.05).abs() < 1e-6);
     for _ in 0..185 {
@@ -137,6 +138,8 @@ fn native_transform_clock_is_saved_and_on_time_without_waiting_for_rest() {
     let mut restored: State = serde_json::from_value(encoded(&s)).unwrap();
     // Being airborne at the scheduled event does not postpone the transform.
     for state in [&mut s, &mut restored] {
+        state.rage = true; // Rehydrate from the live owner, never the saved throw.
+        state.dice.iter_mut().for_each(|die| die.pip = 1);
         state.dice[0].resting = false;
         state.dice[0].position.z = 30.;
         state.dice[0].velocity.z = 20.;

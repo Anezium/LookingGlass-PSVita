@@ -151,12 +151,13 @@ mod tests {
         assert!(state.walls.is_empty());
     }
     #[test]
-    fn downward_aim_places_a_wall_in_front_instead_of_below_the_floor() {
+    fn wall_uses_full_pitch_and_rejects_an_obstructed_probe_before_debit() {
         let world = World::fixture(&[(vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.))]);
         for pitch in [-0.24_f32, -0.35, -0.8, -1.3] {
             let mut state = State::default();
+            let mut stats = crate::inventory::Stats::weapon_preview();
             let origin = state
-                .place(
+                .place_funded(
                     &Context {
                         world: &world,
                         targets: &[],
@@ -164,15 +165,21 @@ mod tests {
                     vec3(0., 0., 48.),
                     vec3(30., 0., 35.),
                     vec3(pitch.cos(), 0., pitch.sin()),
-                )
-                .expect("Downward aim must not bury the floor probe");
-            assert!((origin.x - 94.).abs() < 0.001);
-            assert!(origin.z >= 0. && origin.z < 0.2);
-            assert_eq!(state.targets().len(), 1);
+                    Some(&mut stats),
+                );
+            if pitch >= -0.35 {
+                let origin = origin.unwrap();
+                assert!((origin.x - (30. + 64. * pitch.cos())).abs() < 0.001);
+                assert!(origin.z >= 0. && origin.z < 0.2);
+                assert_eq!(stats.will(), 90.);
+            } else {
+                assert!(origin.is_none());
+                assert_eq!(stats.will(), 100.);
+            }
         }
     }
     #[test]
-    fn wall_can_stand_across_a_shallow_step() {
+    fn narrow_wall_probe_does_not_replace_the_final_actor_fit() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.)),
             (vec3(105., -1000., 0.), vec3(1000., 1000., 6.)),
@@ -187,11 +194,23 @@ mod tests {
                 vec3(0., 0., 48.),
                 vec3(30., 0., 45.),
                 Vec3::X,
-            )
-            .unwrap();
-        assert!(origin.z >= 6. && origin.z < 6.2);
-        let wall = state.targets()[0];
-        assert!(!world.sweep(wall.center, wall.center, wall.half).start_solid);
+            );
+        assert!(origin.is_none());
+        assert!(state.targets().is_empty());
+    }
+    #[test]
+    fn peripheral_contact_needs_the_damage_sweep_not_the_centre_ray() {
+        let world = World::fixture(&[]);
+        let target = Target { id: 1, center: vec3(200., 18., 40.), half: Vec3::splat(4.) };
+        let ctx = Context { world: &world, targets: &[target] };
+        let muzzle = Vec3::Z * 40.;
+        assert!(combat::contact(&ctx, muzzle, muzzle + Vec3::X * 400., 0.).is_none());
+        let (hit, sound) = State::default().primary(&ctx, muzzle, Vec3::X);
+        assert_eq!(hit.unwrap().id, 1);
+        assert!(sound.unwrap().0.ends_with("flesh1.wav"));
+        let wall = World::fixture(&[(vec3(100., 12., 0.), vec3(110., 50., 100.))]);
+        let (hit, sound) = State::default().primary(&Context { world: &wall, targets: &[] }, muzzle, Vec3::X);
+        assert!(hit.is_none() && sound.is_none(), "surface callback must use the centre ray");
     }
     #[test]
     fn wall_rejects_overlapping_actor_and_ceiling_and_long_session_saves_work() {
@@ -393,7 +412,12 @@ impl State {
         origin: Vec3,
         aim: Vec3,
     ) -> (Option<Hit>, Option<(&'static str, Vec3)>) {
+        let aim = aim.normalize_or_zero();
         let end = origin + aim * 400.;
+        let ray = ctx.world.sweep(origin, end, Vec3::ZERO);
+        if ray.start_solid {
+            return (None, None);
+        }
         let hit = combat::contact_box(ctx, origin, end, Vec3::splat(15.));
         let damage = hit.map(|(id, f)| Hit {
             id,
@@ -401,8 +425,7 @@ impl State {
             kind: combat::DamageKind::Ice,
             knockback: aim * 5.,
         });
-        let wall = ctx.world.sweep(origin, end, Vec3::splat(15.));
-        let sound = if (hit.is_some() || wall.fraction < 1.) && self.clock + 1e-8 >= self.sound_at {
+        let sound = if (hit.is_some() || ray.fraction < 1.) && self.clock + 1e-8 >= self.sound_at {
             self.sound_at = self.clock + 0.15;
             Some((
                 if hit.is_some() {
@@ -410,41 +433,52 @@ impl State {
                 } else {
                     "sound/weapon/icewand/icewand_world1.wav"
                 },
-                origin.lerp(end, hit.map_or(wall.fraction, |(_, f)| f)),
+                origin.lerp(end, hit.map_or(ray.fraction, |(_, f)| f)),
             ))
         } else {
             None
         };
         (damage, sound)
     }
+    pub fn place_funded(
+        &mut self,
+        ctx: &Context<'_>,
+        eye: Vec3,
+        muzzle: Vec3,
+        aim: Vec3,
+        wallet: Option<&mut crate::inventory::Stats>,
+    ) -> Option<Vec3> {
+        if wallet.as_ref().is_some_and(|s| !s.alive() || (!s.god && s.will() < 10.)) {
+            return None;
+        }
+        let origin = self.place(ctx, eye, muzzle, aim)?;
+        if let Some(wallet) = wallet {
+            let paid = wallet.spend_will(10.);
+            debug_assert!(paid);
+        }
+        Some(origin)
+    }
     pub fn place(
         &mut self,
         ctx: &Context<'_>,
         eye: Vec3,
         muzzle: Vec3,
-        mut aim: Vec3,
+        aim: Vec3,
     ) -> Option<Vec3> {
         if self.walls.len() >= 32 {
             return None;
         }
-        // The wall grows ahead of Alice even while she aims at the floor.
-        // Keep upward aim, but flatten downward aim before the floor probe.
-        if aim.z < 0. {
-            aim.z = 0.;
-            aim = aim.normalize_or_zero();
-        }
+        let aim = aim.try_normalize()?;
         let end = muzzle + aim * 64.;
-        let clearance = ctx.world.sweep(eye, end, Vec3::splat(8.));
+        let clearance = ctx.world.sweep(muzzle, end, Vec3::splat(8.));
         if clearance.start_solid || clearance.fraction < 1. {
             return None;
         }
-        // Support the wall's whole footprint. A narrow probe can land below
-        // a slope or step under its corners, causing the clearance check to
-        // reject an otherwise usable placement on uneven arena floors.
+        // The narrow placement probe and the final wall hull are distinct.
         let floor = ctx
             .world
-            .sweep(end, end - Vec3::Z * 96., vec3(24., 24., 8.));
-        if floor.start_solid || floor.fraction >= 1. || floor.normal.z < 0.7 {
+            .sweep(end, end - Vec3::Z * 96., Vec3::splat(8.));
+        if floor.start_solid || floor.fraction >= 1. {
             return None;
         }
         let origin = end - Vec3::Z * (96. * floor.fraction + 8. - 0.05);

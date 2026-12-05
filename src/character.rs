@@ -1082,7 +1082,7 @@ impl AliceSim {
     }
 
     pub fn power_appearance(&mut self, stats: &crate::inventory::Stats) {
-        self.power_remaining=stats.powers.rage;
+        self.power_remaining=stats.powers.rage_visual_time();
         self.visuals.dice.rage = stats.powers.rage > 0.;
         self.visuals.dice.difficulty = stats.difficulty;
         if !stats.alive() {
@@ -1440,6 +1440,7 @@ impl AliceArt {
 
 impl Character {
     pub(crate) fn art_mut(&mut self) -> &mut AliceArt { &mut self.art }
+    pub(crate) fn alternate_attack(&self) -> bool { self.sim.actions.playing.as_ref().is_some_and(crate::weapons::Playing::alternate) }
 
     pub(crate) fn sim_mut(&mut self) -> &mut AliceSim { &mut self.sim }
 
@@ -1975,7 +1976,7 @@ pub struct Snapshot {
 pub fn power_form(stats: &crate::inventory::Stats) -> Option<crate::power_pose::Form> {
     if !stats.alive() {
         None
-    } else if stats.powers.rage > 0. {
+    } else if stats.powers.rage_visual_time() > 0. {
         Some(crate::power_pose::Form::Rage)
     } else if stats.powers.tea > 0. {
         Some(crate::power_pose::Form::Tea)

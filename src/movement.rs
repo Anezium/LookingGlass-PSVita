@@ -156,6 +156,7 @@ pub struct Player {
     pub immersion: Immersion,
     pub swimming: bool,
     pub liquid_damage: f32,
+    #[serde(default)] liquid_clock: crate::powerups::LiquidClock,
     pub climbs: u64,
     pub climb_height: f32,
     pub climb_direction: Vec2,
@@ -237,6 +238,7 @@ impl Player {
             immersion: Immersion::default(),
             swimming: false,
             liquid_damage: 0.,
+            liquid_clock: Default::default(),
             climbs: 0,
             climb_height: 0.,
             climb_direction: Vec2::ZERO,
@@ -433,8 +435,7 @@ impl Player {
             self.climb = None;
         }
         self.immersion = Immersion::sample(world, self.feet);
-        self.liquid_damage +=
-            self.immersion.kind.damage_per_second() * self.immersion.level as f32 * FIXED_DT;
+        self.liquid_damage += self.liquid_clock.damage(self.immersion);
         self.liquid_damage += self.breath.tick(self.immersion.level == 3);
         if let Some(mut hang) = self.ledge.take() {
             if let Some((feet, complete)) = hang.tick(world, self.feet, input) {
@@ -510,7 +511,7 @@ impl Player {
             }
             let wish = (input.swim + Vec3::Z * input.rise).clamp_length_max(1.);
             let target =
-                wish * if input.run { 220. } else { 170. } * if self.tea { 2. } else { 1. };
+                wish * if self.immersion.level > 1 { 200. } else if input.run { 220. } else { 170. };
             if self.knockback_time <= 0. {
                 self.velocity += (target - self.velocity).clamp_length_max(700. * FIXED_DT);
             }

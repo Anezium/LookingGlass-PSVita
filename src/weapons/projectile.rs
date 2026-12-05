@@ -2,7 +2,7 @@
 //! Projectile::Seek/Drunk/Fragment handlers. No original machine code executes.
 use crate::{
     collision::World,
-    combat::{self, Context, Hit},
+    combat::{self, Context, Hit, Target},
     skeletal::Transform,
 };
 use macroquad::prelude::*;
@@ -59,8 +59,7 @@ pub(super) struct Impact {
 fn random(seed: &mut u32) -> f32 {
     // A saved local stream prevents render rate, unrelated emitters, or a reload
     // from rerolling a card's authored crandom spin/drift.
-    *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
-    ((*seed >> 16) & 0x7fff) as f32 / 32768.
+    crate::dice::crt_draw(seed) as f32 / 32768.
 }
 fn angles(direction: Vec3) -> Vec2 {
     vec2(
@@ -263,10 +262,11 @@ impl Projectile {
                     25_f32
                 }
                 .to_radians();
-                self.velocity = direction(vec2(
+                self.angles = vec2(
                     approach(current.x, desired.x, limit),
                     approach(current.y, desired.y, limit),
-                )) * self.speed();
+                );
+                self.velocity = direction(self.angles) * self.speed();
             } else {
                 self.target = None;
             }
@@ -289,14 +289,17 @@ impl Projectile {
                     return None;
                 }
                 let origin = self.position.lerp(to, trace.fraction);
-                random(&mut self.seed);
-                Some(Self::new(
+                let child = Self::new(
                     Kind::Fragment,
                     origin,
                     axis + radial * 0.25,
-                    owner_target,
+                    owner_target.or(self.target),
                     self.seed,
-                ))
+                );
+                // Construction owns the spin draw. Advance the parent stream
+                // to that state once, rather than consuming a second draw.
+                self.seed = child.seed;
+                Some(child)
             })
             .collect()
     }
@@ -360,11 +363,7 @@ impl Projectile {
             let acceleration = -Vec3::Z * gravity;
             let end = self.position + self.velocity * t + acceleration * (0.5 * t * t);
             let wall = ctx.world.sweep(self.position, end, self.half());
-            if wall.start_solid {
-                self.age = 10.;
-                break;
-            }
-            if let Some((id, fraction)) = combat::contact_box(ctx, self.position, end, self.half())
+            if let Some((id, fraction)) = toy_contact(ctx, self.position, end, self.half())
             {
                 self.position = self.position.lerp(end, fraction);
                 let normal = -self.velocity.normalize_or_zero();
@@ -395,6 +394,10 @@ impl Projectile {
                         },
                     }),
                 });
+                self.age = 10.;
+                break;
+            }
+            if wall.start_solid {
                 self.age = 10.;
                 break;
             }
@@ -466,6 +469,17 @@ impl Projectile {
     }
 }
 
+/// Alice's projectiles exclude the thrower during entity contact selection.
+/// A destructible target may also own the corresponding world obstacle.
+fn toy_contact(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Option<(usize, f32)> {
+    let nearest = ctx.targets.iter()
+        .filter(|t| t.id != crate::dice::ALICE)
+        .filter_map(|t| combat::segment_box(start, end, t.center, t.half + half).map(|f| (t.id, f)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let wall = ctx.world.sweep_except(start, end, half, Some(nearest.0));
+    (!wall.start_solid && nearest.1 < wall.fraction).then_some(nearest)
+}
+
 /// Run births for the remaining portion of this frame, rather than delaying all
 /// fragments to the next rendered frame. Every split is recorded in the save.
 pub(super) fn advance(
@@ -502,32 +516,61 @@ pub(super) fn advance(
 }
 
 pub(super) fn target(ctx: &Context<'_>, origin: Vec3, aim: Vec3) -> Option<usize> {
+    aim_candidates(ctx, origin, aim.with_z(0.), AimOrder::Angle).first().map(|t| t.id)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AimOrder {
+    Angle,
+    Nearest,
+}
+pub(super) fn enemy_candidate(t: &Target) -> bool {
+    t.id != crate::dice::SUMMON
+        && t.id != crate::dice::ALICE
+        && !(crate::interaction::SHOT_BASE..crate::encounters::BASE).contains(&t.id)
+        && t.id < super::ice::WALL_BASE
+}
+pub(super) fn retain_selection(previous: Option<usize>, candidates: &[Target]) -> Option<usize> {
+    candidates.iter().find(|t| Some(t.id) == previous).or(candidates.first()).map(|t| t.id)
+}
+
+pub(super) fn aim_candidates(
+    ctx: &Context<'_>, origin: Vec3, aim: Vec3, order: AimOrder,
+) -> Vec<Target> {
     let forward = aim.normalize_or_zero();
-    ctx.targets
-        .iter()
-        .filter(|t| {
-            t.id != crate::dice::SUMMON
-                && t.id != crate::dice::ALICE
-                && !(crate::interaction::SHOT_BASE..crate::encounters::BASE).contains(&t.id)
-        })
-        .filter_map(|t| {
-            let offset = t.center - origin;
-            let distance = offset.length();
-            if distance <= 0. || distance > 2048. {
-                return None;
-            }
-            let alignment = (offset / distance).dot(forward);
-            // Player::FindClosestEnemyInRadius uses a 90-degree full cone and
-            // chooses angular closeness, not the projectile's separate 0.4 helper.
-            if alignment <= std::f32::consts::FRAC_1_SQRT_2
-                || ctx.world.sweep(origin, t.center, Vec3::ZERO).fraction < 1.
-            {
-                return None;
-            }
-            Some((t.id, alignment))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|t| t.0)
+    let mut ranked: Vec<_> = ctx.targets.iter().copied().filter_map(|t| {
+        if !enemy_candidate(&t) {
+            return None;
+        }
+        let offset = t.center - origin;
+        let distance = offset.length();
+        if !(0. < distance && distance <= 2048.) {
+            return None;
+        }
+        let angle = (offset / distance).dot(forward);
+        (angle >= std::f32::consts::FRAC_1_SQRT_2 && can_trace_target(ctx, origin, t))
+            .then_some((t, distance, angle))
+    }).collect();
+    ranked.sort_by(|a, b| match order {
+        AimOrder::Angle => b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)),
+        AimOrder::Nearest => a.1.trunc().total_cmp(&b.1.trunc()),
+    });
+    ranked.into_iter().map(|(target, _, _)| target).collect()
+}
+
+/// A clear line or a line terminating on its intended solid receiver.
+pub(super) fn can_trace_target(ctx: &Context<'_>, origin: Vec3, target: Target) -> bool {
+    let wall = ctx.world.sweep_except(origin, target.center, Vec3::ZERO, Some(target.id));
+    if wall.start_solid {
+        return false;
+    }
+    let first = ctx.targets.iter()
+        .filter(|t| !(t.center - origin).abs().cmple(t.half).all())
+        .filter_map(|t| combat::segment_box(origin, target.center, t.center, t.half)
+            .map(|f| (t.id, f)))
+        .filter(|(_, f)| *f <= wall.fraction)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    first.map_or(wall.fraction >= 1., |(id, _)| id == target.id)
 }
 
 /// KnifeAttack's 40-unit sweep from the weapon origin, ±15 in X/Y and 0..24
@@ -560,15 +603,8 @@ pub(super) fn melee_toy(ctx: &Context<'_>, origin: Vec3, aim: Vec3, mallet: bool
             let sample = (origin + raised)
                 .lerp(end + raised, fraction)
                 .clamp(t.center - t.half, t.center + t.half);
-            let blocked = if t.id >= super::ice::WALL_BASE {
-                ctx.world
-                    .sweep_geometry(origin, sample, Vec3::ZERO)
-                    .fraction
-                    < 1.
-            } else {
-                ctx.world.sweep(origin, sample, Vec3::ZERO).fraction < 1.
-            };
-            if blocked {
+            let clearance = ctx.world.sweep_except(origin, sample, Vec3::ZERO, Some(t.id));
+            if clearance.start_solid || clearance.fraction < 1. {
                 return None;
             }
             seen.insert(t.id);
@@ -910,6 +946,60 @@ mod tests {
                 serde_json::to_value(restored).unwrap()
             );
         }
+    }
+    #[test]
+    fn yaw_list_and_nearest_selection_have_distinct_ordering_and_keep_a_live_slot() {
+        let world = open();
+        let targets = [
+            Target { id: 1, center: vec3(500., 0., 0.), half: Vec3::ONE },
+            Target { id: 2, center: vec3(300., 200., 0.), half: Vec3::ONE },
+            Target { id: crate::dice::SUMMON, center: vec3(50., -15., 0.), half: Vec3::ONE },
+            Target { id: 3, center: Vec3::X * 2049., half: Vec3::ONE },
+        ];
+        let ctx = Context { world: &world, targets: &targets };
+        assert_eq!(target(&ctx, Vec3::ZERO, vec3(1., 0., 3.)), Some(1));
+        let candidates = aim_candidates(&ctx, Vec3::ZERO, Vec3::X, AimOrder::Nearest);
+        assert_eq!(candidates.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(retain_selection(Some(1), &candidates), Some(1));
+        assert_eq!(retain_selection(Some(3), &candidates), Some(2));
+    }
+    #[test]
+    fn sweep_excludes_the_owner_before_resolving_projectile_contact() {
+        let world = open();
+        let targets = [
+            Target { id: crate::dice::ALICE, center: Vec3::ZERO, half: Vec3::splat(15.) },
+            Target { id: 1, center: Vec3::X * 45., half: Vec3::splat(5.) },
+        ];
+        let ctx = Context { world: &world, targets: &targets };
+        let mut shot = Projectile::thrown_blade(Vec3::ZERO, Vec3::X);
+        assert_eq!(shot.contact_step(0.1, &ctx).0.unwrap().id, 1);
+    }
+    #[test]
+    fn carrier_draws_one_spin_per_spawned_child_in_radial_order() {
+        let world = open();
+        let mut p = Projectile::new(Kind::Carrier, Vec3::ZERO, Vec3::X, Some(99), 1);
+        let mut expected = p.seed;
+        let children = p.fragments(&ctx(&world), None);
+        for child in children {
+            let spin = ((crate::dice::crt_draw(&mut expected) as f32 / 32768. * 2. - 1.) * 200.).to_radians();
+            assert_eq!(child.spin, spin);
+            assert_eq!(child.target, Some(99));
+        }
+        assert_eq!(p.seed, expected);
+    }
+    #[test]
+    fn melee_respects_intervening_wall_instead_of_ignoring_all_ice_obstacles() {
+        let mut world = open();
+        let id = crate::weapons::ice::WALL_BASE;
+        let target = Target { id, center: vec3(35., 15., 12.), half: Vec3::splat(3.) };
+        world.set_weapon_obstacles(vec![target]);
+        let ctx = Context { world: &world, targets: &[target] };
+        assert_eq!(melee(&ctx, Vec3::ZERO, Vec3::X)[0].id, id);
+        world.set_weapon_obstacles(vec![target, Target {
+            id: id + 1, center: vec3(14., 6., 6.), half: Vec3::splat(4.),
+        }]);
+        let ctx = Context { world: &world, targets: &[target] };
+        assert!(melee(&ctx, Vec3::ZERO, Vec3::X).is_empty());
     }
 }
 

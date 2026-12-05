@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 pub(super) const TOSS: &str = "sound/weapon/jacks/jacks_toss.wav";
 const STEP: f64 = 1. / 120.;
 
-// Compose six affine substeps to get exactly 0.95 * v - 40 * Z
-// over one 20-Hz frame. The Z term includes the native gravity update.
-fn damagebounce_velocity(velocity: Vec3) -> Vec3 {
-    const DAMP: f32 = 0.991_487_56; // 0.95 ^ (1 / 6)
-    const DOWN: f32 = 40. * ((1. - DAMP) / (1. - 0.95));
-    velocity * DAMP - Vec3::Z * DOWN
+fn damagebounce_velocity(kind: Kind, age: f64, velocity: Vec3) -> Vec3 {
+    let frame = |time: f64| ((time + 1e-8) / 0.05).floor();
+    if kind == Kind::Child && age > 0. && frame(age) > frame(age - STEP) {
+        velocity * 0.95 - Vec3::Z * 40.
+    } else {
+        velocity
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
@@ -51,10 +52,15 @@ mod tests {
     use super::*;
     use crate::collision::World;
     #[test]
-    fn six_fixed_steps_compose_one_native_damagebounce_update() {
+    fn damagebounce_updates_only_children_only_at_the_native_callback() {
         let v = vec3(200., -60., 250.);
-        let six_steps = (0..6).fold(v, |vel, _| damagebounce_velocity(vel));
-        assert!(six_steps.distance(v * 0.95 - Vec3::Z * 40.) < 0.001);
+        for i in 0..6 {
+            assert_eq!(damagebounce_velocity(Kind::Child, i as f64 * STEP, v), v);
+        }
+        assert_eq!(damagebounce_velocity(Kind::Child, 6. * STEP, v), v * 0.95 - Vec3::Z * 40.);
+        for kind in [Kind::Ball, Kind::Burst, Kind::Carrier] {
+            assert_eq!(damagebounce_velocity(kind, 6. * STEP, v), v);
+        }
     }
     fn owner() -> Target {
         Target {
@@ -470,7 +476,7 @@ impl State {
                     p.previous = p.position;
                 }
                 match p.kind {
-                    Kind::Child => p.velocity = damagebounce_velocity(p.velocity),
+                    Kind::Child => p.velocity = damagebounce_velocity(p.kind, p.age, p.velocity),
                     Kind::Carrier => p.velocity.z -= 480. * STEP as f32,
                     Kind::Ball => p.velocity.z -= 800. * STEP as f32,
                     Kind::Burst => {}

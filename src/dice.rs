@@ -24,14 +24,21 @@ const DIE_LIFETIME: f32 = 8.;
 fn transform_delay(launch: Vec3) -> f32 {
     0.05 + 0.005 * launch.length()
 }
-fn launch_velocity(origin: Vec3, aim: Vec3, target: Option<Vec3>) -> Vec3 {
+fn default_gravity() -> f32 {
+    crate::movement::GRAVITY
+}
+fn launch_velocity(origin: Vec3, aim: Vec3, target: Option<Vec3>, gravity: f32) -> Vec3 {
     target
         .map(|at| at - origin)
         .filter(|offset| offset.is_finite() && offset.length_squared() > 0.01)
         .map_or_else(
             || aim.try_normalize().unwrap_or(Vec3::X) * 300.,
-            |offset| (offset + Vec3::Z * 400.).normalize_or_zero() * offset.length(),
+            |offset| (offset + Vec3::Z * (0.5 * gravity)).normalize_or_zero() * offset.length(),
         )
+}
+pub(crate) fn crt_draw(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+    (*seed >> 16) & 32767
 }
 const HEALTH: [f32; 3] = [50., 100., 200.];
 const TOSS: &str = "sound/weapon/dice/dice_toss.wav";
@@ -292,6 +299,10 @@ pub struct State {
     pub difficulty: crate::powerups::Difficulty,
     #[serde(default)]
     forced_king: bool,
+    #[serde(default = "default_gravity")]
+    pub gravity: f32,
+    #[serde(default)]
+    next_fit: f64,
     #[serde(default)]
     next_id: u32,
     pub dice: Vec<Die>,
@@ -316,6 +327,8 @@ impl Default for State {
             rage: false,
             difficulty: Default::default(),
             forced_king: false,
+            gravity: default_gravity(),
+            next_fit: 0.,
             next_id: 0,
             dice: vec![],
             demon: None,
@@ -338,9 +351,7 @@ pub struct Feedback {
     pub refund: f32,
 }
 fn eligible(t: &Target) -> bool {
-    t.id != SUMMON
-        && t.id != ALICE
-        && !(crate::interaction::SHOT_BASE..crate::encounters::BASE).contains(&t.id)
+    crate::weapons::enemy_candidate(t)
 }
 fn visible(world: &World, a: Vec3, b: Vec3) -> bool {
     let h = world.sweep(a, b, Vec3::splat(0.5));
@@ -371,20 +382,18 @@ impl State {
         {
             return false;
         }
-        let launch = launch_velocity(origin, direction, target);
+        let launch = launch_velocity(origin, direction, target, self.gravity);
         if !launch.is_finite() || !(0.05..=15.).contains(&transform_delay(launch)) {
             return false;
         }
         self.time = 0.;
         self.transform_at = Some(transform_delay(launch));
-        self.forced_king = count == 3 && self.rage;
+        self.forced_king = false;
+        self.next_fit = 0.;
         self.cooldown = 6.;
         for i in 0..count {
-            // Private deterministic generator: saving mid-throw cannot reroll a summon.
-            self.seed ^= self.seed << 13;
-            self.seed ^= self.seed >> 17;
-            self.seed ^= self.seed << 5;
-            let pip = (self.seed % 6 + 1) as u8;
+            // Pips are consecutive CRT draws assigned before the dice settle.
+            let pip = (1 + (6 * crt_draw(&mut self.seed) >> 15)) as u8;
             let spread = (i as f32 - (count - 1) as f32 * 0.5) * 0.16;
             self.dice.push(Die {
                 position: origin,
@@ -400,7 +409,8 @@ impl State {
         ensure!(
             self.dice.len() <= 3
                 && self.bolts.len() <= 32
-                && self.seed != 0
+                && (0.0..=10000.).contains(&self.gravity)
+                && (0.0..=9.).contains(&self.next_fit)
                 && (0.0..=6.).contains(&self.cooldown)
                 && (0.0..=9.).contains(&self.time)
                 && self.transform_at.is_none_or(|t| !self.dice.is_empty() && (0.05..=15.).contains(&t))
@@ -627,7 +637,7 @@ impl State {
                 if die.resting {
                     continue;
                 }
-                die.velocity.z -= 800. * STEP;
+                die.velocity.z -= self.gravity * STEP;
                 let end = die.position + die.velocity * STEP;
                 let hit = ctx.world.sweep(die.position, end, Vec3::splat(8.));
                 die.position = die.position.lerp(end, hit.fraction);
@@ -650,20 +660,27 @@ impl State {
                 || (self.time >= 2. && self.dice.iter().all(|d| d.resting)) || expired,
                 |at| self.time + 1e-7 >= f64::from(at),
             );
-            if due || expired {
-                let kind = if self.forced_king {
+            let fit_due = due && self.time + 1e-7 >= self.next_fit;
+            if fit_due || expired {
+                let kind = if self.dice.len() == 3
+                    && (self.rage || self.transform_at.is_none() && self.forced_king)
+                {
                     2
                 } else {
                     tier(&self.dice.iter().map(|d| d.pip).collect::<Vec<_>>())
                 };
                 let at = self.dice[0].position;
-                let feet = due.then(|| spawn(ctx.world, at, kind)).flatten();
+                let feet = fit_due.then(|| spawn(ctx.world, at, kind)).flatten();
+                // Retry fitting on a separate event, not on all six physics substeps.
+                self.next_fit = self.time + 0.05;
                 // A failed fit can be retried while the die is still alive.
                 if let Some(feet) = feet {
                     let center = feet + Vec3::Z * 40. * SIZE[kind];
-                    let hostile = !enemies.iter().any(|t| {
-                        t.center.distance(center) < 1200. && visible(ctx.world, center, t.center)
-                    });
+                    let target = enemies.iter()
+                        .filter(|t| super::weapons::trace_candidate(ctx, center, **t))
+                        .min_by(|a, b| center.distance_squared(a.center)
+                            .total_cmp(&center.distance_squared(b.center)));
+                    let hostile = target.is_none();
                     self.demon = Some(Demon {
                         kind,
                         feet,
@@ -674,7 +691,7 @@ impl State {
                         life: 0.,
                         idle: 0.,
                         cooldown: 0.,
-                        target: None,
+                        target: Some(target.map_or(ALICE, |t| t.id)),
                         hostile,
                         fired: 0,
                         frozen: false,
@@ -689,6 +706,7 @@ impl State {
                     self.dice.clear();
                     self.time = 0.;
                     self.transform_at = None;
+                    self.next_fit = 0.;
                     out.sounds
                         .push(if self.demon.is_some() { OPEN } else { CLOSE });
                 }
@@ -858,11 +876,8 @@ impl State {
                                     0.05
                                 };
                                 for axis in [right, up] {
-                                    self.seed =
-                                        self.seed.wrapping_mul(214013).wrapping_add(2531011);
                                     direction += axis
-                                        * ((((self.seed >> 16) & 0x7fff) as f32 / 32767.) * 2.
-                                            - 1.)
+                                        * (crt_draw(&mut self.seed) as f32 / 32768. * 2. - 1.)
                                         * spread;
                                 }
                                 muzzle + direction.normalize_or_zero() * 500.
@@ -926,8 +941,7 @@ impl State {
                         d.set(next);
                     }
                 } else if d.cooldown <= 0. && sees && gap < 600. {
-                    self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
-                    let roll = (self.seed >> 16) & 0x7fff;
+                    let roll = crt_draw(&mut self.seed);
                     let phase = if gap < [120., 125., 120.][d.kind] {
                         if d.kind == 1 && roll % 2 == 0 {
                             Phase::Claw
@@ -957,11 +971,15 @@ impl State {
                 }
             } else {
                 d.target = None;
-                d.idle += STEP;
                 if d.phase != Phase::Idle {
+                    d.idle = 0.;
                     d.set(Phase::Idle);
+                } else {
+                    d.idle += STEP;
                 }
-                if d.idle >= 2. && d.time >= timing.duration {
+                if d.idle + 0.00001 >= 2.
+                    && (d.time / timing.duration).floor() > ((d.time - STEP) / timing.duration).floor()
+                {
                     d.set(Phase::Vanish);
                 }
             }
@@ -1530,6 +1548,41 @@ mod tests {
     fn floor() -> World {
         World::fixture(&[(vec3(-2000., -2000., -40.), vec3(2000., 2000., 0.))])
     }
+    #[test]
+    fn native_roll_draws_shifted_crt_pips_and_uses_live_rage_at_transform() {
+        for (rage_at_throw, rage_at_transform, expected) in [(true, false, 0), (false, true, 2)] {
+            let world = floor();
+            let ctx = Context { world: &world, targets: &[] };
+            let mut s = State { seed: 1, rage: rage_at_throw, ..Default::default() };
+            let eye = Vec3::Z * 60.;
+            assert!(s.throw(3, eye, Vec3::X));
+            assert_eq!(s.dice.iter().map(|die| die.pip).collect::<Vec<_>>(), [1, 4, 2]);
+            for _ in 0..185 { s.advance(STEP, &ctx, eye, &data()); }
+            assert!(s.demon.is_none());
+            s.rage = rage_at_transform;
+            s.advance(STEP, &ctx, eye, &data());
+            assert_eq!(s.demon.unwrap().kind, expected);
+        }
+        let launch = |g| launch_velocity(Vec3::ZERO, Vec3::X, Some(Vec3::X * 600.), g);
+        assert_eq!(launch(0.), Vec3::X * 600.);
+        assert!(launch(1600.).z > launch(800.).z);
+        assert!((launch(1600.).length() - 600.).abs() < 0.0001);
+    }
+    #[test]
+    fn summon_birth_chooses_nearest_visible_actor_beyond_later_vision_radius() {
+        let world = floor();
+        let enemies = [
+            Target { id: 1, center: vec3(1900., 0., 50.), half: Vec3::splat(15.) },
+            Target { id: 2, center: vec3(1800., 0., 50.), half: Vec3::splat(15.) },
+        ];
+        let mut s = State::default();
+        s.throw(1, Vec3::Z * 60., Vec3::X);
+        let ctx = Context { world: &world, targets: &enemies };
+        for _ in 0..190 { s.advance(STEP, &ctx, Vec3::Z * 60., &data()); }
+        let demon = s.demon.unwrap();
+        assert_eq!(demon.target, Some(2));
+        assert!(!demon.hostile);
+    }
     fn demon(kind: usize) -> State {
         State {
             demon: Some(Demon {
@@ -1848,7 +1901,9 @@ mod tests {
             Vec3::Z * 60.,
             &data(),
         );
-        for _ in 0..500 {
+        // The second 1.4-second idle loop completes after the two-second gate.
+        // Allow that animation boundary plus the separate 1.4-second POOF.
+        for _ in 0..520 {
             assert!(s
                 .advance(
                     STEP,

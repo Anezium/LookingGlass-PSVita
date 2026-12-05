@@ -44,6 +44,8 @@ impl Blast {
             Kind::Cannon => (998., 1058., 800., DamageKind::Blunderbuss),
         };
         let mut seen = std::collections::BTreeSet::new();
+        let mut kick = knockback;
+        // The entity list is an ordered snapshot. Do not rank it by distance.
         ctx.targets
             .iter()
             .copied()
@@ -58,15 +60,12 @@ impl Blast {
                 if falloff <= 0. {
                     return None;
                 }
+                kick *= falloff;
                 let self_hit = target.id == owner.id;
                 // Native RadiusDamage deliberately skips the world trace inside
                 // half the radius (quarter for a Player). Outside it, solids block.
                 if distance >= radius * if self_hit { 0.25 } else { 0.5 }
-                    && ctx
-                        .world
-                        .sweep(self.origin, target.center, Vec3::ZERO)
-                        .fraction
-                        < 1.
+                    && !super::projectile::can_trace_target(ctx, self.origin, target)
                 {
                     return None;
                 }
@@ -74,7 +73,7 @@ impl Blast {
                     id: target.id,
                     damage: damage * falloff * if self_hit { 0.5 } else { 1. },
                     kind,
-                    knockback: offset.normalize_or_zero() * knockback * falloff,
+                    knockback: offset.normalize_or_zero() * kick,
                 })
             })
             .collect()
@@ -146,5 +145,19 @@ mod tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
+    }
+    #[test]
+    fn native_kick_compounds_before_occlusion_without_changing_later_damage() {
+        let world = World::fixture(&[(vec3(30., -20., -20.), vec3(32., 20., 20.))]);
+        let targets = [
+            Target { id: 1, center: Vec3::X * 200., half: Vec3::ONE },
+            Target { id: 2, center: Vec3::Y * 150., half: Vec3::ONE },
+        ];
+        let owner = Target { id: crate::dice::ALICE, center: Vec3::X * -1000., half: Vec3::ONE };
+        let hits = Blast::new(Kind::Jack, Vec3::ZERO, 1)
+            .damage(&Context { world: &world, targets: &targets }, owner, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].id, hits[0].damage), (2, 150.));
+        assert!((hits[0].knockback.length() - 50.).abs() < 0.001);
     }
 }
