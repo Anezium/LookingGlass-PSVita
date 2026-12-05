@@ -55,6 +55,14 @@ const GYM_CROSSING: [Vec3; 5] = [
 ];
 // Bleed off the incoming velocity before turning on a narrow beam. At walking
 // speed a seven-unit waypoint can be reached with enough momentum to leave it.
+fn beam_input(r: &Route, goal: Vec3) -> Controls {
+    let desired = ((goal - r.player.feet).truncate() * 4.).clamp_length_max(90.);
+    Controls {
+        wish: ((desired * 2. - r.player.velocity.truncate()) / 100.).clamp_length_max(1.),
+        ..Default::default()
+    }
+}
+
 fn beam(r: &mut Route, goal: Vec3) -> Result<()> {
     let mut best = (f32::MAX, 0);
     for tick in 0..3600 {
@@ -68,11 +76,7 @@ fn beam(r: &mut Route, goal: Vec3) -> Result<()> {
         } else if tick - best.1 > 240 {
             return r.navigate(goal);
         }
-        let desired = (delta.truncate() * 4.).clamp_length_max(90.);
-        r.tick(Controls {
-            wish: ((desired * 2. - velocity) / 100.).clamp_length_max(1.),
-            ..Default::default()
-        })?;
+        r.tick(beam_input(r, goal))?;
     }
     anyhow::bail!("Missed gym beam at {goal:?} from {:?}", r.player.feet)
 }
@@ -169,40 +173,56 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait_for_cinematic()?;
     // The gym spawns are below Alice. From the wall the beam occludes the
     // surviving fliers, so engage from its two open sightlines as they approach.
-    for pass in 0..40 {
-        r.clear(1400.)?;
+    for tick in 0..4800 {
         if r.interactions.school2.as_ref().unwrap().quest.stage
             == crate::school2_quest::Stage::Laboratory { break; }
-        match pass {
-            4 => beam(r, vec3(2020., -3044., 440.))?,
-            10 => beam(r, vec3(1880., -2940., 440.))?,
-            _ => {}
+        if r.player.feet.z < 415. { break; }
+        let post = match tick {
+            0..480 => vec3(2077., -3090., 440.),
+            480..1200 => vec3(2020., -3044., 440.),
+            _ => vec3(1880., -2940., 440.),
+        };
+        // Route::tick fights normally while steering against scream impulses.
+        // Strafing or leaving the beam to collect a drop here can be fatal.
+        r.tick(beam_input(r, post))?;
+    }
+    if r.player.feet.z >= 415. {
+        // Retrace the beams and bleachers to avoid a 440-unit fall.
+        for goal in GYM_CROSSING.into_iter().rev() {
+            beam(r, goal)?;
         }
-        r.wait(1.)?;
+        for goal in [
+            vec3(1710., -2800., 440.),
+            vec3(1472., -2560., 440.),
+            vec3(1748., -2300., 440.),
+            vec3(1600., -2300., 440.),
+            vec3(1600., -2275., 440.),
+            vec3(1710., -2000., 448.),
+            vec3(1950., -2016., 400.),
+            vec3(2270., -2040., 250.),
+            vec3(2440., -2150., 192.),
+            vec3(2400., -2150., 160.),
+            vec3(2150., -2080., 0.),
+        ] {
+            r.navigate(goal)?;
+            r.clear(700.)?;
+        }
+    } else {
+        // A live scream can knock Alice off the beam. Take the actual fall and
+        // its damage, then rejoin the gym from the floor on which she landed.
+        for _ in 0..240 {
+            if r.player.grounded { break; }
+            r.tick(Controls::default())?;
+        }
+        r.navigate(vec3(2150., -2080., 0.))?;
     }
-    // Leave the way Alice came up. Stepping off the balcony saves a walk but costs 42 Sanity
-    // (a 440-unit fall), which the fights that follow cannot spare.
-    // The enemies spawn beneath the beams. Fight from successive sightlines as
-    // Alice retraces the walk, including the open sightline on the gym floor.
-    for goal in GYM_CROSSING.into_iter().rev() {
-        beam(r, goal)?;
+    r.clear(1400.)?;
+    if r.interactions.school2.as_ref().unwrap().quest.stage == crate::school2_quest::Stage::Battle {
+        // The beam can mask a flier from both upper posts. Move onto the court
+        // beneath the three spawn points and engage it through the open air.
+        r.navigate(vec3(1860., -2500., 0.))?;
         r.clear(1400.)?;
-    }
-    for goal in [
-        vec3(1710., -2800., 440.),
-        vec3(1472., -2560., 440.),
-        vec3(1748., -2300., 440.),
-        vec3(1600., -2300., 440.),
-        vec3(1600., -2275., 440.),
-        vec3(1710., -2000., 448.),
-        vec3(1950., -2016., 400.),
-        vec3(2270., -2040., 250.),
-        vec3(2440., -2150., 192.),
-        vec3(2400., -2150., 160.),
-        vec3(2150., -2080., 0.),
-    ] {
-        r.navigate(goal)?;
-        r.clear(700.)?;
+        r.navigate(vec3(2150., -2080., 0.))?;
     }
     let gym = r.interactions.school2.as_ref().unwrap();
     anyhow::ensure!(
@@ -229,7 +249,16 @@ pub fn drive(r: &mut Route) -> Result<()> {
             vec3(-64., -2060., 0.),
         ],
     )?;
-    r.navigate(vec3(-64., -1960., 256.))?;
+    // The balcony is overhead at the hall entrance. Reach the two surviving
+    // stair treads before planning the jump and pull-up onto the balcony.
+    for goal in [
+        vec3(-207., -2295., 104.),
+        vec3(0., -2234., 136.),
+        vec3(-16., -2040., 256.),
+    ] {
+        r.navigate(goal)?;
+    }
+    r.walk(vec3(-64., -1960., 256.), false)?;
     r.clear(700.)?;
     r.walk(vec3(-64., -1270., 256.), false)?;
     r.clear(700.)?;
