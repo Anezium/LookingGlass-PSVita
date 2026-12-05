@@ -1,4 +1,5 @@
 use super::*;
+mod pth_burst;
 struct Clips;
 impl crate::ant::Timing for Clips {
     fn duration(&self, _: &str, _: &str) -> f32 {

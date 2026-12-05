@@ -118,6 +118,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision/sah_probe.rs:5` | `ACTIVE` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
 | `src/collision/sah_probe.rs:6` | `OWNER` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 10. |
 | `src/collision/sah_probe.rs:7` | `QUERIES` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
+| `src/collision.rs:22` | `thread_local!` | diagnostic | Test thread owns the navigation sweep count. |
+| `src/collision.rs:22` | `TEST_SWEEPS` | counter | The path burst fixture takes a difference around each route search. |
 | `src/collision.rs:685` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 686. |
 | `src/collision.rs:691` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 692. |
 | `src/collision.rs:695` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
@@ -130,6 +132,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision.rs:740` | `R13_GEOMETRY_BYTES` | counter | Static geometry build/drop updates live allocation counters. Preserve atomic lifetime accounting. See line 793. |
 | `src/collision.rs:2375` | `LOG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 2377. |
 | `src/collision.rs:2375` | `thread_local!` | cache | TLS block. World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. |
+| `src/combat/navigation/pth/burst.rs:18` | `thread_local!` | diagnostic | Each test thread owns its path search measurements. |
+| `src/combat/navigation/pth/burst.rs:18` | `WORK` | counter | The blocked guard fixture drains this counter set at each batch boundary. |
 | `src/dismember.rs:53` | `RECIPES` | cache | Combat severs read validated recipes. Share the initialized immutable recipe table. See line 54. |
 | `src/electric.rs:24` | `CACHE` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 31. |
 | `src/electric.rs:24` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |

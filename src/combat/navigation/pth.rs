@@ -4,6 +4,8 @@ use super::*;
 use anyhow::{bail, ensure, Context};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+#[cfg(test)]
+pub(crate) mod burst;
 
 #[derive(Debug)]
 pub(crate) struct Graph(Vec<Node>);
@@ -96,6 +98,8 @@ impl Graph {
     /// Take the lowest-cost supported directed route, with a live hull check
     /// on attachment, edges and departure. A closed door invalidates its edge.
     pub(super) fn grounded_route(&self, world: &World, from: Vec3, goal: Vec3, half: Vec3) -> Vec<Vec3> {
+        #[cfg(test)]
+        let _route = burst::RouteCount::begin();
         let end = |at: Vec3, dst: Vec3| (at.z - dst.z).abs() <= 16.
             && at.distance_squared(dst) <= 144. * 144.;
         let supported = |at: Vec3, dst: Vec3| {
@@ -105,14 +109,27 @@ impl Graph {
         let mut queue = BinaryHeap::new();
         let mut costs = vec![u32::MAX; self.0.len()];
         let mut parents: Vec<Option<usize>> = vec![None; self.0.len()];
+        #[cfg(test)]
+        burst::record(|w| {
+            w.routes += 1;
+            w.cost_len = costs.len();
+            w.parent_len = parents.len();
+        });
         for (i, node) in self.0.iter().enumerate() {
-            if end(from, node.at) && supported(from, node.at) {
+            if end(from, node.at) {
+                #[cfg(test)]
+                burst::record(|w| w.attachment_checks += 1);
+                if !supported(from, node.at) { continue; }
                 costs[i] = from.distance(node.at) as u32;
                 queue.push(Reverse((costs[i], i)));
+                #[cfg(test)]
+                burst::queue(queue.len(), queue.capacity());
             }
         }
         for _ in 0..128 {
             let Some(Reverse((cost, id))) = queue.pop() else { break; };
+            #[cfg(test)]
+            burst::record(|w| w.pops += 1);
             if costs[id] != cost { continue; }
             let node = &self.0[id];
             if end(node.at, goal) && supported(node.at, goal) {
@@ -130,12 +147,15 @@ impl Graph {
                 let next = &self.0[e.to];
                 let candidate = cost + e.cost.max(1);
                 // Directed authored jumps/drops belong to a different behavior.
-                if candidate < costs[e.to] && (node.at.z - next.at.z).abs() <= 64.
-                    && supported(node.at, next.at)
-                {
+                if candidate < costs[e.to] && (node.at.z - next.at.z).abs() <= 64. {
+                    #[cfg(test)]
+                    burst::record(|w| w.edge_checks += 1);
+                    if !supported(node.at, next.at) { continue; }
                     costs[e.to] = candidate;
                     parents[e.to] = Some(id);
                     queue.push(Reverse((candidate, e.to)));
+                    #[cfg(test)]
+                    burst::queue(queue.len(), queue.capacity());
                 }
             }
         }

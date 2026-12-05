@@ -16,6 +16,10 @@ use anyhow::{ensure, Result};
 #[cfg(test)]
 use macroquad::prelude::vec3;
 use macroquad::prelude::{Quat, Vec3};
+// Count logical navigation queries once, including a blocked query that falls
+// back to a full sweep. Nested geometry and collider tests are implementation details.
+#[cfg(test)]
+thread_local! { pub(crate) static TEST_SWEEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 pub(crate) const SURF_NO_DAMAGE: i32 = 0x1;
 pub(crate) const SURF_SLICK: i32 = 0x2;
@@ -2073,6 +2077,8 @@ impl World {
     pub(crate) fn sweep_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
     ) -> Trace {
+        #[cfg(test)]
+        TEST_SWEEPS.set(TEST_SWEEPS.get() + 1);
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
         #[cfg(target_os = "vita")]
         {
@@ -2111,6 +2117,8 @@ impl World {
         if !force && !crate::sim_maps::sweep_blocked() && !crate::sim_maps::sweep_any() {
             return full(self.sweep_with_navigation(start, end, half, nav));
         }
+        #[cfg(test)]
+        TEST_SWEEPS.set(TEST_SWEEPS.get() + 1);
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
         if self.sweep_memo.borrow().active {
             let key = Self::query_key(start, end, half);
