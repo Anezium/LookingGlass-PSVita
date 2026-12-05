@@ -34,6 +34,16 @@ pub(super) struct Shot {
     pub split: bool,
 }
 impl Shot {
+    fn timed_split(&mut self, fragments: &mut Vec<Shot>) {
+        if self.fragment || self.split { return; }
+        self.split = true;
+        fragments.extend(combat::projectile::acid_fragments(self.at, self.velocity, 16.)
+            .into_iter().map(|(at, velocity)| Shot {
+                at, start: at, velocity, age: 0., ended: None,
+                fragment: true, normal: Vec3::ZERO, split: false,
+            }));
+    }
+
     fn split(&mut self, axis: Vec3, offset: f32, fragments: &mut Vec<Shot>) {
         if self.fragment || self.split {
             return;
@@ -398,8 +408,8 @@ impl Battle {
                 if impact && !wall.start_solid && s.age < 8. {
                     s.split(normal, 18., &mut fragments);
                 }
-            } else if !s.fragment && s.age + 1e-6 >= 0.65 {
-                s.split(s.velocity.normalize_or_zero(), 0., &mut fragments);
+            } else if !s.fragment && s.age + 1e-6 >= combat::projectile::ACID_SPLIT_AT {
+                s.timed_split(&mut fragments);
             }
         }
         self.shots
@@ -723,6 +733,7 @@ mod parity_tests {
         for s in &b.shots[1..] {
             assert!(s.fragment && (s.velocity.length() - 450.).abs() < 0.001);
             assert!((s.at.x - 0.65 * 550.).abs() < 0.001);
+            assert!(((s.at - b.shots[0].at).length() - 32.).abs() < 0.001);
         }
         let vz = b.shots[1].velocity.z;
         b.projectile_step(&w, target, &mut out);

@@ -434,6 +434,37 @@ fn physics(q: &mut Queen, map: &Bsp) -> Result<()> {
         feedback.damage > 0. && feedback.damage < 50.,
         "Nearby impact has no splash falloff"
     );
+    q.saved = base.clone();
+    let make_acid = || battle::Shot {
+        model: "prj_centipede_spit".into(), damage: 15., victim: None,
+        ..shot(Vec3::ZERO, Vec3::X * 550.)
+    };
+    q.saved.projectiles = vec![make_acid()];
+    for _ in 0..77 {
+        q.projectiles(1. / 120., &[], &empty, &mut Feedback::default());
+    }
+    ensure!(q.saved.projectiles.len() == 1, "Acid fragmented before .65 s");
+    let pre_split = q.snapshot();
+    q.projectiles(1. / 120., &[], &empty, &mut Feedback::default());
+    ensure!(q.saved.projectiles.len() == 7, "Acid did not produce six timed fragments");
+    let carrier = q.saved.projectiles[0].at;
+    for child in &q.saved.projectiles[1..] {
+        ensure!(child.model_key() == "prj_centipede_fragment"
+            && child.damage == 10. && (child.velocity.length() - 450.).abs() < 0.001
+            && (child.at.distance(carrier) - 32.).abs() < 0.001, "Invalid acid fragment payload");
+    }
+    let split = q.snapshot();
+    q.restore(&pre_split, map)?;
+    q.projectiles(1. / 120., &[], &empty, &mut Feedback::default());
+    ensure!(q.snapshot() == split, "Acid split changed after restore");
+    q.restore(&split, map)?;
+    q.projectiles(1. / 120., &[], &empty, &mut Feedback::default());
+    ensure!(q.saved.projectiles.len() == 7, "Acid carrier split twice");
+    q.saved = base.clone();
+    q.saved.projectiles = vec![make_acid()];
+    q.projectiles(0.7, &[], &wall, &mut Feedback::default());
+    ensure!(q.saved.projectiles.is_empty(), "Retired Queen acid created new fragment objects");
+    println!("PASS Queen acid timed six-way fragmentation, early contact and pre/post-event restore");
     q.saved = base;
     println!("PASS projectile physics: seeking and exact saved continuation, direct-hit exclusion, once-only impact, world occlusion and splash falloff");
     Ok(())
