@@ -332,6 +332,8 @@ impl Pandemonium {
             "alice_leave" => self.finish_return(player),
             "Minecart_Thread" => {
                 ensure!(world.body_clear(self.end), "Minecart landing obstructed");
+                // Minecart_Skipthread (pandemonium.scr:1703) triggers once more.
+                self.trigger_minecar();
                 self.finish_cart(player);
             }
             DEPARTURE => {
