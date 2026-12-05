@@ -438,7 +438,7 @@ impl Resident {
     }
     pub(super) fn update_with_paths(
         &mut self, dt: f32, world: &World, eye: Vec3, data: &ModelData,
-        out: &mut combat::Feedback, graph: Option<&combat::navigation::pth::Graph>,
+        out: &mut combat::Feedback, paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
         if !dt.is_finite() || dt <= 0. {
             return;
@@ -446,14 +446,14 @@ impl Resident {
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(world, eye, data, out, graph);
+            self.step(world, eye, data, out, paths);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             crate::sim_maps::probe::npc_decision("resident_substep", &(self as &Self, &*out));
         }
     }
     fn step(
         &mut self, world: &World, eye: Vec3, data: &ModelData, out: &mut combat::Feedback,
-        graph: Option<&combat::navigation::pth::Graph>,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
         const DT: f32 = 1. / 120.;
         match &self.body {
@@ -546,7 +546,7 @@ impl Resident {
             }
             Body::Card(g) => {
                 let mut f = combat::Feedback::default();
-                g.step_with_paths(world, eye, data, &mut f, graph);
+                g.step_with_paths(world, eye, data, &mut f, paths);
                 f
             }
             Body::Plant(b) => {

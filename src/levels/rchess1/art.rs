@@ -1,6 +1,6 @@
 use super::*;
 use crate::{npc::Puppet, particles::Attached, weapons::Prop};
-use crate::particles::{model_lights::SkeletalLights, ModelBurst};
+use crate::particles::{model_lights::{optional, SkeletalLights}, ModelBurst};
 use std::collections::BTreeMap;
 pub(super) struct Art {
     beams: std::rc::Rc<crate::npc::attack_fx::Art>,
@@ -67,7 +67,7 @@ impl Art {
             ball_fx: Attached::load(a, "prj_kingball", &specs)?,
             diamond_fx: Attached::load(a, "prj_diamond", &specs)?,
             blast: Attached::load_clip_bursts(a, "fx_kingball_exp", Some("idle"), 0.05, &specs)?,
-            king_lights: KingLights::load(a, o.data.boss())?,
+            king_lights: KingLights::load(a, o.data.boss()),
             appear,
             shots: BTreeMap::new(),
             fires: BTreeMap::new(),
@@ -261,22 +261,27 @@ impl LevelArt for Art {
     }
 }
 
+#[derive(Default)]
 struct KingLights {
     charge: SkeletalLights,
     blast: Vec<ModelBurst>,
 }
 
 impl KingLights {
-    fn load(assets: &mut Assets, rig: &data::Rig) -> Result<Self> {
+    /// Charge and blast lights fall back independently; the fight never waits on them.
+    fn load(assets: &mut Assets, rig: &data::Rig) -> Self {
         let model = "c_chess_red_king";
-        let events = crate::animation_events::Model::load(assets, &format!("models/{model}.tik"))?;
         let clip = "attack_4";
-        let charge = SkeletalLights::load(assets, model, &events,
-            [(clip, rig.duration(clip), rig.frame(clip), false)])?;
-        let text = assets.read("models/fx_kingball_exp.tik")?;
+        let charge = crate::animation_events::Model::load(assets, &format!("models/{model}.tik"))
+            .and_then(|events| SkeletalLights::load(assets, model, &events,
+                [(clip, rig.duration(clip), rig.frame(clip), false)]));
         // Light carriers contribute declared births without loading a draw mesh.
-        let blast = ModelBurst::parse(&String::from_utf8_lossy(&text), 0.05);
-        Ok(Self { charge, blast })
+        let blast = assets.read("models/fx_kingball_exp.tik")
+            .map(|text| ModelBurst::parse(&String::from_utf8_lossy(&text), 0.05));
+        Self {
+            charge: optional("Red King charge lights", charge),
+            blast: optional("Red King blast lights", blast),
+        }
     }
 
     fn append(&self, king: &battle::Boss, rig: &data::Rig, out: &mut Vec<crate::lighting::Light>) {
@@ -342,7 +347,7 @@ fn owned_red_king_charge_and_saved_ball_blast_are_distinct() -> Result<()> {
     let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
     let mut assets = Assets::open(std::path::Path::new(&base))?;
     let rig = data::Rig::load(&mut assets, "c_chess_red_king", &["attack_4"])?;
-    let lights = KingLights::load(&mut assets, &rig)?;
+    let lights = KingLights::load(&mut assets, &rig);
     let mut king = battle::Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
     king.set(battle::Action::Beam);
     let dt = rig.frame("attack_4");

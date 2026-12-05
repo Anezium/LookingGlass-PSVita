@@ -6,6 +6,8 @@ pub(crate) struct Work {
     pub routes: usize,
     pub pops: usize,
     pub edge_checks: usize,
+    /// Edge checks answered from the open route scope without a sweep.
+    pub memo_hits: usize,
     pub attachment_checks: usize,
     pub sweeps: u64,
     pub route_allocations: u64,
@@ -19,6 +21,10 @@ thread_local! { static WORK: Cell<Work> = Cell::default(); }
 
 pub(crate) fn take() -> Work {
     WORK.take()
+}
+
+pub(crate) fn peek() -> Work {
+    WORK.get()
 }
 
 pub(super) fn record(update: impl FnOnce(&mut Work)) {

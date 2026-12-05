@@ -39,8 +39,19 @@ impl Binding {
     }
 }
 
+/// Optional cosmetic lights degrade to their empty default when an authored
+/// asset is missing or malformed. Level entry and simulation never wait on them,
+/// and the diagnostic names what was dropped.
+pub(crate) fn optional<T: Default>(what: impl std::fmt::Display, loaded: Result<T>) -> T {
+    loaded.unwrap_or_else(|e| {
+        eprintln!("[lg/lights] {what} fallback: {e:#}");
+        T::default()
+    })
+}
+
 /// Skeletal producers already own their rig and clip clock. Compile only the
 /// emitter timelines and sample the matching posed tags from that rig.
+#[derive(Default)]
 pub(crate) struct SkeletalLights {
     bindings: Vec<Binding>,
     clips: BTreeMap<String, EmitterTimeline>,
@@ -156,15 +167,18 @@ impl ModelLights {
 
 pub(crate) struct PickupLights(BTreeMap<&'static str, ModelLights>);
 impl PickupLights {
-    pub(crate) fn load(a: &mut Assets) -> Result<Self> {
+    /// A pickup whose light declaration cannot be read keeps its model and
+    /// pickup behavior and only loses its light.
+    pub(crate) fn load(a: &mut Assets) -> Self {
         let mut lights = BTreeMap::new();
         for name in ["w_me_small", "w_me_medium", "w_me_large", "w_me_super",
             "w_ragebox", "w_grasshopper_pickup", "w_lookingglass", "w_lookingglass_pickup"] {
             if a.contains(&format!("models/{name}.tik")) {
-                lights.insert(name, ModelLights::load(a, name, "idle", true)?);
+                let loaded = ModelLights::load(a, name, "idle", true);
+                lights.insert(name, optional(format_args!("pickup {name} lights"), loaded));
             }
         }
-        Ok(Self(lights))
+        Self(lights)
     }
 
     pub(crate) fn append(
@@ -192,9 +206,60 @@ fn pickup_pose(origin: Vec3, time: f32, essence: bool) -> Transform {
     Transform { translation: origin, rotation }
 }
 
+/// A throwaway archive holding only `files`, for malformed-asset fixtures.
+#[cfg(test)]
+pub(crate) fn fixture_assets(tag: &str, files: &[(&str, &[u8])]) -> Result<(Assets, std::path::PathBuf)> {
+    use std::io::Write;
+    let root = std::env::temp_dir().join(format!("lg-cosmetic-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(root.join("fixture.pk3"))?);
+    for (name, bytes) in files {
+        archive.start_file(*name, zip::write::FileOptions::default())?;
+        archive.write_all(bytes)?;
+    }
+    archive.finish()?;
+    Ok((Assets::open(&root)?, root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GLOW: &[u8] = b"originemitter glow\n(\ndlight 1 0.5 0 200\n)\n";
+    const BAD_STYLE: &[u8] = b"originemitter glow\n(\ndlight 1 0.5 0 200\nlightstyle gfx/bad.tga\n)\n";
+
+    #[test]
+    fn malformed_or_missing_cosmetic_lights_fall_back_to_empty() -> Result<()> {
+        let (mut a, root) = fixture_assets("lights", &[
+            ("models/bad_light.tik", BAD_STYLE),
+            ("gfx/bad.tga", b"not a targa image"),
+            ("models/w_me_small.tik", BAD_STYLE),
+            ("models/w_ragebox.tik", GLOW),
+        ])?;
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        let mut out = Vec::new();
+        // The strict loaders still reject the assets; only their owners degrade.
+        assert!(ModelLights::load(&mut a, "bad_light", "idle", true).is_err());
+        assert!(ModelLights::load(&mut a, "missing_light", "idle", true).is_err());
+        let events = Model::parse("")?;
+        assert!(SkeletalLights::load(&mut a, "bad_light", &events, [("idle", 1., 0.05, true)]).is_err());
+        let model = optional("bad model", ModelLights::load(&mut a, "bad_light", "idle", true));
+        model.append(pose, 0.5, &mut out);
+        let skeletal = optional("bad rig", SkeletalLights::load(&mut a, "bad_light", &events, [("idle", 1., 0.05, true)]));
+        skeletal.append("idle", 0.5, 0.5, pose, 1., |_| pose, &mut out);
+        let grenade = GrenadeLights::load(&mut a);
+        grenade.append(Vec3::Z, 0.5, None, 1, &mut out);
+        grenade.append(Vec3::Z, 0.5, Some(0.25), 1, &mut out);
+        assert!(out.is_empty());
+        // One bad pickup declaration drops only that pickup's light.
+        let pickups = PickupLights::load(&mut a);
+        assert!(pickups.0["w_me_small"].bindings.is_empty());
+        assert_eq!(pickups.0["w_ragebox"].bindings.len(), 1);
+        pickups.0["w_ragebox"].append(pose, 0.5, &mut out);
+        assert_eq!((out.len(), out[0].radius), (1, 200.));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn exact_tag_gate_and_model_scale_preserve_authored_light_radius() {
         let text = "animations\n{\nidle p.tan\n{\nclient\n{\n1 emitteron light\n2 emitteroff light\n}\n}\n}";
@@ -224,16 +289,18 @@ mod tests {
 
 /// The grenade's flight emitter is unrelated to the light-bearing model births
 /// of the explosion. Owners pass only their actual grenade/impact records.
+#[derive(Default)]
 pub(crate) struct GrenadeLights {
     flight: ModelLights,
     impacts: Vec<super::ModelBurst>,
 }
 impl GrenadeLights {
-    pub(crate) fn load(a: &mut Assets) -> Result<Self> {
-        let flight = ModelLights::load(a, "prj_grenade", "idle", true)?;
-        let bytes = a.read("models/fx_grenade_exp.tik")?;
-        let impacts = super::ModelBurst::parse(&String::from_utf8_lossy(&bytes), 0.05);
-        Ok(Self { flight, impacts })
+    /// Flight and impact lights fall back independently; grenades still fly and explode.
+    pub(crate) fn load(a: &mut Assets) -> Self {
+        let flight = optional("grenade flight lights", ModelLights::load(a, "prj_grenade", "idle", true));
+        let impacts = optional("grenade impact lights", a.read("models/fx_grenade_exp.tik")
+            .map(|bytes| super::ModelBurst::parse(&String::from_utf8_lossy(&bytes), 0.05)));
+        Self { flight, impacts }
     }
     pub(crate) fn append(&self, at: Vec3, age: f32, end: Option<f32>, seed: u32, out: &mut Vec<Light>) {
         if let Some(end) = end {
@@ -259,7 +326,7 @@ impl GrenadeLights {
 fn owned_grenade_light_separates_flight_from_explosion() {
     let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE") else { return; };
     let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
-    let grenade = GrenadeLights::load(&mut assets).unwrap();
+    let grenade = GrenadeLights::load(&mut assets);
     let mut out = Vec::new();
     grenade.append(Vec3::Z, 0.75, None, 1, &mut out);
     assert_eq!(out.len(), 1);

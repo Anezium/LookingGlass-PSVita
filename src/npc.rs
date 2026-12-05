@@ -633,9 +633,9 @@ impl ModelData {
             .map(|f| f.min.abs().max(f.max.abs()).length())
             .fold(0., f32::max) + 128.;
         let events = crate::animation_events::Model::load(assets, &path)?;
-        let actor_light = lights::ActorLight::load(
-            assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events,
-        )?;
+        // The actor's light is cosmetic. A bad declaration drops the light, not the actor.
+        let actor_light = crate::particles::model_lights::optional(format_args!("{name} actor light"),
+            lights::ActorLight::load(assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events));
         Ok(Self {
             mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
             visual_radius,
@@ -4165,10 +4165,13 @@ impl NpcSim {
                 }
             }
         }
-        for (_actor_index, actor) in self.actors.iter_mut().enumerate() {
+        // Card guards blocked in this frame share directed edge answers. The
+        // scope ends with the frame, before any solid can move.
+        let _routes = self.paths.as_ref().map(|graph| graph.route_scope(world));
+        for (actor_index, actor) in self.actors.iter_mut().enumerate() {
             actor.electric = (actor.electric - dt.max(0.)).max(0.);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-            crate::sim_maps::probe::npc_actor(_actor_index, &actor.spawn.name, &actor.spawn.model);
+            crate::sim_maps::probe::npc_actor(actor_index, &actor.spawn.name, &actor.spawn.model);
             if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
                 || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
                 || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
@@ -4232,7 +4235,7 @@ impl NpcSim {
                     eye,
                     self.models[actor.model].as_ref(),
                     &mut feedback,
-                    self.paths.as_ref(),
+                    self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
                 );
                 actor.yaw = p.yaw();
                 continue;
