@@ -74,6 +74,13 @@ impl Art {
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let king = &level.downcast_ref::<Encounter>().unwrap().saved.boss;
+        for shot in king.shots.iter().filter(|shot| shot.ended.is_none()) {
+            out.push(red_king_flight_light(shot.kind, shot.at));
+        }
+    }
+
     fn draw(
         &mut self,
         l: &dyn LevelController,
@@ -272,4 +279,21 @@ fn capture_hud(
             Color::new(0.7, 0.05, 0.1, 1.),
         );
     }
+}
+
+fn red_king_flight_light(kind: battle::Kind, at: Vec3) -> crate::lighting::Light {
+    use crate::lighting::Light;
+    if kind == battle::Kind::Diamond {
+        Light::server_projectile(at, vec3(1., 0.2, 0.2), 150.)
+    } else {
+        Light::client(at, vec3(1., 0.5, 0.), 150.)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn red_king_ball_uses_client_radius_and_color() {
+    // All non-Diamond ball variants use the exact same declaration.
+    let ball = red_king_flight_light(battle::Kind::Ball, Vec3::Z);
+    assert_eq!((ball.position, ball.color, ball.radius), (Vec3::Z, vec3(1., 0.5, 0.), 150.));
 }

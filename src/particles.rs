@@ -63,7 +63,7 @@ struct EmissionSpec {
     no_deadtime: bool,
     burst: Option<(f32, u32)>,
     name: String,
-    light: Option<(Vec3, f32, bool, bool)>,
+    light: Option<EmitterLight>,
     light_style: String,
     min_velocity: Vec3,
     constrain: Option<Vec3>,
@@ -82,6 +82,22 @@ struct EmissionSpec {
     sphere: bool,
     start_off: bool,
 }
+#[derive(Clone, Copy, Debug)]
+struct EmitterLight {
+    color: Vec3,
+    radius: f32,
+    flags: crate::lighting::ClientFlags,
+}
+impl EmitterLight {
+    fn at(self, position: Vec3, color: Vec3, radius: f32) -> crate::lighting::Light {
+        crate::lighting::Light {
+            position, color, radius,
+            only_models: self.flags.only_models(),
+            flare: self.flags.flare(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct VisualSpec {
     growth: f32,
@@ -204,12 +220,11 @@ fn parse(text: &str) -> Vec<Spec> {
             "dlight" => {
                 if let (Some(r), Some(g), Some(b), Some(radius)) = (n(1), n(2), n(3), n(4)) {
                     if radius > 0. && radius <= 8192. {
-                        emission.light = Some((
-                            vec3(r, g, b).clamp(Vec3::ZERO, Vec3::splat(2.)),
+                        emission.light = Some(EmitterLight {
+                            color: vec3(r, g, b).clamp(Vec3::ZERO, Vec3::splat(2.)),
                             radius,
-                            t.iter().any(|s| s == "onlylightents"),
-                            radius <= 1.,
-                        ));
+                            flags: crate::lighting::ClientFlags::parse(t.iter().skip(5).take(2).map(String::as_str)),
+                        });
                     }
                 }
             }
@@ -312,10 +327,13 @@ fn burst_specs(text: &str, wanted: Option<&str>, frame_time: f32) -> Vec<Spec> {
             continue;
         }
         if t.len() >= 2 && (t[1] == "originspawn" || t[1] == "tagspawn") {
-            let at = if t[0] == "entry" || t[0] == "enter" {
-                0.
-            } else {
-                t[0].parse::<f32>().unwrap_or(0.) * frame_time
+            let at = match t[0].as_str() {
+                "entry" | "enter" | "first" => 0.,
+                frame => match frame.parse::<u32>() {
+                    Ok(frame) => frame as f32 * frame_time,
+                    // Unknown and lifecycle-dependent selectors cannot mean frame zero.
+                    Err(_) => continue,
+                },
             };
             current = Some(at);
             count = 1;
@@ -402,38 +420,40 @@ impl ModelBurst {
     pub(crate) fn model(&self) -> &str {
         self.0.emission.image.trim_start_matches("models/").trim_end_matches(".tik")
     }
+    pub(crate) fn add_lights(&self, origin: Vec3, age: f32, seed: u32, out: &mut Vec<crate::lighting::Light>) {
+        if let Some(light) = self.0.emission.light {
+            self.for_each_sample(age, seed, |_, offset, _, alpha| {
+                out.push(light.at(origin + offset, light.color * alpha, light.radius));
+            });
+        }
+    }
     pub(crate) fn sample(&self, age: f32, seed: u32) -> Vec<ModelParticle> {
+        let mut particles = Vec::new();
+        self.for_each_sample(age, seed, |age, offset, scale, alpha| particles.push(ModelParticle {
+            model: self.model().into(), tag: self.0.emission.tag.clone(), age, offset, scale, alpha,
+        }));
+        particles
+    }
+    fn for_each_sample(&self, age: f32, seed: u32, mut sample: impl FnMut(f32, Vec3, f32, f32)) {
         let s = &self.0;
         let (birth, count) = s.emission.burst.unwrap();
         let age = age - birth;
-        if age < 0. || age >= s.emission.life.high {
-            return Vec::new();
+        if !(0. ..s.emission.life.high).contains(&age) {
+            return;
         }
-        (0..count.min(128))
-            .filter_map(|i| {
+        for i in 0..count.min(128) {
                 let mut seed = seed.wrapping_add(i.wrapping_mul(2654435761));
                 let life = s.emission.life.sample(&mut seed);
                 if age >= life {
-                    return None;
+                    continue;
                 }
                 let offset = sampled(s.emission.offset, &mut seed) + sampled(s.emission.axis_offset, &mut seed);
                 let velocity = sampled(s.emission.velocity, &mut seed) + Vec3::X * s.emission.forward;
                 let accel = sampled(s.emission.accel, &mut seed);
-                Some(ModelParticle {
-                    model: self.model().into(),
-                    tag: s.emission.tag.clone(),
-                    age,
-                    offset: offset + velocity * age + accel * (0.5 * age * age),
-                    scale: (s.emission.size.sample(&mut seed) + s.visual.growth * age).max(0.),
-                    alpha: s.visual.alpha
-                        * if s.visual.fade {
-                            (1. - age / life).max(0.)
-                        } else {
-                            1.
-                        },
-                })
-            })
-            .collect()
+                let scale = (s.emission.size.sample(&mut seed) + s.visual.growth * age).max(0.);
+                let alpha = s.visual.alpha * if s.visual.fade { (1. - age / life).max(0.) } else { 1. };
+                sample(age, offset, scale, alpha);
+        }
     }
 }
 pub(crate) fn declared_lights(
@@ -445,15 +465,10 @@ pub(crate) fn declared_lights(
         .into_iter()
         .filter(|s| !s.emission.start_off)
         .filter_map(|s| {
-            s.emission.light.map(
-                |(color, radius, only_models, flare)| crate::lighting::Light {
-                    position: sampled(s.emission.offset, &mut 1),
-                    color,
-                    radius,
-                    only_models,
-                    flare,
-                },
-            )
+            s.emission.light.map(|light| light.at(
+                sampled(s.emission.offset, &mut 1) + sampled(s.emission.axis_offset, &mut 1),
+                light.color, light.radius,
+            ))
         })
         .collect())
 }
@@ -466,25 +481,22 @@ pub(crate) fn attached_lights(
     Ok(parse(&text)
         .into_iter()
         .filter_map(|s| {
-            s.emission.light.map(|(color, radius, only_models, flare)| {
+            s.emission.light.map(|light| {
                 (
                     s.emission.name,
                     s.emission.tag,
                     !s.emission.start_off,
-                    crate::lighting::Light {
-                        position: sampled(s.emission.offset, &mut 1),
-                        color,
-                        radius,
-                        only_models,
-                        flare,
-                    },
+                    light.at(sampled(s.emission.offset, &mut 1)
+                        + sampled(s.emission.axis_offset, &mut 1), light.color, light.radius),
                 )
             })
         })
         .collect())
 }
 mod check;
-mod light_style;
+pub(crate) mod light_style;
+pub(crate) mod model_lights;
+pub(crate) mod indexed_lights;
 pub(crate) use check::ambient_render;
 
 #[derive(Clone)]
@@ -879,17 +891,12 @@ impl SteamSim {
             .iter()
             .filter(|e| e.enabled)
             .filter_map(|e| {
-                e.spec.light.map(
-                    |(color, radius, only_models, flare)| crate::lighting::Light {
-                        position: e.origin
-                            + sampled(e.spec.offset, &mut 1) * e.scale
-                            + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
-                        color: e.light_color.unwrap_or(color),
-                        radius: radius * e.scale,
-                        only_models,
-                        flare,
-                    },
-                )
+                e.spec.light.map(|light| light.at(
+                    e.origin + sampled(e.spec.offset, &mut 1) * e.scale
+                        + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
+                    e.light_color.unwrap_or(light.color),
+                    light.radius * e.scale,
+                ))
             })
             .collect()
     }
@@ -2979,7 +2986,14 @@ pub(crate) mod tests {
     fn light_only_and_invalid_combined_emitters_are_bounded() {
         let p = parse("originemitter flare\n(\ndlight .5 .5 1 1 1\n)\n");
         assert_eq!(p.len(), 1);
-        assert!(p[0].emission.light.unwrap().3);
+        assert!(!p[0].emission.light.unwrap().flags.flare());
+        let p = parse("originemitter flare
+(
+dlight .5 .5 1 32 viewlensflare additive
+)
+");
+        assert!(p[0].emission.light.unwrap().flags.flare());
+        assert!(p[0].emission.light.unwrap().flags.additive());
         assert!(parse(
             "originemitter invalid\n(\ndlight .5 .5 1 100\nmodel fire.spr\nspawnrate 999999\n)\n"
         )

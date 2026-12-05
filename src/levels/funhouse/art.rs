@@ -1,6 +1,7 @@
 use super::*;
 use crate::{npc::Puppet, particles::Attached, weapons::Prop};
 pub struct Art {
+    grenade_lights: crate::particles::model_lights::GrenadeLights,
     actors: BTreeMap<String, Puppet>,
     weapons: BTreeMap<String, Prop>,
     grenade: Prop,
@@ -34,6 +35,7 @@ impl Art {
             weapons.insert(n.into(), Prop::load(a, n, &materials)?);
         }
         Ok(Self {
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a)?,
             actors,
             weapons,
             grenade: Prop::load(a, "prj_grenade", &materials)?,
@@ -45,6 +47,13 @@ impl Art {
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Funhouse>().unwrap();
+        for boss in o.saved.bosses.iter().chain(&o.saved.minis) {
+            for g in &boss.grenades { self.grenade_lights.append(g.at, g.age, g.ended, g.serial, out); }
+        }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         for (m, n) in [
             ("alice", &["fakeplayer", "alice"][..]),

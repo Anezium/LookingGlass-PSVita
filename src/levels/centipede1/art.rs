@@ -1,6 +1,7 @@
 use super::*;
 use crate::{npc::Puppet, weapons::Prop};
 pub(super) struct Art {
+    grenade_lights: crate::particles::model_lights::GrenadeLights,
     boss: Puppet,
     alice: Puppet,
     ant: Puppet,
@@ -14,6 +15,7 @@ impl Art {
         boss.mouth_angle(45.);
         boss.surface_visible("material4", false);
         Ok(Self {
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a)?,
             boss,
             alice: Puppet::load(a, "alice", data::ALICE, &specs)?,
             input: None,
@@ -63,6 +65,11 @@ impl DrawInput {
 }
 
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Flora>().unwrap();
+        for (ant, _, _) in ant_draws(o) { self.grenade_lights.ant(ant, out); }
+    }
+
     fn extract_snapshot(&mut self, level: &dyn LevelController, story: &Story) -> (usize, bool) {
         let o = level.downcast_ref::<Flora>().expect("Flora controller");
         self.input = (o.saved.ants.len() <= 24

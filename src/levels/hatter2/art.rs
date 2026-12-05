@@ -1,6 +1,83 @@
 use super::*;
 use crate::{npc::Puppet, particles::Attached, weapons::Prop};
 use std::collections::BTreeMap;
+use crate::particles::ModelBurst;
+
+/// Simulation causes only. The client reconstructs the light-bearing particle poses from
+/// the impact ID and age, even after the projectile and its damaged targets are gone.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ImpactFx {
+    id: u32,
+    at: Vec3,
+    age: f32,
+    syringe: bool,
+}
+impl ImpactFx {
+    const CAP: usize = 96;
+    fn life(&self) -> f32 { if self.syringe { 1.5 } else { 2. } }
+
+    pub(super) fn record(active: &mut Vec<Self>, shot: &battle::Shot) {
+        if active.len() == Self::CAP {
+            active.remove(0);
+        }
+        active.push(Self { id: shot.id, at: shot.at, age: 0., syringe: shot.syringe });
+    }
+    pub(super) fn advance(active: &mut Vec<Self>, dt: f32, stopped: bool) {
+        active.retain_mut(|fx| {
+            if !stopped || fx.syringe {
+                fx.age += dt;
+            }
+            fx.age < fx.life()
+        });
+    }
+    pub(super) fn validate(active: &[Self]) -> Result<()> {
+        ensure!(active.len() <= Self::CAP, "Too many Hatter impact effects");
+        let mut ids = std::collections::BTreeSet::new();
+        for fx in active {
+            ensure!(ids.insert(fx.id) && fx.at.is_finite() && fx.at.abs().max_element() < 100000.
+                && (0. ..fx.life()).contains(&fx.age), "Invalid Hatter impact effect");
+        }
+        Ok(())
+    }
+}
+
+struct Explosion {
+    bursts: Vec<ModelBurst>,
+    props: BTreeMap<String, Prop>,
+}
+impl Explosion {
+    fn load(a: &mut Assets, name: &str, specs: &BTreeMap<String, crate::texture::MaterialSpec>) -> Result<Self> {
+        let text = a.read(&format!("models/{name}.tik"))?;
+        let bursts = ModelBurst::parse(&String::from_utf8_lossy(&text), 0.05);
+        let mut props = BTreeMap::new();
+        for burst in &bursts {
+            if !props.contains_key(burst.model()) {
+                props.insert(burst.model().to_owned(), Prop::load(a, burst.model(), specs)?);
+            }
+        }
+        Ok(Self { bursts, props })
+    }
+    fn lights(&self, fx: &ImpactFx, out: &mut Vec<crate::lighting::Light>) {
+        for burst in &self.bursts {
+            burst.add_lights(fx.at, fx.age, fx.id, out);
+        }
+    }
+    fn draw(&mut self, fx: &ImpactFx) {
+        for burst in &self.bursts {
+            for p in burst.sample(fx.age, fx.id) {
+                if p.scale > 0. && p.alpha > 0. {
+                    if let Some(prop) = self.props.get_mut(&p.model) {
+                        let pose = Transform { translation: fx.at + p.offset, rotation: Quat::IDENTITY };
+                        for mesh in prop.meshes_at(pose, p.scale, true, p.age, false) {
+                            crate::render_fx::skin_effect(mesh, p.age, p.alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Art {
     actors: BTreeMap<String, Puppet>,
     adds: Vec<Puppet>,
@@ -16,6 +93,7 @@ pub(super) struct Art {
     drop: Prop,
     splash_mesh: Prop,
     shots: BTreeMap<u32, Attached>,
+    impacts: [Explosion; 2],
     ui: std::rc::Rc<crate::ui::Ui>,
     boss_action: Option<battle::Action>,
     boss_time: f32,
@@ -67,6 +145,7 @@ impl Art {
             drop: Prop::load(a, "fx_hatterdrop", &specs)?,
             splash_mesh: Prop::load(a, "fx_hattersplash", &specs)?,
             shots: BTreeMap::new(),
+            impacts: [Explosion::load(a, "fx_teacup_exp", &specs)?, Explosion::load(a, "fx_kingball_exp", &specs)?],
             ui: crate::ui::Ui::load(a)?,
             boss_action: None,
             boss_time: 0.,
@@ -74,6 +153,12 @@ impl Art {
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        for fx in &level.downcast_ref::<Encounter>().unwrap().saved.boss.impact_fx {
+            self.impacts[usize::from(fx.syringe)].lights(fx, out);
+        }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         for (m, n) in [
             ("c_gryphon", &["gryphon_actor1"][..]),
@@ -214,6 +299,13 @@ impl LevelArt for Art {
                 );
             }
         }
+        if !crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx)
+            && !crate::character::skinning::overlap::gathering()
+        {
+            for fx in &s.boss.impact_fx {
+                self.impacts[usize::from(fx.syringe)].draw(fx);
+            }
+        }
         self.shots
             .retain(|id, _| s.boss.shots.iter().any(|s| s.id == *id));
         for shot in &s.boss.shots {
@@ -314,5 +406,83 @@ fn capture_hud(
             7.,
             Color::new(0.65, 0.16, 0.21, 0.9),
         );
+    }
+}
+
+#[cfg(test)]
+mod impact_tests {
+    use super::*;
+    #[test]
+    fn impacts_outlive_dead_shots_and_clock_independently_during_watch() {
+        let mut boss = battle::Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        let mut feedback = Feedback::default();
+        let world = World::fixture(&[]);
+        let eye = vec3(22., 0., 20.);
+        for (id, syringe) in [(1, false), (2, true)] {
+            boss.shots.push(battle::Shot { id, syringe, age: 0., at: Vec3::ZERO,
+                velocity: Vec3::X * 500., ended: None });
+        }
+        boss.projectile_step(battle::STEP, &world, eye, true, &mut feedback);
+        assert_eq!(feedback.damage, 20.);
+        assert_eq!(boss.impact_fx.len(), 1);
+        assert!(boss.shots[0].ended.is_none());
+        boss.projectile_step(battle::STEP, &world, eye, false, &mut feedback);
+        assert_eq!(feedback.damage, 30.);
+        for _ in 0..60 {
+            boss.projectile_step(battle::STEP, &world, eye, false, &mut feedback);
+        }
+        assert!(boss.shots.is_empty());
+        assert_eq!(boss.impact_fx.len(), 2);
+        let wire = serde_json::to_string(&boss).unwrap();
+        let mut restored: battle::Boss = serde_json::from_str(&wire).unwrap();
+        restored.validate().unwrap();
+        let cup_age = restored.impact_fx.iter().find(|f| !f.syringe).unwrap().age;
+        for _ in 0..130 {
+            restored.projectile_step(battle::STEP, &world, eye, true, &mut feedback);
+        }
+        assert_eq!(restored.impact_fx.len(), 1);
+        assert_eq!(restored.impact_fx[0].age, cup_age);
+        for _ in 0..240 {
+            restored.projectile_step(battle::STEP, &world, eye, false, &mut feedback);
+        }
+        assert!(restored.impact_fx.is_empty());
+        assert_eq!(feedback.damage, 30.);
+    }
+
+    #[test]
+    fn owned_hatter_tikis_resolve_the_checked_light_groups() {
+        let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE") else { return; };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        for (model, count, life) in [("fx_teacup_exp", 3, 2.), ("fx_kingball_exp", 2, 1.5)] {
+            let bytes = assets.read(&format!("models/{model}.tik")).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let bursts = ModelBurst::parse(&text, 0.05);
+            let mut out = Vec::new();
+            for burst in &bursts { burst.add_lights(Vec3::ONE, 0., 1, &mut out); }
+            assert_eq!(out.len(), count, "{model}");
+            assert!(out.iter().all(|l| l.color == Vec3::ONE && l.radius == 150.));
+            out.clear();
+            for burst in &bursts { burst.add_lights(Vec3::ONE, life, 1, &mut out); }
+            assert!(out.is_empty(), "{model}");
+        }
+    }
+
+    #[test]
+    fn explosion_light_is_born_white_then_follows_particle_and_expires() {
+        for (count, life) in [(3, 2.), (2, 1.5)] {
+            let text = format!("animations\n{{\nidle timer.tan\n{{\nclient\n{{\nfirst originspawn\n(\ncount {count}\nmodel models/bit.tik\nlife {life}\nfade\naccel 0 0 -200\ndlight 1 1 1 150\n)\n}}\n}}\n}}");
+            let burst = &ModelBurst::parse(&text, 0.05)[0];
+            let mut out = Vec::new();
+            burst.add_lights(Vec3::Z, 0., 12, &mut out);
+            assert_eq!(out.len(), count);
+            assert!(out.iter().all(|l| l.color == Vec3::ONE && l.radius == 150. && l.position == Vec3::Z));
+            out.clear();
+            burst.add_lights(Vec3::Z, 0.5, 12, &mut out);
+            assert_eq!(out[0].position, Vec3::Z * -24.);
+            assert!(out[0].color.max_element() < 1.);
+            out.clear();
+            burst.add_lights(Vec3::Z, life, 12, &mut out);
+            assert!(out.is_empty());
+        }
     }
 }
