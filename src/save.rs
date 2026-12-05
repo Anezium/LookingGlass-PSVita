@@ -2,7 +2,7 @@
 use crate::{
     assets::Assets, bsp::Bsp, character::Character, cheshire::Hints, collision::World,
     interaction::Interactions, inventory::Stats, movement::Player, npc::Npcs, recovery::Recovery,
-    render::Scene, story::Story,
+    render::Scene, save_preview::{Preview, Readback}, story::Story,
 };
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
@@ -13,6 +13,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +26,26 @@ const VERSION: u32 = 12;
 const LEVELS_SINCE: u32 = 12;
 pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
 
+/// The v1.2 save-screen keys of the runtime config (`save_delete`, `save_pages`). Both are off
+/// unless the config turns them on; builds without the renderer config have them off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuKeys {
+    pub delete: bool,
+    pub pages: bool,
+}
+pub fn menu_keys() -> MenuKeys {
+    #[cfg(feature = "vita_renderer")]
+    {
+        let c = crate::render::vita_renderer::config();
+        MenuKeys {
+            delete: c.save_delete,
+            pages: c.save_pages,
+        }
+    }
+    #[cfg(not(feature = "vita_renderer"))]
+    MenuKeys::default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Quick,
@@ -32,6 +54,9 @@ pub enum Slot {
     Two,
     Three,
     Four,
+    /// A manual slot on a later save-screen page (`save_pages`): slot5 to slot[`Slot::LAST`].
+    /// Same file format as every other slot; only the file name extends.
+    Extra(u8),
 }
 impl Slot {
     pub const ALL: [Self; 6] = [
@@ -42,6 +67,24 @@ impl Slot {
         Self::Quick,
         Self::Auto,
     ];
+    /// Save-screen pages with `save_pages`: the first is [`Slot::ALL`], each later page holds six
+    /// manual slots, so slot5..slot28. The page number widget fits one digit.
+    pub const PAGES: usize = 5;
+    pub const LAST: u8 = 4 + 6 * (Self::PAGES as u8 - 1);
+    /// The slot shown at `index` (0..6) of save-screen page `page` (0-based).
+    pub fn on_page(page: usize, index: usize) -> Self {
+        assert!(page < Self::PAGES && index < 6, "save page {page} index {index}");
+        if page == 0 {
+            Self::ALL[index]
+        } else {
+            Self::Extra((5 + 6 * (page - 1) + index) as u8)
+        }
+    }
+    /// Every manual slot of the later pages, in page order.
+    pub fn extra() -> impl Iterator<Item = Self> {
+        (5..=Self::LAST).map(Self::Extra)
+    }
+    /// Only the original six names parse here (command line); later pages are menu-only.
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "quick" => Ok(Self::Quick),
@@ -53,25 +96,32 @@ impl Slot {
             _ => anyhow::bail!("Use quick, auto or slot1-slot4"),
         }
     }
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Quick => "quick",
-            Self::Auto => "auto",
-            Self::One => "slot1",
-            Self::Two => "slot2",
-            Self::Three => "slot3",
-            Self::Four => "slot4",
+            Self::Quick => "quick".into(),
+            Self::Auto => "auto".into(),
+            Self::One => "slot1".into(),
+            Self::Two => "slot2".into(),
+            Self::Three => "slot3".into(),
+            Self::Four => "slot4".into(),
+            Self::Extra(n) => format!("slot{n}").into(),
         }
     }
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::One => "Slot 1",
-            Self::Two => "Slot 2",
-            Self::Three => "Slot 3",
-            Self::Four => "Slot 4",
-            Self::Quick => "Quick save",
-            Self::Auto => "Automatic save",
+            Self::One => "Slot 1".into(),
+            Self::Two => "Slot 2".into(),
+            Self::Three => "Slot 3".into(),
+            Self::Four => "Slot 4".into(),
+            Self::Quick => "Quick save".into(),
+            Self::Auto => "Automatic save".into(),
+            Self::Extra(n) => format!("Slot {n}").into(),
         }
+    }
+    /// Whether the save screen may delete this slot (`save_delete`). The automatic save belongs
+    /// to progression (Continue, the checkpoint writer, the finale checkpoint): never deleted.
+    pub fn deletable(self) -> bool {
+        self != Self::Auto
     }
 }
 
@@ -112,14 +162,24 @@ impl Level {
         assets: &mut Assets,
         map: &Bsp,
     ) -> Result<(Interactions, Story, Hints)> {
+        self.restore_logic_with_voices(assets, map, false, None)
+    }
+
+    pub(crate) fn restore_logic_with_voices(
+        &self,
+        assets: &mut Assets,
+        map: &Bsp,
+        install_voices: bool,
+        player: Option<&World>,
+    ) -> Result<(Interactions, Story, Hints)> {
         validate_entry(map, self.entry.as_deref())?;
         let mut interactions = Interactions::load(map)?;
-        interactions.set_entry(assets, map, &self.map, self.entry.as_deref())?;
+        interactions.set_entry_with_player(assets, map, &self.map, self.entry.as_deref(), player)?;
         interactions.restore(&self.interactions, map)?;
         let mut hints = Hints::load(assets, map, &self.map)?;
         hints.restore(&self.hints)?;
         hints.sync(&interactions);
-        let mut story = Story::load(assets, &self.map);
+        let mut story = Story::load_with_voices(assets, &self.map, install_voices);
         story.restore(&self.story, &hints)?;
         Ok((interactions, story, hints))
     }
@@ -223,13 +283,36 @@ pub struct Loaded {
 pub struct Store {
     pub directory: PathBuf,
     fingerprint: String,
+    /// A replay builds every save as usual but never writes it: the player's saves stay as they were.
+    discard_writes: bool,
 }
 impl Store {
     pub fn new(directory: PathBuf, fingerprint: String) -> Self {
         Self {
             directory,
             fingerprint,
+            discard_writes: false,
         }
+    }
+    pub fn discarding_writes(mut self) -> Self {
+        self.discard_writes = true;
+        self
+    }
+    pub(crate) fn accepts_writes(&self) -> bool {
+        !self.discard_writes
+    }
+    pub fn for_replay(self, options: &crate::Options) -> Self {
+        #[cfg(not(target_os = "vita"))]
+        if let Some(directory) = isolated_replay_directory(
+            std::env::var_os("LOOKING_GLASS_REPLAY_WRITES").as_deref(),
+            options.save_dir_explicit.then_some(self.directory.as_path()),
+            &crate::default_save_dir(),
+        ) {
+            return Self { directory, ..self };
+        }
+        #[cfg(target_os = "vita")]
+        let _ = options;
+        self.discarding_writes()
     }
     fn path(&self, slot: Slot, backup: bool) -> PathBuf {
         self.directory.join(format!(
@@ -250,6 +333,18 @@ impl Store {
         game: &Game,
         preview: Option<&crate::save_preview::Preview>,
     ) -> Result<()> {
+        self.write_with_preview_saved_at(slot, game, preview, SavedAt::Now, SaveWriter::Foreground)
+    }
+    fn write_with_preview_saved_at(
+        &self,
+        slot: Slot,
+        game: &Game,
+        preview: Option<&crate::save_preview::Preview>,
+        saved_at: SavedAt,
+        writer: SaveWriter,
+    ) -> Result<()> {
+        #[cfg(feature="native_timing")]
+        crate::native_timing::operations::attempt();
         game.validate()?;
         ensure!(
             game.campaign
@@ -288,7 +383,7 @@ impl Store {
             format: "looking-glass-save".into(),
             version: VERSION,
             game_data: self.fingerprint.clone(),
-            saved_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
+            saved_at: saved_at.read()?,
             checksum: format!("{:x}", Sha256::digest(&data)),
             payload,
             preview: preview
@@ -298,15 +393,19 @@ impl Store {
         };
         let bytes = serde_json::to_vec(&envelope)?;
         ensure!(bytes.len() as u64 <= LIMIT, "Save exceeds size limit");
+        if self.discard_writes {
+            println!("[lg/replay] save not written slot={} map={} bytes={}", slot.name(), game.current, bytes.len());
+            return Ok(());
+        }
         fs::create_dir_all(&self.directory).context("Cannot create save folder")?;
         let path = self.path(slot, false);
         // Never replace a usable backup with a damaged primary file.
         if let Ok(previous) = read_limited(&path) {
             if self.decode(&previous).is_ok() {
-                atomic_write(&self.path(slot, true), &previous)?;
+                atomic_write(&self.path(slot, true), &previous, writer)?;
             }
         }
-        atomic_write(&path, &bytes)
+        atomic_write(&path, &bytes, writer)
             .context("Could not write save; the previous save remains available")?;
         println!(
             "Saved {}: {} ({})",
@@ -422,6 +521,11 @@ impl Store {
             preview: crate::save_preview::Preview::from_value(e.preview),
         })
     }
+    // The simulation bench must use the exact reference save, never its backup.
+    #[cfg(any(target_os = "vita", test))]
+    pub fn read_bench_auto(&self) -> Result<Loaded> {
+        read_limited(&self.path(Slot::Auto, false)).and_then(|b| self.decode(&b))
+    }
     pub fn read(&self, slot: Slot) -> Result<Loaded> {
         match read_limited(&self.path(slot, false)).and_then(|b| self.decode(&b)) {
             Ok(s) => Ok(s),
@@ -437,8 +541,14 @@ impl Store {
         }
     }
     pub fn latest(&self) -> Option<(Slot, Loaded)> {
+        self.latest_with(menu_keys().pages)
+    }
+    /// With `pages`, Continue also considers the later pages' slots that have a file.
+    fn latest_with(&self, pages: bool) -> Option<(Slot, Loaded)> {
+        let extra = Slot::extra().filter(|&slot| pages && self.exists(slot));
         let latest = Slot::ALL
             .into_iter()
+            .chain(extra)
             .filter_map(|slot| self.read(slot).ok().map(|s| (slot, s)))
             .max_by_key(|(_, s)| s.saved_at);
         // Completion leaves the six player slots intact. Continue can replay
@@ -455,37 +565,499 @@ impl Store {
         }
         latest
     }
+    /// The order `delete` removes a slot's two files in: the file the slot does not load from goes
+    /// first, the one it loads from goes last. Until the last unlink the slot still loads exactly
+    /// what the screen showed, so a crash between the two never exposes an older backup in place
+    /// of the deleted save, and never leaves a save half removed.
+    fn delete_order(
+        &self, slot: Slot, read_primary: impl FnOnce(File) -> Result<Vec<u8>>,
+    ) -> Result<[PathBuf; 2]> {
+        let primary = self.path(slot, false);
+        let backup = self.path(slot, true);
+        let usable = match File::open(&primary) {
+            Ok(file) => {
+                // A primary over the size limit can never load, so the slot reads its
+                // backup: treat it as not usable and delete it first. Any other read
+                // failure, a stale descriptor after suspend (ENODEV) included, still
+                // aborts the delete.
+                if file
+                    .metadata()
+                    .with_context(|| format!("Could not read {}", primary.display()))?
+                    .len()
+                    > LIMIT
+                {
+                    false
+                } else {
+                    let bytes = read_primary(file)
+                        .with_context(|| format!("Could not read {}", primary.display()))?;
+                    self.decode(&bytes).is_ok()
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("Could not open {}", primary.display())),
+        };
+        Ok(if usable { [backup, primary] } else { [primary, backup] })
+    }
+    /// Delete one slot's save and its backup (`save_delete`). The automatic save is refused.
+    pub fn delete(&self, slot: Slot) -> Result<()> {
+        self.delete_with(slot, read_limited_file)
+    }
+    fn delete_with(&self, slot: Slot, read_primary: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<()> {
+        #[cfg(feature="native_timing")]
+        crate::native_timing::operations::attempt();
+        ensure!(slot.deletable(), "The automatic save cannot be deleted");
+        if self.discard_writes {
+            println!("[lg/replay] save not deleted slot={}", slot.name());
+            return Ok(());
+        }
+        for path in self.delete_order(slot, read_primary)? {
+            match fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Could not delete {}", path.display()))
+                }
+            }
+        }
+        println!("[lg/save] deleted slot={} ({})", slot.name(), self.directory.display());
+        Ok(())
+    }
     fn finale_store(&self) -> Self {
-        Self::new(
-            self.directory.join("finale-checkpoint"),
-            self.fingerprint.clone(),
-        )
+        Self {
+            directory: self.directory.join("finale-checkpoint"),
+            fingerprint: self.fingerprint.clone(),
+            discard_writes: self.discard_writes,
+        }
     }
     pub fn write_finale_checkpoint(&self, game: &Game) -> Result<()> {
-        self.finale_store().write(Slot::Auto, game)?;
-        self.write(Slot::Auto, game)
+        self.write_finale_checkpoint_with_preview(game, None)
+    }
+    pub fn write_finale_checkpoint_with_preview(
+        &self,
+        game: &Game,
+        preview: Option<&crate::save_preview::Preview>,
+    ) -> Result<()> {
+        self.write_checkpoint_pair(|store, _| store.write_with_preview(Slot::Auto, game, preview))
+    }
+    fn write_checkpoint_pair(&self, mut write: impl FnMut(&Self, usize) -> Result<()>) -> Result<()> {
+        write(&self.finale_store(), 0)?;
+        write(self, 1)
     }
     pub fn mark_complete(&self) -> Result<()> {
+        if self.discard_writes {
+            println!("[lg/replay] completion marker not written");
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.directory)?;
         let at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         atomic_write(
             &self.directory.join("campaign-complete.json"),
             &serde_json::to_vec(&at)?,
+            SaveWriter::Foreground,
         )
+    }
+}
+
+/// Reserve a fresh directory exclusively for this diagnostic run.
+#[cfg(not(target_os = "vita"))]
+fn isolated_replay_directory(
+    enabled: Option<&std::ffi::OsStr>,
+    explicit: Option<&Path>,
+    player: &Path,
+) -> Option<PathBuf> {
+    fn canonical_destination(path: &Path) -> Option<PathBuf> {
+        let parent = path.parent()?;
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let parent = parent.canonicalize().ok()?;
+        Some(parent.join(path.file_name()?))
+    }
+    if enabled != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    let directory = canonical_destination(explicit?)?;
+    if canonical_destination(player).is_some_and(|player| {
+        player.parent() == directory.parent()
+            && player.file_name().unwrap().eq_ignore_ascii_case(directory.file_name().unwrap())
+    }) {
+        return None;
+    }
+    fs::create_dir(&directory).ok()?;
+    Some(directory)
+}
+
+/// Where the envelope's `saved_at` comes from: the wall clock read where the write runs
+/// (RC19, and every store without the background writer), or a value captured at the
+/// frame boundary that requested the save, so the bytes cannot depend on when the
+/// writer gets to them.
+#[derive(Clone, Copy)]
+enum SavedAt {
+    Now,
+    At(u64),
+}
+impl SavedAt {
+    fn read(self) -> Result<u64> {
+        match self {
+            Self::Now => saved_at_now(),
+            Self::At(at) => Ok(at),
+        }
+    }
+}
+/// The envelope timestamp. A test may pin this clock so a byte-for-byte comparison
+/// of the foreground and background paths does not depend on the wall.
+fn saved_at_now() -> Result<u64> {
+    #[cfg(test)]
+    if let Some(at) = TEST_SAVED_AT.with(std::cell::Cell::get) {
+        return Ok(at);
+    }
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if let Some(raw) = std::env::var_os("LOOKING_GLASS_SAVE_FIXED_AT") {
+        let text = raw.to_string_lossy();
+        return text
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("Invalid LOOKING_GLASS_SAVE_FIXED_AT={text:?}"));
+    }
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_SAVED_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Default)]
+pub(crate) struct CheckpointSubmitTiming {
+    pub(crate) snapshot_ms: f64,
+    pub(crate) capture_ms: f64,
+    pub(crate) readback_ms: f64,
+    retry_ms: f64,
+    prepare_ms: f64,
+    job_ms: f64,
+    permit_ms: f64,
+    send_ms: f64,
+    flags_ms: f64,
+}
+
+impl CheckpointSubmitTiming {
+    pub(crate) fn measure<T>(ms: &mut f64, run: impl FnOnce() -> T) -> T {
+        let start = std::time::Instant::now();
+        let result = run();
+        *ms = start.elapsed().as_secs_f64() * 1000.;
+        result
+    }
+
+    pub(crate) fn log(&self, frame: u64, ok: bool, has_readback: bool) {
+        let jpeg = if ok && has_readback { "queued" } else { "none" };
+        let Self { snapshot_ms, capture_ms, readback_ms, retry_ms,
+            prepare_ms, job_ms, permit_ms, send_ms, flags_ms } = self;
+        crate::spike_log::checkpoint_submit(frame, format_args!(
+            "ok={ok} snapshot_ms={snapshot_ms:.3} capture_ms={capture_ms:.3} \
+             readback_ms={readback_ms:.3} retry_ms={retry_ms:.3} prepare_ms={prepare_ms:.3} \
+             job_ms={job_ms:.3} permit_ms={permit_ms:.3} send_ms={send_ms:.3} \
+             flags_ms={flags_ms:.3} jpeg={jpeg}"
+        ));
+    }
+}
+
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+struct WriterTestGate {
+    state: std::sync::Mutex<(u64, bool)>,
+    cv: std::sync::Condvar,
+    fail: bool,
+}
+
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+impl WriterTestGate {
+    fn parse_env() -> Option<(u64, bool)> {
+        let raw = std::env::var("LOOKING_GLASS_CHECKPOINT_WRITER_TEST").ok()?;
+        let (kind, count) = raw.trim().split_once(':')?;
+        let polls: u64 = count.parse().ok()?;
+        let fail = match kind {
+            "delay" => false,
+            "fail" => true,
+            _ => return None,
+        };
+        Some((polls, fail))
+    }
+
+    fn new(polls: u64, fail: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new((polls, false)),
+            cv: std::sync::Condvar::new(),
+            fail,
+        })
+    }
+
+    fn wait_for_release(&self) {
+        let guard = self.state.lock().unwrap();
+        let _guard = self.cv.wait_while(guard, |state| !state.1).unwrap();
+    }
+
+    /// Returns true once the writer is released and the caller should collect its result.
+    fn poll_or_release(&self, wait: bool) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if wait || guard.0 <= 1 {
+            guard.0 = 0;
+            guard.1 = true;
+            self.cv.notify_all();
+            true
+        } else {
+            guard.0 -= 1;
+            false
+        }
+    }
+}
+
+/// The frame captures both envelope timestamps before handing the checkpoint to the writer.
+struct CheckpointJob {
+    game: Box<Game>,
+    readback: Option<Readback>,
+    saved_at: [u64; 2],
+    completed: SyncSender<Result<()>>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    test_gate: Option<std::sync::Arc<WriterTestGate>>,
+}
+
+pub struct PendingCheckpoint {
+    completed: Receiver<Result<()>>,
+    retry_snapshot: Box<Game>,
+    requesters: Vec<&'static str>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    test_gate: Option<std::sync::Arc<WriterTestGate>>,
+}
+impl PendingCheckpoint {
+    /// A committed pair installs its request-frame retry point. A failure restores
+    /// only the requests consumed by this job, leaving any newer request in place.
+    pub fn finish(
+        pending: &mut Option<Self>,
+        wait: bool,
+        levels: &mut [crate::level::Slot],
+        retry: &mut crate::recovery::RetryPoint,
+    ) -> Option<Result<()>> {
+        let job = pending.as_ref()?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let gate_ready = if let Some(gate) = &job.test_gate {
+            if !gate.poll_or_release(wait) {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
+        let gate_ready = false;
+        let result = match job.completed.try_recv() {
+            Err(TryRecvError::Empty) if wait => {
+                let start = std::time::Instant::now();
+                let result = job.completed.recv().context("The save writer stopped");
+                eprintln!("[lg/checkpoint] barrier_wait_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+                result
+            }
+            Err(TryRecvError::Empty) if gate_ready => {
+                job.completed.recv().context("The save writer stopped")
+            }
+            Err(TryRecvError::Empty) => return None,
+            result => result.context("The save writer stopped"),
+        }
+        .and_then(|result| result);
+        let job = pending.take().unwrap();
+        if result.is_ok() {
+            retry.remember(*job.retry_snapshot);
+        } else {
+            for slot in levels.iter_mut().filter(|slot| job.requesters.contains(&slot.reg.id)) {
+                slot.ctl.checkpoint_failed();
+            }
+        }
+        Some(result)
+    }
+}
+
+/// One writer and one permit. A second submission waits for the first pair to finish,
+/// and each submitter keeps its own result even if it waits to collect it.
+pub struct CheckpointWriter {
+    submit: Option<SyncSender<CheckpointJob>>,
+    idle: Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    test_config: Option<(u64, bool)>,
+}
+impl CheckpointWriter {
+    pub fn start(store: &Store) -> std::io::Result<Self> {
+        let store = Store {
+            directory: store.directory.clone(),
+            fingerprint: store.fingerprint.clone(),
+            discard_writes: store.discard_writes,
+        };
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let test_config = WriterTestGate::parse_env();
+        #[allow(unused_mut)]
+        let mut writer = Self::spawn(move |job, preview| {
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            if let Some(gate) = &job.test_gate {
+                gate.wait_for_release();
+                if gate.fail {
+                    anyhow::bail!("injected checkpoint writer failure");
+                }
+            }
+            store.write_checkpoint_pair(|destination, index| {
+                destination.write_with_preview_saved_at(
+                    Slot::Auto, &job.game, preview, SavedAt::At(job.saved_at[index]),
+                    SaveWriter::Background,
+                )
+            })
+        })?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        {
+            writer.test_config = test_config;
+        }
+        Ok(writer)
+    }
+
+    fn spawn(
+        write: impl Fn(&CheckpointJob, Option<&Preview>) -> Result<()> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (submit, jobs) = mpsc::sync_channel::<CheckpointJob>(1);
+        let (ready, idle) = mpsc::sync_channel(1);
+        ready.send(()).unwrap();
+        let thread = thread::Builder::new()
+            .name("save-writer".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                #[cfg(target_os = "vita")]
+                {
+                    let policy = crate::audio::background_service_policy();
+                    eprintln!("[lg/worker-probe] role=save-writer {}", policy.describe());
+                }
+                for mut job in jobs {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let preview = job.readback.take().and_then(Readback::encode);
+                        write(&job, preview.as_ref())
+                    }))
+                    .unwrap_or_else(|panic| {
+                        Err(anyhow::anyhow!("The save writer failed unexpectedly: {panic:?}"))
+                    });
+                    let _ = job.completed.send(result);
+                    if ready.send(()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            submit: Some(submit),
+            idle,
+            thread: Some(thread),
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            test_config: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn submit(
+        &self,
+        game: Game,
+        readback: Option<Readback>,
+        interactions: &mut Interactions,
+        snapshot: impl FnOnce(&Interactions) -> Game,
+    ) -> Result<PendingCheckpoint> {
+        self.submit_timed(game, readback, interactions, snapshot, &mut CheckpointSubmitTiming::default())
+    }
+
+    pub(crate) fn submit_timed(
+        &self,
+        game: Game,
+        readback: Option<Readback>,
+        interactions: &mut Interactions,
+        snapshot: impl FnOnce(&Interactions) -> Game,
+        timing: &mut CheckpointSubmitTiming,
+    ) -> Result<PendingCheckpoint> {
+        use CheckpointSubmitTiming as Timing;
+        let (saved_at, completed, result) = Timing::measure(&mut timing.prepare_ms, || {
+            let saved_at = [saved_at_now()?, saved_at_now()?];
+            let (completed, result) = mpsc::sync_channel(1);
+            Ok::<_, anyhow::Error>((saved_at, completed, result))
+        })?;
+        Timing::measure(&mut timing.permit_ms, || self.idle.recv()).context("The save writer stopped")?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let test_gate = self.test_config.map(|(polls, fail)| WriterTestGate::new(polls, fail));
+        let job = Timing::measure(&mut timing.job_ms, || CheckpointJob {
+            game: Box::new(game),
+            readback,
+            saved_at,
+            completed,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            test_gate: test_gate.clone(),
+        });
+        Timing::measure(&mut timing.send_ms, || self.submit.as_ref().unwrap().send(job))
+            .map_err(|_| anyhow::anyhow!("The save writer stopped"))?;
+        let requesters = Timing::measure(&mut timing.flags_ms, || {
+            let requesters = interactions.levels.iter()
+                .filter(|slot| slot.ctl.checkpoint_requested())
+                .map(|slot| slot.reg.id)
+                .collect();
+            interactions.checkpoint_written();
+            requesters
+        });
+        let retry_snapshot = Timing::measure(&mut timing.retry_ms, || Box::new(snapshot(interactions)));
+        Ok(PendingCheckpoint {
+            completed: result,
+            retry_snapshot,
+            requesters,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            test_gate,
+        })
+    }
+}
+impl Drop for CheckpointWriter {
+    fn drop(&mut self) {
+        // Close submissions, then drain and join even on an early return from the viewer.
+        drop(self.submit.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+/// What the viewer does with the map after a bench validation.
+/// `Restored::build` already called `Scene::load`. Loading again builds the village twice
+/// and the second scene is thrown away when that `Restored` is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchScene {
+    ReuseValidated,
+    LoadFresh,
+}
+pub fn bench_scene(validated: bool) -> BenchScene {
+    if validated {
+        BenchScene::ReuseValidated
+    } else {
+        BenchScene::LoadFresh
     }
 }
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
     let file =
         File::open(path).with_context(|| format!("No readable save at {}", path.display()))?;
+    read_limited_file(file)
+}
+fn read_limited_file(file: File) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.len() <= LIMIT, "Save file is too large");
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "Save file is too large");
     Ok(bytes)
 }
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    // A per-process temporary file cannot replace the committed save before flush succeeds.
+#[derive(Clone, Copy)]
+enum SaveWriter {
+    Foreground,
+    Background,
+}
+impl SaveWriter {
+    fn temp_path(self, path: &Path) -> PathBuf {
+        let writer = match self {
+            Self::Foreground => "",
+            Self::Background => ".bg",
+        };
+        path.with_extension(format!("json.{}{writer}.tmp", std::process::id()))
+    }
+}
+fn atomic_write(path: &Path, bytes: &[u8], writer: SaveWriter) -> Result<()> {
+    let temp = writer.temp_path(path);
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -553,6 +1125,7 @@ pub(crate) fn validate_json(value: &serde_json::Value) -> Result<()> {
 /// Construct a replacement scene first. A failed load cannot partially mutate live play.
 pub struct Restored {
     pub scene: Scene,
+    pub world: World,
     pub interactions: Interactions,
     pub story: Story,
     pub hints: Hints,
@@ -709,8 +1282,10 @@ fn resume(
     map: &Bsp,
     world: &mut World,
     migrate: Migrations,
+    install_voices: bool,
 ) -> Result<Logic> {
-    let (mut interactions, story, hints) = level.restore_logic(assets, map)?;
+    let (mut interactions, story, hints) =
+        level.restore_logic_with_voices(assets, map, install_voices, Some(world))?;
     for slot in &mut interactions.levels { slot.ctl.restore_position(&game.player, map)?; }
     settle(
         game,
@@ -749,7 +1324,7 @@ fn settle(
         || (migrate.fortress && (game.player.feet.x > 2000. || !world.body_clear(game.player.feet)))
         || joined
     {
-        let (eye, yaw) = crate::interaction::spawn(map, entry);
+        let (eye, yaw) = crate::interaction::spawn_with_static(map, entry, Some(world.audio_geometry()));
         game.player = Player::spawn(world, eye).context("Migrated level entrance obstructed")?;
         game.stats.prepare_player(&mut game.player);
         game.view.position = game.player.eye();
@@ -794,7 +1369,7 @@ pub fn rebuild_headless(assets: &mut Assets, mut game: Game) -> Result<Headless>
     // `Scene::load` builds its world before the saved difficulty is applied to the map.
     let mut world = World::from_bsp(&map)?;
     map.difficulty = game.stats.difficulty;
-    let logic = resume(assets, &mut game, &level, &map, &mut world, migrate)?;
+    let logic = resume(assets, &mut game, &level, &map, &mut world, migrate, false)?;
     Ok(Headless {
         game,
         level,
@@ -804,10 +1379,36 @@ pub fn rebuild_headless(assets: &mut Assets, mut game: Game) -> Result<Headless>
     })
 }
 impl Restored {
-    pub fn build(assets: &mut Assets, mut game: Game) -> Result<Self> {
+    pub fn build(assets: &mut Assets, game: Game) -> Result<Self> {
+        crate::loading_screen::run_ready(Self::build_async(assets, game, false))
+    }
+
+    pub fn build_with_voices(assets: &mut Assets, game: Game) -> Result<Self> {
+        crate::loading_screen::run_ready(Self::build_async(assets, game, true))
+    }
+    /// `build` with its stage boundaries open to a loading frame.
+    pub async fn build_async(assets: &mut Assets, game: Game, install_voices: bool) -> Result<Self> {
+        Self::build_transition(assets, game, install_voices, None, None).await
+    }
+
+    pub(crate) async fn build_transition(
+        assets: &mut Assets,
+        mut game: Game,
+        install_voices: bool,
+        reusable: Option<&mut Option<Character>>,
+        collision: Option<crate::collision::RetryCollision>,
+    ) -> Result<Self> {
+        let mut timing = crate::startup::Phase::new("save_restore");
         let (level, migrate) = prepare(assets, &mut game, true)?;
-        let mut scene = Scene::load(assets, &level.map)?;
-        scene.map.difficulty = game.stats.difficulty;
+        timing.mark("prepare_migrate");
+        crate::transition_memory::fault("prepare")?;
+        let crate::render::Loaded { mut scene, mut world } =
+            Scene::load_retry(assets, &level.map, Default::default(), collision)?;
+        timing.mark("scene_ready");
+        crate::loading_screen::between("scene_ready").await;
+        crate::transition_memory::fault("scene")?;
+        // The fresh scene still owns the only map handle during restore.
+        scene.map_mut().difficulty = game.stats.difficulty;
         let Logic {
             interactions,
             story,
@@ -817,9 +1418,13 @@ impl Restored {
             &mut game,
             &level,
             &scene.map,
-            &mut scene.world,
+            &mut world,
             migrate,
+            install_voices,
         )?;
+        timing.mark("logic_story_hints");
+        crate::loading_screen::between("logic_story_hints").await;
+        crate::transition_memory::fault("logic")?;
         let mut npcs = Npcs::load(
             assets,
             &scene.map,
@@ -829,13 +1434,39 @@ impl Restored {
             false,
         )?;
         npcs.restore(&level.npcs)?;
-        let mut alice = Character::load(assets)?;
-        alice.restore(&game.character)?;
-        scene.world.set_weapon_obstacles(alice.ice_targets());
-        alice.power_appearance(&game.stats);
+        timing.mark("npc_models_restore");
+        crate::loading_screen::between("npc_models_restore").await;
+        crate::transition_memory::fault("npcs")?;
+        let fresh = if let Some(alice) = reusable.as_deref().and_then(Option::as_ref) {
+            alice.validate_reuse(&game.character)?;
+            None
+        } else {
+            let mut alice = Character::load(assets)?;
+            alice.restore(&game.character)?;
+            world.set_weapon_obstacles(alice.ice_targets());
+            alice.power_appearance(&game.stats);
+            Some(alice)
+        };
+        timing.mark("alice_models_restore");
+        crate::loading_screen::between("alice_models_restore").await;
+        crate::transition_memory::fault("alice")?;
         let steam = crate::particles::Steam::load(assets, &scene.map)?;
+        timing.mark("steam_textures");
+        crate::transition_memory::fault("steam")?;
+        let alice = match fresh {
+            Some(alice) => alice,
+            None => {
+                let mut alice = reusable.and_then(Option::take).expect("validated reusable character")
+                    .restore_reused(&game.character);
+                world.set_weapon_obstacles(alice.ice_targets());
+                alice.power_appearance(&game.stats);
+                timing.mark("alice_runtime_restore");
+                alice
+            }
+        };
         Ok(Self {
             scene,
+            world,
             interactions,
             story,
             hints,
@@ -848,10 +1479,323 @@ impl Restored {
 }
 
 #[cfg(test)]
-mod format12;
+pub(crate) mod format12;
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    /// Pin the envelope clock on this thread so byte-for-byte comparisons of the frame
+    /// path and the background path do not depend on the wall. The suite runs one thread.
+    struct Pinned(u64);
+    impl Pinned {
+        fn new(at: u64) -> Self {
+            TEST_SAVED_AT.with(|c| c.set(Some(at)));
+            Self(at)
+        }
+    }
+    impl Drop for Pinned {
+        fn drop(&mut self) {
+            TEST_SAVED_AT.with(|c| c.set(None));
+        }
+    }
+    pub(crate) fn jlair2_game() -> Game {
+        format12::game(vec![format12::level("jlair2", None, serde_json::Value::Null)])
+    }
+    fn finale_file(root: &std::path::Path) -> PathBuf {
+        root.join("finale-checkpoint").join("auto.json")
+    }
+    #[test]
+    fn integrity_checked_decode_rejects_a_missing_current_level() {
+        let scratch = format12::Scratch::new("missing-current-load");
+        let store = scratch.store();
+        let game = format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)]);
+        store.write(Slot::Quick, &game).unwrap();
+        let path = scratch.file(Slot::Quick);
+        let mut envelope: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope.payload["current"] = "missing-current-fixture".into();
+        envelope.checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&envelope.payload).unwrap()));
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let error = store.read(Slot::Quick).err().expect("invalid save must be refused");
+        assert!(format!("{error:#}").contains("Saved current level is missing"));
+    }
+    #[test]
+    fn throttled_capture_for_save_persists_the_latest_decodable_menu_thumbnail() {
+        let scratch = format12::Scratch::new("throttled-preview");
+        let store = scratch.store();
+        let game = format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)]);
+        let mut throttle = crate::frame_profile::PreviewThrottle::default();
+        let mut preview = None;
+        for frame in 0..38 {
+            throttle.advance_frame();
+            let required = frame == 37; // save/menu between periodic captures
+            if throttle.capture_requested(crate::frame_profile::Mode::Full, true, required) {
+                preview = Some(crate::save_preview::Preview::fixture(if required { macroquad::prelude::Color::new(1., 0., 0., 1.) } else { macroquad::prelude::Color::new(0., 0., 1., 1.) }));
+            }
+            if required {
+                store.write_with_preview(Slot::Quick, &game, preview.as_ref()).unwrap();
+                store.write_with_preview(Slot::One, &game, preview.as_ref()).unwrap();
+                store.write_finale_checkpoint_with_preview(&game, preview.as_ref()).unwrap();
+            }
+        }
+        assert!(store.finale_store().read(Slot::Auto).unwrap().preview.is_some());
+        for slot in [Slot::Quick, Slot::One, Slot::Auto] {
+            let loaded = store.read(slot).unwrap();
+            let menu_image = loaded.preview.unwrap().image().unwrap();
+            assert_eq!(menu_image.dimensions(), (320, 240));
+            assert!(menu_image.get_pixel(160, 120)[0] > 240);
+            assert!(menu_image.get_pixel(160, 120)[2] < 10);
+        }
+    }
+    #[test]
+    fn bench_auto_reads_only_the_reference_without_modifying_it_or_falling_back() {
+        let scratch = format12::Scratch::new("bench-auto");
+        let store = scratch.store();
+        assert!(store.read_bench_auto().is_err());
+        let game = format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)]);
+        store.write(Slot::Auto, &game).unwrap();
+        let path = scratch.file(Slot::Auto);
+        let reference = fs::read(&path).unwrap();
+        let loaded = store.read_bench_auto().unwrap();
+        assert_eq!(loaded.game.current, "gvillage$first");
+        assert!(!loaded.backup);
+        assert_eq!(fs::read(&path).unwrap(), reference);
+        fs::write(store.path(Slot::Auto, true), &reference).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(store.read_bench_auto().is_err());
+        assert!(store.read(Slot::Auto).unwrap().backup);
+        fs::write(&path, b"invalid json").unwrap();
+        assert!(store.read_bench_auto().is_err());
+        assert!(store.read(Slot::Auto).unwrap().backup);
+        assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+    }
+    #[test]
+    fn bench_startup_reuses_a_validated_scene_and_loads_when_the_auto_save_is_absent() {
+        assert_eq!(bench_scene(false), BenchScene::LoadFresh);
+        let scratch = format12::Scratch::new("bench-scene");
+        let store = scratch.store();
+        assert!(store.read_bench_auto().is_err());
+        assert_eq!(
+            bench_scene(store.read_bench_auto().is_ok()),
+            BenchScene::LoadFresh
+        );
+        let game = format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)]);
+        store.write(Slot::Auto, &game).unwrap();
+        assert!(store.read_bench_auto().is_ok());
+        assert_eq!(
+            bench_scene(store.read_bench_auto().is_ok()),
+            BenchScene::ReuseValidated
+        );
+    }
+    fn village() -> Game {
+        format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)])
+    }
+    fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap()))
+            .collect()
+    }
+    /// Every slot of every page written twice, so each has a primary and a backup file.
+    fn every_slot(scratch: &format12::Scratch) -> Store {
+        let store = scratch.store();
+        let game = village();
+        for (i, slot) in Slot::ALL.into_iter().chain(Slot::extra()).enumerate() {
+            for round in 0..2 {
+                let _at = Pinned::new(1_000 + 10 * i as u64 + round);
+                store.write(slot, &game).unwrap();
+            }
+        }
+        store
+    }
+    #[test]
+    fn save_pages_extend_slot_names_and_keep_the_first_page() {
+        for index in 0..6 {
+            assert_eq!(Slot::on_page(0, index), Slot::ALL[index]);
+        }
+        assert_eq!(Slot::LAST, 28);
+        let all: Vec<Slot> = (0..Slot::PAGES).flat_map(|p| (0..6).map(move |i| Slot::on_page(p, i))).collect();
+        assert_eq!(all.len(), 30);
+        let names: std::collections::BTreeSet<String> = all.iter().map(|s| s.name().into_owned()).collect();
+        assert_eq!(names.len(), 30, "every page slot has its own file");
+        assert_eq!(Slot::on_page(1, 0).name(), "slot5");
+        assert_eq!(Slot::on_page(Slot::PAGES - 1, 5).name(), "slot28");
+        assert_eq!(Slot::on_page(1, 3).title(), "Slot 8");
+        assert_eq!(Slot::extra().count(), 24);
+        let store = Store::new(PathBuf::from("test-saves"), "fixture".into());
+        for slot in all {
+            assert_eq!(store.path(slot, false).parent(), Some(Path::new("test-saves")));
+            assert_ne!(store.path(slot, false), store.path(slot, true));
+        }
+        assert!(std::panic::catch_unwind(|| Slot::on_page(Slot::PAGES, 0)).is_err());
+        assert!(std::panic::catch_unwind(|| Slot::on_page(0, 6)).is_err());
+    }
+    #[test]
+    fn extra_slots_use_the_unchanged_save_format() {
+        let scratch = format12::Scratch::new("extra-slot-format");
+        let store = scratch.store();
+        let game = village();
+        let _at = Pinned::new(4_242);
+        store.write(Slot::One, &game).unwrap();
+        store.write(Slot::Extra(9), &game).unwrap();
+        assert_eq!(fs::read(scratch.file(Slot::One)).unwrap(), fs::read(scratch.file(Slot::Extra(9))).unwrap());
+        assert_eq!(store.read(Slot::Extra(9)).unwrap().saved_at, 4_242);
+    }
+    #[test]
+    fn delete_removes_only_the_selected_slot_and_its_backup() {
+        let scratch = format12::Scratch::new("delete-selected");
+        let store = every_slot(&scratch);
+        let before = files(&scratch.0);
+        assert_eq!(before.len(), 60);
+        for slot in [Slot::Extra(6), Slot::Quick, Slot::Two] {
+            store.delete(slot).unwrap();
+            assert!(!store.exists(slot) && store.read(slot).is_err());
+        }
+        let after = files(&scratch.0);
+        let gone: Vec<&String> = before.keys().filter(|k| !after.contains_key(*k)).collect();
+        assert_eq!(gone, ["quick.json", "quick.previous.json", "slot2.json", "slot2.previous.json",
+                          "slot6.json", "slot6.previous.json"]);
+        for (name, bytes) in &after {
+            assert_eq!(&before[name], bytes, "{name} changed");
+        }
+        // Deleting an already empty slot changes nothing.
+        store.delete(Slot::Extra(6)).unwrap();
+        assert_eq!(files(&scratch.0), after);
+    }
+    #[test]
+    fn the_automatic_save_is_never_deleted() {
+        let scratch = format12::Scratch::new("delete-auto");
+        let store = every_slot(&scratch);
+        let before = files(&scratch.0);
+        assert!(!Slot::Auto.deletable());
+        assert!(store.delete(Slot::Auto).is_err());
+        assert_eq!(files(&scratch.0), before);
+    }
+    #[test]
+    fn a_crash_between_the_two_unlinks_shows_the_same_save() {
+        let scratch = format12::Scratch::new("delete-crash");
+        let store = every_slot(&scratch);
+        // Usable primary: the backup (older save) goes first.
+        let shown = store.read(Slot::Three).unwrap();
+        assert!(!shown.backup);
+        let [first, last] = store.delete_order(Slot::Three, read_limited_file).unwrap();
+        assert_eq!((first.clone(), last.clone()), (store.path(Slot::Three, true), store.path(Slot::Three, false)));
+        fs::remove_file(&first).unwrap();
+        let mid = store.read(Slot::Three).unwrap();
+        assert_eq!((mid.saved_at, mid.backup), (shown.saved_at, false));
+        // Damaged primary, the screen shows the backup: the primary goes first.
+        fs::write(store.path(Slot::Extra(11), false), b"{damaged").unwrap();
+        let shown = store.read(Slot::Extra(11)).unwrap();
+        assert!(shown.backup);
+        let [first, _] = store.delete_order(Slot::Extra(11), read_limited_file).unwrap();
+        assert_eq!(first, store.path(Slot::Extra(11), false));
+        fs::remove_file(&first).unwrap();
+        let mid = store.read(Slot::Extra(11)).unwrap();
+        assert_eq!((mid.saved_at, mid.backup), (shown.saved_at, true));
+    }
+    #[test]
+    fn a_failed_primary_read_keeps_both_files() {
+        let scratch = format12::Scratch::new("delete-read-failure");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        let before = files(&scratch.0);
+        assert_eq!(before.len(), 2);
+        let err = store.delete_with(Slot::One, |_| {
+            Err(std::io::Error::from_raw_os_error(19).into())
+        }).unwrap_err();
+        assert!(format!("{err:#}").contains("Could not read"));
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(19));
+        assert_eq!(files(&scratch.0), before);
+        assert_eq!(store.read(Slot::One).unwrap().saved_at, 8_000);
+    }
+    #[test]
+    fn an_oversized_primary_is_not_usable_and_is_deleted_first() {
+        let scratch = format12::Scratch::new("delete-oversized");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        // Over the limit the slot loads from its backup, so the primary goes first.
+        fs::write(store.path(Slot::One, false), vec![b'x'; LIMIT as usize + 1]).unwrap();
+        let shown = store.read(Slot::One).unwrap();
+        assert!(shown.backup);
+        assert_eq!(shown.saved_at, 7_000);
+        let [first, last] = store.delete_order(Slot::One, read_limited_file).unwrap();
+        assert_eq!((first, last), (store.path(Slot::One, false), store.path(Slot::One, true)));
+        store.delete(Slot::One).unwrap();
+        assert!(!store.exists(Slot::One));
+        assert!(store.read(Slot::One).is_err());
+        assert!(files(&scratch.0).is_empty());
+    }
+    #[test]
+    fn an_enodev_primary_read_still_refuses_the_delete() {
+        let scratch = format12::Scratch::new("delete-enodev");
+        let store = scratch.store();
+        for at in [7_000, 8_000] {
+            let _at = Pinned::new(at);
+            store.write(Slot::One, &village()).unwrap();
+        }
+        let before = files(&scratch.0);
+        let err = store
+            .delete_order(Slot::One, |_| {
+                Err(std::io::Error::from_raw_os_error(19).into())
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Could not read"));
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(19));
+        assert_eq!(files(&scratch.0), before);
+        // With the fault cleared the same slot deletes normally.
+        store.delete(Slot::One).unwrap();
+        assert!(files(&scratch.0).is_empty());
+    }
+    #[test]
+    fn a_failed_unlink_leaves_the_slot_as_it_was() {
+        let scratch = format12::Scratch::new("delete-failure");
+        let store = scratch.store();
+        let _at = Pinned::new(7_000);
+        store.write(Slot::One, &village()).unwrap();
+        // A directory where the backup file goes cannot be removed as a file.
+        fs::create_dir_all(store.path(Slot::One, true).join("held")).unwrap();
+        let before = fs::read(scratch.file(Slot::One)).unwrap();
+        assert!(store.delete(Slot::One).is_err());
+        assert_eq!(fs::read(scratch.file(Slot::One)).unwrap(), before);
+        assert_eq!(store.read(Slot::One).unwrap().saved_at, 7_000);
+    }
+    #[test]
+    fn a_replay_store_deletes_nothing() {
+        let scratch = format12::Scratch::new("delete-discard");
+        let before = {
+            every_slot(&scratch);
+            files(&scratch.0)
+        };
+        let store = scratch.store();
+        assert!(store.accepts_writes());
+        let store = store.discarding_writes();
+        assert!(!store.accepts_writes());
+        store.delete(Slot::Four).unwrap();
+        assert_eq!(files(&scratch.0), before);
+    }
+    #[test]
+    fn continue_reads_later_pages_only_with_the_key() {
+        let scratch = format12::Scratch::new("pages-continue");
+        let store = scratch.store();
+        let game = village();
+        {
+            let _at = Pinned::new(1_000);
+            store.write(Slot::One, &game).unwrap();
+        }
+        {
+            let _at = Pinned::new(2_000);
+            store.write(Slot::Extra(17), &game).unwrap();
+        }
+        assert_eq!(store.latest_with(false).unwrap().0, Slot::One);
+        assert_eq!(store.latest().unwrap().0, Slot::One, "the key is off by default");
+        assert_eq!(store.latest_with(true).unwrap().0, Slot::Extra(17));
+    }
     #[test]
     fn manual_slots_have_separate_files_and_cannot_escape_save_directory() {
         let store = Store::new(PathBuf::from("test-saves"), "fixture".into());
@@ -861,7 +1805,7 @@ mod tests {
             6
         );
         for slot in Slot::ALL {
-            assert_eq!(Slot::parse(slot.name()).unwrap(), slot);
+            assert_eq!(Slot::parse(&slot.name()).unwrap(), slot);
             assert_eq!(
                 store.path(slot, false).parent(),
                 Some(Path::new("test-saves"))
@@ -883,5 +1827,432 @@ mod tests {
             assert_ne!(visit_key(map, None), visit_key(map, Some(returning)));
         }
         assert_ne!(visit_key("skool1", None), visit_key("skool2", None));
+    }
+    fn finish(pending: &mut Option<PendingCheckpoint>) -> Result<()> {
+        PendingCheckpoint::finish(pending, true, &mut [], &mut Default::default()).unwrap()
+    }
+
+    // Pause an active pair immediately before auto, after the finale write committed.
+    pub(crate) fn gated_writer(store: Store) -> (CheckpointWriter, Receiver<()>, SyncSender<()>) {
+        use std::time::Duration;
+        let (entered, active) = mpsc::sync_channel(1);
+        let (release, proceed) = mpsc::sync_channel(1);
+        let writer = CheckpointWriter::spawn(move |job, preview| {
+            store.write_checkpoint_pair(|destination, index| {
+                if index == 1 {
+                    entered.send(())?;
+                    proceed.recv_timeout(Duration::from_secs(5))?;
+                }
+                destination.write_with_preview_saved_at(
+                    Slot::Auto, &job.game, preview, SavedAt::At(job.saved_at[index]),
+                    SaveWriter::Background,
+                )
+            })
+        }).unwrap();
+        (writer, active, release)
+    }
+
+    struct Request(bool);
+    impl crate::level::LevelController for Request {
+        fn id(&self) -> &'static str { "checkpoint-fixture" }
+        fn checkpoint_requested(&self) -> bool { self.0 }
+        fn checkpoint_written(&mut self) { self.0 = false; }
+        fn snapshot(&self) -> serde_json::Value { serde_json::json!({ "checkpoint": self.0 }) }
+        fn checkpoint_failed(&mut self) { self.0 = true; }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    }
+
+    pub(crate) fn requesting_interactions() -> Interactions {
+        let mut interactions = Interactions::empty();
+        interactions.levels.push(crate::level::Slot {
+            reg: crate::levels::LEVELS[0],
+            ctl: Box::new(Request(true)),
+        });
+        interactions
+    }
+
+    fn submit_game(
+        writer: &CheckpointWriter,
+        game: Game,
+        readback: Option<Readback>,
+    ) -> PendingCheckpoint {
+        writer.submit(game.clone(), readback, &mut Interactions::empty(), |_| game).unwrap()
+    }
+
+    fn snapshot_game(mut game: Game, interactions: &Interactions) -> Game {
+        game.campaign.levels.get_mut(&game.current).unwrap().interactions = interactions.snapshot();
+        game
+    }
+
+    #[test]
+    fn foreground_and_background_use_distinct_temporary_files() {
+        let store = Store::new(PathBuf::from("test-saves"), String::new());
+        for destination in [&store, &store.finale_store()] {
+            for backup in [false, true] {
+                let path = destination.path(Slot::Auto, backup);
+                let foreground = SaveWriter::Foreground.temp_path(&path);
+                let background = SaveWriter::Background.temp_path(&path);
+                assert_ne!(foreground, background);
+                assert_eq!(foreground.parent(), path.parent());
+                assert_eq!(background.parent(), path.parent());
+            }
+        }
+    }
+
+    #[test]
+    fn finale_checkpoint_background_writes_identical_bytes_to_the_frame_path() {
+        let _pin = Pinned::new(1_795_031_414_000);
+        let plain = format12::Scratch::new("checkpoint-frame");
+        let background = format12::Scratch::new("checkpoint-background");
+        let game = jlair2_game();
+        let preview = crate::save_preview::Preview::fixture(RED);
+        plain.store().write_finale_checkpoint_with_preview(&game, Some(&preview)).unwrap();
+        let writer = CheckpointWriter::start(&background.store()).unwrap();
+        let mut pending = Some(submit_game(&writer, game, Some(Readback::fixture(RED))));
+        finish(&mut pending).unwrap();
+        assert_eq!(fs::read(finale_file(&plain.0)).unwrap(), fs::read(finale_file(&background.0)).unwrap());
+        assert_eq!(fs::read(plain.file(Slot::Auto)).unwrap(), fs::read(background.file(Slot::Auto)).unwrap());
+        assert!(background.store().read(Slot::Auto).unwrap().preview.is_some());
+    }
+
+    /// A non-square, non-uniform readback: a wrong or doubled flip, a lost orientation or a
+    /// different resize on the worker changes the JPEG bytes, and a readback the encoder rejects
+    /// still writes the save without a preview, as the frame path does.
+    fn oriented_readback(flip: bool, valid: bool) -> Readback {
+        let (width, height) = (33u16, 17u16);
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(if y < 6 { &[255, 0, 0, 255] }
+                    else if x < 11 { &[0, 0, 255, 255] } else { &[0, 255, 0, 255] });
+            }
+        }
+        if !valid { bytes.truncate(10); }
+        Readback::from_parts(macroquad::prelude::Image { width, height, bytes }, flip)
+    }
+
+    #[test]
+    fn finale_checkpoint_background_preview_matches_the_frame_encode_for_an_oriented_readback() {
+        let _pin = Pinned::new(1_795_031_416_000);
+        let mut encoded = Vec::new();
+        for (flip, valid) in [(true, true), (false, true), (true, false)] {
+            let plain = format12::Scratch::new(&format!("checkpoint-oriented-frame-{flip}-{valid}"));
+            let background = format12::Scratch::new(&format!("checkpoint-oriented-background-{flip}-{valid}"));
+            let game = jlair2_game();
+            let preview = oriented_readback(flip, valid).encode();
+            assert_eq!(preview.is_some(), valid, "the encoder rejects only the truncated readback");
+            plain.store().write_finale_checkpoint_with_preview(&game, preview.as_ref()).unwrap();
+            let writer = CheckpointWriter::start(&background.store()).unwrap();
+            let mut pending = Some(submit_game(&writer, game, Some(oriented_readback(flip, valid))));
+            finish(&mut pending).unwrap();
+            assert_eq!(fs::read(finale_file(&plain.0)).unwrap(), fs::read(finale_file(&background.0)).unwrap(),
+                       "finale store, flip {flip}, valid {valid}");
+            assert_eq!(fs::read(plain.file(Slot::Auto)).unwrap(), fs::read(background.file(Slot::Auto)).unwrap(),
+                       "auto store, flip {flip}, valid {valid}");
+            assert_eq!(background.store().read(Slot::Auto).unwrap().preview.is_some(), valid);
+            encoded.push(preview.map(|p| serde_json::to_value(p).unwrap()));
+        }
+        assert_ne!(encoded[0], encoded[1], "the fixture is orientation-sensitive");
+    }
+
+    #[test]
+    fn an_ordinary_auto_save_is_unchanged_with_the_background_writer_installed() {
+        let _pin = Pinned::new(1_795_031_415_000);
+        let plain = format12::Scratch::new("checkpoint-ordinary-plain");
+        let background = format12::Scratch::new("checkpoint-ordinary-background");
+        let game = jlair2_game();
+        let store = background.store();
+        let _writer = CheckpointWriter::start(&store).unwrap();
+        plain.store().write(Slot::Auto, &game).unwrap();
+        store.write(Slot::Auto, &game).unwrap();
+        assert_eq!(fs::read(plain.file(Slot::Auto)).unwrap(), fs::read(background.file(Slot::Auto)).unwrap());
+    }
+
+    #[test]
+    fn slow_checkpoint_matches_foreground_state_each_frame_and_defers_retry_until_committed() {
+        use std::time::Duration;
+        let plain = format12::Scratch::new("checkpoint-state-frame");
+        let background = format12::Scratch::new("checkpoint-state-background");
+        let (writer, active, release) = gated_writer(background.store());
+        let mut foreground = requesting_interactions();
+        let mut interactions = requesting_interactions();
+        let initial = jlair2_game();
+        let mut frame = initial.clone();
+        let state = |live: &Interactions, game: &Game| {
+            serde_json::to_value(snapshot_game(game.clone(), live)).unwrap()
+        };
+        assert_eq!(state(&foreground, &frame), state(&interactions, &frame));
+
+        frame.view.yaw = 1.25;
+        plain.store().write_finale_checkpoint(&snapshot_game(frame.clone(), &foreground)).unwrap();
+        foreground.checkpoint_written();
+        let expected_retry = state(&foreground, &frame);
+
+        let mut retry = crate::recovery::RetryPoint::default();
+        retry.remember(initial.clone());
+        let mut pending = Some(writer.submit(
+            snapshot_game(frame.clone(), &interactions), None, &mut interactions,
+            |live| snapshot_game(frame.clone(), live),
+        ).unwrap());
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(finale_file(&background.0).is_file());
+        assert!(!background.file(Slot::Auto).exists());
+        for yaw in [1.25, 1.3, 1.4] {
+            frame.view.yaw = yaw;
+            assert!(PendingCheckpoint::finish(
+                &mut pending, false, &mut interactions.levels, &mut retry,
+            ).is_none());
+            assert_eq!(state(&foreground, &frame), state(&interactions, &frame));
+            assert_eq!(retry.game_for(&initial.current).unwrap().view.yaw, 0.);
+        }
+
+        release.send(()).unwrap();
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+            .unwrap().unwrap();
+        assert_eq!(state(&foreground, &frame), state(&interactions, &frame));
+        assert_eq!(serde_json::to_value(retry.game_for(&initial.current).unwrap()).unwrap(), expected_retry);
+        assert!(background.file(Slot::Auto).is_file());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn a_request_raised_during_a_pending_checkpoint_is_written_after_it() {
+        use std::time::Duration;
+        let scratch = format12::Scratch::new("checkpoint-live-second-request");
+        let store = scratch.store();
+        let (writer, active, release) = gated_writer(scratch.store());
+        let mut interactions = requesting_interactions();
+        let mut retry = crate::recovery::RetryPoint::default();
+        let mut frame = jlair2_game();
+        let mut pending = Some(writer.submit(
+            snapshot_game(frame.clone(), &interactions), None, &mut interactions,
+            |live| snapshot_game(frame.clone(), live),
+        ).unwrap());
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!interactions.levels[0].ctl.checkpoint_requested());
+        interactions.levels[0].ctl.as_any_mut().downcast_mut::<Request>().unwrap().0 = true;
+        frame.view.yaw = 1.25;
+        release.send(()).unwrap();
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+            .unwrap().unwrap();
+        assert!(interactions.levels[0].ctl.checkpoint_requested());
+        assert_eq!(retry.game_for(&frame.current).unwrap().view.yaw, 0.);
+
+        pending = Some(writer.submit(
+            snapshot_game(frame.clone(), &interactions), None, &mut interactions,
+            |live| snapshot_game(frame.clone(), live),
+        ).unwrap());
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+            .unwrap().unwrap();
+        assert!(!interactions.levels[0].ctl.checkpoint_requested());
+        assert_eq!(retry.game_for(&frame.current).unwrap().view.yaw, frame.view.yaw);
+        for destination in [&store, &store.finale_store()] {
+            assert_eq!(destination.read(Slot::Auto).unwrap().game.view.yaw, frame.view.yaw);
+            let backup = fs::read(destination.path(Slot::Auto, true)).unwrap();
+            assert_eq!(destination.decode(&backup).unwrap().game.view.yaw, 0.);
+        }
+    }
+
+    #[test]
+    fn finale_failure_reraises_only_its_request_and_leaves_auto_and_backup_untouched() {
+        let scratch = format12::Scratch::new("checkpoint-failure");
+        let store = scratch.store();
+        let game = jlair2_game();
+        store.write(Slot::Auto, &game).unwrap();
+        let primary = fs::read(scratch.file(Slot::Auto)).unwrap();
+        let backup = scratch.0.join("auto.previous.json");
+        fs::write(&backup, b"previous").unwrap();
+        fs::write(store.finale_store().directory, b"blocks creation of the directory").unwrap();
+        let writer = CheckpointWriter::start(&store).unwrap();
+        let mut retry = crate::recovery::RetryPoint::default();
+        retry.remember(game.clone());
+        let mut next = game.clone();
+        next.view.yaw = 1.;
+        let mut interactions = requesting_interactions();
+        interactions.levels.push(crate::level::Slot {
+            reg: crate::levels::LEVELS[1],
+            ctl: Box::new(Request(false)),
+        });
+        let mut pending = Some(writer.submit(next.clone(), None, &mut interactions, |_| next).unwrap());
+        assert!(interactions.levels.iter().all(|slot| !slot.ctl.checkpoint_requested()));
+        let error = PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+            .unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot create save folder"));
+        assert!(interactions.levels[0].ctl.checkpoint_requested());
+        assert!(!interactions.levels[1].ctl.checkpoint_requested());
+        assert_eq!(retry.game_for(&game.current).unwrap().view.yaw, 0.);
+        assert_eq!(fs::read(scratch.file(Slot::Auto)).unwrap(), primary);
+        assert_eq!(fs::read(backup).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn second_request_waits_and_preserves_both_stores_backup_order() {
+        use std::time::Duration;
+        let scratch = format12::Scratch::new("checkpoint-order");
+        let store = scratch.store();
+        let (writer, active, release) = gated_writer(scratch.store());
+        let one = jlair2_game();
+        let mut two = one.clone();
+        two.stats.damage(5.);
+        let mut first = Some(submit_game(&writer, one.clone(), None));
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::scope(|scope| {
+            let (starting, started) = mpsc::sync_channel(1);
+            let (submitted, pending) = mpsc::sync_channel(1);
+            let expected = two.stats.sanity();
+            scope.spawn(move || {
+                starting.send(()).unwrap();
+                let second = submit_game(&writer, two, None);
+                submitted.send(second).ok();
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(pending.recv_timeout(Duration::from_millis(30)).is_err());
+            release.send(()).unwrap();
+            let mut second = Some(pending.recv_timeout(Duration::from_secs(5)).unwrap());
+            active.recv_timeout(Duration::from_secs(5)).unwrap();
+            finish(&mut first).unwrap();
+            assert_eq!(store.read(Slot::Auto).unwrap().game.stats.sanity(), one.stats.sanity());
+            release.send(()).unwrap();
+            finish(&mut second).unwrap();
+            for destination in [&store, &store.finale_store()] {
+                assert_eq!(destination.read(Slot::Auto).unwrap().game.stats.sanity(), expected);
+                let backup = fs::read(destination.path(Slot::Auto, true)).unwrap();
+                assert_eq!(destination.decode(&backup).unwrap().game.stats.sanity(), one.stats.sanity());
+            }
+        });
+    }
+
+    #[test]
+    fn exit_flushes_an_active_checkpoint_before_quitting() {
+        use std::time::Duration;
+        let scratch = format12::Scratch::new("checkpoint-flush");
+        let (writer, active, release) = gated_writer(scratch.store());
+        let game = jlair2_game();
+        let mut pending = Some(submit_game(&writer, game, None));
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (starting, started) = mpsc::sync_channel(1);
+        let (result, exited) = mpsc::sync_channel(1);
+        let exit = thread::spawn(move || {
+            starting.send(()).unwrap();
+            let completion = finish(&mut pending);
+            drop(writer);
+            result.send(completion).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(exited.recv_timeout(Duration::from_millis(30)).is_err());
+        release.send(()).unwrap();
+        exited.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        exit.join().unwrap();
+        assert!(finale_file(&scratch.0).is_file());
+        assert!(scratch.file(Slot::Auto).is_file());
+    }
+
+    #[test]
+    fn the_discarding_store_still_writes_nothing_in_both_arms() {
+        let scratch = format12::Scratch::new("checkpoint-discard");
+        let game = jlair2_game();
+        let store = scratch.store().discarding_writes();
+        store.write_finale_checkpoint_with_preview(&game, None).unwrap();
+        let writer = CheckpointWriter::start(&store).unwrap();
+        let mut pending = Some(submit_game(&writer, game, None));
+        finish(&mut pending).unwrap();
+        assert!(!scratch.file(Slot::Auto).exists());
+        assert!(!finale_file(&scratch.0).exists());
+    }
+
+    #[cfg(not(target_os = "vita"))]
+    #[test]
+    fn replay_write_opt_in_requires_one_and_a_fresh_explicit_directory() {
+        use std::ffi::OsStr;
+        let scratch = format12::Scratch::new("checkpoint-replay-writes");
+        let player = scratch.0.join("default-saves");
+        let isolated = scratch.0.join("isolated");
+        for value in [None, Some(OsStr::new("0")), Some(OsStr::new("true")), Some(OsStr::new(""))] {
+            assert!(isolated_replay_directory(value, Some(&isolated), &player).is_none());
+        }
+        let enabled = Some(OsStr::new("1"));
+        assert!(isolated_replay_directory(enabled, None, &player).is_none());
+        assert!(isolated_replay_directory(enabled, Some(&player), &player).is_none());
+        let case_alias = scratch.0.join("DEFAULT-SAVES");
+        assert!(isolated_replay_directory(enabled, Some(&case_alias), &player).is_none());
+        assert!(!player.exists());
+        #[cfg(unix)]
+        {
+            let alias = scratch.0.join("alias");
+            std::os::unix::fs::symlink(&scratch.0, &alias).unwrap();
+            assert!(isolated_replay_directory(enabled, Some(&alias.join("default-saves")), &player).is_none());
+            let link = scratch.0.join("link");
+            std::os::unix::fs::symlink(&player, &link).unwrap();
+            assert!(isolated_replay_directory(enabled, Some(&link), &player).is_none());
+        }
+        assert_eq!(
+            isolated_replay_directory(enabled, Some(&isolated), &player),
+            Some(scratch.0.canonicalize().unwrap().join("isolated")),
+        );
+        assert!(isolated_replay_directory(enabled, Some(&isolated), &player).is_none());
+    }
+}
+
+/// Serialize the real format-12 save types/checksum with a fixed test timestamp.
+/// This keeps simulation equivalence tests independent of wall or frame time.
+#[cfg(test)]
+pub(crate) fn simulation_save_bytes(player: &Player, village: crate::village::Snapshot) -> Vec<u8> {
+    let mut level = format12::level("gvillage", None, serde_json::Value::Null);
+    let mut interactions = serde_json::to_value(&level.interactions).unwrap();
+    interactions["village"] = serde_json::to_value(village).unwrap();
+    level.interactions = serde_json::from_value(interactions).unwrap();
+    let mut game = format12::game(vec![level]);
+    game.player = player.clone();
+    game.view.position = player.eye();
+    game.validate().unwrap();
+    let payload = serde_json::to_value(&game).unwrap();
+    validate_json(&payload).unwrap();
+    require_format_for_levels(VERSION, &payload).unwrap();
+    let checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+    serde_json::to_vec(&Envelope {
+        format: "looking-glass-save".into(), version: VERSION,
+        game_data: "synthetic-game-data".into(), saved_at: 0,
+        checksum, payload, preview: serde_json::Value::Null,
+    }).unwrap()
+
+
+}
+
+#[cfg(all(test,feature="native_timing"))]
+mod native_isolation_tests {
+    use super::*;
+    #[cfg(feature="native_timing")]
+    #[test]
+    fn actual_failed_save_attempt_is_visible_to_native_isolation_guard() {
+        crate::native_timing::operations::enable();
+        let mut game=format12::game(vec![format12::level("gvillage",None,serde_json::Value::Null)]);
+        game.current="missing-visit".into();
+        let before=crate::native_timing::operations::snapshot().0;
+        let store=Store::new(PathBuf::from("unused-invalid-save-must-not-be-created"),"fixture".into());
+        assert!(store.write(Slot::Auto,&game).is_err());
+        assert_eq!(crate::native_timing::operations::snapshot().0,before+1);
+        assert!(!store.directory.exists());
+    }
+}
+
+#[cfg(all(test, feature = "sim_maps_probe", not(target_os = "vita")))]
+mod writer_test_gate_tests {
+    use super::*;
+
+    #[test]
+    fn writer_test_gate_holds_for_configured_polls_and_releases_on_barrier() {
+        let gate = WriterTestGate::new(3, false);
+        assert!(!gate.poll_or_release(false));
+        assert!(!gate.poll_or_release(false));
+        assert!(gate.poll_or_release(false));
+        gate.wait_for_release();
+
+        let barrier_gate = WriterTestGate::new(5, true);
+        assert!(!barrier_gate.poll_or_release(false));
+        assert!(barrier_gate.poll_or_release(true));
+        barrier_gate.wait_for_release();
     }
 }

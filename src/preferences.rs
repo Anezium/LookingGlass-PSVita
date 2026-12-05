@@ -1,4 +1,5 @@
 //! Runtime preferences, independent of campaign saves and original engine cvars.
+use crate::assets::PackLanguage;
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -95,16 +96,129 @@ fn pad_defaults() -> Vec<String> {
         .collect()
 }
 
+pub const GAMMA_MIN: f32 = 0.5;
+pub const GAMMA_MAX: f32 = 1.5;
+
+fn neutral_gamma(gamma: &f32) -> bool {
+    *gamma == 1.
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageChoice {
+    #[default]
+    Auto,
+    English,
+    French,
+    German,
+    Spanish,
+}
+
+impl LanguageChoice {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::English, Self::French, Self::German, Self::Spanish];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::English => "English",
+            Self::French => "French",
+            Self::German => "German",
+            Self::Spanish => "Spanish",
+        }
+    }
+
+    fn pack(self) -> Option<PackLanguage> {
+        match self {
+            Self::Auto | Self::English => None,
+            Self::French => Some(PackLanguage::French),
+            Self::German => Some(PackLanguage::German),
+            Self::Spanish => Some(PackLanguage::Spanish),
+        }
+    }
+
+    pub fn installed(self, available: &[PackLanguage]) -> bool {
+        self.pack().is_none_or(|pack| available.contains(&pack))
+    }
+
+    pub fn next(self, available: &[PackLanguage], direction: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        (1..=len)
+            .map(|step| Self::ALL[(self as i32 + step * direction.signum()).rem_euclid(len) as usize])
+            .find(|choice| choice.installed(available))
+            .unwrap_or_default()
+    }
+
+    pub fn resolve(
+        self,
+        override_pack: Option<PackLanguage>,
+        available: &[PackLanguage],
+        system_pack: impl FnOnce() -> Option<PackLanguage>,
+    ) -> Option<PackLanguage> {
+        override_pack.or_else(|| match self {
+            Self::Auto => system_pack(),
+            choice => choice.pack(),
+        }).filter(|pack| available.contains(pack))
+    }
+}
+
+#[cfg(any(test, target_os = "vita"))]
+fn vita_language(lang: i32) -> Option<PackLanguage> {
+    // VitaSDK psp2/system_param.h: SCE_SYSTEM_PARAM_LANG_{FRENCH,SPANISH,GERMAN}.
+    match lang {
+        2 => Some(PackLanguage::French),
+        3 => Some(PackLanguage::Spanish),
+        4 => Some(PackLanguage::German),
+        _ => None,
+    }
+}
+
+pub fn system_language() -> Option<PackLanguage> {
+    #[cfg(target_os = "vita")]
+    {
+        // psp2/apputil.h requires zeroed, 4-byte aligned 0x40/0x28 parameter structs.
+        #[link(name = "SceAppUtil_stub", kind = "static", modifiers = "-bundle")]
+        unsafe extern "C" {
+            fn sceAppUtilInit(init: *mut [u32; 16], boot: *mut [u32; 10]) -> i32;
+            fn sceAppUtilShutdown() -> i32;
+            fn sceAppUtilSystemParamGetInt(param: u32, value: *mut i32) -> i32;
+        }
+        const SCE_SYSTEM_PARAM_ID_LANG: u32 = 1;
+        let mut lang = 0;
+        // Reuse an existing AppUtil session. Only shut down one we initialized.
+        unsafe {
+            if sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &mut lang) < 0 {
+                let owned = sceAppUtilInit(&mut [0; 16], &mut [0; 10]) == 0;
+                let status = sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &mut lang);
+                if owned {
+                    sceAppUtilShutdown();
+                }
+                if status < 0 {
+                    return None;
+                }
+            }
+        }
+        vita_language(lang)
+    }
+    #[cfg(not(target_os = "vita"))]
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub resolution: usize,
     pub fullscreen: bool,
+    #[serde(skip_serializing_if = "neutral_gamma")]
+    pub gamma: f32,
     pub sensitivity: f32,
     pub invert_mouse: bool,
     pub camera_distance: f32,
     pub always_run: bool,
     pub subtitles: bool,
+    pub language: LanguageChoice,
+    /// Unset keeps the built-in profile or an existing diagnostic override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vita_cap_30: Option<bool>,
     pub bindings: Vec<String>,
     pub pad_bindings: Vec<String>,
     pub pad_sensitivity: f32,
@@ -113,25 +227,52 @@ pub struct Preferences {
 }
 impl Default for Preferences {
     fn default() -> Self {
-        Self {
+        let mut preferences = Self {
             resolution: 2,
             fullscreen: false,
+            gamma: 1.,
             sensitivity: 1.,
             invert_mouse: false,
             camera_distance: 132.,
             always_run: false,
             subtitles: true,
+            language: LanguageChoice::Auto,
+            vita_cap_30: None,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
             pad_bindings: pad_defaults(),
             pad_sensitivity: 1.,
             pad_deadzone: 0.24,
             invert_pad: false,
-        }
+        };
+        if cfg!(target_os = "vita") { preferences.apply_vita_preset(); }
+        preferences
     }
 }
 impl Preferences {
+    /// Physical handheld keys emitted by the pinned miniquad Vita backend.
+    /// Also available on the host for functional emulation of the same layout.
+    pub fn apply_vita_preset(&mut self) {
+        self.bindings = BINDINGS.iter().map(|(_, original)| match *original {
+            "W" | "S" | "A" | "D" | "Tab" => *original,
+            "Space" => "Enter", // Cross: jump, plus fixed menu confirm.
+            "E" => "Space", // Square: use.
+            "Enter" => "E", // Triangle: retry / skip.
+            "Mouse 1" => "Ctrl",
+            "Mouse 2" => "Shift",
+            "Wheel Up" => "Left",
+            "Wheel Down" => "Right",
+            "Ctrl" => "Backspace",
+            "C" => "Up",
+            "I" => "Down",
+            _ => "None",
+        }.to_owned()).collect();
+    }
+    pub fn vita_emulation() -> bool {
+        cfg!(target_os = "vita") || std::env::var_os("LOOKING_GLASS_VITA_CONTROLS").is_some()
+    }
     fn validate(&self) -> Result<()> {
         ensure!(self.resolution < SIZES.len(), "Invalid display size");
+        ensure!((GAMMA_MIN..=GAMMA_MAX).contains(&self.gamma), "Invalid brightness");
         ensure!(
             self.sensitivity.is_finite() && (0.2..=3.).contains(&self.sensitivity),
             "Invalid sensitivity"
@@ -170,10 +311,17 @@ impl Preferences {
         Ok(())
     }
     pub fn load() -> Self {
-        std::fs::read(path("preferences.json"))
+        let mut preferences = std::fs::read(path("preferences.json"))
             .ok()
             .and_then(|b| Self::parse(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Migrate the untouched desktop defaults used by older Vita builds.
+        // Explicit custom layouts survive both on Vita and under host emulation.
+        let desktop_defaults: Vec<String> = BINDINGS.iter().map(|(_, key)| (*key).into()).collect();
+        if Self::vita_emulation() && preferences.bindings == desktop_defaults {
+            preferences.apply_vita_preset();
+        }
+        preferences
     }
     fn parse(b: &[u8]) -> Result<Self> {
         let mut p: Self = serde_json::from_slice(b)?;
@@ -256,11 +404,62 @@ impl Preferences {
 mod tests {
     use super::*;
     #[test]
+    fn handheld_preset_is_complete_unique_and_roundtrips() {
+        let mut p = Preferences::default();
+        p.apply_vita_preset();
+        p.validate().unwrap();
+        for (action, physical) in [("Mouse 1", "Ctrl"), ("Mouse 2", "Shift"),
+            ("Wheel Up", "Left"), ("Wheel Down", "Right"), ("Space", "Enter"),
+            ("E", "Space"), ("Ctrl", "Backspace"), ("Enter", "E"),
+            ("C", "Up"), ("I", "Down"), ("Tab", "Tab")] {
+            let row = BINDINGS.iter().position(|(_, key)| *key == action).unwrap();
+            assert_eq!(p.bindings[row], physical);
+        }
+        assert!(!p.run(false));
+        assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
+    }
+    #[test]
+    fn vita_frame_limit_preserves_old_preferences_and_roundtrips_both_choices() {
+        let old = Preferences::parse(br#"{"always_run":true}"#).unwrap();
+        assert_eq!(old.vita_cap_30, None);
+        assert!(serde_json::to_value(&old).unwrap().get("vita_cap_30").is_none());
+        for cap in [false, true] {
+            let p = Preferences { vita_cap_30: Some(cap), ..old.clone() };
+            assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn language_choice_is_backward_compatible_and_optional() {
+        use PackLanguage::{French, German, Spanish};
+        let old = Preferences::parse(br#"{"always_run":true}"#).unwrap();
+        assert_eq!(old.language, LanguageChoice::Auto);
+        assert!(old.always_run);
+        for (choice, name) in LanguageChoice::ALL.into_iter().zip(["auto", "english", "french", "german", "spanish"]) {
+            let p = Preferences::parse(format!(r#"{{"language":"{name}"}}"#).as_bytes()).unwrap();
+            assert_eq!(p.language, choice);
+            assert_eq!(serde_json::to_value(p).unwrap()["language"], name);
+        }
+        assert_eq!(LanguageChoice::Auto.resolve(None, &[French], || vita_language(2)), Some(French));
+        assert_eq!(LanguageChoice::Auto.resolve(None, &[French], || vita_language(3)), None);
+        assert_eq!(LanguageChoice::Auto.resolve(None, &[German], || vita_language(4)), Some(German));
+        assert_eq!(LanguageChoice::Auto.resolve(None, &[Spanish], || vita_language(18)), None);
+        assert_eq!(LanguageChoice::French.resolve(None, &[German], || panic!("not Auto")), None);
+        assert_eq!(LanguageChoice::English.resolve(None, &[German], || panic!("not Auto")), None);
+        #[cfg(feature = "vita_renderer")]
+        {
+            let config: crate::render::vita_renderer::Config = serde_json::from_str(r#"{"pack_language":"spanish"}"#).unwrap();
+            assert_eq!(LanguageChoice::French.resolve(config.pack_language, &[French, Spanish], || panic!("override wins")), Some(Spanish));
+            assert_eq!(LanguageChoice::French.resolve(config.pack_language, &[French], || panic!("override wins")), None);
+        }
+    }
+    #[test]
     fn preferences_roundtrip_and_reject_invalid_values() {
         let p = Preferences {
             sensitivity: 2.4,
             invert_mouse: true,
             fullscreen: true,
+            gamma: 1.2,
             ..Default::default()
         };
         assert_eq!(
@@ -269,6 +468,7 @@ mod tests {
         );
         assert!(Preferences::parse(br#"{"sensitivity":0}"#).is_err());
         assert!(Preferences::parse(br#"{"resolution":100}"#).is_err());
+        assert!(Preferences::parse(br#"{"gamma":0.4}"#).is_err());
         assert!(Preferences::parse(br#"{"camera_distance":-1}"#).is_err());
         assert_eq!(Preferences::parse(b"{}").unwrap(), Preferences::default());
     }

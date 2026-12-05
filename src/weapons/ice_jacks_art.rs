@@ -1,4 +1,5 @@
 //! Archive artwork shared by every Ice/Jacks instance; no per-shot GPU pipeline.
+use crate::mesh::Mesh;
 use super::{ice, jacks, Prop};
 use crate::{
     assets::Assets, environment::Atmosphere, particles::Attached, skeletal::Transform, texture,
@@ -113,7 +114,7 @@ impl Art {
         let path = texture::resolve(a, "textures/special/swipe_jacks", specs)
             .context("Jacks swipe missing")?;
         let image = texture::decode(a, &path)?;
-        let swipe = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let swipe = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         swipe.set_filter(FilterMode::Linear);
         let mut shell = vec![];
         for clip in ["idle", "up", "down"] {
@@ -135,9 +136,20 @@ impl Art {
         })
     }
     pub fn clear(&mut self) {
-        self.stream = self.stream.fork();
-        self.idle = self.idle.fork();
-        self.shell_emit = self.shell_emit.fork();
+        let Self { stream, idle, shell_emit, .. } = self;
+        for emitter in [stream, idle, shell_emit] {
+            *emitter = emitter.fork();
+        }
+    }
+    pub(super) fn reset_for_restore(&mut self) {
+        self.clear();
+        let Self { walls, jacks, wand, shell, frozen, stream: _, idle: _, shell_emit: _,
+            swipe: _, atmosphere: _ } = self;
+        wand.reset_render_cache();
+        frozen.reset_render_cache();
+        for prop in walls.iter_mut().chain(jacks).chain(shell) {
+            prop.reset_render_cache();
+        }
     }
     pub fn wand(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.wand.draw_frame(pose, scale, fullbright, time, true);
@@ -164,12 +176,23 @@ impl Art {
         fullbright: bool,
         body: &crate::character::SkinMaterial,
     ) {
+        self.draw_input(ice.render_view(), data, jacks.render_view(), camera, fullbright, body);
+    }
+    pub(crate) fn draw_input(
+        &mut self,
+        ice: ice::RenderView<'_>,
+        data: &ice::Data,
+        jacks: jacks::RenderView<'_>,
+        camera: Vec3,
+        fullbright: bool,
+        body: &crate::character::SkinMaterial,
+    ) {
         body.bind();
-        for w in &ice.walls {
+        for w in ice.walls.iter() {
             let (stage, time, looping) = data.stage(w);
             self.walls[stage].draw_frame(w.pose(), 1., fullbright, time, looping);
         }
-        for p in &jacks.pieces {
+        for p in jacks.pieces.iter() {
             let index = if p.kind == jacks::Kind::Ball {
                 2
             } else {
@@ -221,11 +244,11 @@ impl Art {
             }
             if !vertices.is_empty() {
                 crate::render_fx::effect(
-                    &Mesh {
+                    &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         indices: (0..vertices.len() as u16).collect(),
                         vertices,
                         texture: Some(self.swipe.clone()),
-                    },
+                    }),
                     crate::materials::Blend::AlphaAdd,
                 );
             }
@@ -253,7 +276,7 @@ impl Art {
                 },
                 |name, birth, _| {
                     let (index, t) = shell_frame(birth);
-                    let frame = (t / self.shell[index].model.frame_time) as usize;
+                    let frame = (t / self.shell[index].geometry.model.frame_time) as usize;
                     let large = name
                         .strip_prefix("smoke")
                         .and_then(|s| s.parse::<u8>().ok())

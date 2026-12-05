@@ -1,0 +1,264 @@
+{
+  "source": "actual host engine stderr formatter; native allocator values substituted only at the offline transport boundary",
+  "formatter_sha256": "e201fa28e9fc882307a6779d7f1e9eabc7f7763998836324220573ecd13be404",
+  "records": [
+    {
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 21980522,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "begin",
+      "from": "menu",
+      "kind": "startup-entry",
+      "to": "hedge3"
+    },
+    {
+      "after": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 159103271,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 21980522,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "end",
+      "from": "menu",
+      "host_requests_and_newlib32_upper_bound": [
+        159103271,
+        159618949,
+        161611336,
+        162127040
+      ],
+      "kind": "startup-entry",
+      "peak_heap_arena": 0,
+      "peak_heap_used": 159618949,
+      "peak_kind": "host-rust-requests",
+      "released": null,
+      "success": true,
+      "to": "hedge3"
+    },
+    {
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 161653480,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "begin",
+      "from": "hedge3",
+      "kind": "native-load",
+      "to": "pandemonium"
+    },
+    {
+      "after": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 117476435,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 161653480,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "end",
+      "from": "hedge3",
+      "host_requests_and_newlib32_upper_bound": [
+        117476435,
+        161653804,
+        118741608,
+        164190272
+      ],
+      "kind": "native-load",
+      "peak_heap_arena": 0,
+      "peak_heap_used": 161653480,
+      "peak_kind": "host-rust-requests",
+      "released": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 42254906,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "success": true,
+      "to": "pandemonium"
+    },
+    {
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 101536658,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "begin",
+      "from": "pandemonium",
+      "kind": "chapter-or-console",
+      "to": "hedge3"
+    },
+    {
+      "after": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 171469699,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 101536658,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "end",
+      "from": "pandemonium",
+      "host_requests_and_newlib32_upper_bound": [
+        171469699,
+        174433022,
+        173989080,
+        177196520
+      ],
+      "kind": "chapter-or-console",
+      "peak_heap_arena": 0,
+      "peak_heap_used": 174433022,
+      "peak_kind": "host-rust-requests",
+      "released": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 65211363,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "success": true,
+      "to": "hedge3"
+    },
+    {
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 161706054,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "begin",
+      "from": "hedge3",
+      "kind": "death-retry",
+      "to": "hedge3"
+    },
+    {
+      "after": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 177131957,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 161706054,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "end",
+      "from": "hedge3",
+      "host_requests_and_newlib32_upper_bound": [
+        177131957,
+        177315544,
+        179663992,
+        179854936
+      ],
+      "kind": "death-retry",
+      "peak_heap_arena": 0,
+      "peak_heap_used": 177315544,
+      "peak_kind": "host-rust-requests",
+      "released": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 42307475,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "success": true,
+      "to": "hedge3"
+    }
+  ],
+  "old_startup_mismatch": [
+    {
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 21980522,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "begin",
+      "from": "menu",
+      "kind": "startup-entry",
+      "to": "skool1"
+    },
+    {
+      "after": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 159103271,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "before": {
+        "heap_arena": null,
+        "heap_free": null,
+        "heap_used": 21980522,
+        "vgl_phycont_free": null,
+        "vgl_ram_free": null,
+        "vgl_vram_free": null
+      },
+      "event": "end",
+      "from": "menu",
+      "host_requests_and_newlib32_upper_bound": [
+        159103271,
+        159618949,
+        161611336,
+        162127040
+      ],
+      "kind": "startup-entry",
+      "peak_heap_arena": 0,
+      "peak_heap_used": 159618949,
+      "peak_kind": "host-rust-requests",
+      "released": null,
+      "success": true,
+      "to": "hedge3"
+    }
+  ]
+}

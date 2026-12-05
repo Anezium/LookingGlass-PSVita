@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "vita"))]
+pub(super) mod door_fixture;
 use super::*;
 pub(super) struct Object {
     pub id: usize,
@@ -17,6 +19,8 @@ pub(super) struct Object {
     wait: f32,
     speed: f32,
     limit: f32,
+    sink_index: Option<usize>,
+    key: Option<crate::sim_maps::MechanismKey>,
 }
 pub(super) fn owns(e: &super::super::Entity) -> bool {
     matches!(
@@ -65,7 +69,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
                 name: e.get("targetname").cloned().unwrap_or_default(),
                 base,
                 pose: base,
-                collider: shape.at(base.translation, base.rotation),
+                collider: shape.at_for_npcs(base.translation, base.rotation),
                 shape,
                 draw: true,
                 solid: true,
@@ -88,6 +92,12 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
                     "limit",
                     if (961..=964).contains(&id) { 16. } else { 192. },
                 ),
+                sink_index: e.get("targetname").filter(|n| fake(n)).and_then(|n| {
+                    let name = n.replacen("fake", "sink", 1);
+                    map.entities.iter().position(|e| e.get("targetname") == Some(&name))
+                        .map(|j| map.entities.iter().take(j).filter(|e| owns(e)).count())
+                }),
+                key: None,
                 class,
                 slide,
             })
@@ -99,6 +109,37 @@ fn approach(v: f32, t: f32, d: f32) -> f32 {
         (v + d).min(t)
     } else {
         (v - d).max(t)
+    }
+}
+impl Object {
+    fn inputs(&self, s: &Saved, i: usize, stop: f32, stop_time: f32) -> crate::sim_maps::MechanismKey {
+        let mut k = crate::sim_maps::MechanismKey::new();
+        if self.class == "func_rotatingdoor" || self.class == "func_door" { k.f(s.doors[i]); }
+        if self.class == "func_sinkobject" { k.f(s.sinks[i]); }
+        if let Some(j) = self.sink_index { k.f(s.sinks[j]); }
+        match self.name.as_str() {
+            "astralmonkey" => { k.f(s.age); k.option(s.levers[0]); k.option(s.levers[1]); }
+            "no_return" => { k.f(s.age); k.option(s.both()); k.option(s.no_return); }
+            "no_more_cheating" | "extendo" => { k.f(s.age); k.option(s.extendo); }
+            "Lift1" => k.f(s.lift),
+            "floater1" => { k.option(s.floater); if s.floater.is_some() { k.f(s.age); } }
+            "ClockDoor_Right" | "ClockDoor_Left" => { k.f(s.age); k.option(s.levers[2]); k.option(s.clockroom_closed); }
+            "donna_hunt" | "post_gryph_door" => k.u(s.gryphon.is_some() as u32),
+            "rage_gear" => { k.f(s.age); k.option(s.gryphon); }
+            "float_clock" | "clockdoor" => { k.f(s.age); k.option(s.clock); }
+            "monkey3" => { k.f(s.age); k.option(s.clock); }
+            "spiral_o_doom" | "cam_gear1" | "plunger" | "brk_pend" => k.f(s.age),
+            "gear1" | "gear2" => k.f(stop_time),
+            "clockmin" | "clockhr" | "monkeyass666" | "monkeyass667" => { k.f(stop); k.f(stop_time); }
+            "clock_minute_hand" | "clock_hour_hand" => {
+                k.f(stop); k.f(stop_time); k.f(s.age); k.option(s.gryphon);
+                k.option(s.scene.as_ref().filter(|sc| sc.kind == Kind::Gryphon).map(|sc| sc.time));
+            }
+            "loco_hatter_key" => { k.u(s.port.is_some() as u32); k.option(s.scene.as_ref().filter(|sc| sc.kind == Kind::Port).map(|sc| sc.time)); }
+            "dunkpanel" | "dormouse_beam_wand" => { k.option(s.hare); if s.hare.is_some() { k.f(s.age); } }
+            _ => (),
+        }
+        k
     }
 }
 impl Clockwork {
@@ -119,7 +160,15 @@ impl Clockwork {
                 .filter(|sc| sc.kind == Kind::Stop && sc.time >= 1.5)
                 .map_or(s.age, |sc| s.age - sc.time + 1.5)
         };
+        let mut rebuilt = false;
         for (k, o) in self.objects.iter_mut().enumerate() {
+            if crate::sim_maps::mechanism_state() {
+                let key = o.inputs(s, k, stop, stop_time);
+                if o.key.as_ref() == Some(&key) { continue; }
+                o.key = Some(key);
+            }
+            rebuilt = true;
+            crate::sim_maps::count("mechanism_objects_rebuilt", 1);
             let old = o.pose;
             o.pose = o.base;
             o.draw = true;
@@ -146,17 +195,12 @@ impl Clockwork {
             if fake(&o.name) {
                 o.draw = false;
                 o.solid = false;
-                let name = o.name.replacen("fake", "sink", 1);
-                if let Some((j, _)) = map
-                    .entities
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| e.get("targetname") == Some(&name))
-                {
-                    // The index order of owned brushes is stable across loads.
-                    let index = map.entities.iter().take(j).filter(|e| owns(e)).count();
-                    o.pose.translation.z -= s.sinks[index];
-                }
+                let index = if crate::sim_maps::mechanism_state() { o.sink_index } else {
+                    let name = o.name.replacen("fake", "sink", 1);
+                    map.entities.iter().position(|e| e.get("targetname") == Some(&name))
+                        .map(|j| map.entities.iter().take(j).filter(|e| owns(e)).count())
+                };
+                if let Some(index) = index { o.pose.translation.z -= s.sinks[index]; }
             }
             match o.name.as_str() {
                 "astralmonkey" => {
@@ -300,9 +344,10 @@ impl Clockwork {
                 _ => {}
             }
             if old.translation != o.pose.translation || old.rotation != o.pose.rotation {
-                o.collider = o.shape.at(o.pose.translation, o.pose.rotation);
+                o.collider = o.shape.at_for_npcs(o.pose.translation, o.pose.rotation);
             }
         }
+        if rebuilt { crate::sim_maps::count("mechanism_rebuild_passes", 1); }
         Ok(())
     }
     fn door_target(&self, o: &Object) -> Option<bool> {
@@ -328,7 +373,11 @@ impl Clockwork {
         }
     }
     pub(super) fn door_pick(&self, w: &World, eye: Vec3, aim: Vec3) -> Option<usize> {
-        self.objects.iter().enumerate().find_map(|(k, o)| {
+        self.door_pick_mode(w, eye, aim, crate::sim_maps::hatter_door_candidates())
+    }
+    fn door_pick_mode(&self, w: &World, eye: Vec3, aim: Vec3, defer: bool) -> Option<usize> {
+        let mut counts = [0u64; 3];
+        let picked = self.objects.iter().enumerate().find_map(|(k, o)| {
             if !o.class.contains("door")
                 || self.door_target(o).is_some()
                 || o.flags & (8 | 128) != 0
@@ -337,14 +386,67 @@ impl Clockwork {
             }
             let target = (o.bounds.0 + o.bounds.1) * 0.5;
             let d = target - eye;
+            // Preserve the original arithmetic, strict comparisons and object order.
+            // Both traces are pure queries; their results are unused on rejection.
+            let candidate = d.length() < 150.
+                && d.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.3;
+            crate::sim_maps::count("hatter_door_considered", 1);
+            crate::sim_maps::count("hatter_door_range_facing_rejected", u64::from(!candidate));
+            if defer && !candidate {
+                counts[2] += 1;
+                crate::sim_maps::count("hatter_door_trace_pairs_deferred", 1);
+                return None;
+            }
+            counts[0] += 1;
+            crate::sim_maps::count("hatter_door_world_traces", 1);
             let tr = w.sweep(eye, target, Vec3::splat(0.5));
+            counts[1] += 1;
+            crate::sim_maps::count("hatter_door_own_traces", 1);
             let own = o.collider.trace(eye, target, Vec3::splat(0.5));
-            (d.length() < 150.
-                && d.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.3
+            (candidate
                 && !tr.start_solid
                 && tr.fraction + 0.02 >= own.fraction)
                 .then_some(k)
-        })
+        });
+        crate::light_profile::door_counts(counts[0], counts[1], counts[2]);
+        picked
+    }
+    #[cfg(not(target_os="vita"))]
+    pub(super) fn check_door_candidates(&self, w: &World) -> Result<()> {
+        let mut cases = 0;
+        let mut selected = 0;
+        for door in self.objects.iter().filter(|o| o.class.contains("door")) {
+            let center = (door.bounds.0 + door.bounds.1) * 0.5;
+            for offset in [Vec3::ZERO, Vec3::X * 149.999, Vec3::X * 150.,
+                Vec3::X * 150.001, -Vec3::X * 80., Vec3::Y * 80.,
+                -Vec3::Y * 80., Vec3::Z * 40.] {
+                let eye = center + offset;
+                let toward = (center - eye).normalize_or_zero();
+                for aim in [Vec3::ZERO, toward, -toward, Vec3::X, Vec3::Y] {
+                    // Independent pre-change search, including eager trace order.
+                    let expected = self.objects.iter().enumerate().find_map(|(k, o)| {
+                        if !o.class.contains("door") || self.door_target(o).is_some()
+                            || o.flags & (8 | 128) != 0 { return None; }
+                        let target = (o.bounds.0 + o.bounds.1) * 0.5;
+                        let d = target - eye;
+                        let tr = w.sweep(eye, target, Vec3::splat(0.5));
+                        let own = o.collider.trace(eye, target, Vec3::splat(0.5));
+                        (d.length() < 150.
+                            && d.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.3
+                            && !tr.start_solid && tr.fraction + 0.02 >= own.fraction).then_some(k)
+                    });
+                    for defer in [false, true] {
+                        ensure!(self.door_pick_mode(w, eye, aim, defer) == expected,
+                            "Door candidate changed selection at {eye:?}, aim {aim:?}");
+                    }
+                    cases += 1;
+                    selected += usize::from(expected.is_some());
+                }
+            }
+        }
+        ensure!(cases > 0 && selected > 0, "Door fixture lacks usable near-door cases");
+        println!("PASS Clockwork door candidates: {cases} exact legacy selections, {selected} usable");
+        Ok(())
     }
     pub(super) fn use_door(&mut self, w: &World, p: &Player, aim: Vec3) {
         let selected = self.door_pick(w, p.eye(), aim);

@@ -1,37 +1,146 @@
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-    io::Read,
+    collections::{BTreeMap, VecDeque},
+    fs,
+    io::{self, Cursor, Read},
+    sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc},
+    thread::{self, JoinHandle},
     path::{Path, PathBuf},
 };
 use zip::ZipArchive;
+#[path = "assets/pk3.rs"]
+mod pk3;
+#[cfg(test)]
+#[path = "assets/reopen_tests.rs"]
+mod reopen_tests;
 
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 
+#[path = "assets/parsed_load.rs"]
+mod parsed_load;
+pub(crate) use parsed_load::{Parsed, ParsedLoad};
+
+/// A small FIFO of decoded ZIP payloads for a single art installation.
+#[derive(Default)]
+struct ArtReadCache {
+    entries: BTreeMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    bytes: usize,
+    hits: usize,
+}
+
+impl ArtReadCache {
+    const BYTE_LIMIT: usize = 1024 * 1024;
+    const FILE_LIMIT: usize = 64 * 1024;
+    const ENTRY_LIMIT: usize = 128;
+
+    fn get(&mut self, name: &str) -> Option<Vec<u8>> {
+        let saved = self.entries.get(name)?;
+        self.hits += 1;
+        Some(saved.clone())
+    }
+
+    fn insert(&mut self, name: &str, data: &[u8]) {
+        if data.len() > Self::FILE_LIMIT {
+            return;
+        }
+        while self.bytes + data.len() > Self::BYTE_LIMIT || self.order.len() >= Self::ENTRY_LIMIT {
+            let oldest = self.order.pop_front().unwrap();
+            self.bytes -= self.entries.remove(&oldest).unwrap().len();
+        }
+        self.entries.insert(name.to_owned(), data.to_vec());
+        self.order.push_back(name.to_owned());
+        self.bytes += data.len();
+    }
+}
+
 /// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
 pub struct Assets {
-    packs: Vec<ZipArchive<File>>,
-    entries: BTreeMap<String, (usize, usize)>,
+    packs: Vec<ZipArchive<pk3::PackReader>>,
+    paths: Vec<PathBuf>,
+    /// `pk3_reopen_on_enodev`, also given to streamed entries.
+    reopen: bool,
+    entries: PackIndex,
     pub base: PathBuf,
+    content_fingerprint: Option<String>,
+    art_read_cache: Option<ArtReadCache>,
+    pub(crate) parsed_load: Option<Box<ParsedLoad>>,
+    // One immutable, override-resolved shader library per mounted corpus.
+    pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackLanguage {
+    French,
+    German,
+    Spanish,
+}
+
+impl PackLanguage {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::French => "base_f.pk3",
+            Self::German => "base_g.pk3",
+            Self::Spanish => "base_s.pk3",
+        }
+    }
+}
+
+type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
+
+fn corpus_fingerprint(entries: &PackIndex) -> String {
+    // Central-directory CRC/size metadata avoids decoding every asset at startup.
+    use sha2::{Digest, Sha256};
+    let start = std::time::Instant::now();
+    eprintln!("[lg/startup] corpus_identity begin entries={}", entries.len());
+    let mut hash = Sha256::new();
+    for (name, &(_, _, size, crc)) in entries {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(size.to_le_bytes());
+        hash.update(crc.to_le_bytes());
+    }
+    eprintln!("[lg/startup] corpus_identity done elapsed_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+    format!("{:x}", hash.finalize())
 }
 
 impl Assets {
-    /// Stable identity of the mounted, override-resolved corpus, independent of its folder.
-    /// Central-directory CRC/size metadata avoids decoding every asset at startup.
+    /// Save identity of the override-resolved base corpus, before any language overlay.
     pub fn fingerprint(&mut self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for (name, &(pack, index)) in &self.entries {
-            let entry = self.packs[pack].by_index(index)?;
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(entry.size().to_le_bytes());
-            hash.update(entry.crc32().to_le_bytes());
-        }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(self.content_fingerprint.get_or_insert_with(|| corpus_fingerprint(&self.entries)).clone())
     }
+
+    pub fn available_languages(base: &Path) -> Vec<PackLanguage> {
+        [PackLanguage::French, PackLanguage::German, PackLanguage::Spanish]
+            .into_iter()
+            .filter(|language| {
+                let path = base.join("loc").join(language.filename());
+                path.is_file() && fs::File::open(path).is_ok()
+            })
+            .collect()
+    }
+    /// The original mount, used by tests and tools; the game mounts through `open_configured`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(base: &Path) -> Result<Self> {
+        Self::open_configured(base, false, false, None)
+    }
+    /// Mount with `pk3_reopen_on_enodev`. The recovery exists on Vita (and in unit tests);
+    /// elsewhere the key is accepted and the original I/O path is kept.
+    #[cfg(test)]
+    pub fn open_with(base: &Path, reopen: bool) -> Result<Self> {
+        Self::open_configured(base, reopen, false, None)
+    }
+
+    pub fn open_configured(
+        base: &Path,
+        reopen: bool,
+        buffered: bool,
+        language: Option<PackLanguage>,
+    ) -> Result<Self> {
+        let reopen = reopen && cfg!(any(target_os = "vita", test));
+        let mount_start=std::time::Instant::now();
+        eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
         let mut paths = fs::read_dir(base)
             .with_context(|| {
                 format!(
@@ -43,27 +152,53 @@ impl Assets {
             .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")))
             .collect::<Vec<_>>();
         paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        eprintln!("[lg/startup] pk3_directory done packs={} elapsed_ms={:.3}",paths.len(),mount_start.elapsed().as_secs_f64()*1000.);
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
+        let base_count = paths.len();
+        if let Some(language) = language {
+            paths.push(base.join("loc").join(language.filename()));
+        }
         let mut entries = BTreeMap::new();
         let mut packs = Vec::new();
-        for path in paths {
-            let mut pack = ZipArchive::new(File::open(&path)?)
+        let mut content_fingerprint = None;
+        for (index, path) in paths.iter().enumerate() {
+            if index == base_count {
+                content_fingerprint = Some(corpus_fingerprint(&entries));
+            }
+            let start=std::time::Instant::now();
+            eprintln!("[lg/startup] pk3_open begin file={}",path.display());
+            let file=pk3::Handle::open(path)?;
+            eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
+            let (pack, metadata) = pk3::open_mounted_configured(file, path, reopen, buffered)
                 .with_context(|| format!("Invalid PK3: {}", path.display()))?;
+            eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
             let p = packs.len();
-            for i in 0..pack.len() {
-                let entry = pack.by_index(i)?;
-                if !entry.is_dir() {
-                    entries.insert(normalize(entry.name()), (p, i));
+            let total=pack.len();
+            let index_start = std::time::Instant::now();
+            for (i, entry) in metadata.into_iter().enumerate() {
+                if !entry.name.ends_with(['/', '\\']) {
+                    entries.insert(normalize(&entry.name), (p, i, entry.size, entry.crc));
+                }
+                if (i+1)%1024==0 || i+1==total {
+                    eprintln!("[lg/startup] pk3_index progress={}/{} elapsed_ms={:.3}",i+1,total,start.elapsed().as_secs_f64()*1000.);
                 }
             }
+            eprintln!("[lg/startup] pk3_index done entries={total} elapsed_ms={:.3}", index_start.elapsed().as_secs_f64()*1000.);
             packs.push(pack);
         }
+        eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
         Ok(Self {
             packs,
+            paths,
+            reopen,
             entries,
             base: base.to_path_buf(),
+            content_fingerprint,
+            art_read_cache: None,
+            parsed_load: None,
+            material_specs: None,
         })
     }
 
@@ -73,24 +208,95 @@ impl Assets {
     pub fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(&normalize(name))
     }
+    pub(crate) fn entry_size(&self, name: &str) -> Option<u64> {
+        self.entries.get(&normalize(name)).map(|&(_, _, size, _)| size)
+    }
     pub fn pack_count(&self) -> usize {
         self.packs.len()
     }
+    /// Stream an override-resolved entry through a bounded ZIP reader.
+    pub fn open_stream(&mut self, name: &str) -> Result<EntryReader> {
+        let &(p, i, _, _) = self
+            .entries
+            .get(&normalize(name))
+            .with_context(|| format!("Asset not found: {name}"))?;
+        // The lookup is normalized, but by_name needs the archive's original spelling.
+        let original = self.packs[p].by_index(i)?.name().to_owned();
+        let entry = self.packs[p].by_name(&original)?;
+        if entry.size() > MAX_ENTRY {
+            bail!("Asset exceeds 128 MiB limit: {name}");
+        }
+        Ok(EntryReader {
+            pack: self.paths[p].clone(),
+            reopen: self.reopen,
+            name: original,
+            stream: None,
+            usage: Arc::new(StreamUse {
+                live: AtomicUsize::new(0),
+                peak: Arc::new(AtomicUsize::new(0)),
+            }),
+        })
+    }
+    pub(crate) fn with_art_read_cache<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        debug_assert!(self.art_read_cache.is_none());
+        self.art_read_cache = Some(ArtReadCache::default());
+        let result = load(self);
+        let cache = self.art_read_cache.take().unwrap();
+        println!("[lg/art-read-cache] hits={} retained_bytes={}", cache.hits, cache.bytes);
+        result
+    }
+
+    pub(crate) fn with_parsed_load<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        #[cfg(feature = "vita_renderer")]
+        let enabled = crate::render::vita_renderer::config().load_fast_r3;
+        #[cfg(not(feature = "vita_renderer"))]
+        let enabled = false;
+        if !enabled || self.parsed_load.is_some() {
+            return load(self);
+        }
+        self.parsed_load = Some(Box::default());
+        let result = load(self);
+        let cache = self.parsed_load.take().unwrap();
+        println!("[lg/parsed-load] tik={} skb={} ska={} tan={} hits",
+                 cache.definition.hits, cache.skeleton.hits, cache.animation.hits, cache.tan.hits);
+        result
+    }
+
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
-        let &(p, i) = self
+        let _timing = crate::startup::WorkTimer::new(crate::startup::Work::AssetRead);
+        let late = (crate::spike_log::on() && !crate::startup::in_phase()).then(std::time::Instant::now);
+        let hit = self.art_read_cache.as_mut().and_then(|cache| cache.get(name));
+        let result = match hit {
+            Some(data) => Ok(data),
+            None => {
+                let read = self.read_limited(name, MAX_ENTRY);
+                if let (Some(cache), Ok(data)) = (&mut self.art_read_cache, &read) {
+                    cache.insert(name, data);
+                }
+                read
+            }
+        };
+        if let Some(start) = late {
+            crate::spike_log::late(crate::startup::Work::AssetRead as usize, start.elapsed().as_secs_f64() * 1000.,
+                Some(name), result.as_ref().ok().map(Vec::len));
+        }
+        result
+    }
+    pub(crate) fn read_limited(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        let &(p, i, _, _) = self
             .entries
             .get(&normalize(name))
             .with_context(|| format!("Asset not found: {name}"))?;
         let entry = self.packs[p].by_index(i)?;
-        if entry.size() > MAX_ENTRY {
-            bail!("Asset exceeds 128 MiB limit: {name}");
+        if entry.size() > limit {
+            bail!("Asset exceeds read limit: {name}");
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry
-            .take(MAX_ENTRY + 1)
+            .take(limit + 1)
             .read_to_end(&mut data)
             .with_context(|| format!("Reading {name}"))?;
-        if data.len() as u64 > MAX_ENTRY {
+        if data.len() as u64 > limit {
             bail!("Expanded asset exceeds limit: {name}");
         }
         Ok(data)
@@ -106,6 +312,155 @@ impl Assets {
             .collect()
     }
 }
+// zip 0.6.6's ZipFile erases Send on its borrowed reader. Keep it entirely on
+// one worker thread; only owned chunks cross the bounded channel. This also lets
+// a stream can outlive the mount without borrowing Assets.
+const STREAM_CHUNK: usize = 32 * 1024;
+struct StreamUse {
+    live: AtomicUsize,
+    peak: Arc<AtomicUsize>,
+}
+impl StreamUse {
+    fn reserve(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let mut seen = self.peak.load(Ordering::Relaxed);
+        while now > seen {
+            match self.peak.compare_exchange_weak(
+                seen,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => seen = actual,
+            }
+        }
+    }
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.live.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
+struct EntryStream {
+    receiver: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    buffer: Cursor<Vec<u8>>,
+    worker: Option<JoinHandle<()>>,
+    finished: bool,
+    usage: Arc<StreamUse>,
+}
+impl Drop for EntryStream {
+    fn drop(&mut self) {
+        let leftover = std::mem::replace(&mut self.buffer, Cursor::new(Vec::new()));
+        self.usage.release(leftover.into_inner().capacity());
+        // Disconnect before joining so a producer blocked on send can exit.
+        if let Some(receiver) = self.receiver.take() {
+            while let Ok(message) = receiver.try_recv() {
+                if let Ok(bytes) = message {
+                    self.usage.release(bytes.capacity());
+                }
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+pub(crate) struct EntryReader {
+    pack: PathBuf,
+    reopen: bool,
+    name: String,
+    stream: Option<EntryStream>,
+    usage: Arc<StreamUse>,
+}
+impl EntryReader {
+    #[cfg(test)]
+    fn peak_bytes(&self) -> usize {
+        self.usage.peak.load(Ordering::Relaxed)
+    }
+    #[cfg(target_os = "vita")]
+    pub(crate) fn peak_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.usage.peak)
+    }
+    fn start(&mut self) -> io::Result<()> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let pack = self.pack.clone();
+        let reopen = self.reopen;
+        let name = self.name.clone();
+        let usage = Arc::clone(&self.usage);
+        // std's default thread stack on Vita is not a settled size: one port
+        // reports 64 KiB, the std we read reserves 2 MiB. Pin 256 KiB so ZIP
+        // inflate on this worker does not depend on that default.
+        let worker = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .name("asset-stream".into())
+            .spawn(move || {
+                let run = || -> Result<()> {
+                    let mut archive = ZipArchive::new(pk3::PackReader::open(&pack, reopen)?)?;
+                    let mut entry = archive.by_name(&name)?;
+                    anyhow::ensure!(entry.size() <= MAX_ENTRY, "Asset exceeds 128 MiB limit");
+                    loop {
+                        let mut bytes = vec![0; STREAM_CHUNK];
+                        let count = entry.read(&mut bytes)?;
+                        if count == 0 {
+                            let _ = sender.send(Ok(Vec::new()));
+                            return Ok(());
+                        }
+                        bytes.truncate(count);
+                        let reserved = bytes.capacity();
+                        usage.reserve(reserved);
+                        if sender.send(Ok(bytes)).is_err() {
+                            usage.release(reserved);
+                            return Ok(());
+                        }
+                    }
+                };
+                if let Err(error) = run() {
+                    let _ = sender.send(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                }
+            })?;
+        self.stream = Some(EntryStream {
+            receiver: Some(receiver),
+            buffer: Cursor::new(Vec::new()),
+            worker: Some(worker),
+            finished: false,
+            usage: Arc::clone(&self.usage),
+        });
+        Ok(())
+    }
+}
+impl Read for EntryReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.stream.is_none() {
+            self.start()?;
+        }
+        let stream = self.stream.as_mut().unwrap();
+        loop {
+            let count = stream.buffer.read(output)?;
+            if count > 0 {
+                return Ok(count);
+            }
+            if stream.finished {
+                return Ok(0);
+            }
+            let bytes = stream
+                .receiver
+                .as_ref()
+                .unwrap()
+                .recv()
+                .map_err(|_| io::Error::other("Asset reader worker stopped"))??;
+            stream.finished = bytes.is_empty();
+            let previous = std::mem::replace(&mut stream.buffer, Cursor::new(bytes));
+            stream.usage.release(previous.into_inner().capacity());
+        }
+    }
+}
 fn normalize(s: &str) -> String {
     s.replace('\\', "/").to_ascii_lowercase()
 }
@@ -113,7 +468,205 @@ fn normalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{fs::File, io::Write};
+    #[test]
+    #[ignore = "requires user-supplied PK3s; set LG_PK3_TEST_DATA"]
+    fn real_pk3_metadata_identity_and_phase_timings() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
+        let base = PathBuf::from(std::env::var("LG_PK3_TEST_DATA")?);
+        let mut paths = fs::read_dir(&base)?.map(|e| e.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.retain(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")));
+        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        assert!(!paths.is_empty());
+        let mut reference_identity = String::new();
+        let mut reference_names = Vec::new();
+        for run in 0..5 {
+            let mut old_packs = Vec::new();
+            let mut old_entries = BTreeMap::new();
+            let mut new_entries = BTreeMap::new();
+            let mut phases = [0.; 5];
+            for (p, path) in paths.iter().enumerate() {
+                let start = Instant::now();
+                let mut old = ZipArchive::new(File::open(path)?)?;
+                let old_cd = start.elapsed().as_secs_f64() * 1000.;
+                let start = Instant::now();
+                for i in 0..old.len() {
+                    let e = old.by_index(i)?;
+                    if !e.is_dir() { old_entries.insert(normalize(e.name()), (p, i)); }
+                }
+                let old_index = start.elapsed().as_secs_f64() * 1000.;
+                let start = Instant::now();
+                let (mut new, metadata, reads) = pk3::open_counted(File::open(path)?)?;
+                let new_cd = start.elapsed().as_secs_f64() * 1000.;
+                assert!(reads <= 2, "{} used {reads} reads during directory + metadata", path.display());
+                let start = Instant::now();
+                for (i, e) in metadata.iter().enumerate() {
+                    if !e.name.ends_with(['/', '\\']) {
+                        new_entries.insert(normalize(&e.name), (p, i, e.size, e.crc));
+                    }
+                }
+                let new_index = start.elapsed().as_secs_f64() * 1000.;
+                // Verify every entry, in directory order, including overridden
+                // entries and directories. Local data offsets are checked too.
+                if run == 0 {
+                    assert_eq!(old.len(), metadata.len());
+                    for (i, e) in metadata.iter().enumerate() {
+                        let a = old.by_index(i)?;
+                        let b = new.by_index(i)?;
+                        assert_eq!(e.name, a.name());
+                        assert_eq!((e.size, e.crc, e.compressed_size, e.header_start, e.central_start),
+                            (a.size(), a.crc32(), a.compressed_size(), a.header_start(), a.central_header_start()));
+                        assert_eq!((b.name(), b.size(), b.crc32(), b.compressed_size(), b.header_start(), b.data_start()),
+                            (a.name(), a.size(), a.crc32(), a.compressed_size(), a.header_start(), a.data_start()));
+                    }
+                }
+                eprintln!("[j6/bench] run={run} pack={} entries={} central_ms={old_cd:.3}->{new_cd:.3} index_ms={old_index:.3}->{new_index:.3}", path.file_name().unwrap().to_string_lossy(), old.len());
+                for (sum, ms) in phases.iter_mut().zip([old_cd, new_cd, old_index, new_index]) { *sum += ms; }
+                old_packs.push(old);
+            }
+            let start = Instant::now();
+            let mut hash = Sha256::new();
+            for (name, &(p, i)) in &old_entries {
+                let e = old_packs[p].by_index(i)?;
+                hash.update((name.len() as u64).to_le_bytes());
+                hash.update(name.as_bytes());
+                hash.update(e.size().to_le_bytes());
+                hash.update(e.crc32().to_le_bytes());
+            }
+            phases[4] = start.elapsed().as_secs_f64() * 1000.;
+            let expected = format!("{:x}", hash.finalize());
+            assert_eq!(old_entries.iter().map(|(n, &(p, i))| (n, p, i)).collect::<Vec<_>>(),
+                new_entries.iter().map(|(n, &(p, i, _, _))| (n, p, i)).collect::<Vec<_>>());
+            let mut assets = Assets::open(&base)?;
+            assert_eq!(assets.entries, new_entries);
+            let start = Instant::now();
+            assert_eq!(assets.fingerprint()?, expected);
+            let identity_ms = start.elapsed().as_secs_f64() * 1000.;
+            eprintln!("[j6/bench] totals run={run} names={} central_ms={:.3}->{:.3} index_ms={:.3}->{:.3} identity_ms={:.3}->{identity_ms:.3} identity={expected}", old_entries.len(), phases[0], phases[1], phases[2], phases[3], phases[4]);
+            reference_identity = expected;
+            reference_names = old_entries.keys().cloned().collect();
+            // Verify real decompression through both readers, outside timing.
+            if run == 0 {
+                for name in ["maps/gvillage.bsp", "ui/main.urc", "ui/loadsave.urc", "ui/quit.urc"] {
+                    let &(p, i) = old_entries.get(name).context("Missing test asset")?;
+                    let mut bytes = Vec::new();
+                    old_packs[p].by_index(i)?.read_to_end(&mut bytes)?;
+                    assert_eq!(assets.read(name)?, bytes);
+                }
+            }
+        }
+        assert_eq!(reference_names.len(), 10_221);
+        eprintln!("[j6/proof] identity={reference_identity} resolved_names={}", reference_names.len());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires the original FR/DE/ES data packs in LOOKING_GLASS_TEST_DATA"]
+    fn localized_tlk_glyph_coverage() -> Result<()> {
+        let base = PathBuf::from(std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?);
+        let mut english = Assets::open(&base)?;
+        let identity = english.fingerprint()?;
+        for (language, expected_tlk, expected_text) in [
+            (PackLanguage::French, 43, 0), (PackLanguage::German, 43, 1), (PackLanguage::Spanish, 44, 0),
+        ] {
+            let mut catalog = ZipArchive::new(File::open(base.join("loc").join(language.filename()))?)?;
+            let names: Vec<_> = catalog.file_names().map(normalize).collect();
+            let mut assets = Assets::open_configured(&base, false, false, Some(language))?;
+            assert_eq!(assets.fingerprint()?, identity);
+            let body = crate::ui::FontMetrics::load(&mut assets, "verdana-12")?;
+            let courier = crate::ui::FontMetrics::load(&mut assets, "courier-14")?;
+            let mut menu = crate::ui::FontMetrics::load(&mut assets, "asrafel")?;
+            menu.strip_high_placeholders();
+            for choice in crate::preferences::LanguageChoice::ALL {
+                for c in choice.label().chars() {
+                    assert!(menu.glyph(c).is_some(), "Menu glyph {c:?}");
+                }
+            }
+            for c in "Français Español".chars() {
+                assert!(menu.glyph(c).or_else(|| courier.glyph(c)).is_some(), "Fallback glyph {c:?}");
+            }
+            let (mut tlk, mut txt, mut subtitles, mut accent_glyphs) = (0, 0, 0, 0);
+            for name in names {
+                if name.ends_with(".tlk") {
+                    tlk += 1;
+                } else if name.ends_with(".tlk.txt") {
+                    txt += 1;
+                } else {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                catalog.by_name(&name)?.read_to_end(&mut bytes)?;
+                assert_eq!(assets.read(&name)?, bytes);
+                let decoded = crate::story::decode_localized_text(&bytes);
+                assert!(!decoded.contains('\u{fffd}'), "{language:?} {name}: replacement character");
+                let lines = crate::story::subtitles(&bytes);
+                subtitles += lines.len();
+                for c in decoded.chars().chain(lines.values().flat_map(|line| line.chars())) {
+                    if c.is_whitespace() { continue; }
+                    let glyph = body.glyph(c).or_else(|| courier.glyph(c));
+                    assert!(glyph.is_some_and(|r| r.w > 0. && r.h > 0.), "{language:?} {name}: missing glyph {c:?}");
+                    accent_glyphs += usize::from(!c.is_ascii());
+                }
+            }
+            assert_eq!((tlk, txt), (expected_tlk, expected_text));
+            assert!(subtitles > 0 && accent_glyphs > 0);
+            println!("{language:?}: .tlk={tlk} .tlk.txt={txt} parsed_subtitles={subtitles} non_ascii_codepoints_checked={accent_glyphs} U+FFFD=0 missing_glyphs=0 fingerprint={identity}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_reports_crc_errors_and_can_be_dropped_early() -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let dir = std::env::temp_dir().join(format!("looking-glass-stream-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("pak0.pk3");
+        let mut archive = zip::ZipWriter::new(File::create(&path)?);
+        archive.start_file("large.bin", zip::write::FileOptions::default())?;
+        archive.write_all(&vec![7; STREAM_CHUNK * 8])?;
+        archive.finish()?;
+        let mut assets = Assets::open(&dir)?;
+        // Producer may already be blocked on the bounded queue when its reader drops.
+        let mut reader = assets.open_stream("large.bin")?;
+        reader.read_exact(&mut [0; 1])?;
+        drop(reader);
+        let offset = assets.packs[0].by_name("large.bin")?.data_start();
+        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&[8])?;
+        drop(file);
+        let mut reader = assets.open_stream("large.bin")?;
+        assert!(io::copy(&mut reader, &mut io::sink()).is_err());
+        drop(reader);
+        drop(assets);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn material_library_is_shared_per_mount_and_respects_pack_overrides() -> Result<()> {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("looking-glass-material-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        for (name, image) in [("pak0.pk3", "old"), ("pak5.pk3", "new")] {
+            let mut z = zip::ZipWriter::new(File::create(dir.join(name))?);
+            z.start_file("scripts/test.shader", zip::write::FileOptions::default())?;
+            z.write_all(format!("test\n{{\n{{\nmap {image}\n}}\n}}\n").as_bytes())?;
+            z.finish()?;
+        }
+        let mut a = Assets::open(&dir)?;
+        let first = crate::texture::read_materials(&mut a)?;
+        assert_eq!(first["test"].candidates, ["new"]);
+        let again = crate::texture::read_materials(&mut a)?;
+        assert!(std::rc::Rc::ptr_eq(&first, &again));
+        let mut other = Assets::open(&dir)?;
+        let independent = crate::texture::read_materials(&mut other)?;
+        assert!(!std::rc::Rc::ptr_eq(&first, &independent));
+        drop((a, other));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn later_pack_wins_and_paths_are_case_insensitive() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("looking-glass-vfs-{}", std::process::id()));
@@ -127,7 +680,26 @@ mod tests {
         let mut a = Assets::open(&dir)?;
         assert_eq!(a.read("TEXTURES\\test.ftx")?, b"new");
         assert!(a.read("missing").is_err());
+        assert!(a.open_stream("missing").is_err());
+        let mut reader = a.open_stream("TEXTURES\\test.ftx")?;
+        let mut prefix = [0; 2]; reader.read_exact(&mut prefix)?;
+        assert_eq!(&prefix, b"ne");
+        let mut tail = Vec::new(); reader.read_to_end(&mut tail)?;
+        assert_eq!(tail, b"w");
+        assert_eq!(reader.peak_bytes(), STREAM_CHUNK);
+        let mut independent = a.open_stream("textures/test.ftx")?;
+        drop(reader);
+        let identity=a.fingerprint()?;
+        assert_eq!(identity,a.fingerprint()?);
         drop(a);
+        let mut replay = Vec::new(); independent.read_to_end(&mut replay)?;
+        assert_eq!(replay, b"new"); drop(independent);
+        let mut z=zip::ZipWriter::new(File::create(dir.join("pak5.pk3"))?);
+        z.start_file("Textures/Test.ftx",zip::write::FileOptions::default())?;
+        z.write_all(b"changed")?;z.finish()?;
+        let mut updated=Assets::open(&dir)?;
+        assert_ne!(identity,updated.fingerprint()?);
+        drop(updated);
         for name in ["pak0.pk3", "pak5.pk3"] {
             fs::remove_file(dir.join(name))?;
         }

@@ -1,7 +1,8 @@
 //! Selected dialogue beats read from the user's archives. Never executes game scripts.
-use crate::{assets::Assets, audio::Audio, bsp::Bsp};
+use crate::{assets::Assets, audio::step::VoiceRequest, bsp::Bsp};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 
@@ -19,17 +20,53 @@ fn voice_path(path: &str) -> bool {
         && path.len() < 256
 }
 
+/// The original text packs can contain Windows-1252 even within the same locale
+/// as valid UTF-8 files. Normalize typography the original bitmap fonts lack.
+pub(crate) fn decode_localized_text(bytes: &[u8]) -> Cow<'_, str> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text.trim_start_matches('\u{feff}')),
+        Err(_) => encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0,
+    };
+    fn substitute(c: char) -> Option<&'static str> {
+        Some(match c {
+            '‘' | '’' | '‚' => "'",
+            '“' | '”' | '„' => "\"",
+            '–' | '—' | '−' => "-",
+            '…' => "...",
+            '‹' => "<",
+            '›' => ">",
+            _ => return None,
+        })
+    }
+    let Some((offset, _)) = text.char_indices().find(|&(_, c)| substitute(c).is_some()) else {
+        return text;
+    };
+    let mut plain = String::with_capacity(text.len());
+    plain.push_str(&text[..offset]);
+    for c in text[offset..].chars() {
+        if let Some(replacement) = substitute(c) {
+            plain.push_str(replacement);
+        } else {
+            plain.push(c);
+        }
+    }
+    Cow::Owned(plain)
+}
+
 /// TLK is a quoted sound path followed by one or more plain-text lines.
 /// Windows-1252 and the game's CRCRLF newlines are handled before parsing.
 pub(crate) fn subtitles(bytes: &[u8]) -> BTreeMap<String, String> {
-    let (text, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    let text = decode_localized_text(bytes);
     let mut out = BTreeMap::<String, String>::new();
     let mut key = None;
     for line in text.replace('\r', "\n").lines().map(str::trim) {
         if line.is_empty() || line.starts_with("//") || line == "TALK" {
             continue;
         }
-        if let Some(path) = line.strip_prefix('"').and_then(|s| s.split('"').next()) {
+        if let Some(path) = line.strip_prefix('"').and_then(|s| s.split_once('"'))
+            .filter(|(path, rest)| rest.trim().is_empty() && path.to_ascii_lowercase().ends_with(".wav"))
+            .map(|(path, _)| path)
+        {
             let path = path.replace('\\', "/").to_lowercase();
             key = voice_path(&path).then_some(path);
         } else if let Some(key) = &key {
@@ -323,6 +360,8 @@ pub struct Story {
     exit: Option<(String, Option<String>)>,
     pub completed: u64,
     finished: Vec<String>,
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) prefetched_voices: Option<crate::audio::voice::Cache>,
 }
 impl Story {
     pub fn has_seen(&self, event: &str) -> bool {
@@ -425,9 +464,36 @@ impl Story {
         Ok(())
     }
     pub fn load(assets: &mut Assets, map: &str) -> Self {
+        Self::load_with_voices(assets, map, false)
+    }
+
+    pub(crate) fn load_with_voices(assets: &mut Assets, map: &str, _install_voices: bool) -> Self {
+        Self::load_with_voice_cache(
+            assets,
+            map,
+            #[cfg(feature = "vita_renderer")]
+            (_install_voices && crate::render::vita_renderer::config().audio_voice_prefetch)
+                .then(crate::audio::voice::Cache::configured),
+        )
+    }
+
+    fn load_with_voice_cache(
+        assets: &mut Assets,
+        map: &str,
+        #[cfg(feature = "vita_renderer")] cache: Option<crate::audio::voice::Cache>,
+    ) -> Self {
+        let _r13_memory = crate::allocation_census::Scope::new(5);
         let mut s = Self {
             map: map.into(),
             ..Self::default()
+        };
+        #[cfg(feature = "vita_renderer")]
+        let mut cache = cache;
+        let mut prefetch = |_path: &str, _wav: Vec<u8>, _first_line: bool| {
+            #[cfg(feature = "vita_renderer")]
+            if let Some(cache) = &mut cache {
+                cache.add(_path, _wav, _first_line);
+            }
         };
         let table = assets
             .read(&format!("dialog/{map}.tlk"))
@@ -449,28 +515,17 @@ impl Story {
                     watches.len() == spec.source_lines,
                     "Headwatch/dialogue count differs"
                 );
+                let first_function = s.available.get(event).is_none_or(|sequence| sequence.lines.is_empty());
                 reviewed_calls(&text, spec)?
                     .into_iter()
                     .map(|(index, call)| (call, watches[index].clone()))
-                    .map(|((actor, path), watches)| {
-                        let mut line = load_line(assets, &table, actor, path)?;
-                        if !matches!(spec.calls, registry::Calls::Legacy) {
-                            ensure!(
-                                speakers::for_voice(&line.path).is_some(),
-                                "Unregistered speaker {}",
-                                line.path
-                            );
-                            // New beats use the actual recording length, including subsecond
-                            // answers. Retain the shipped floor for legacy saved clocks.
-                            let wav = hound::WavReader::new(Cursor::new(assets.read(&line.path)?))?;
-                            line.duration = wav.duration() as f32 / wav.spec().sample_rate as f32;
-                            ensure!(
-                                line.duration.is_finite()
-                                    && line.duration > 0.
-                                    && line.duration <= 120.,
-                                "Invalid dialogue duration"
-                            );
-                        }
+                    .enumerate()
+                    .map(|(index, ((actor, path), watches))| {
+                        let reviewed = !matches!(spec.calls, registry::Calls::Legacy);
+                        let mut line = load_line_with_voice(
+                            assets, &table, actor, path, reviewed,
+                            &mut |path, wav| prefetch(path, wav, first_function && index == 0),
+                        )?;
                         line.watches = watches;
                         Ok(line)
                     })
@@ -505,7 +560,10 @@ impl Story {
                         .is_some_and(|c| c == "trigger_catmessage")
                     {
                         if let Some(path) = e.get("target").filter(|p| voice_path(p)) {
-                            if let Ok(line) = load_line(assets, &table, String::new(), path.clone())
+                            if let Ok(line) = load_line_with_voice(
+                                assets, &table, String::new(), path.clone(), false,
+                                &mut |path, wav| prefetch(path, wav, true),
+                            )
                             {
                                 s.available.insert(
                                     path.clone(),
@@ -520,6 +578,16 @@ impl Story {
                     }
                 }
             }
+        }
+        #[cfg(feature = "vita_renderer")]
+        if let Some(mut cache) = cache {
+            let registered: BTreeSet<_> = s.available.values()
+                .flat_map(|sequence| sequence.lines.iter().map(|line| line.path.as_str()))
+                .collect();
+            let first_lines = s.available.values()
+                .filter_map(|sequence| sequence.lines.first().map(|line| line.path.as_str()));
+            cache.retain(|path| registered.contains(path), first_lines);
+            s.prefetched_voices = Some(cache);
         }
         println!(
             "Story {map}: {} conversations, {} voiced lines",
@@ -766,18 +834,17 @@ impl Story {
         }
         false
     }
-    pub fn update(&mut self, dt: f32, advance: bool, assets: &mut Assets, audio: &mut Audio) {
+    pub fn update(&mut self, dt: f32, advance: bool) -> Option<VoiceRequest> {
         let had_line = self.line().is_some();
         if self.tick(dt, advance) {
-            if let Some(line) = self.line() {
-                audio.speak_from(
-                    assets,
-                    &line.path,
-                    self.current.as_ref().map_or(0., |p| p.elapsed),
-                );
-            }
+            self.line().map(|line| VoiceRequest::Play {
+                path: line.path.clone(),
+                offset_seconds: self.current.as_ref().map_or(0., |p| p.elapsed),
+            })
         } else if had_line && self.line().is_none() {
-            audio.stop_voice();
+            Some(VoiceRequest::Stop)
+        } else {
+            None
         }
     }
     pub fn take_completed(&mut self) -> Vec<String> {
@@ -785,7 +852,7 @@ impl Story {
     }
     /// On recovery replay an interrupted beat from the start, retaining finished history.
     /// In particular discard a pending exit so retry never transports Alice from the entrance.
-    pub fn recover(&mut self, audio: &mut Audio) {
+    pub fn recover(&mut self) -> VoiceRequest {
         self.exit = None;
         if let Some(p) = self.current.take() {
             if p.sequence.id != "cheshire_hint" {
@@ -793,7 +860,7 @@ impl Story {
             }
         }
         self.queue.retain(|s| s.id != "cheshire_hint");
-        audio.stop_voice();
+        VoiceRequest::Stop
     }
     pub fn objective(&self) -> Option<&str> {
         match self.map.as_str() {
@@ -804,6 +871,13 @@ impl Story {
             "gvillage" => Some("Explore the village; approach its gnomes and press E to talk."),
             _ => None,
         }
+    }
+    pub(crate) fn subtitle_input(&self) -> Option<crate::render_snapshot::Subtitle> {
+        let line = self.line()?;
+        Some(crate::render_snapshot::Subtitle {
+            text: line.text.clone(), speaker: speaker(&line.path).to_owned(),
+            elapsed: self.current.as_ref().unwrap().elapsed, duration: line.duration,
+        })
     }
     pub fn draw(&self, use_key: &str, ui: &crate::ui::Ui) {
         let Some(line) = self.line() else {
@@ -858,18 +932,43 @@ pub(crate) fn load_line(
     actor: String,
     path: String,
 ) -> Result<Line> {
+    load_line_with_voice(assets, table, actor, path, false, &mut |_, _| {})
+}
+
+fn load_line_with_voice(
+    assets: &mut Assets,
+    table: &BTreeMap<String, String>,
+    actor: String,
+    path: String,
+    reviewed: bool,
+    prefetch: &mut impl FnMut(&str, Vec<u8>),
+) -> Result<Line> {
     let text = table.get(&path).context("No matching subtitle")?.clone();
-    let duration = assets
-        .read(&path)
-        .and_then(|b| {
-            let wav = hound::WavReader::new(Cursor::new(b))?;
-            Ok(wav.duration() as f32 / wav.spec().sample_rate as f32)
-        })
-        .unwrap_or_else(|e| {
+    if reviewed {
+        ensure!(speakers::for_voice(&path).is_some(), "Unregistered speaker {path}");
+    }
+    let duration = assets.read(&path).and_then(|bytes| {
+        let wav = hound::WavReader::new(Cursor::new(bytes.as_slice()))?;
+        let duration = wav.duration() as f32 / wav.spec().sample_rate as f32;
+        if reviewed {
+            // New beats use the recording length, including subsecond answers.
+            ensure!(
+                duration.is_finite() && duration > 0. && duration <= 120.,
+                "Invalid dialogue duration"
+            );
+        }
+        prefetch(&path, bytes);
+        Ok(duration)
+    });
+    let duration = if reviewed {
+        duration?
+    } else {
+        // Retain the shipped floor for legacy saved clocks.
+        duration.unwrap_or_else(|e| {
             eprintln!("Voice unavailable {path}: {e:#}; using subtitles");
             (text.split_whitespace().count() as f32 / 2.6).max(3.)
-        })
-        .clamp(1., 120.);
+        }).clamp(1., 120.)
+    };
     // Some source lines assign the Cat's voice to fakeplayer. Label and animate the
     // actual speaker, never Alice speaking with the Cat's voice.
     let actor = speakers::bind_actor(&actor, &path).to_owned();
@@ -1360,9 +1459,19 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(
             parsed["sound/character/test.wav"],
-            "A test with \u{201c}quotes\u{201d}."
+            "A test with \"quotes\"."
         );
     }
+    #[test]
+    fn localized_subtitles_accept_utf8_and_cp1252_without_losing_accents() {
+        let parsed = subtitles(b"TALK\n\"sound/character/test.wav\"\n\x93Fran\xe7ais\x94: d\xe9j\xe0\x85\nGr\xfc\xdfe, gro\xdf\x96Espa\xf1ol: \xa1s\xed!\n");
+        let line = &parsed["sound/character/test.wav"];
+        assert_eq!(line, r#""Français": déjà... Grüße, groß-Español: ¡sí!"#);
+        assert_eq!(subtitles(format!("\"sound/character/test.wav\"\n{line}").as_bytes()), parsed);
+        assert!(!line.contains('\u{fffd}'));
+        assert_eq!(decode_localized_text("\u{feff}Écoute — sí…".as_bytes()), "Écoute - sí...");
+    }
+
     #[test]
     fn pause_skip_once_queue_and_deferred_exit() {
         let mut s = story();
@@ -1393,16 +1502,22 @@ mod tests {
     #[test]
     fn recovery_replays_interrupted_dialogue_but_cancels_exit() {
         let mut s = story();
-        let mut audio = Audio::new(true, None);
+        let play = || {
+            Some(VoiceRequest::Play {
+                path: "sound/character/test.wav".into(),
+                offset_seconds: 0.,
+            })
+        };
         s.trigger("a");
-        s.tick(0.01, false);
-        s.tick(0.01, true);
+        assert_eq!(s.update(0.01, false), play());
+        assert_eq!(s.update(0.01, true), play());
         s.defer_exit(("next".into(), None));
-        s.recover(&mut audio);
-        assert!(s.tick(0.01, false));
+        assert_eq!(s.recover(), VoiceRequest::Stop);
+        assert_eq!(s.update(0.01, false), play());
         assert_eq!(s.current.as_ref().unwrap().index, 0);
-        s.tick(0.01, true);
-        s.tick(0.01, true);
+        assert_eq!(s.update(0.01, true), play());
+        assert_eq!(s.update(0.01, true), Some(VoiceRequest::Stop));
+        assert!(s.update(0.01, false).is_none());
         assert!(s.take_exit().is_none());
         assert!(s.trigger("a"));
         assert!(!s.busy());
@@ -1427,6 +1542,47 @@ mod tests {
             assert!(s.progress("b").is_some());
             s.trigger("a");
             assert_eq!(s.queue.len(), 0);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "vita_renderer"))]
+mod voice_cap_census {
+    use super::*;
+
+    /// Every registered voice map at the 1 MiB and the 1.25 MiB WAV cap: PCM bytes, first lines
+    /// cached, and the lines whose WAV is over 1 MiB. No map may lose a cached first line.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA; story-voice cache census at both WAV caps"]
+    fn voice_wav_cap_keeps_every_first_line() {
+        let data = std::env::var("LOOKING_GLASS_TEST_DATA").expect("LOOKING_GLASS_TEST_DATA");
+        let mut assets = Assets::open(std::path::Path::new(&data)).unwrap();
+        let mut maps: Vec<&str> = registry::maps().into_iter().collect();
+        maps.push("skool2");
+        maps.sort_unstable();
+        maps.dedup();
+        for map in maps {
+            let [off, on] = [false, true].map(|raised| {
+                let story = Story::load_with_voice_cache(&mut assets, map, Some(crate::audio::voice::Cache::for_cap(raised)));
+                let firsts: BTreeSet<String> = story.available.values()
+                    .filter_map(|sequence| sequence.lines.first().map(|line| line.path.clone())).collect();
+                let lines: BTreeSet<String> = story.available.values()
+                    .flat_map(|sequence| sequence.lines.iter().map(|line| line.path.clone())).collect();
+                let (bytes, first_lines, clips) = story.prefetched_voices.as_ref().unwrap().census();
+                let clips: BTreeSet<String> = clips.into_iter().map(str::to_owned).collect();
+                (bytes, first_lines, clips, firsts, lines)
+            });
+            let large: Vec<String> = on.4.iter().filter_map(|path| {
+                let size = assets.read(path).ok()?.len();
+                (size > 1024 * 1024).then(|| format!("{path}:{size}"))
+            }).collect();
+            let lost: Vec<&String> = off.3.iter().filter(|p| off.2.contains(*p) && !on.2.contains(*p)).collect();
+            let evicted: Vec<&String> = off.2.difference(&on.2).collect();
+            let added: Vec<&String> = on.2.difference(&off.2).collect();
+            println!("VOICE_CAP map={map} off_bytes={} off_first={}/{} on_bytes={} on_first={}/{} delta_bytes={} \
+                added={added:?} evicted={evicted:?} over_1mib={large:?}",
+                off.0, off.1 .0, off.1 .1, on.0, on.1 .0, on.1 .1, on.0 as i64 - off.0 as i64);
+            assert!(lost.is_empty(), "{map} loses cached first lines {lost:?}");
         }
     }
 }

@@ -234,7 +234,13 @@ impl Encounter {
         self.data.points[&format!("get_me{}", self.saved.essence + 1)].translation + Vec3::Z * 16.
     }
 }
+impl Encounter {
+}
+
 impl LevelController for Encounter {
+    fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
+        visit(&mut self.data.arena);
+    }
     fn id(&self) -> &'static str {
         "rchess1"
     }
@@ -475,6 +481,9 @@ impl LevelController for Encounter {
     fn checkpoint_written(&mut self) {
         self.saved.checkpoint = false;
     }
+    fn checkpoint_failed(&mut self) {
+        self.saved.checkpoint = true;
+    }
     fn music_mood(&self) -> Option<&'static str> {
         Some(if self.saved.phase == Phase::Fight {
             "action"
@@ -492,7 +501,7 @@ impl LevelController for Encounter {
             normal
         }
     }
-    fn particles(&self, steam: &mut crate::particles::Steam) {
+    fn particles(&self, steam: &mut crate::particles::SteamSim) {
         steam.gate(
             &self
                 .data

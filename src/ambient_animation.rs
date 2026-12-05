@@ -27,6 +27,7 @@ pub fn read(assets: &mut Assets, def: &Definition, clip: &str) -> Result<tan::Mo
     tan::Model::parse(&assets.read(&format!("{}/{file}", def.path))?)
 }
 
+#[derive(Clone)]
 pub struct Frames {
     pub positions: std::rc::Rc<Vec<Vec<Vec3>>>,
     pub frame_time: f32,

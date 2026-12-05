@@ -1,0 +1,12 @@
+{
+  "archive": "libSceShaccCgExt.a",
+  "source": "https://github.com/bythos14/SceShaccCgExt",
+  "revision": "d3c83efceedeca3be863d0c1f19bb145daf1685f",
+  "license": "LGPL-2.1",
+  "license_file": "SceShaccCgExt-LICENSE",
+  "license_sha256": "20c17d8b8c48a600800dfd14f95d5cb9ff47066a9641ddeab48dc54aec96e331",
+  "archive_sha256": "0e340441f6909c1169b6f33bcd6e0223ffa91c9d7ce5155f3b27eb1bdd0b38a5",
+  "known_sdk_gpl_sha256": "42448da6ebfdc679458702492da467481b3dbcacfd2c254b28f08dba539d2a4a",
+  "patch": "patches/SceShaccCgExt-no-prelude.patch",
+  "patch_sha256": "6c7b7053bbf559d8680d7c2bb79c3495c7b22feff6411c3ae08143400db79cd6"
+}

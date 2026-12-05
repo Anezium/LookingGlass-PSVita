@@ -97,7 +97,7 @@ impl Labyrinth {
     fn rebuild(&mut self) {
         for (o, s) in self.objects.iter_mut().zip(&self.saved.machines) {
             o.pose = o.at(s);
-            o.collider = o.shape.at(o.pose.translation, o.pose.rotation);
+            o.collider = o.shape.at_for_npcs(o.pose.translation, o.pose.rotation);
         }
     }
 }
@@ -182,7 +182,7 @@ impl LevelController for Labyrinth {
             }
         }
     }
-    fn particles(&self, s: &mut crate::particles::Steam) {
+    fn particles(&self, s: &mut crate::particles::SteamSim) {
         s.gate(&[(Id(818), self.gust(2)), (Id(823), self.gust(1))]);
     }
     fn combat(&mut self, c: &mut crate::level::Combat<'_>) -> crate::combat::Feedback {

@@ -1,13 +1,29 @@
 //! Audio from the user's archives. No original DLL, executable, or script execution.
 mod acoustics;
+mod offmain;
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+mod proof;
+mod static_cache;
+pub(crate) mod step;
+mod queue;
+pub mod sink;
+mod output;
+#[cfg(target_os = "vita")]
+pub(crate) use output::background_service_policy;
+mod block;
+mod music;
 pub mod events;
 mod reaction;
 pub mod regression;
 pub mod world;
-use crate::{assets::Assets, bsp::Bsp, collision::World};
+pub(crate) mod voice;
+mod wav;
+use crate::{assets::Assets, bsp::Bsp, collision::{AcousticView, StaticGeometry, Trace, World}};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::{vec3, Vec3};
-use rodio::{dynamic_mixer, Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, OutputStream, Source};
+use sink::Sink;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Cursor,
@@ -18,6 +34,66 @@ use std::{
     },
     time::Duration,
 };
+
+pub(crate) trait AcousticWorld {
+    fn acoustic_scene_key(&self) -> usize;
+    fn audio_geometry(&self) -> Arc<StaticGeometry>;
+    fn audio_complete(&self, trace: Trace, start: Vec3, end: Vec3) -> Trace;
+    fn audio_sweep(&self, start: Vec3, end: Vec3) -> Trace;
+}
+
+impl AcousticWorld for World {
+    fn acoustic_scene_key(&self) -> usize {
+        World::acoustic_scene_key(self)
+    }
+
+    fn audio_geometry(&self) -> Arc<StaticGeometry> {
+        World::audio_geometry(self)
+    }
+
+    fn audio_complete(&self, trace: Trace, start: Vec3, end: Vec3) -> Trace {
+        World::audio_complete(self, trace, start, end)
+    }
+
+    fn audio_sweep(&self, start: Vec3, end: Vec3) -> Trace {
+        self.sweep(start, end, Vec3::ZERO)
+    }
+}
+
+impl AcousticWorld for AcousticView {
+    fn acoustic_scene_key(&self) -> usize {
+        AcousticView::acoustic_scene_key(self)
+    }
+
+    fn audio_geometry(&self) -> Arc<StaticGeometry> {
+        AcousticView::audio_geometry(self)
+    }
+
+    fn audio_complete(&self, trace: Trace, start: Vec3, end: Vec3) -> Trace {
+        AcousticView::audio_complete(self, trace, start, end)
+    }
+
+    fn audio_sweep(&self, start: Vec3, end: Vec3) -> Trace {
+        self.sweep(start, end)
+    }
+}
+
+static GAME_STAGE: AtomicU32 = AtomicU32::new(0);
+static GAME_STAGE_AT: AtomicU32 = AtomicU32::new(0);
+static GAME_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+pub fn game_stage(stage:u32) {
+    let origin=GAME_ORIGIN.get_or_init(std::time::Instant::now);
+    GAME_STAGE_AT.store(origin.elapsed().as_millis() as u32,Ordering::Relaxed);
+    GAME_STAGE.store(stage,Ordering::Release);
+}
+fn game_stage_snapshot()->(u32,u32) {
+    let stage=GAME_STAGE.load(Ordering::Acquire);
+    let at=GAME_STAGE_AT.load(Ordering::Relaxed);
+    let age=if stage==0 {0} else {(GAME_ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32).wrapping_sub(at)};
+    (stage,age)
+}
+struct UpdateStage;
+impl Drop for UpdateStage {fn drop(&mut self){game_stage(0);}}
 
 const EFFECTS: [&str; 22] = [
     "sound/character/alice/footstep1.wav",
@@ -42,6 +118,18 @@ const EFFECTS: [&str; 22] = [
     "sound/character/alice/leavewater.wav",
     "sound/character/alice/swim1.wav",
     "sound/character/alice/swim2.wav",
+];
+// Shared by sanity/health/will shards and every meta-essence size. Reserve
+// these before level speakers so the bounded cache cannot evict a core pickup.
+const PICKUP_EFFECTS: &[&str] = &[
+    "sound/item/essence/small/mtespu.wav",
+    "sound/item/essence/small/mtesactive.wav",
+    "sound/item/essence/medium/mtespu.wav",
+    "sound/item/essence/medium/mtesactive.wav",
+    "sound/item/essence/large/mtespu.wav",
+    "sound/item/essence/large/mtesactive.wav",
+    "sound/item/essence/super/mtespu.wav",
+    "sound/item/essence/super/mtesactive.wav",
 ];
 const WORLD_EFFECTS: &[&str] = &[
     "sound/character/alice/drink.wav",
@@ -85,6 +173,41 @@ const WORLD_EFFECTS: &[&str] = &[
     "sound/weapon/knife/knife_hit_flesh1.wav",
     "sound/world/door/door wood open 02.wav",
 ];
+/// `audio_combat_preload`: the cues any fight can request on its first hit or death, whatever the enemy.
+/// Alice's pain cries (`Audio::sanity`) and the weapon flesh hits (`weapons.rs`).
+const COMBAT_EFFECTS: &[&str] = &[
+    "sound/character/alice/pain1.wav",
+    "sound/character/alice/pain_strong1.wav",
+    "sound/character/alice/pain_water1.wav",
+    "sound/weapon/knife/knife_hit_flesh1.wav",
+    "sound/weapon/knife/knife_phit_flesh1.wav",
+    "sound/weapon/mallet/mallet_hit_flesh1.wav",
+    "sound/weapon/mallet/mallet_ball_flesh1.wav",
+    "sound/weapon/cards/cards_hit_flesh1.wav",
+];
+/// The combat sounds to preload for a map: the code-defined cries and attacks of the enemy kinds placed in
+/// it (Ants, Ant corporals, Ladybugs), then [`COMBAT_EFFECTS`] when any enemy is placed. Empty without one.
+fn combat_preload(map: &Bsp) -> Vec<&'static str> {
+    let (mut ant, mut corporal, mut ladybug, mut enemy) = (false, false, false, false);
+    for e in &map.entities {
+        let class = e.get("classname").map(|c| c.to_lowercase()).unwrap_or_default();
+        if !(class.starts_with("characters_") || class.starts_with("enemies_")) { continue; }
+        enemy |= class.starts_with("enemies_");
+        let model = e.get("model").map(|m| m.to_lowercase()).unwrap_or_default();
+        match model.trim_start_matches("models/").trim_end_matches(".tik") {
+            "c_armyant" => ant = true,
+            "c_armyantcorp" => corporal = true,
+            "c_ladybug" => ladybug = true,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if ant { out.extend(crate::ant::sounds(false)); }
+    if corporal { out.extend(crate::ant::sounds(true)); }
+    if ladybug { out.extend(crate::ladybug::SOUNDS); }
+    if enemy || ant || corporal || ladybug { out.extend(COMBAT_EFFECTS); }
+    out
+}
 const EXTRA_EFFECTS: &[&str] = &[
     "sound/character/cardguard/club/death_3a.wav",
     "sound/character/cardguard/club/death_3b.wav",
@@ -127,6 +250,782 @@ const EXTRA_EFFECTS: &[&str] = &[
 fn settings_path() -> PathBuf {
     crate::preferences::path("audio-settings.txt")
 }
+// Decoded mono effects only. Music and dialogue keep their compressed sources
+// and decode incrementally through rodio; never predecode those into this cache.
+const CACHE_SAMPLES: usize = 24 * 1024 * 1024 / std::mem::size_of::<f32>();
+fn audio_memory(event: &str, cache_samples: usize, player: Option<PlayerPcm>, in_play: bool) {
+    // Audio installation can finish after the transition's resource phase has closed.
+    let log = |args| {
+        if in_play {
+            crate::spike_log::play_line(crate::spike_log::Stream::Err, args);
+        } else {
+            eprintln!("{args}");
+        }
+    };
+    let time_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis();
+    // Key off: `player` is None and the line keeps its earlier bytes.
+    let player = player.map_or_else(String::new, |p| format!(" player_bytes={} audio_pcm_bytes={}",
+        p.resident, cache_samples * 4 + p.unshared));
+    #[cfg(target_os = "vita")]
+    {
+        // VitaSDK newlib malloc.h: ten 32-bit size_t fields.
+        #[repr(C)]
+        struct MallInfo { arena: usize, ordblks: usize, smblks: usize, hblks: usize,
+            hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize,
+            fordblks: usize, keepcost: usize }
+        extern "C" { fn mallinfo() -> MallInfo; }
+        let heap = unsafe { mallinfo() };
+        log(format_args!("[lg/audio-memory] time_ms={time_ms} event={event} cache_samples={cache_samples} cache_bytes={} cap_bytes={} heap_used={} heap_free_arena={} heap_arena={}{player}",
+            cache_samples * 4, CACHE_SAMPLES * 4, heap.uordblks, heap.fordblks, heap.arena));
+    }
+    #[cfg(not(target_os = "vita"))]
+    log(format_args!("[lg/audio-memory] time_ms={time_ms} event={event} cache_samples={cache_samples} cache_bytes={} cap_bytes={} heap_used=unavailable heap_free_arena=unavailable{player}",
+        cache_samples * 4, CACHE_SAMPLES * 4));
+}
+#[cfg(test)]
+mod named_prefetch_tests {
+    use super::*;
+
+    fn clip(value: f32, len: usize) -> Clip {
+        Clip { samples: vec![value; len].into(), rate: 22_050 }
+    }
+
+    #[test]
+    fn duplicate_reject_keeps_the_first_clip_and_counts_it_once() {
+        let mut named = NamedPrefetch::for_map("utemple", true, false);
+        let path = UTEMPLE_CUES[0];
+        named.stage_reject(path, Some(clip(0.5, 20_000)));
+        named.stage_reject(path, Some(clip(0.25, 20_000)));
+        assert_eq!(named.staged_bytes, [80_000, 0]);
+        let mut cache = BTreeMap::new();
+        let mut samples = 0;
+        named.finish("utemple", &PlayerCache::default(), &mut cache, &mut samples, |_| panic!("staged clip decoded again"));
+        assert_eq!(samples, 20_000);
+        assert_eq!(cache[path].as_ref().unwrap().samples[0].to_bits(), 0.5f32.to_bits());
+    }
+
+    #[test]
+    fn load_preserves_existing_entries_and_enforces_both_caps() {
+        let mut named = NamedPrefetch::for_map("utemple", true, true);
+        let existing = KNIFE_CUES[0].to_owned();
+        let mut cache = BTreeMap::from([(existing.clone(), Some(clip(1., 1)))]);
+        let mut samples = CACHE_SAMPLES - 2;
+        named.stage_reject(UTEMPLE_CUES[0], Some(clip(0., 25_000)));
+        named.finish("utemple", &PlayerCache::default(), &mut cache, &mut samples, |path| {
+            assert_eq!(path, KNIFE_CUES[1]);
+            Some(clip(0., 3))
+        });
+        assert_eq!(samples, CACHE_SAMPLES - 2);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[&existing].as_ref().unwrap().samples[0].to_bits(), 1.0f32.to_bits());
+
+        let mut cache = BTreeMap::new();
+        let mut samples = 0;
+        NamedPrefetch::for_map("wchess1", true, true).finish("wchess1", &PlayerCache::default(), &mut cache, &mut samples, |path| {
+            Some(clip(0., if path == KNIFE_CUES[0] { 60_050 } else { 2 }))
+        });
+        assert_eq!(samples, 2);
+        assert!(!cache.contains_key(KNIFE_CUES[0]));
+        assert!(cache.contains_key(KNIFE_CUES[1]));
+        for (enabled, has_knife) in [(false, true), (true, false)] {
+            NamedPrefetch::for_map("wchess1", enabled, has_knife).finish(
+                "wchess1", &PlayerCache::default(), &mut cache, &mut samples, |_| panic!("inactive path decoded"),
+            );
+        }
+        assert_eq!(samples, 2);
+    }
+
+    #[test]
+    fn map_named_lists_and_allowances_cover_round_two_entries() {
+        let cases: &[(&str, &[(&str, usize)], usize)] = &[
+            ("potears1", &[
+                ("sound/character/walking_rock/small/walk.wav", 22_063),
+                ("sound/character/walking_rock/small/run.wav", 11_325),
+                ("sound/character/walking_rock/large/step1.wav", 11_008),
+                ("sound/character/walking_rock/large/step2.wav", 11_031),
+                ("sound/character/walking_rock/large/getting_down.wav", 11_743),
+                ("sound/character/walking_rock/small/getting_down.wav", 17_701),
+                ("sound/character/walking_rock/small/getting_up.wav", 7_727),
+                ("sound/character/walking_rock/large/getting_up.wav", 12_320),
+                ("sound/ambience/special/quake_step1.wav", 38_656),
+            ], 574_296),
+            ("garden1", &[
+                ("sound/character/mock_turtle/idle_nosewipe.wav", 33_471),
+                ("sound/character/mock_turtle/idle_horn.wav", 52_934),
+                ("sound/character/mock_turtle/jump.wav", 23_996),
+                ("sound/character/mock_turtle/swim.wav", 20_221),
+            ], 522_488),
+            ("utemple", &[
+                ("sound/character/mock_turtle/swim.wav", 20_221),
+            ], 80_884),
+            ("jlair2", &[
+                ("sound/character/jabberspawn/idle2.wav", 24_991),
+                ("sound/character/jabberwock/idle.wav", 33_089),
+                ("sound/character/jabberwock/attack4b.wav", 37_376),
+            ], 381_824),
+            ("skool1", &[
+                ("sound/character/cardguard/diamond/prj_hit_flesh1.wav", 16_230),
+                ("sound/world/mover/flapping_door_loop.wav", 45_757),
+            ], 247_948),
+        ];
+        for &(map, entries, limit) in cases {
+            let mut named = NamedPrefetch::for_map(map, true, false);
+            assert_eq!(named.cues[0].limit, limit, "{map}");
+            assert_eq!(named.cues[0].paths.len(), entries.len(), "{map}");
+            assert_eq!(
+                entries.iter().map(|&(_, len)| len * 4).sum::<usize>(),
+                limit,
+                "{map} allowance must match measured PCM bytes"
+            );
+            let mut seen = BTreeSet::new();
+            for &(path, len) in entries {
+                assert!(named.cues[0].paths.contains(&path), "{map} missing {path}");
+                assert!(seen.insert(path), "{map} duplicate {path}");
+                named.stage_reject(path, Some(clip(0.25, len)));
+            }
+            assert_eq!(named.staged_bytes, [limit, 0], "{map}");
+            let mut cache = BTreeMap::new();
+            let mut samples = 0;
+            named.finish(map, &PlayerCache::default(), &mut cache, &mut samples, |_| panic!("staged clip decoded again"));
+            assert_eq!(cache.len(), entries.len(), "{map}");
+            assert_eq!(samples * 4, limit, "{map}");
+
+            // One extra sample over the exact allowance rejects the last clip.
+            let over = NamedPrefetch::for_map(map, true, false);
+            let mut over_cache = BTreeMap::new();
+            let mut over_samples = 0;
+            let last = entries.last().unwrap().0;
+            over.finish(map, &PlayerCache::default(), &mut over_cache, &mut over_samples, |path| {
+                let len = entries.iter().find(|&&(p, _)| p == path).unwrap().1;
+                Some(clip(0.25, len + usize::from(path == last)))
+            });
+            assert!(!over_cache.contains_key(last), "{map} admitted over-limit clip");
+            assert_eq!(over_cache.len(), entries.len() - 1, "{map}");
+
+            // Key off performs no decoding or admission on any targeted map.
+            let mut off_cache = BTreeMap::new();
+            let mut off_samples = 0;
+            NamedPrefetch::for_map(map, false, true).finish(
+                map, &PlayerCache::default(), &mut off_cache, &mut off_samples, |_| panic!("key off decoded on {map}"),
+            );
+            assert!(off_cache.is_empty() && off_samples == 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod player_prefetch_tests {
+    use super::*;
+
+    const MEASURED_PLAYER_CUES: &[(&str, usize)] = &[
+        ("sound/character/alice/submerge.wav", 30_783),
+        ("sound/character/alice/gasp1.wav", 28_545),
+        ("sound/character/alice/swimloop.wav", 69_633),
+        ("sound/character/alice/pain1.wav", 10_384),
+        ("sound/character/alice/idle_knife_rub.wav", 32_959),
+        ("sound/character/alice/idle_knife_spin.wav", 36_353),
+        ("sound/character/alice/idle_swish_1.wav", 14_720),
+        ("sound/character/alice/idle_swish_2.wav", 16_548),
+        ("sound/character/alice/idle_toss.wav", 7_061),
+        ("sound/character/alice/idle_knife_click2.wav", 6_136),
+        ("sound/weapon/knife/knife_phit_world1.wav", 14_813),
+    ];
+
+    fn clip(value: f32, len: usize) -> Clip {
+        Clip { samples: vec![value; len].into(), rate: 22_050 }
+    }
+
+    fn empty_assets() -> (PathBuf, Assets) {
+        let dir = std::env::temp_dir().join(format!(
+            "lg-player-prefetch-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut empty_zip = [0u8; 22];
+        empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+        std::fs::write(dir.join("pak0.pk3"), empty_zip).unwrap();
+        let assets = Assets::open(&dir).unwrap();
+        (dir, assets)
+    }
+
+    #[test]
+    fn player_cues_match_measured_sizes_and_enforce_allowance() {
+        assert_eq!(PLAYER_CUES.len(), MEASURED_PLAYER_CUES.len());
+        assert_eq!(
+            MEASURED_PLAYER_CUES.iter().map(|&(_, len)| len * 4).sum::<usize>(),
+            PLAYER_PREFETCH_BYTES,
+        );
+        let mut seen = BTreeSet::new();
+        for &(path, _) in MEASURED_PLAYER_CUES {
+            assert!(PLAYER_CUES.contains(&path), "missing {path}");
+            assert!(seen.insert(path), "duplicate {path}");
+            assert!((path.starts_with("sound/character/alice/") || path.starts_with("sound/weapon/knife/"))
+                && path.ends_with(".wav"));
+            assert!(path.chars().all(|c| !c.is_ascii_uppercase()));
+        }
+        assert_eq!(PLAYER_PREFETCH_BYTES, 1_071_740, "ten Alice cues plus the knife world impact");
+        assert!(!block::settings().player_prefetch, "off by default");
+
+        // Key off performs no decoding or admission.
+        let mut off = PlayerCache::default();
+        off.ensure("wchess1", false, |_| panic!("key off decoded"));
+        assert!(off.clips.is_empty() && off.samples == 0 && !off.loaded);
+
+        // Exact allowance admits every measured cue.
+        let mut exact = PlayerCache::default();
+        exact.ensure("wchess1", true, |path| {
+            let len = MEASURED_PLAYER_CUES.iter().find(|&&(p, _)| p == path).unwrap().1;
+            Some(clip(0.25, len))
+        });
+        assert_eq!(exact.clips.len(), MEASURED_PLAYER_CUES.len());
+        assert_eq!(exact.bytes(), PLAYER_PREFETCH_BYTES);
+
+        // One extra sample over the exact allowance rejects the last cue.
+        let last = MEASURED_PLAYER_CUES.last().unwrap().0;
+        let mut over = PlayerCache::default();
+        over.ensure("wchess1", true, |path| {
+            let len = MEASURED_PLAYER_CUES.iter().find(|&&(p, _)| p == path).unwrap().1;
+            Some(clip(0.25, len + usize::from(path == last)))
+        });
+        assert!(!over.clips.contains_key(last));
+        assert_eq!(over.clips.len(), MEASURED_PLAYER_CUES.len() - 1);
+    }
+
+    #[test]
+    fn memory_logs_count_resident_player_pcm_once_and_only_with_the_key_on() {
+        #[cfg(feature = "native_timing")]
+        let _music_serial = output::native_music_test_guard();
+        let mut audio = Audio::new(true, None);
+        audio.player_cache.ensure("wchess1", false, |_| panic!("key off decoded"));
+        assert!(audio.player_pcm().is_none());
+        assert!(audio.census_payload().get("player_pcm_bytes").is_none());
+
+        audio.player_cache.ensure("wchess1", true, |path| {
+            let len = MEASURED_PLAYER_CUES.iter().find(|&&(p, _)| p == path).unwrap().1;
+            Some(clip(0.25, len))
+        });
+        let pain = "sound/character/alice/pain1.wav";
+        let pain_clip = audio.player_cache.get(pain).unwrap().clone();
+        let pain_bytes = pain_clip.samples.len() * 4;
+        assert_eq!(pain_bytes, 41_536);
+        let all = audio.player_pcm().unwrap();
+        assert_eq!((all.resident, all.unshared), (PLAYER_PREFETCH_BYTES, PLAYER_PREFETCH_BYTES));
+
+        // A load-time list charges pain1 to the level cache as the same Arc: count it once.
+        audio.world_clips.insert(pain.into(), pain_clip);
+        audio.world_clips.insert("sound/world/level_only.wav".into(), clip(0.1, 100));
+        audio.cache_samples = pain_bytes / 4 + 100;
+        let shared = audio.player_pcm().unwrap();
+        assert_eq!((shared.resident, shared.unshared), (PLAYER_PREFETCH_BYTES, PLAYER_PREFETCH_BYTES - pain_bytes));
+        let census = audio.census_payload();
+        assert_eq!(census["player_pcm_bytes"], PLAYER_PREFETCH_BYTES);
+        assert_eq!(census["audio_pcm_bytes"], PLAYER_PREFETCH_BYTES + 400);
+        assert_eq!(census["cache_pcm_bytes"], pain_bytes + 400);
+    }
+
+    #[test]
+    fn player_cache_decodes_once_and_survives_level_and_scene_release() {
+        #[cfg(feature = "native_timing")]
+        let _music_serial = output::native_music_test_guard();
+        let mut audio = Audio::new(true, None);
+        let mut decodes = 0usize;
+        audio.player_cache.ensure("wchess1", true, |path| {
+            decodes += 1;
+            let len = MEASURED_PLAYER_CUES.iter().find(|&&(p, _)| p == path).unwrap().1;
+            Some(clip(0.25, len))
+        });
+        assert_eq!(decodes, MEASURED_PLAYER_CUES.len());
+        assert_eq!(audio.player_cache.bytes(), PLAYER_PREFETCH_BYTES);
+
+        // Level cache holds separate clips; release_level and release_scene clear them
+        // while leaving the resident player cache intact.
+        audio.world_clips.insert("sound/world/level_only.wav".into(), clip(0.1, 100));
+        audio.cache_samples = 100;
+        audio.release_level();
+        assert!(audio.world_clips.is_empty() && audio.cache_samples == 0);
+        assert_eq!(audio.player_cache.clips.len(), MEASURED_PLAYER_CUES.len());
+        assert_eq!(audio.player_cache.bytes(), PLAYER_PREFETCH_BYTES);
+
+        audio.world_clips.insert("sound/world/level_two.wav".into(), clip(0.2, 200));
+        audio.cache_samples = 200;
+        audio.release_scene();
+        assert!(audio.world_clips.is_empty() && audio.cache_samples == 0);
+        assert_eq!(audio.player_cache.clips.len(), MEASURED_PLAYER_CUES.len());
+
+        // Subsequent map loads must not decode any player cue again.
+        audio.player_cache.ensure("skool1", true, |_| panic!("decoded on second map"));
+        assert_eq!(audio.player_cache.clips.len(), MEASURED_PLAYER_CUES.len());
+    }
+
+    #[test]
+    fn player_cache_hits_all_play_paths_before_archive_across_map_release() {
+        #[cfg(feature = "native_timing")]
+        let _music_serial = output::native_music_test_guard();
+        let (dir, mut assets) = empty_assets();
+        let mut audio = Audio::new(true, None);
+        let (mixer, _source) = output::mixer();
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        audio.player_cache.ensure("wchess1", true, |_| Some(clip(0.25, 128)));
+        assert_eq!(audio.player_cache.clips.len(), MEASURED_PLAYER_CUES.len());
+
+        // Exercise every play path with an empty Assets directory (any archive read fails):
+        // water (submerge, gasp1), player_state (pain1 + swimloop via looping_clip),
+        // animation (all six idle cues) and the spatial knife impact, both before and after release_level().
+        let world = World::fixture(&[]);
+        for round in 0..2 {
+            if round == 1 {
+                audio.release_level();
+                assert!(audio.world_clips.is_empty() && audio.swim_bed.is_none());
+            }
+            let before_resolved = audio.resolved;
+            audio.player_state(&mut assets, 100., true, false, false);
+            assert!(audio.swim_bed.is_some(), "round {round}: swimloop did not hit player cache");
+            audio.player_state(&mut assets, 90., false, false, false);
+            assert!(audio.swim_bed.is_none());
+            audio.water(0.033, 2, 3, 0.);
+            audio.water(0.033, 3, 2, 0.);
+            for idle in [
+                "sound/character/alice/idle_knife_rub.wav",
+                "sound/character/alice/idle_knife_spin.wav",
+                "sound/character/alice/idle_swish_1.wav",
+                "sound/character/alice/idle_swish_2.wav",
+                "sound/character/alice/idle_toss.wav",
+                "sound/character/alice/idle_knife_click2.wav",
+            ] {
+                audio.animation(events::Cue { path: idle.into(), volume: 1. });
+            }
+            // A thrown knife hitting the world (weapons.rs projectile_impact_sound).
+            audio.world_effect_at("sound/weapon/knife/knife_phit_world1.wav", Vec3::X);
+            audio.prepare(&mut assets, &world, Vec3::ZERO, false, 0.033);
+            // 2 water + 1 pain + 6 idle + 1 knife impact = 10 queued one-shots resolved from player_cache.
+            assert_eq!(audio.resolved - before_resolved, 10, "round {round}");
+            assert!(audio.missing.is_empty(), "round {round}: unexpected archive miss");
+            assert!(audio.world_clips.is_empty(), "round {round}: player cue polluted world_clips");
+            assert_eq!(audio.cache_samples, 0, "round {round}: player cue charged level cache");
+        }
+
+        // Direct looping_clip call hits player_cache without touching world_clips or assets.
+        let mut samples = 0usize;
+        let mut world_clips = BTreeMap::new();
+        let swim = looping_clip(
+            &mut assets,
+            "sound/character/alice/swimloop.wav",
+            &mut samples,
+            &audio.player_cache,
+            &mut world_clips,
+            true,
+        ).expect("swimloop must hit resident player cache");
+        assert!(std::sync::Arc::ptr_eq(
+            &swim.samples,
+            &audio.player_cache.get("sound/character/alice/swimloop.wav").unwrap().samples,
+        ));
+        assert!(world_clips.is_empty() && samples == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `audio_cue_prefetch`: sounds a level's own code can emit that no authored
+/// speaker list or actor animation names. Extend only when a measured window
+/// reads one of these on its first play. `audio_level_cues_extra` adds each
+/// map's measured first-use clips after this legacy pass; see
+/// `measured_level_cues` and `prefetch_level_clips`.
+fn level_cues(name: &str) -> Vec<&'static str> {
+    let cues: &'static [&'static str] = match name {
+        // The clock arena's fight gong and the Hatter's malfunction loop.
+        "hatter2" => &[
+            "sound/ambience/special/clock_gong_2.wav",
+            "sound/character/mad_hatter/death_malfunction.wav",
+        ],
+        _ => &[],
+    };
+    cues.to_vec()
+}
+/// `audio_level_cues_extra`: the measured first-use clips of each map, in measured first-use
+/// order, from the `runtime:` decodes of the RC18/RC19 qualification logs (2026-11-16/18).
+/// A map keeps its clips only where that map's largest device-measured `cache_bytes`
+/// (the `[lg/audio-memory]` peaks of the rc18/rc19 logs) plus the extras stays at least
+/// 4 MiB under the 24 MiB cache cap, so no extra can take space a later runtime clip
+/// needs, and only clips whose measured first-use decode cost at least 10 ms; the
+/// jabberwock idle loop (12.3 MB decoded), every cheaper clip and every clip that does
+/// not fit the cue budget stays on the ordinary runtime read-and-decode path. The
+/// legacy cue pass always runs first, so these spend only the budget it actually left.
+fn measured_level_cues(name: &str) -> &'static [&'static str] {
+    match name {
+        // peak 11,992,620 + 1,035,580; a4-garden3-01 frames 668/809: 34.48/180.38 ms.
+        "garden3" => &[
+            "sound/ambience/special/marble1.wav",
+            "sound/ambience/special/quake1.wav",
+        ],
+        // peak 14,578,852 + 1,061,560; a4-gvillage-01 frames 185-625: 18.49-73.22 ms.
+        "gvillage" => &[
+            "sound/world/mover/roll_2.wav",
+            "sound/character/alice/pain_knockdown.wav",
+            "sound/world/mover/roll_1.wav",
+            "sound/character/cheshire_cat/appear.wav",
+        ],
+        // peaks 11,276,304 / 7,845,600 + 602,300; a4-tower1/2-01: 67.31, 54.21 / 53.84 ms.
+        "tower1" | "tower2" => &[
+            "sound/character/cheshire_cat/appear.wav",
+            "sound/character/cheshire_cat/disappear.wav",
+        ],
+        // peak 12,081,600 + 691,140; a4-tower3-01 frames 23/160/204: 68.00/20.37/53.93 ms.
+        "tower3" => &[
+            "sound/character/cheshire_cat/appear.wav",
+            "sound/ambience/special/fork_hit.wav",
+            "sound/character/cheshire_cat/disappear.wav",
+        ],
+        // peak 14,742,456 + 73,696; a4-keep-01 frame 233: 17.93 ms.
+        "keep" => &["sound/ambience/special/lift_end.wav"],
+        // peak 16,182,576 + 175,496; rw-20261116-wchess1-01 frame 27: 36.59 ms; the
+        // spike (7.66 ms) and knife click (4.90 ms) stay runtime, under 10 ms.
+        "wchess1" => &["sound/ui/quit_c.wav"],
+        _ => &[],
+    }
+}
+/// Every `sound` command of the animation models placed in this map, hostile
+/// actors first. Sorted so the retained prefix is identical for identical input.
+fn placed_actor_cues(assets: &mut Assets, map: &Bsp) -> Vec<String> {
+    let mut actors: Vec<(bool, String, String)> = map
+        .entities
+        .iter()
+        .filter_map(|e| {
+            let model = e.get("model")?.to_lowercase();
+            if !model.ends_with(".tik") {
+                return None;
+            }
+            let class = e.get("classname").map(|c| c.to_lowercase()).unwrap_or_default();
+            Some((!class.starts_with("enemies_"), class, model))
+        })
+        .collect();
+    actors.sort();
+    actors.dedup();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (_, _, model) in actors {
+        let path = format!(
+            "models/{}",
+            model.trim_start_matches("models/").replace('\\', "/")
+        );
+        let Ok(events) = events::Model::load(assets, &path) else {
+            continue;
+        };
+        for sound in events.paths() {
+            if seen.insert(sound.to_owned()) {
+                out.push(sound.to_owned());
+            }
+        }
+    }
+    out
+}
+const ROCK_CUES: &[&str] = &[
+    "sound/character/walking_rock/small/walk.wav",
+    "sound/character/walking_rock/small/run.wav",
+    "sound/character/walking_rock/large/step1.wav",
+    "sound/character/walking_rock/large/step2.wav",
+    "sound/character/walking_rock/large/getting_down.wav",
+    "sound/character/walking_rock/small/getting_down.wav",
+    "sound/character/walking_rock/small/getting_up.wav",
+    "sound/character/walking_rock/large/getting_up.wav",
+    "sound/ambience/special/quake_step1.wav",
+];
+const GARDEN1_CUES: &[&str] = &[
+    "sound/character/mock_turtle/idle_nosewipe.wav",
+    "sound/character/mock_turtle/idle_horn.wav",
+    "sound/character/mock_turtle/jump.wav",
+    "sound/character/mock_turtle/swim.wav",
+];
+const UTEMPLE_CUES: &[&str] = &["sound/character/mock_turtle/swim.wav"];
+const JLAIR2_CUES: &[&str] = &[
+    "sound/character/jabberspawn/idle2.wav",
+    "sound/character/jabberwock/idle.wav",
+    "sound/character/jabberwock/attack4b.wav",
+];
+const SKOOL1_CUES: &[&str] = &[
+    "sound/character/cardguard/diamond/prj_hit_flesh1.wav",
+    "sound/world/mover/flapping_door_loop.wav",
+];
+const KNIFE_CUES: &[&str] = &[crate::weapons::KNIFE_SPIN, crate::weapons::WEAPON_REAPPEAR];
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+const ALL_NAMED_CUES: &[&[&str]] = &[
+    ROCK_CUES, GARDEN1_CUES, UTEMPLE_CUES, JLAIR2_CUES, SKOOL1_CUES, KNIFE_CUES,
+];
+
+#[derive(Clone, Copy, Default)]
+struct NamedCues {
+    paths: &'static [&'static str],
+    limit: usize,
+}
+
+#[derive(Default)]
+struct NamedPrefetch {
+    cues: [NamedCues; 2],
+    staged_bytes: [usize; 2],
+    rejected: BTreeMap<&'static str, Option<Clip>>,
+}
+/// Global Alice player cues measured over 8 ms in the int2 logs and A2 scan,
+/// plus the thrown knife's world impact (13.2-13.8 ms on potears2, FIX-A2).
+/// Decoded once into a resident cache when `audio_player_prefetch` is enabled
+/// so they survive map loads and hit cache on every one-shot, loop, sanity/pain
+/// and animation-driven play path.
+const PLAYER_CUES: &[&str] = &[
+    "sound/character/alice/submerge.wav",
+    "sound/character/alice/gasp1.wav",
+    "sound/character/alice/swimloop.wav",
+    "sound/character/alice/pain1.wav",
+    "sound/character/alice/idle_knife_rub.wav",
+    "sound/character/alice/idle_knife_spin.wav",
+    "sound/character/alice/idle_swish_1.wav",
+    "sound/character/alice/idle_swish_2.wav",
+    "sound/character/alice/idle_toss.wav",
+    "sound/character/alice/idle_knife_click2.wav",
+    "sound/weapon/knife/knife_phit_world1.wav",
+];
+/// Exact mono f32 PCM size of the 11 cues in `PLAYER_CUES` (267,935 samples).
+const PLAYER_PREFETCH_BYTES: usize = 1_071_740;
+
+/// `resident`: every cue the player cache holds. `unshared`: the part the level
+/// cache does not also charge, so cache bytes plus `unshared` counts each PCM block once.
+#[derive(Clone, Copy)]
+struct PlayerPcm {
+    resident: usize,
+    unshared: usize,
+}
+
+#[derive(Default)]
+struct PlayerCache {
+    clips: BTreeMap<String, Clip>,
+    samples: usize,
+    loaded: bool,
+}
+
+impl PlayerCache {
+    fn get(&self, path: &str) -> Option<&Clip> {
+        self.clips.get(path)
+    }
+    fn bytes(&self) -> usize {
+        self.samples * std::mem::size_of::<f32>()
+    }
+    /// Resident PCM for the memory logs once the key has loaded the cache. `charged`
+    /// names the cues the level cache also counts, as the same shared `Arc`.
+    fn pcm(&self, charged: impl Fn(&str) -> bool) -> Option<PlayerPcm> {
+        self.loaded.then(|| PlayerPcm {
+            resident: self.bytes(),
+            unshared: self.clips.iter().filter(|(path, _)| !charged(path))
+                .map(|(_, clip)| std::mem::size_of_val(&*clip.samples)).sum(),
+        })
+    }
+    fn ensure(&mut self, map: &str, enabled: bool, mut decode: impl FnMut(&str) -> Option<Clip>) {
+        if !enabled {
+            return;
+        }
+        if self.loaded {
+            println!(
+                "[lg/audio-player-prefetch] map={map} clips={} bytes={} allowance={PLAYER_PREFETCH_BYTES} reused=true",
+                self.clips.len(),
+                self.bytes(),
+            );
+            return;
+        }
+        self.loaded = true;
+        for &path in PLAYER_CUES {
+            if self.clips.contains_key(path) {
+                continue;
+            }
+            let Some(clip) = decode(path) else {
+                continue;
+            };
+            let size = clip.samples.len() * std::mem::size_of::<f32>();
+            if self.bytes() + size > PLAYER_PREFETCH_BYTES {
+                continue;
+            }
+            self.samples += clip.samples.len();
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            proof::decode("player", path, &clip.samples);
+            self.clips.insert(path.to_owned(), clip);
+        }
+        println!(
+            "[lg/audio-player-prefetch] map={map} clips={} bytes={} allowance={PLAYER_PREFETCH_BYTES} reused=false",
+            self.clips.len(),
+            self.bytes(),
+        );
+    }
+}
+
+impl NamedPrefetch {
+    fn for_map(name: &str, enabled: bool, knife_available: bool) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let flavor = match name {
+            "potears1" => NamedCues { paths: ROCK_CUES, limit: 574_296 },
+            "garden1" => NamedCues { paths: GARDEN1_CUES, limit: 522_488 },
+            "utemple" => NamedCues { paths: UTEMPLE_CUES, limit: 80_884 },
+            "jlair2" => NamedCues { paths: JLAIR2_CUES, limit: 381_824 },
+            "skool1" => NamedCues { paths: SKOOL1_CUES, limit: 247_948 },
+            _ => NamedCues::default(),
+        };
+        let knife = if knife_available {
+            NamedCues { paths: KNIFE_CUES, limit: 240_196 }
+        } else {
+            NamedCues::default()
+        };
+        Self { cues: [flavor, knife], ..Self::default() }
+    }
+
+    fn stage_reject(&mut self, path: &str, clip: Option<Clip>) {
+        let Some((group, named)) = self.cues.iter().enumerate()
+            .find_map(|(group, cues)| cues.paths.iter().copied().find(|&cue| cue == path)
+                .map(|named| (group, named))) else { return };
+        self.rejected.entry(named).or_insert_with(|| {
+            clip.filter(|clip| {
+                let bytes = std::mem::size_of_val(&*clip.samples);
+                if self.staged_bytes[group] + bytes > self.cues[group].limit {
+                    return false;
+                }
+                self.staged_bytes[group] += bytes;
+                true
+            })
+        });
+    }
+
+    fn finish(
+        mut self,
+        name: &str,
+        player_cache: &PlayerCache,
+        cache: &mut BTreeMap<String, Option<Clip>>,
+        cache_samples: &mut usize,
+        mut decode: impl FnMut(&str) -> Option<Clip>,
+    ) {
+        if self.cues.iter().all(|cues| cues.paths.is_empty()) {
+            return;
+        }
+        // Give each group its own allowance after both legacy passes. They still
+        // share the same level PCM cap and keep the map's original cue priority.
+        let mut clips = [0; 2];
+        let mut bytes = [0; 2];
+        for (group, cues) in self.cues.iter().enumerate() {
+            for &path in cues.paths {
+                if cache.contains_key(path) {
+                    continue;
+                }
+                let clip = self.rejected.remove(path).unwrap_or_else(|| decode(path));
+                let Some(clip) = clip else { continue };
+                let size = std::mem::size_of_val(&*clip.samples);
+                if bytes[group] + size > cues.limit || *cache_samples + clip.samples.len() > CACHE_SAMPLES {
+                    continue;
+                }
+                clips[group] += 1;
+                bytes[group] += size;
+                *cache_samples += clip.samples.len();
+                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                proof::decode("named", path, &clip.samples);
+                cache.insert(path.to_owned(), Some(clip));
+                audio_memory(&format!("named:{path}"), *cache_samples,
+                    player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
+            }
+        }
+        let allowance: usize = self.cues.iter().map(|cues| cues.limit).sum();
+        println!(
+            "[lg/audio-named-prefetch] map={name} clips={} bytes={} allowance={allowance} knife_clips={} knife_bytes={}",
+            clips.iter().sum::<usize>(), bytes.iter().sum::<usize>(), clips[1], bytes[1],
+        );
+    }
+}
+/// `audio_cue_prefetch`: decode the level's own cue clips on the load path, before
+/// their first request. `limit` bounds the added decoded bytes; a cue that does not
+/// fit is skipped and keeps the ordinary runtime read-and-decode path, so the
+/// playback samples and every parameter are unchanged. The whole legacy candidate
+/// pass of `559b004` runs first — the level's own code cues, the placed enemy
+/// kinds' code tables and Alice's combat cries, then the placed actors' animation
+/// sounds — so the prefetched set and bytes are exactly the key-off ones, by
+/// construction. `extra` then spends only the budget and cache room that pass
+/// actually left on the map's measured first-use clips (`audio_level_cues_extra`),
+/// so an extra can never displace a legacy cue. Returns (clips, bytes).
+fn prefetch_level_clips(
+    assets: &mut Assets,
+    name: &str,
+    map: &Bsp,
+    player_cache: &PlayerCache,
+    cache: &mut BTreeMap<String, Option<Clip>>,
+    cache_samples: &mut usize,
+    limit: usize,
+    extra: bool,
+    named: &mut NamedPrefetch,
+) -> (usize, usize) {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in level_cues(name) {
+        if seen.insert((*path).to_owned()) {
+            candidates.push((*path).to_owned());
+        }
+    }
+    // The placed enemy kinds' own code tables (Ants, corporals, Ladybugs) and
+    // Alice's combat cries, exactly the set `audio_combat_preload` names.
+    for path in combat_preload(map) {
+        if seen.insert(path.to_owned()) {
+            candidates.push(path.to_owned());
+        }
+    }
+    for path in placed_actor_cues(assets, map) {
+        if seen.insert(path.clone()) {
+            candidates.push(path);
+        }
+    }
+    let (mut clips, mut bytes) = (0usize, 0usize);
+    // One admission rule for both passes: a clip that does not fit the budget the
+    // clips before it left, or the cache cap, stays on the runtime path.
+    let mut admit = |path: &str| {
+        if cache.contains_key(path) {
+            return;
+        }
+        let (clip, from_player) = if let Some(clip) = player_cache.get(path) {
+            (clip.clone(), true)
+        } else {
+            match assets.read(path).and_then(decode_clip) {
+                Ok(clip) => (clip, false),
+                Err(_) => {
+                    named.stage_reject(path, None);
+                    return;
+                }
+            }
+        };
+        let size = clip.samples.len() * std::mem::size_of::<f32>();
+        if bytes + size > limit || *cache_samples + clip.samples.len() > CACHE_SAMPLES {
+            named.stage_reject(path, Some(clip));
+            return;
+        }
+        bytes += size;
+        clips += 1;
+        *cache_samples += clip.samples.len();
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if !from_player {
+            proof::decode("prefetch", path, &clip.samples);
+        }
+        let _ = from_player;
+        cache.insert(path.to_owned(), Some(clip));
+        audio_memory(&format!("prefetch:{path}"), *cache_samples,
+            player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
+    };
+    for path in &candidates {
+        admit(path);
+    }
+    // `audio_level_cues_extra`: the measured first-use clips, in measured
+    // first-use order, spend only what the legacy pass actually left.
+    if extra {
+        for path in measured_level_cues(name) {
+            admit(*path);
+        }
+    }
+    (clips, bytes)
+}
+/// `audio_cue_prefetch` retains at most this many decoded bytes of level cue
+/// samples on top of the authored preload. Six MiB covers the measured fight
+/// cues (hatter2: code cues, Alice's combat cries and every Hatter attack are
+/// under 2 MiB); the worst map keeps about 20 MiB of heap headroom.
+const PREFETCH_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PCM: usize = 8_000_000; // 32 MB per decoded effect, with a separate level cache budget.
 
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +1171,18 @@ fn music_cues(text: &str) -> Result<BTreeMap<String, Music>> {
     }
     Ok(cues)
 }
+/// Story films retain their small MP3 in memory; the video itself is streamed.
+pub fn movie_soundtrack(assets: &mut Assets, path: &str) -> Result<Decoder<Cursor<Vec<u8>>>> {
+    let bytes = assets.read(path)?;
+    let name = path.strip_prefix("video/").unwrap_or(path);
+    let name = name.strip_suffix(".mp3").unwrap_or(name);
+    eprintln!("movie soundtrack {name}: {} bytes in memory", bytes.len());
+    if bytes.len() > 16 * 1024 * 1024 {
+        eprintln!("warning: movie soundtrack {name} exceeds 16 MiB in memory");
+    }
+    Ok(Decoder::new(Cursor::new(bytes))?)
+}
+
 #[cfg(test)]
 fn music_spec(text: &str) -> Result<Option<Music>> {
     Ok(music_cues(text)?.remove("normal"))
@@ -410,7 +1321,66 @@ struct Clip {
     samples: Arc<[f32]>,
     rate: u32,
 }
+/// Exact clip for a looping voice: a clone of the resident samples when present,
+/// otherwise one read and decode. `audio_loop_resident` retains that decode in the
+/// same bounded level cache used by load-time prefetch, so a reissued loop does not read and decode the file
+/// again on a later frame. The samples and every playback parameter stay identical.
+fn looping_clip(
+    assets: &mut Assets,
+    path: &str,
+    cache_samples: &mut usize,
+    player_cache: &PlayerCache,
+    world_clips: &mut BTreeMap<String, Clip>,
+    retain: bool,
+) -> Option<Clip> {
+    if let Some(clip) = player_cache.get(path) {
+        return Some(clip.clone());
+    }
+    if let Some(clip) = world_clips.get(path) {
+        return Some(clip.clone());
+    }
+    let late = crate::spike_log::on().then(std::time::Instant::now);
+    let decoded = assets.read(path).and_then(decode_clip);
+    if let Some(start) = late {
+        crate::spike_log::late(crate::spike_log::AUDIO_CLIP, start.elapsed().as_secs_f64() * 1000.,
+            Some(path), decoded.as_ref().ok().map(|c| c.samples.len() * 4));
+    }
+    let clip = decoded.ok()?;
+    if retain && *cache_samples + clip.samples.len() <= CACHE_SAMPLES {
+        *cache_samples += clip.samples.len();
+        world_clips.insert(path.to_owned(), clip.clone());
+        audio_memory(&format!("loop:{path}"), *cache_samples,
+            player_cache.pcm(|p| world_clips.contains_key(p)), true);
+    }
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    proof::decode("loop", path, &clip.samples);
+    Some(clip)
+}
 fn decode_clip(data: Vec<u8>) -> Result<Clip> {
+    decode_clip_with(data, block::settings().wav_direct)
+}
+/// `direct` reads 8/16-bit integer PCM WAVs without the per-sample rodio iterator. It only
+/// takes files the rodio path decodes successfully, and yields the same samples bit for bit.
+fn decode_clip_with(data: Vec<u8>, direct: bool) -> Result<Clip> {
+    let _r13_memory = crate::allocation_census::Scope::new(7);
+    let fast = direct.then(|| wav::parse(&data)).flatten().filter(|w| {
+        (1..=2).contains(&w.channels) && (8000..=96000).contains(&w.rate)
+            && w.len() != 0 && w.len() <= MAX_PCM
+    }).map(|w| (w.mono(), w.rate));
+    let (mono, rate) = match fast {
+        Some(clip) => clip,
+        None => rodio_mono(data)?,
+    };
+    // Integer-ratio clips stay at their native rate in the level cache; the block
+    // effect interpolates them on the fly with the same arithmetic as below.
+    let (mono, rate) = if block::settings().preresample && block::step(rate).is_none() {
+        let n = ((mono.len() as u64 * 44100 / rate as u64) as usize).max(1);
+        ensure!(n <= MAX_PCM, "Resampled sound too large");
+        (resample_linear(&mono, rate), 44100)
+    } else {(mono,rate)};
+    Ok(Clip { samples: mono.into(), rate })
+}
+fn rodio_mono(data: Vec<u8>) -> Result<(Vec<f32>, u32)> {
     let decoder = Decoder::new(Cursor::new(data))?;
     let channels = decoder.channels() as usize;
     let rate = decoder.sample_rate();
@@ -434,10 +1404,25 @@ fn decode_clip(data: Vec<u8>) -> Result<Clip> {
         .chunks_exact(channels)
         .map(|s| s.iter().sum::<f32>() / channels as f32)
         .collect::<Vec<_>>();
-    Ok(Clip {
-        samples: mono.into(),
-        rate,
-    })
+    Ok((mono, rate))
+}
+/// Character voices placed as map speakers (idle chatter such as the Queen's
+/// `q2_idle.wav`) are speech, never ambience the voice cap may cull.
+fn speech(path: &str) -> bool {
+    path.starts_with("sound/character/")
+}
+/// Linear interpolation of a decoded mono clip to 44.1 kHz.
+fn resample_linear(mono: &[f32], rate: u32) -> Vec<f32> {
+    let n = ((mono.len() as u64 * 44100 / rate as u64) as usize).max(1);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos=i as u64*rate as u64;
+        let j=(pos/44100) as usize;
+        let f=(pos%44100) as f32/44100.;
+        let a=mono[j]; let b=mono[(j+1).min(mono.len()-1)];
+        out.push(a+(b-a)*f);
+    }
+    out
 }
 struct Pan {
     left: AtomicU32,
@@ -537,12 +1522,35 @@ impl<S> Monitor<S> {
 impl<S: Source<Item = f32>> Iterator for Monitor<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
+        // The buffered producer uses pcm_block; this is the direct device path.
+        #[cfg(target_os = "vita")]
+        if self.block.is_empty() {
+            crate::skin_worker::audio_callback_startup();
+        }
         let sample = acoustics::limit(self.source.next().unwrap_or(0.));
         self.block.push(sample);
         if self.block.len() == 1024 {
             self.flush();
         }
         Some(sample)
+    }
+}
+impl output::PcmSource for Monitor<output::Mixer> {
+    fn pcm_block(&mut self, epoch: u32) -> output::Block {
+        let mut pcm = self.source.premix(epoch);
+        // Limiting is nonlinear: prepare both sums independently, never
+        // subtract movie samples from a limited mix in the device callback.
+        for sample in &mut pcm.samples {
+            *sample = acoustics::limit(*sample);
+            self.block.push(*sample);
+            if self.block.len() == output::SAMPLES { self.flush(); }
+        }
+        if let Some(samples) = &mut pcm.without_movie {
+            for sample in samples { *sample = acoustics::limit(*sample); }
+        }
+        // Capture records the producer's normal premix, before the callback's
+        // later selective revocation. It is not final device PCM evidence.
+        pcm
     }
 }
 impl<S: Source<Item = f32>> Source for Monitor<S> {
@@ -565,28 +1573,59 @@ impl<S> Drop for Monitor<S> {
     }
 }
 struct Playback {
-    _stream: OutputStream,
-    mixer: Arc<dynamic_mixer::DynamicMixerController<f32>>,
+    _stream: Option<OutputStream>,
+    mixer: output::Control,
+    _worker: Option<output::Worker>,
 }
 impl Playback {
     fn open(data: Arc<MonitorData>, record: bool) -> Result<Self> {
-        let (stream, handle) = OutputStream::try_default()?;
-        let (mixer, source) = dynamic_mixer::mixer(2, 44100);
-        handle.play_raw(Monitor {
-            source,
-            data,
-            block: Vec::with_capacity(1024),
-            record,
-        })?;
-        Ok(Self {
-            _stream: stream,
-            mixer,
-        })
+        let host = rodio::cpal::default_host();
+        let default = host.default_output_device().context("No default audio output device")?;
+        // Keep the default-first fallback, but record the configuration that
+        // actually opened, rather than a guessed mixer or device sample rate.
+        let mut devices = vec![default];
+        if let Ok(others) = host.output_devices() { devices.extend(others); }
+        let mut opened = None;
+        let mut failure = String::new();
+        for device in devices {
+            let result = device.default_output_config().map_err(anyhow::Error::from)
+                .and_then(|config| {
+                    let rate = config.sample_rate().0;
+                    let channels = config.channels();
+                    let stream = OutputStream::try_from_device_config(&device, config)?;
+                    println!("Audio device opened: {} / {} Hz / {} channels",
+                        device.name().unwrap_or_else(|_| "unnamed".into()), rate, channels);
+                    Ok(stream)
+                });
+            match result {
+                Ok(stream) => { opened = Some(stream); break; }
+                Err(error) => failure = format!("{error:#}"),
+            }
+        }
+        let (stream, handle) = opened.with_context(|| format!("No usable audio output: {failure}"))?;
+        let (mixer, mut source) = output::mixer();
+        let jobs = source.acoustics.take();
+        let monitor = Monitor { source, data, block: Vec::with_capacity(1024), record };
+        #[cfg(feature = "vita_renderer")]
+        let buffered = crate::render::vita_renderer::config().audio_pcm_worker;
+        #[cfg(not(feature = "vita_renderer"))]
+        let buffered = false;
+        let worker = if buffered {
+            let (worker, callback) = output::buffered_audio(monitor, mixer.metrics.clone(), jobs)?;
+            handle.play_raw(callback)?;
+            Some(worker)
+        } else {
+            handle.play_raw(monitor)?;
+            None
+        };
+        let config=block::settings();
+        eprintln!("[lg/audio-offmain] requested={} active={} mode=static-traces-only pcm-priority=first",config.offmain,buffered && config.offmain);
+        eprintln!("[lg/audio-policy] block_mix={} preresample={} block_parameters={} ambient_cap={} cull_gain={} producer_priority={} producer_affinity={:#x} cushion_blocks={} cushion_ms={:.3}",config.mix,config.preresample,config.parameters,config.voices,config.gain,config.priority,config.affinity,config.cushion,config.cushion as f64*512./44.1);
+        eprintln!("[lg/audio-output] buffered={buffered} callback_shared_game_locks=0 game_audio_lock_attempts=0 game_audio_lock_wait_max_us=0");
+        Ok(Self { _stream: Some(stream), mixer, _worker: worker })
     }
     fn sink(&self) -> Sink {
-        let (sink, queue) = Sink::new_idle();
-        self.mixer.add(queue);
-        sink
+        self.mixer.sink()
     }
 }
 struct Emitter {
@@ -632,17 +1671,24 @@ struct FadingMusic {
 
 pub struct Audio {
     playback: Option<Playback>,
+    scene_presented: bool,
     voice: Option<Sink>,
+    story_voices: BTreeMap<String, voice::Pcm>,
     music: Option<(Sink, Music)>,
     emitters: Vec<Emitter>,
     effects: Vec<Effect>,
     pending: Vec<Request>,
     missing: BTreeSet<String>,
     cache_samples: usize,
+    limit_rejects: usize,
+    transient_decodes: usize,
+    prefetch_clips: usize,
+    prefetch_bytes: usize,
     retiring: Vec<FadingMusic>,
     cues: BTreeMap<String, Music>,
     room: f32,
     acoustic_clock: f32,
+    static_cache: Option<Box<static_cache::Cache>>,
     submerged: bool,
     last_sanity: Option<f32>,
     reaction_gate: reaction::Gate,
@@ -653,6 +1699,7 @@ pub struct Audio {
     resolved: u64,
     clips: Vec<Option<Clip>>,
     world_clips: BTreeMap<String, Clip>,
+    player_cache: PlayerCache,
     pub settings: Settings,
     pub status: String,
     fade_elapsed: f32,
@@ -666,13 +1713,107 @@ pub struct Audio {
     jumps: u64,
     landings: u64,
 }
+pub(crate) struct TransitionCheckpoint {
+    fade_elapsed: f32, scene_presented: bool,
+    music_position: Option<Duration>,
+}
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+thread_local!{static SAH_MIXER:std::cell::RefCell<Option<output::Mixer>>=const{std::cell::RefCell::new(None)};}
 impl Audio {
+    fn player_pcm(&self) -> Option<PlayerPcm> {
+        self.player_cache.pcm(|path| self.world_clips.contains_key(path))
+    }
+    pub(crate) fn census_payload(&self)->serde_json::Value {
+        let mut payload = self.census_level_payload();
+        // Key on only: the resident player cues outlive the level cache counted above.
+        if let Some(player) = self.player_pcm() {
+            payload["player_pcm_bytes"] = player.resident.into();
+            payload["audio_pcm_bytes"] = (self.cache_samples * 4 + player.unshared).into();
+        }
+        payload
+    }
+    fn census_level_payload(&self)->serde_json::Value {
+        serde_json::json!({"cache_pcm_bytes":self.cache_samples*4,"cache_limit_bytes":CACHE_SAMPLES*4,
+            "world_clips":self.world_clips.len(),"retiring_sinks":self.retiring.len(),
+            "effects":self.effects.len(),"ambient_emitters":self.emitters.len(),
+            "music_streams_sampled":music::STATS.streams.load(std::sync::atomic::Ordering::Relaxed),
+            "music_ring_bytes_per_stream":65536*4,"music_worker_stack_bytes":1024*1024,
+            "worker_inventory":output::census_payload(),
+            "scope":"PCM sample payload, not sinks/DSP/decoder overhead; audio constructor/load exclusive-net brackets include those"})
+    }
+
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn memory_counts(&self) -> [usize; 5] {
+        [self.cache_samples, self.world_clips.len(), self.retiring.len(), self.effects.len(), self.emitters.len()]
+    }
+    pub(crate) fn transition_checkpoint(&self) -> TransitionCheckpoint {
+        TransitionCheckpoint { fade_elapsed: self.fade_elapsed,
+            scene_presented: self.scene_presented,
+            music_position: self.music.as_ref().map(|(s, _)| s.get_pos()) }
+    }
+    /// Release decoded level PCM while retaining the bounded music sources.
+    /// Commit retires these at load(); rollback keeps their decoder and clock.
+    pub(crate) fn release_scene(&mut self) {
+        let music = self.music.take();
+        let fade = self.fade_elapsed;
+        if let Some((sink, _)) = &music { sink.pause(); }
+        self.release_level();
+        self.music = music;
+        self.fade_elapsed = fade;
+    }
+    pub(crate) fn restore_transition(&mut self, checkpoint: TransitionCheckpoint) {
+        self.fade_elapsed = checkpoint.fade_elapsed;
+        self.scene_presented = checkpoint.scene_presented;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        eprintln!("[lg/transition-audio] music_source_retained=true before_ns={:?} after_ns={:?}",
+            checkpoint.music_position.map(|p|p.as_nanos()), self.music.as_ref().map(|(s,_)|s.get_pos().as_nanos()));
+        let _ = checkpoint.music_position;
+    }
+    pub(crate) fn reload_failed_transition(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) {
+        let music = self.music.take();
+        let retiring = std::mem::take(&mut self.retiring);
+        let cues = std::mem::take(&mut self.cues);
+        self.load(assets, name, map, knife_available);
+        self.music = music;
+        self.retiring = retiring;
+        self.cues = cues;
+    }
+    /// Binding observes only events AFTER activation. Playback may already be
+    /// running; no earlier counter values or audio lifetime are reconstructed.
+    #[cfg(feature = "native_timing")]
+    pub fn bind_native_counters(&self, timing: &mut crate::native_timing::Session) {
+        timing.with(|r| r.bind_raw_counters(
+            self.playback.as_ref().filter(|p| p._worker.is_some()).map(|p| &p.mixer.metrics.raw_starvation),
+            block::settings().music_thread.then_some(&music::RAW_UNDERRUNS),
+        ));
+        timing.with(|r| {
+            if r.producer_requested {
+                if let Some(owner)=&mut r.audio_producer {owner.status="DuplicateSessionClaim";return;}
+                r.audio_producer = Some(Box::new(match self.playback.as_ref().and_then(|p| p._worker.as_ref()) {
+                    Some(worker) => worker.prepare_native(&mut r.clock,r.run_id),
+                    None => crate::native_timing::audio_producer::Owner::unavailable("NoBufferedWorker"),
+                }));
+                r.audio_producer.as_mut().unwrap().associate_counters(r.raw_counters.as_ref());
+                if r.actual_storage_bytes()+crate::native_timing::AUX_RESERVE>crate::native_timing::BUDGET {
+                    r.audio_producer.as_mut().unwrap().status="AllocationBudgetExceeded";
+                }
+            }
+        });
+    }
     pub fn new(disabled: bool, capture: Option<PathBuf>) -> Self {
+        let _r13_memory = crate::allocation_census::Scope::new(6);
         let monitor = Arc::new(MonitorData::default());
         if capture.is_some() {
             monitor.samples.lock().unwrap().reserve(44100 * 2 * 30);
         }
-        let (playback, status) = if disabled {
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let silent = if std::env::var_os("LOOKING_GLASS_SAH_SILENT_AUDIO").is_some() {
+            let (mixer,source)=output::mixer();SAH_MIXER.with(|s|*s.borrow_mut()=Some(source));
+            Some((Some(Playback{_stream:None,mixer,_worker:None}),"Silent deterministic collision probe".into()))
+        }else{None};
+        #[cfg(not(all(feature="sim_maps_probe",not(target_os="vita"))))]
+        let silent:Option<(Option<Playback>,String)>=None;
+        let (playback, status) = if let Some(silent)=silent {silent} else if disabled {
             (None, "Sound disabled by launch option".into())
         } else {
             match Playback::open(monitor.clone(), capture.is_some()) {
@@ -685,17 +1826,24 @@ impl Audio {
         };
         Self {
             playback,
+            scene_presented: true,
             voice: None,
+            story_voices: BTreeMap::new(),
             music: None,
             emitters: Vec::new(),
             effects: Vec::new(),
             pending: Vec::new(),
             missing: BTreeSet::new(),
             cache_samples: 0,
+            limit_rejects: 0,
+            transient_decodes: 0,
+            prefetch_clips: 0,
+            prefetch_bytes: 0,
             retiring: Vec::new(),
             cues: BTreeMap::new(),
             room: 0.,
             acoustic_clock: 0.,
+            static_cache: block::settings().static_cache.then(|| Box::new(static_cache::Cache::new())),
             submerged: false,
             last_sanity: None,
             reaction_gate: reaction::Gate::default(),
@@ -706,6 +1854,7 @@ impl Audio {
             resolved: 0,
             clips: vec![None; 4],
             world_clips: BTreeMap::new(),
+            player_cache: PlayerCache::default(),
             settings: std::fs::read_to_string(settings_path())
                 .map(|s| Settings::parse(&s))
                 .unwrap_or_default(),
@@ -722,13 +1871,41 @@ impl Audio {
             landings: 0,
         }
     }
-    pub fn load(&mut self, assets: &mut Assets, name: &str, map: &Bsp) {
+    pub fn load(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) {
+        let _r13_memory = crate::allocation_census::Scope::new(6);
+        self.release_level();
+        let started = std::time::Instant::now();
+        if self.playback.is_none() {
+            audio_memory(&format!("level:{name}:disabled"), self.cache_samples, self.player_pcm(), false);
+            return;
+        }
+        if let Err(e) = self.load_inner(assets, name, map, knife_available) {
+            eprintln!("Audio level error in {name}: {e:#}");
+            self.status = "Some level audio could not be loaded".into();
+        }
+        audio_memory(&format!("level:{name}"), self.cache_samples, self.player_pcm(), false);
+        eprintln!("[lg/audio-load] level={name} elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+    }
+    /// The same level boundary as load(), before destination scene construction.
+    /// Keep the output/mixer, settings and paused retiring music for the normal fade.
+    pub(crate) fn release_level(&mut self) {
+        game_stage(5);
+        let _stage=UpdateStage;
         self.stop_voice();
+        self.story_voices.clear();
+        if let Some(cache) = &mut self.static_cache { cache.reset(); }
+        if let Some(client) = self.playback.as_mut().and_then(|p| p.mixer.acoustics.as_mut()) { client.reset(); }
         self.retire_music();
+        self.scene_presented = false;
+        for old in &self.retiring { old.sink.pause(); }
         self.world_sounds = world::State::default();
         self.pending.clear();
         self.missing.clear();
         self.cache_samples = 0;
+        self.limit_rejects = 0;
+        self.transient_decodes = 0;
+        self.prefetch_clips = 0;
+        self.prefetch_bytes = 0;
         self.last_sanity = None;
         self.reaction_gate = reaction::Gate::default();
         self.reaction = None;
@@ -740,101 +1917,106 @@ impl Audio {
         self.effects.clear();
         self.clips = vec![None; 4];
         self.world_clips.clear();
+        // Keep self.player_cache resident across map loads.
         self.stride = 0.;
         self.fade_elapsed = 0.;
         self.swim_clock = 0.;
-        if self.playback.is_none() {
-            return;
-        }
-        if let Err(e) = self.load_inner(assets, name, map) {
-            eprintln!("Audio level error in {name}: {e:#}");
-            self.status = "Some level audio could not be loaded".into();
-        }
     }
-    fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp) -> Result<()> {
+    fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) -> Result<()> {
         let spec = level_spec(assets, name, map)?;
         let mut failures = 0;
         self.cues = spec.music;
         self.mood(assets, "normal")?;
-        let playback = self.playback.as_ref().unwrap();
+        self.player_cache.ensure(name, block::settings().player_prefetch, |path| {
+            assets.read(path).and_then(decode_clip).ok()
+        });
         let mut cache: BTreeMap<String, Option<Clip>> = BTreeMap::new();
         let mut cache_samples = 0;
+        #[cfg(feature = "vita_renderer")]
+        let summary_only = crate::render::vita_renderer::config().load_audio_summary_only;
+        #[cfg(not(feature = "vita_renderer"))]
+        let summary_only = false;
         let mut alice_sounds = events::Model::load(assets, "models/alice.tik")?;
         alice_sounds.retain(&crate::character::CLIPS.map(crate::character::sound_alias));
-        for path in spec
-            .speakers
-            .iter()
-            .map(|s| s.path.as_str())
+        let combat = if block::settings().combat_preload { combat_preload(map) } else { Vec::new() };
+        // Preload authored emitters and core player cues. Global enemy/weapon
+        // libraries belong to unrelated levels too; prepare() resolves those on
+        // actual requests, retaining them only while the same 24 MiB budget fits.
+        for path in PICKUP_EFFECTS.iter().copied()
+            .chain(spec.speakers.iter().map(|s| s.path.as_str()))
             .chain(EFFECTS)
             .chain(alice_sounds.paths())
-            .chain(EXTRA_EFFECTS.iter().copied())
-            .chain(WORLD_EFFECTS.iter().copied())
-            .chain(crate::dice::SOUNDS)
-            .chain(crate::beyond::SOUNDS)
-            .chain(crate::ladybug::SOUNDS)
             .chain(
                 map.entities
                     .iter()
                     .filter_map(|e| e.get("sound_move").map(String::as_str)),
             )
+            .chain(combat.iter().copied())
         {
             if cache.contains_key(path) {
                 continue;
             }
-            let result = assets.read(path).and_then(decode_clip).and_then(|clip| {
+            let (decoded, from_player) = if let Some(clip) = self.player_cache.get(path) {
+                (Ok(clip.clone()), true)
+            } else {
+                (assets.read(path).and_then(decode_clip), false)
+            };
+            let result = decoded.and_then(|clip| {
                 ensure!(
-                    cache_samples + clip.samples.len() <= 32_000_000,
+                    cache_samples + clip.samples.len() <= CACHE_SAMPLES,
                     "Level audio cache limit reached"
                 );
                 cache_samples += clip.samples.len();
+                if !summary_only {
+                    audio_memory(&format!("preload:{path}"), cache_samples,
+                        self.player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
+                }
                 Ok(clip)
             });
             match result {
                 Ok(clip) => {
+                    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                    if !from_player {
+                        proof::decode("preload", path, &clip.samples);
+                    }
+                    let _ = from_player;
                     cache.insert(path.into(), Some(clip));
                 }
                 Err(e) => {
                     failures += 1;
+                    if e.to_string().contains("cache limit") {
+                        self.limit_rejects += 1;
+                    }
                     eprintln!("Sound unavailable: {path}: {e:#}");
                     cache.insert(path.into(), None);
+                    // Pickup misses must never retry a decode during play.
+                    // Other level sounds retain their existing fallback policy.
+                    if PICKUP_EFFECTS.contains(&path) { self.missing.insert(path.into()); }
                 }
             }
         }
+        let mut named = NamedPrefetch::for_map(name, block::settings().named_prefetch, knife_available);
+        if block::settings().cue_prefetch {
+            let (clips, bytes) = prefetch_level_clips(
+                assets, name, map, &self.player_cache, &mut cache, &mut cache_samples, PREFETCH_BYTES,
+                block::settings().level_cues_extra, &mut named,
+            );
+            self.prefetch_clips = clips;
+            self.prefetch_bytes = bytes;
+            println!(
+                "[lg/audio-prefetch] map={name} clips={clips} bytes={bytes} cap_bytes={PREFETCH_BYTES} cache_bytes={}",
+                cache_samples * std::mem::size_of::<f32>()
+            );
+        }
+        named.finish(name, &self.player_cache, &mut cache, &mut cache_samples, |path| {
+            assets.read(path).and_then(decode_clip).ok()
+        });
         self.cache_samples = cache_samples;
         self.world_clips = cache
             .iter()
             .filter_map(|(path, clip)| clip.clone().map(|c| (path.clone(), c)))
             .collect();
-        for speaker in spec.speakers {
-            if let Some(clip) = cache.get(&speaker.path).and_then(Clone::clone) {
-                let sink = playback.sink();
-                sink.set_volume(0.);
-                let pan = Pan::new();
-                let acoustics = acoustics::Controls::new();
-                if !speaker.random {
-                    sink.append(acoustics::Filter::new(
-                        Pcm {
-                            clip: clip.clone(),
-                            index: 0,
-                            looping: true,
-                            pan: pan.clone(),
-                        },
-                        acoustics.clone(),
-                    ));
-                }
-                let remaining =
-                    speaker.delay.0 + random(&mut self.rng) * (speaker.delay.1 - speaker.delay.0);
-                self.emitters.push(Emitter {
-                    spec: speaker,
-                    clip,
-                    pan,
-                    sink,
-                    remaining,
-                    acoustics,
-                    obstruction: 0.,
-                });
-            }
-        }
+        self.add_speakers(spec.speakers, &cache);
         self.clips = EFFECTS
             .iter()
             .map(|p| cache.get(*p).and_then(Clone::clone))
@@ -851,6 +2033,48 @@ impl Audio {
         );
         Ok(())
     }
+    /// One paused sink per map speaker; character speech is never ambience.
+    fn add_speakers(&mut self, speakers: Vec<Speaker>, cache: &BTreeMap<String, Option<Clip>>) {
+        for speaker in speakers {
+            if let Some(clip) = cache.get(&speaker.path).and_then(Clone::clone) {
+                let Some(playback) = self.playback.as_ref() else { return };
+                let sink = playback.sink();
+                if !speech(&speaker.path) {
+                    sink.set_ambient();
+                }
+                sink.pause();
+                sink.set_volume(0.);
+                let pan = Pan::new();
+                let acoustics = acoustics::Controls::new();
+                if !speaker.random {
+                    sink.append_effect(Pcm {
+                            clip: clip.clone(),
+                            index: 0,
+                            looping: true,
+                            pan: pan.clone(),
+                        }, acoustics.clone());
+                }
+                let remaining =
+                    speaker.delay.0 + random(&mut self.rng) * (speaker.delay.1 - speaker.delay.0);
+                self.emitters.push(Emitter {
+                    spec: speaker,
+                    clip,
+                    pan,
+                    sink,
+                    remaining,
+                    acoustics,
+                    obstruction: 0.,
+                });
+            }
+        }
+    }
+    /// Called only after the viewer has yielded a complete world/HUD frame.
+    pub fn scene_presented(&mut self) {
+        if !self.scene_presented {
+            self.scene_presented = true;
+            eprintln!("[lg/audio-load] scene_presented=true level_sinks_ready=true");
+        }
+    }
     pub fn update(&mut self, dt: f32, listener: Vec3, yaw: f32, paused: bool, voice_paused: bool) {
         self.update_clocks(dt, dt, listener, yaw, paused, voice_paused);
     }
@@ -863,6 +2087,9 @@ impl Audio {
         paused: bool,
         voice_paused: bool,
     ) {
+        game_stage(1);
+        let _stage=UpdateStage;
+        let paused = paused || !self.scene_presented;
         let dt = if paused { 0. } else { dt.clamp(0., 0.25) };
         let world_dt = world_dt.clamp(0., dt);
         self.fade_elapsed += dt;
@@ -930,15 +2157,12 @@ impl Audio {
                         && e.sink.empty()
                         && attenuation > 0.001
                     {
-                        e.sink.append(acoustics::Filter::new(
-                            Pcm {
+                        e.sink.append_effect(Pcm {
                                 clip: e.clip.clone(),
                                 index: 0,
                                 looping: false,
                                 pan: e.pan.clone(),
-                            },
-                            e.acoustics.clone(),
-                        ));
+                            }, e.acoustics.clone());
                     }
                 }
             }
@@ -1006,22 +2230,8 @@ impl Audio {
             self.world_effect("sound/character/alice/gasp1.wav");
         }
     }
-    pub fn weapon_effect(&mut self, path: &str) {
-        self.world_effect(path);
-    }
     pub fn world_effect(&mut self, path: &str) {
         self.queue(path, None, 1.);
-    }
-    pub fn feedback(&mut self, feedback: &crate::combat::Feedback) {
-        for (path, origin) in &feedback.cue_sounds {
-            self.world_effect_at(path, *origin);
-        }
-        for path in &feedback.sounds {
-            self.world_effect(path);
-        }
-        for (path, origin) in &feedback.spatial_sounds {
-            self.world_effect_at(path, *origin);
-        }
     }
     pub fn world_effect_at(&mut self, path: &str, origin: Vec3) {
         self.queue(path, Some(origin), 1.);
@@ -1058,28 +2268,51 @@ impl Audio {
     pub fn prepare(
         &mut self,
         assets: &mut Assets,
-        world: &World,
+        world: &impl AcousticWorld,
         listener: Vec3,
         submerged: bool,
         dt: f32,
     ) {
+        let _census = crate::phase_census::span(crate::phase_census::Region::AudioPrepare);
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Audio);
+        crate::phase_census::scene(world.acoustic_scene_key());
+        game_stage(4);
+        let _stage=UpdateStage;
         if self.playback.is_none() {
             self.pending.clear();
             return;
         }
         self.submerged = submerged;
-        for request in std::mem::take(&mut self.pending) {
+        let mut pending = std::mem::take(&mut self.pending);
+        for request in pending.drain(..) {
+            if let Some(clip) = self.player_cache.get(&request.path).cloned() {
+                self.resolved += u64::from(self.play_clip(clip, &request));
+                continue;
+            }
             if !self.world_clips.contains_key(&request.path)
                 && !self.missing.contains(&request.path)
             {
-                match assets.read(&request.path).and_then(decode_clip) {
+                let late = crate::spike_log::on().then(std::time::Instant::now);
+                let decoded = assets.read(&request.path).and_then(decode_clip);
+                if let Some(start) = late {
+                    crate::spike_log::late(crate::spike_log::AUDIO_CLIP, start.elapsed().as_secs_f64() * 1000.,
+                        Some(&request.path), decoded.as_ref().ok().map(|c| c.samples.len() * 4));
+                }
+                match decoded {
                     Ok(clip) => {
-                        if self.cache_samples + clip.samples.len() > 32_000_000 {
+                        if self.cache_samples + clip.samples.len() > CACHE_SAMPLES {
+                            // Over the cap the clip still plays, from a transient
+                            // allocation owned by its sink; count the attempt,
+                            // it can never become resident.
+                            self.transient_decodes += 1;
                             self.resolved += u64::from(self.play_clip(clip, &request));
                             continue;
                         }
                         self.cache_samples += clip.samples.len();
+                        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                        proof::decode("runtime", &request.path, &clip.samples);
                         self.world_clips.insert(request.path.clone(), clip);
+                        audio_memory(&format!("runtime:{}", request.path), self.cache_samples, self.player_pcm(), true);
                     }
                     Err(error) => {
                         eprintln!("Requested audio unavailable: {}: {error:#}", request.path);
@@ -1093,13 +2326,63 @@ impl Audio {
                 self.resolved += u64::from(self.play_clip(clip, &request));
             }
         }
+        self.pending = pending;
+        if self.static_cache.is_some() {
+            self.prepare_cached_acoustics(world, listener, submerged, dt);
+            return;
+        }
+        // Decide once for this preparation pass. The synchronous kernel has no
+        // optional-client branch per trace, and never takes/restores client state.
+        let offmain = self.playback.as_ref().is_some_and(|p| p._worker.is_some() && p.mixer.acoustics.is_some());
+        if !offmain {
+            self.prepare_acoustics(listener, submerged, dt, |a,b| world.audio_sweep(a,b));
+            return;
+        }
+        let mut client = self.playback.as_mut().and_then(|p| p.mixer.acoustics.take());
+        if let Some(c) = &mut client {
+            c.begin(world);
+            if self.acoustic_clock - dt <= 0. {
+                acoustics::room_with(listener, |a,b| c.query(a,b));
+                for e in &self.emitters {
+                    if e.spec.origin.distance(listener) < e.spec.radius * 4. {
+                        acoustics::obstruction_with(listener,e.spec.origin,|a,b| c.query(a,b));
+                    }
+                }
+            }
+            for e in self.effects.iter().chain(self.reaction.iter()).chain(self.loops.values().map(|l| &l.effect)) {
+                if let Some(p) = e.origin { acoustics::obstruction_with(listener,p,|a,b| c.query(a,b)); }
+            }
+            c.execute();
+        }
+        if let Some(c) = client.as_mut() {
+            self.prepare_acoustics(listener, submerged, dt, |a,b| c.complete(world,a,b));
+        } else {
+            self.prepare_acoustics(listener, submerged, dt, |a,b| world.audio_sweep(a,b));
+        }
+        if let Some(p) = &mut self.playback { p.mixer.acoustics = client; }
+    }
+    fn prepare_cached_acoustics(&mut self, world: &impl AcousticWorld, listener: Vec3, submerged: bool, dt: f32) {
+        // Move ownership without allocating; the generic kernel keeps the same ray order.
+        let mut cache = self.static_cache.take().unwrap();
+        cache.begin(world);
+        self.prepare_acoustics(listener, submerged, dt, |a,b| cache.sweep(world,a,b));
+        self.static_cache = Some(cache);
+    }
+    fn prepare_acoustics(&mut self, listener:Vec3, submerged:bool, dt:f32,
+        mut sweep: impl FnMut(Vec3,Vec3)->crate::collision::Trace) {
+        let _census = crate::phase_census::span(crate::phase_census::Region::Acoustics);
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Audio);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        SAH_MIXER.with(|s|{if let Some(s)=s.borrow_mut().as_mut(){for _ in 0..(dt*44100.*2.)as usize{let sample=s.next().unwrap_or(0.);proof::mix_sample(sample);}}});
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        proof::mix_end();
         self.acoustic_clock -= dt;
         if self.acoustic_clock <= 0. {
             self.acoustic_clock = 0.1;
-            self.room = acoustics::room(world, listener);
+            self.room = acoustics::room_with(listener, |a,b| { crate::phase_census::query(0,a,b); sweep(a,b) });
             for e in &mut self.emitters {
                 let target = if e.spec.origin.distance(listener) < e.spec.radius * 4. {
-                    acoustics::obstruction(world, listener, e.spec.origin)
+                    acoustics::obstruction_with(listener, e.spec.origin, |a,b| { crate::phase_census::query(1,a,b); sweep(a,b) })
                 } else {
                     0.
                 };
@@ -1117,7 +2400,7 @@ impl Audio {
         {
             let target = e
                 .origin
-                .map_or(0., |p| acoustics::obstruction(world, listener, p));
+                .map_or(0., |p| acoustics::obstruction_with(listener, p, |a,b| { crate::phase_census::query(2,a,b); sweep(a,b) }));
             e.obstruction += (target - e.obstruction) * (1. - (-dt * 12.).exp());
             e.acoustics.set(e.obstruction, submerged, self.room);
         }
@@ -1125,11 +2408,11 @@ impl Audio {
     pub fn world(
         &mut self,
         assets: &mut Assets,
-        interactions: &crate::interaction::Interactions,
-        mut loops: Vec<LoopCue>,
+        clocks: Vec<world::Clock>,
+        mood: Option<&str>,
+        loops: Vec<LoopCue>,
     ) {
-        let clocks = world::collect(interactions, &mut loops);
-        if let Some(mood) = interactions.levels.iter().find_map(|s| s.ctl.music_mood()) {
+        if let Some(mood) = mood {
             if let Err(e) = self.mood(assets, mood) { eprintln!("Scene music unavailable: {e:#}"); }
         }
         for (path, origin) in self.world_sounds.update(clocks) {
@@ -1173,11 +2456,8 @@ impl Audio {
                 l.effect.origin = Some(cue.origin);
                 continue;
             }
-            let clip = if let Some(clip) = self.world_clips.get(cue.path) {
-                Some(clip.clone())
-            } else {
-                assets.read(cue.path).and_then(decode_clip).ok()
-            };
+            let clip = looping_clip(assets, cue.path, &mut self.cache_samples, &self.player_cache,
+                &mut self.world_clips, block::settings().loop_resident);
             if let Some(clip) = clip {
                 let index = cue
                     .clock
@@ -1187,15 +2467,13 @@ impl Audio {
                 sink.set_volume(0.);
                 let pan = Pan::new();
                 let acoustics = acoustics::Controls::new();
-                sink.append(acoustics::Filter::new(
-                    Pcm {
-                        clip,
-                        index,
-                        looping: true,
-                        pan: pan.clone(),
-                    },
-                    acoustics.clone(),
-                ));
+                let pcm = Pcm { clip, index, looping: true, pan: pan.clone() };
+                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                {
+                    proof::named_enqueue(cue.path, &pcm, Some(cue.origin), volume, Some(cue.id));
+                    proof::player_enqueue(cue.path, &pcm, Some(cue.origin), volume, Some(cue.id));
+                }
+                sink.append_effect(pcm, acoustics.clone());
                 self.loops.insert(
                     cue.id,
                     Loop {
@@ -1244,18 +2522,25 @@ impl Audio {
         if swimming && sanity > 0. {
             if self.swim_bed.is_none() {
                 if let Some(playback) = &self.playback {
-                    if let Ok(clip) = assets
-                        .read("sound/character/alice/swimloop.wav")
-                        .and_then(decode_clip)
-                    {
+                    if let Some(clip) = looping_clip(
+                        assets,
+                        "sound/character/alice/swimloop.wav",
+                        &mut self.cache_samples,
+                        &self.player_cache,
+                        &mut self.world_clips,
+                        block::settings().loop_resident,
+                    ) {
                         let sink = playback.sink();
                         sink.set_volume(0.);
-                        sink.append(Pcm {
+                        let pcm = Pcm {
                             clip,
                             index: 0,
                             looping: true,
                             pan: Pan::new(),
-                        });
+                        };
+                        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                        proof::player_enqueue("sound/character/alice/swimloop.wav", &pcm, None, 0.24, None);
+                        sink.append(pcm);
                         self.swim_bed = Some(sink);
                     }
                 }
@@ -1298,6 +2583,8 @@ impl Audio {
         };
         let bytes = assets.read(&cue.path)?;
         let sink = playback.sink();
+        sink.set_music();
+        sink.pause();
         sink.set_volume(0.);
         if cue.looping {
             sink.append(Decoder::new_looped(Cursor::new(bytes))?);
@@ -1318,18 +2605,23 @@ impl Audio {
             sink.stop();
         }
     }
+    pub fn movie_position(&self, sink: &Sink) -> Duration {
+        let queued = self.playback.as_ref().filter(|p| p._worker.is_some())
+            .map_or(0, |p| p.mixer.metrics.queued_samples.load(Ordering::Relaxed));
+        sink.get_pos().saturating_sub(Duration::from_secs_f64(queued as f64 / 88200.))
+    }
     pub fn movie_sound(&self, assets: &mut Assets, path: &str) -> Result<Option<Sink>> {
         let Some(playback) = &self.playback else {
             return Ok(None);
         };
-        let sink = playback.sink();
+        let sink = playback.mixer.movie_sink();
         sink.pause();
         sink.set_volume(if self.settings.muted {
             0.
         } else {
             self.settings.effects
         });
-        sink.append(Decoder::new(Cursor::new(assets.read(path)?))?);
+        sink.append(movie_soundtrack(assets, path)?);
         Ok(Some(sink))
     }
     /// Menu cues use the existing output/mixer but continue while gameplay is paused.
@@ -1346,28 +2638,57 @@ impl Audio {
         sink.append(Decoder::new(Cursor::new(bytes))?);
         Ok(Some(sink))
     }
+    pub(crate) fn install_story_voices(&mut self, story: &mut crate::story::Story, map: &str) {
+        #[cfg(feature = "vita_renderer")]
+        if let Some(cache) = story.prefetched_voices.take().filter(|_| self.playback.is_some()) {
+            self.story_voices = cache.install(map);
+        }
+        #[cfg(not(feature = "vita_renderer"))]
+        let _ = (story, map);
+    }
+
+    pub(crate) fn reload_story_voices(&mut self, assets: &mut Assets, map: &str) {
+        #[cfg(feature = "vita_renderer")]
+        if crate::render::vita_renderer::config().audio_voice_prefetch && self.playback.is_some() {
+            let _timing = crate::startup::Phase::new("rollback_story_load");
+            let mut story = crate::story::Story::load_with_voices(assets, map, true);
+            self.install_story_voices(&mut story, map);
+        }
+        #[cfg(not(feature = "vita_renderer"))]
+        let _ = (assets, map);
+    }
+
     pub fn speak_from(&mut self, assets: &mut Assets, path: &str, seconds: f32) {
         self.stop_voice();
         let Some(playback) = &self.playback else {
             return;
         };
-        match assets
-            .read(path)
-            .and_then(|b| Ok(Decoder::new(Cursor::new(b))?))
-        {
-            Ok(clip) => {
-                let sink = playback.sink();
-                sink.set_volume(if self.settings.muted {
-                    0.
-                } else {
-                    self.settings.effects
-                });
-                sink.append(clip.skip_duration(Duration::from_secs_f32(seconds.max(0.))));
-                self.voice = Some(sink);
-                println!("Dialogue voice: {path}");
+        let started = crate::spike_log::on().then(std::time::Instant::now);
+        let offset = Duration::from_secs_f32(seconds.max(0.));
+        let cached = self.story_voices.get(path);
+        let decoder = if cached.is_none() {
+            match assets.read(path).and_then(|b| Ok(Decoder::new(Cursor::new(b))?)) {
+                Ok(decoder) => Some(decoder),
+                Err(e) => {
+                    eprintln!("Dialogue voice unavailable: {e:#}");
+                    return;
+                }
             }
-            Err(e) => eprintln!("Dialogue voice unavailable: {e:#}"),
+        } else {
+            None
+        };
+        let sink = playback.sink();
+        sink.set_volume(if self.settings.muted { 0. } else { self.settings.effects });
+        if let Some(clip) = cached {
+            sink.append(clip.clone().skip_duration(offset));
+        } else if let Some(decoder) = decoder {
+            sink.append(decoder.skip_duration(offset));
         }
+        self.voice = Some(sink);
+        if let Some(started) = started {
+            crate::spike_log::voice(path, cached.is_some(), started.elapsed());
+        }
+        println!("Dialogue voice: {path}");
     }
     fn play_effect(&mut self, index: usize) {
         if let Some(path) = EFFECTS.get(index) {
@@ -1401,15 +2722,13 @@ impl Audio {
         let pan = Pan::new();
         let acoustics = acoustics::Controls::new();
         acoustics.set(0., self.submerged, self.room);
-        sink.append(acoustics::Filter::new(
-            Pcm {
-                clip,
-                index: 0,
-                looping: false,
-                pan: pan.clone(),
-            },
-            acoustics.clone(),
-        ));
+        let pcm = Pcm { clip, index: 0, looping: false, pan: pan.clone() };
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        {
+            proof::named_enqueue(&request.path, &pcm, request.origin, request.volume, None);
+            proof::player_enqueue(&request.path, &pcm, request.origin, request.volume, None);
+        }
+        sink.append_effect(pcm, acoustics.clone());
         let effect = Effect {
             sink,
             pan,
@@ -1426,6 +2745,7 @@ impl Audio {
         true
     }
     pub fn finish(&mut self) -> Result<()> {
+        if let Some(cache) = &mut self.static_cache { cache.reset(); }
         self.stop_voice();
         self.music = None;
         self.retiring.clear();
@@ -1437,7 +2757,7 @@ impl Audio {
         self.playback = None;
         let count = self.monitor.count.load(Ordering::Relaxed);
         let peak = f32::from_bits(self.monitor.peak.load(Ordering::Relaxed));
-        println!("Audio output: {} stereo frames consumed, peak {:.4}; {} footsteps, {} jumps, {} landings",count/2,peak,self.steps,self.jumps,self.landings);
+        println!("Audio output: {} stereo frames mixed, peak {:.4}; {} footsteps, {} jumps, {} landings",count/2,peak,self.steps,self.jumps,self.landings);
         if let Some(path) = &self.capture {
             let samples = self.monitor.samples.lock().unwrap();
             ensure!(
@@ -1525,7 +2845,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
     );
     refs.extend(EXTRA_EFFECTS.iter().map(|s| s.to_string()));
     refs.extend(crate::beyond::SOUNDS.map(String::from));
-    refs.extend(WORLD_EFFECTS.iter().map(|s| s.to_string()));
+    refs.extend(WORLD_EFFECTS.iter().chain(PICKUP_EFFECTS).map(|s| s.to_string()));
     refs.extend(crate::dice::SOUNDS.map(String::from));
     refs.extend(crate::ladybug::SOUNDS.map(String::from));
     let mut missing = Vec::new();
@@ -1568,7 +2888,8 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
         "This session has no usable audio output device"
     );
     audio.settings = Settings::default(); // Does not save/alter the user's preferences.
-    audio.load(assets, name, &map);
+    audio.load(assets, name, &map, false);
+    audio.scene_presented();
     let (eye, yaw) = map.spawn();
     let world = World::from_bsp(&map)?;
     let model = events::Model::load(assets, "models/alice.tik")?;
@@ -1727,7 +3048,8 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
         }
         if tick == 160 && name == "skool1" {
             let next = Bsp::parse(&assets.read("maps/skool2.bsp")?)?;
-            audio.load(assets, "skool2", &next);
+            audio.load(assets, "skool2", &next, false);
+            audio.scene_presented();
         }
         audio.prepare(assets, &world, eye, (200..240).contains(&tick), 0.05);
         audio.update(0.05, eye, yaw, (120..140).contains(&tick), false);
@@ -1794,8 +3116,841 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Exercise production level sinks/mixer with the Vita-sized callback, without
+    /// a hardware device. Wall-clock scheduling and Vita CPU cost remain unmodeled.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA and an idle timing host"]
+    fn loading_callback_model() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        use std::time::Instant;
+        let root = std::path::PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        let map = Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
+        for phase in ["new-game", "load-save", "chapters-village"] {
+            let mut audio = Audio::new(true, None);
+            let (mixer, source) = output::mixer();
+            audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+            let mut monitor = Monitor { source, data: audio.monitor.clone(),
+                block: Vec::with_capacity(1024), record: false };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate = stop.clone();
+            let worker = std::thread::spawn(move || {
+                let mut durations = Vec::new();
+                while !gate.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    for _ in 0..1024 {
+                        let sample = monitor.next().unwrap();
+                        std::hint::black_box(if sample.is_finite() { (sample.clamp(-1., 1.) * 32768.) as i16 } else { 0 });
+                    }
+                    durations.push(start.elapsed().as_secs_f64() * 1000.);
+                    std::thread::sleep(Duration::from_micros(11610));
+                }
+                durations
+            });
+            audio.load(&mut assets, "gvillage", &map, false);
+            audio.update(0.1, Vec3::ZERO, 0., false, false);
+            assert!(!audio.scene_presented);
+            assert!(audio.music.as_ref().unwrap().0.is_paused());
+            assert!(audio.emitters.iter().all(|e| e.sink.is_paused()));
+            // Capture at least a second of the paused loading mixer after setup.
+            std::thread::sleep(Duration::from_millis(1100));
+            stop.store(true, Ordering::Relaxed);
+            let mut times = worker.join().unwrap();
+            times.sort_by(f64::total_cmp);
+            let n = times.len();
+            let max = times[n-1];
+            println!("AUDIO_LOAD_MODEL phase={phase} samples={n} p50_ms={:.6} p95_ms={:.6} max_ms={max:.6} budget_ms=11.610 console_estimate=false",
+                times[n/2], times[(n-1)*95/100]);
+            assert!(max < 11.610, "host loading callback exceeded the Vita-sized block");
+            audio.scene_presented();
+            audio.update(0.1, Vec3::ZERO, 0., false, false);
+            assert!(!audio.music.as_ref().unwrap().0.is_paused());
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA and an idle timing host"]
+    fn realtime_village_model() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        use std::time::Instant;
+        let root=std::path::PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets=Assets::open(&root)?;
+        let map=Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
+        let world=World::from_bsp(&map)?;
+        let mut audio=Audio::new(true,None);
+        let (mixer,source)=output::mixer();
+        let metrics=mixer.metrics.clone();
+        let monitor=Monitor{source,data:audio.monitor.clone(),block:Vec::with_capacity(1024),record:false};
+        let (producer,mut callback)=output::buffered(monitor,metrics.clone())?;
+        audio.playback=Some(Playback{_stream:None,mixer,_worker:Some(producer)});
+        let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));let end=stop.clone();
+        let phase=Arc::new(AtomicU32::new(0));let label=phase.clone();
+        let reader=std::thread::spawn(move||{
+            let block=Duration::from_secs_f64(512./44100.);
+            let mut deadline=Instant::now();let mut rows=Vec::new();
+            while !end.load(Ordering::Acquire) {
+                let phase=label.load(Ordering::Acquire);let start=Instant::now();
+                for _ in 0..1024 {let sample=callback.next().unwrap();std::hint::black_box(if sample.is_finite(){(sample.clamp(-1.,1.)*32768.) as i16}else{0});}
+                rows.push((phase,start.elapsed().as_secs_f64()*1000.));
+                deadline+=block;if let Some(wait)=deadline.checked_duration_since(Instant::now()){std::thread::sleep(wait);}
+            }
+            rows
+        });
+        audio.load(&mut assets,"gvillage",&map, false);
+        assert_eq!(audio.emitters.len(),20);
+        std::thread::sleep(Duration::from_millis(1100));
+        audio.scene_presented();let eye=vec3(-4144.,6120.,280.);
+        let mut frame_times=Vec::new();
+        for (id,paused) in [(1,false),(2,true),(3,false)] {
+            phase.store(id,Ordering::Release);
+            for frame in 0..90 {
+                let start=Instant::now();
+                audio.prepare(&mut assets,&world,eye,false,1./30.);
+                audio.update_clocks(1./30.,1./30.,eye,0.,paused,false);
+                if !paused && frame%15==0 {audio.movement(8.,true,false,false);}
+                frame_times.push(start.elapsed().as_secs_f64()*1000.);
+                std::thread::sleep(Duration::from_secs_f64(1./30.));
+            }
+        }
+        stop.store(true,Ordering::Release);let rows=reader.join().unwrap();
+        for (id,name) in [(0,"loading"),(1,"resume"),(2,"pause"),(3,"resume-again")] {
+            let mut times:Vec<_>=rows.iter().filter(|(phase,_)|*phase==id).map(|(_,ms)|*ms).collect();
+            times.sort_by(f64::total_cmp);let n=times.len();assert!(n>=80);
+            println!("AUDIO_REALTIME_MODEL phase={name} n={n} callback_p50_ms={:.6} callback_p95_ms={:.6} callback_max_ms={:.6} game_audio_lock_attempts=0 game_audio_lock_wait_max_us=0",times[n/2],times[(n-1)*95/100],times[n-1]);
+            assert!(times[n-1]<11.610);
+        }
+        frame_times.sort_by(f64::total_cmp);
+        println!("AUDIO_REALTIME_MODEL game_audio_update_p50_ms={:.6} game_audio_update_p95_ms={:.6} game_audio_update_max_ms={:.6} emitters=20 player_effect_cache=22",frame_times[frame_times.len()/2],frame_times[(frame_times.len()-1)*95/100],frame_times[frame_times.len()-1]);
+        audio.finish()?;
+        Ok(())
+    }
+    /// Identical village emitter set, listener, cadence and deterministic player
+    /// footsteps for A/B; no device scheduling or game simulation is involved.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA and an idle timing host"]
+    fn mix_profile() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        use std::time::Instant;
+        let root=PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets=Assets::open(&root)?;
+        let map=Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
+        let world=World::from_bsp(&map)?;
+        let mut audio=Audio::new(true,None);
+        let (mixer,source)=output::mixer();
+        audio.playback=Some(Playback{_stream:None,mixer,_worker:None});
+        let mut monitor=Monitor{source,data:audio.monitor.clone(),block:Vec::with_capacity(1024),record:false};
+        audio.load(&mut assets,"gvillage",&map, false);
+        assert_eq!(audio.emitters.len(),20);
+        audio.scene_presented();
+        let eye=vec3(-4144.,6120.,280.);
+        let mut times=Vec::new();
+        let mut stages:[Vec<f64>;7]=std::array::from_fn(|_|Vec::new());
+        for block in 0..1800 {
+            if block%3==0 {
+                audio.prepare(&mut assets,&world,eye,false,512.*3./44100.);
+                audio.update(512.*3./44100.,eye,0.,false,false);
+                if block%45==0 {audio.movement(80.,true,false,false);}
+            }
+            let start=Instant::now();
+            for _ in 0..1024 { std::hint::black_box(monitor.next()); }
+            if block>=90 {let total=start.elapsed().as_secs_f64()*1000.;times.push(total);let mut costs=block::costs();costs[5]=(total-costs.iter().sum::<f64>()).max(0.);for (dst,v) in stages.iter_mut().zip(costs){dst.push(v);}}
+        }
+        times.sort_by(f64::total_cmp);let n=times.len();
+        println!("MIX_PROFILE n={n} p50_ms={:.6} p95_ms={:.6} max_ms={:.6} emitters=20 simulated_seconds={:.3}",times[n/2],times[(n-1)*95/100],times[n-1],1800.*512./44100.);
+        for (name,values) in block::STAGES.iter().zip(stages.iter_mut()){values.sort_by(f64::total_cmp);let n=values.len();println!("MIX_EXCLUSIVE stage={name} p50_ms={:.6} p95_ms={:.6} max_ms={:.6}",values[n/2],values[(n-1)*95/100],values[n-1]);}
+        // Differential, batched source stages: same village clips, no per-sample clocks.
+        for stage in 0..3 {
+            let mut sum=0.;
+            for e in &audio.emitters {
+                let pcm=Pcm{clip:e.clip.clone(),index:0,looping:true,pan:e.pan.clone()};
+                let mut source:Box<dyn Source<Item=f32>>=match stage {
+                    0=>Box::new(pcm),
+                    1=>Box::new(acoustics::Filter::new(pcm,e.acoustics.clone())),
+                    _=>Box::new(rodio::source::UniformSourceIterator::new(acoustics::Filter::new(pcm,e.acoustics.clone()),2,44100))
+                };
+                let start=Instant::now();
+                for _ in 0..1024*200 {std::hint::black_box(source.next());}
+                sum+=start.elapsed().as_secs_f64()*1000./200.;
+            }
+            println!("MIX_STAGE cumulative_stage={stage} all_emitters_ms={sum:.6}");
+        }
+        Ok(())
+    }
+    /// Level preload against the 24 MiB cache for every map in the archives,
+    /// under the audio config named by LOOKING_GLASS_TEST_AUDIO_CONFIG.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn all_maps_preload_budget() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        let mut maps = assets.maps();
+        maps.sort();
+        let config = block::settings();
+        let mut overflow = 0;
+        for name in &maps {
+            let map = match assets.read(&format!("maps/{name}.bsp")).and_then(|b| Bsp::parse(&b)) {
+                Ok(map) => map,
+                Err(e) => {
+                    println!("AUDIO_PRELOAD map={name} skipped=\"{e:#}\"");
+                    continue;
+                }
+            };
+            let mut audio = Audio::new(true, None);
+            let (mixer, _source) = output::mixer();
+            audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+            audio.load(&mut assets, name, &map, false);
+            for &path in PICKUP_EFFECTS {
+                ensure!(audio.world_clips.contains_key(path), "pickup cue was not preloaded: {name} {path}");
+                audio.queue(path, Some(Vec3::ZERO), 1.);
+            }
+            let samples_before = audio.cache_samples;
+            // Exercise the real runtime request path with all pickup cues; any
+            // missing preload would grow the cache/read+decode here.
+            audio.prepare(&mut assets, &World::fixture(&[]), Vec3::ZERO, false, 0.016);
+            ensure!(audio.cache_samples == samples_before, "pickup runtime decode on {name}");
+            let speech = audio.emitters.iter().filter(|e| speech(&e.spec.path)).count();
+            println!("AUDIO_PRELOAD map={name} preresample={} prefetch={} prefetch_clips={} prefetch_bytes={} cache_bytes={} cap_bytes={} limit_rejects={} unavailable_status=\"{}\" emitters={} speech_emitters={speech}",
+                config.preresample, config.cue_prefetch, audio.prefetch_clips, audio.prefetch_bytes,
+                audio.cache_samples * 4, CACHE_SAMPLES * 4, audio.limit_rejects, audio.status, audio.emitters.len());
+            overflow += audio.limit_rejects;
+        }
+        println!("AUDIO_PRELOAD_SUMMARY maps={} limit_rejects={overflow}", maps.len());
+        ensure!(overflow == 0, "level preload exceeded the audio cache");
+        Ok(())
+    }
+    /// Wall time of one level's audio load (default hedge3, LOOKING_GLASS_TEST_MAP), minimum and
+    /// median of seven loads, under the config named by LOOKING_GLASS_TEST_AUDIO_CONFIG. Run once
+    /// with `wav_direct_decode` off and once on to compare the decode share of the load.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA and an idle timing host"]
+    fn level_load_time() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let name = std::env::var("LOOKING_GLASS_TEST_MAP").unwrap_or_else(|_| "hedge3".into());
+        let mut assets = Assets::open(&root)?;
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let mut audio = Audio::new(true, None);
+            let (mixer, _source) = output::mixer();
+            audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+            let started = std::time::Instant::now();
+            audio.load(&mut assets, &name, &map, false);
+            times.push(started.elapsed().as_secs_f64() * 1000.);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("LEVEL_LOAD map={name} wav_direct={} min_ms={:.1} median_ms={:.1} max_ms={:.1}",
+            block::settings().wav_direct, times[0], times[3], times[6]);
+        Ok(())
+    }
+    /// A reissued looping cue (the measured cards_loop1 pattern: 33 new loop
+    /// voices over one fight) mixes to the same samples whether each voice decodes
+    /// again or clones the resident samples. The real mixer is pulled per frame.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn loop_reissue_mixed_samples_are_exact() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        let path = "sound/weapon/cards/cards_loop1.wav";
+        let (control, mut mixer) = output::mixer();
+        let frame = |mixer: &mut output::Mixer| {
+            let mut hash = Sha256::new();
+            for _ in 0..1470 {
+                let value = mixer.next().expect("mixer is endless");
+                hash.update(value.to_bits().to_le_bytes());
+            }
+            format!("{:x}", hash.finalize())
+        };
+        let play = |clip: Clip, sink: &Sink| {
+            sink.set_volume(0.);
+            sink.append(Pcm { clip, index: 0, looping: true, pan: Pan::new() });
+        };
+        let mut script = |assets: &mut Assets, retain: bool| {
+            let mut cache_samples = 0usize;
+            let mut world = BTreeMap::new();
+            let mut hashes = Vec::new();
+            for _ in 0..33 {
+                let clip = looping_clip(assets, path, &mut cache_samples, &PlayerCache::default(), &mut world, retain)
+                    .expect("cards_loop1 decodes");
+                let sink = control.sink();
+                play(clip, &sink);
+                hashes.push(frame(&mut mixer));
+                // The sink stops its voice when the next reissue replaces it.
+            }
+            (hashes, cache_samples, world.len())
+        };
+        let (off, off_samples, off_clips) = script(&mut assets, false);
+        let (on, on_samples, on_clips) = script(&mut assets, true);
+        ensure!(off_clips == 0 && off_samples == 0, "control retained a loop clip");
+        ensure!(on_clips == 1 && on_samples > 0, "residency did not retain one clip");
+        ensure!(off == on, "reissued-loop mixed samples differ with residency on");
+        let fresh = decode_clip(assets.read(path)?)?;
+        ensure!(on_samples == fresh.samples.len(), "resident size differs from a fresh decode");
+        Ok(())
+    }
+    /// Both clip candidates keep decoded samples byte-identical and bound memory.
+    /// Run with LOOKING_GLASS_TEST_DATA; it decodes hatter2's real cues.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn clip_residency_and_level_prefetch_are_sample_exact() -> Result<()> {
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        let map = Bsp::parse(&assets.read("maps/hatter2.bsp")?)?;
+
+        // The loop clip: the first decode is played even with residency off, only
+        // retention differs. With residency on one decode enters the cache and the
+        // second loop reuses the same allocation without growing the cache.
+        let path = "sound/weapon/cards/cards_loop1.wav";
+        let mut off_map = BTreeMap::new();
+        let mut off_samples = 0usize;
+        let player = PlayerCache::default();
+        let first = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, false).unwrap();
+        let second = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, false).unwrap();
+        ensure!(off_map.is_empty() && off_samples == 0, "off must not retain");
+        ensure!(first.samples[..] == second.samples[..] && first.rate == second.rate,
+            "loop playback samples differ between decodes");
+        let mut on_map = BTreeMap::new();
+        let mut on_samples = 0usize;
+        let retained = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, true).unwrap();
+        let reused = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, true).unwrap();
+        ensure!(on_samples == retained.samples.len() && on_map.len() == 1,
+            "residency did not retain exactly one clip");
+        ensure!(std::sync::Arc::ptr_eq(&retained.samples, &reused.samples),
+            "the second loop decoded again instead of reusing resident samples");
+        ensure!(retained.samples[..] == first.samples[..] && retained.rate == first.rate,
+            "resident loop samples differ from the control decode");
+
+        // Prefetch: a zero limit keeps the control path; the real limit adds the
+        // level's code cues and Hatter animation cues, bounded, without changing
+        // any decoded sample. The extra cues stay off, so this is the RC19 set.
+        let mut none = BTreeMap::new();
+        let mut none_samples = 0usize;
+        ensure!(prefetch_level_clips(&mut assets, "hatter2", &map, &player, &mut none, &mut none_samples, 0, false, &mut NamedPrefetch::default())
+            == (0, 0), "an empty limit prefetched clips");
+        let mut cache = BTreeMap::new();
+        let mut cache_samples = 0usize;
+        let (clips, bytes) = prefetch_level_clips(
+            &mut assets, "hatter2", &map, &player, &mut cache, &mut cache_samples, PREFETCH_BYTES, false, &mut NamedPrefetch::default());
+        ensure!(clips > 0 && bytes <= PREFETCH_BYTES, "prefetch exceeded its byte budget");
+        ensure!(cache_samples * 4 == bytes, "prefetch accounting differs from its byte sum");
+        for path in ["sound/ambience/special/clock_gong_2.wav",
+                     "sound/character/mad_hatter/attack_bitchslap.wav",
+                     "sound/character/mad_hatter/walk_cane.wav",
+                     "sound/character/alice/pain1.wav"] {
+            let resident = cache.get(path).and_then(Clone::clone).expect(path);
+            let decoded = decode_clip(assets.read(path)?)?;
+            ensure!(resident.samples[..] == decoded.samples[..] && resident.rate == decoded.rate,
+                "prefetched samples differ from a fresh decode: {path}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn combat_preload_lists_the_sounds_of_the_placed_enemy_kinds() {
+        let map = |models: &[(&str, &str)]| {
+            let mut map = crate::levels::synthetic::map();
+            map.entities = models.iter().map(|(class, model)| BTreeMap::from([
+                ("classname".to_string(), class.to_string()), ("model".to_string(), model.to_string())])).collect();
+            map
+        };
+        assert!(combat_preload(&map(&[])).is_empty());
+        assert!(combat_preload(&map(&[("Characters_BillTheLizard", "c_bill.tik")])).is_empty());
+        let mushrooms = combat_preload(&map(&[("Enemies_EvilMushroom", "c_evilmushroom.tik")]));
+        assert_eq!(mushrooms, COMBAT_EFFECTS);
+        // The potears2 cast: Ants, corporals, Ladybugs, roses, mushrooms and Bill.
+        let potears2 = combat_preload(&map(&[("Enemies_Army-Ant", "c_armyant.tik"), ("Enemies_Army-Ant-Corporal", "models/c_armyantcorp.tik"),
+            ("Enemies_Ladybug", "C_Ladybug.tik"), ("Enemies_BloodRose", "c_bloodrose.tik"), ("Characters_BillTheLizard", "c_bill.tik")]));
+        assert_eq!(potears2.len(), 7 + 7 + crate::ladybug::SOUNDS.len() + COMBAT_EFFECTS.len());
+        // Every sound the console loaded during the a2-04 fight is in the list.
+        for path in ["sound/character/army_ant/gunshot2.wav", "sound/character/army_ant/pain2.wav", "sound/weapon/knife/knife_hit_flesh1.wav",
+            "sound/character/army_ant/pain3.wav", "sound/character/army_ant/death1.wav", "sound/character/alice/pain1.wav",
+            "sound/character/army_ant/pain1.wav", "sound/character/alice/pain_strong1.wav", "sound/character/army_ant/death2.wav",
+            "sound/character/army_ant/death3.wav", "sound/character/ladybug/attack_bomb.wav", "sound/character/ladybug/acorn_explode.wav"] {
+            assert!(potears2.contains(&path), "{path}");
+        }
+        // The Ant tables are the ones the Ant plays: pain then death by variant, then its attack.
+        assert_eq!(crate::ant::sounds(false)[5], "sound/character/army_ant/death3.wav");
+        assert_eq!(crate::ant::sounds(true)[6], "sound/character/army_ant_corp/grenade.wav");
+        assert!(!block::settings().combat_preload, "off by default");
+    }
+    // `audio_level_cues_extra` leaves the RC19 cue list untouched; the measured list
+    // names only the kept maps' first-use clips, in measured order, and every other
+    // recorded map (sub-10 ms first-use cost, or no cache headroom) stays runtime.
+    #[test]
+    fn level_cues_stay_rc19_and_measured_cues_list_only_the_kept_maps() {
+        const MAPS: &[&str] = &["garden3", "gvillage", "tower1", "tower2", "tower3", "keep",
+                                "centipede1", "centipede2", "hatter1", "hatter2", "potears1",
+                                "skool2", "wchess1"];
+        // The RC19 cue list, byte for byte — only hatter2 names code cues.
+        for map in MAPS {
+            let rc19 = match *map {
+                "hatter2" => vec![
+                    "sound/ambience/special/clock_gong_2.wav",
+                    "sound/character/mad_hatter/death_malfunction.wav",
+                ],
+                _ => Vec::new(),
+            };
+            assert_eq!(level_cues(map), rc19, "{map} changed its RC19 cue list");
+        }
+        // The kept maps: every clip cost at least 10 ms on its measured first use
+        // and the map's device-measured cache peak plus the extras stays 4 MiB
+        // under the 24 MiB cap. The lists fix the measured first-use order.
+        assert_eq!(measured_level_cues("garden3"), [
+            "sound/ambience/special/marble1.wav",
+            "sound/ambience/special/quake1.wav",
+        ]);
+        assert_eq!(measured_level_cues("gvillage"), [
+            "sound/world/mover/roll_2.wav",
+            "sound/character/alice/pain_knockdown.wav",
+            "sound/world/mover/roll_1.wav",
+            "sound/character/cheshire_cat/appear.wav",
+        ]);
+        assert_eq!(measured_level_cues("tower1"), [
+            "sound/character/cheshire_cat/appear.wav",
+            "sound/character/cheshire_cat/disappear.wav",
+        ]);
+        assert_eq!(measured_level_cues("tower2"), [
+            "sound/character/cheshire_cat/appear.wav",
+            "sound/character/cheshire_cat/disappear.wav",
+        ]);
+        assert_eq!(measured_level_cues("tower3"), [
+            "sound/character/cheshire_cat/appear.wav",
+            "sound/ambience/special/fork_hit.wav",
+            "sound/character/cheshire_cat/disappear.wav",
+        ]);
+        assert_eq!(measured_level_cues("keep"),
+            ["sound/ambience/special/lift_end.wav"]);
+        // wchess1 keeps only quit_c (36.59 ms); its spike (7.66 ms) and knife
+        // click (4.90 ms) stay on the runtime path.
+        assert_eq!(measured_level_cues("wchess1"), ["sound/ui/quit_c.wav"]);
+        for map in ["garden3", "gvillage", "tower1", "tower2", "tower3", "keep", "wchess1"] {
+            let cues = measured_level_cues(map);
+            assert!(!cues.is_empty(), "{map} lost its measured clips");
+            for path in cues {
+                assert!(path.starts_with("sound/") && path.ends_with(".wav")
+                    && path.chars().all(|c| !c.is_ascii_uppercase()), "{path}");
+            }
+            assert!(cues.iter().collect::<BTreeSet<_>>().len() == cues.len(),
+                "{map} lists a clip twice");
+        }
+        // The dropped maps: every recorded first-use clip cost under 10 ms
+        // (hatter1 also has no cache headroom: peak 22,267,252 + 4,352).
+        for map in ["skool2", "centipede1", "centipede2", "hatter1", "hatter2", "potears1"] {
+            assert!(measured_level_cues(map).is_empty(), "{map} kept a sub-10 ms clip");
+        }
+        assert!(measured_level_cues("hedge3").is_empty() && measured_level_cues("jlair2").is_empty()
+            && measured_level_cues("funhouse").is_empty(),
+            "a map without budget headroom or the jabberwock loop gained clips");
+        assert!(!block::settings().level_cues_extra, "off by default");
+    }
+    // RC19 device cue-prefetch bytes per map ([lg/audio-prefetch], rc18/allmaps logs).
+    const DEVICE_PREFETCH_BYTES: &[(&str, usize)] = &[
+        ("garden3", 1586420), ("gvillage", 4071236), ("tower1", 1897560),
+        ("tower2", 1500120), ("tower3", 374788), ("keep", 6110604),
+        ("centipede1", 6275996), ("centipede2", 5627784), ("hatter1", 6286548),
+        ("hatter2", 6265468), ("potears1", 6273740), ("skool2", 6147624),
+        ("wchess1", 6070940),
+    ];
+    // The recorded first-use clips of the RC18/RC19 device logs, kept and dropped
+    // ones alike (map, clips in measured first-use order): the workload every
+    // recorded map pays for when the prefetch key is off.
+    const RECORDED_FIRST_USE_CLIPS: &[(&str, &[&str])] = &[
+        ("garden3", &["sound/ambience/special/marble1.wav",
+                      "sound/ambience/special/quake1.wav"]),
+        ("gvillage", &["sound/world/mover/roll_2.wav",
+                       "sound/character/alice/pain_knockdown.wav",
+                       "sound/world/mover/roll_1.wav",
+                       "sound/character/cheshire_cat/appear.wav"]),
+        ("tower1", &["sound/character/cheshire_cat/appear.wav",
+                     "sound/character/cheshire_cat/disappear.wav"]),
+        ("tower2", &["sound/character/cheshire_cat/appear.wav",
+                     "sound/character/cheshire_cat/disappear.wav"]),
+        ("tower3", &["sound/character/cheshire_cat/appear.wav",
+                     "sound/ambience/special/fork_hit.wav",
+                     "sound/character/cheshire_cat/disappear.wav"]),
+        ("keep", &["sound/ambience/special/lift_end.wav"]),
+        ("wchess1", &["sound/ui/quit_c.wav",
+                      "sound/world/mover/spike.wav",
+                      "sound/character/alice/idle_knife_click1.wav"]),
+        ("skool2", &["sound/character/alice/idle_knife_click1.wav",
+                     "sound/character/alice/idle_knife_click2.wav"]),
+        ("centipede1", &["sound/character/alice/idle_knife_click1.wav"]),
+        ("centipede2", &["sound/character/alice/pain4.wav"]),
+        ("hatter1", &["sound/character/alice/idle_knife_click1.wav"]),
+        ("hatter2", &["sound/character/alice/idle_knife_click1.wav"]),
+        ("potears1", &["sound/character/alice/idle_knife_click1.wav"]),
+    ];
+    /// On the real maps: the control prefetch reproduces each map's device-measured
+    /// RC19 cue bytes, the key-on run adds exactly the kept measured clips on top of
+    /// an unchanged legacy prefetched path set with byte-identical samples, and under
+    /// a deliberately tight cue budget or cache cap the extras yield first — the
+    /// legacy prefetched path set never changes. Run with LOOKING_GLASS_TEST_DATA;
+    /// it decodes the real maps.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn level_cues_extra_yields_under_tight_budget_and_cache_cap() -> Result<()> {
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        // The authored preload of `load_inner`, so the cue prefetch starts from the
+        // same resident clips as on the load path and skips them without byte cost.
+        let preloaded = |assets: &mut Assets, name: &str, map: &Bsp| -> Result<(BTreeMap<String, Option<Clip>>, usize)> {
+            let spec = level_spec(assets, name, map)?;
+            let mut cache: BTreeMap<String, Option<Clip>> = BTreeMap::new();
+            let mut cache_samples = 0usize;
+            let mut alice_sounds = events::Model::load(assets, "models/alice.tik")?;
+            alice_sounds.retain(&crate::character::CLIPS.map(crate::character::sound_alias));
+            let combat = if block::settings().combat_preload { combat_preload(map) } else { Vec::new() };
+            for path in PICKUP_EFFECTS.iter().copied()
+                .chain(spec.speakers.iter().map(|s| s.path.as_str()))
+                .chain(EFFECTS)
+                .chain(alice_sounds.paths())
+                .chain(map.entities.iter().filter_map(|e| e.get("sound_move").map(String::as_str)))
+                .chain(combat.iter().copied())
+            {
+                if cache.contains_key(path) {
+                    continue;
+                }
+                let result = assets.read(path).and_then(decode_clip).and_then(|clip| {
+                    ensure!(cache_samples + clip.samples.len() <= CACHE_SAMPLES,
+                        "Level audio cache limit reached");
+                    cache_samples += clip.samples.len();
+                    Ok(clip)
+                });
+                cache.insert(path.into(), result.ok());
+            }
+            Ok((cache, cache_samples))
+        };
+        for map in RECORDED_FIRST_USE_CLIPS.iter().map(|(map, _)| *map) {
+            let bsp = Bsp::parse(&assets.read(&format!("maps/{map}.bsp"))?)?;
+            let kept = measured_level_cues(map);
+            let (base, base_samples) = preloaded(&mut assets, map, &bsp)?;
+            // Control: the key-off prefetch equals the device-measured RC19 bytes.
+            let (mut off, mut off_samples) = (base.clone(), base_samples);
+            let player = PlayerCache::default();
+            let (off_clips, off_bytes) = prefetch_level_clips(
+                &mut assets, map, &bsp, &player, &mut off, &mut off_samples, PREFETCH_BYTES, false, &mut NamedPrefetch::default());
+            ensure!(off_bytes == DEVICE_PREFETCH_BYTES.iter().find(|(m, _)| *m == map)
+                    .map(|(_, bytes)| *bytes).unwrap_or_default(),
+                "{map}: control prefetch {off_bytes} differs from the device measurement");
+            let off_set: BTreeSet<&str> = off.keys().map(String::as_str).collect();
+            // Key on at the real budget: exactly the kept clips are added, the
+            // legacy set is unchanged and every prefetched sample is a fresh decode.
+            let (mut on, mut on_samples) = (base.clone(), base_samples);
+            let (on_clips, on_bytes) = prefetch_level_clips(
+                &mut assets, map, &bsp, &player, &mut on, &mut on_samples, PREFETCH_BYTES, true, &mut NamedPrefetch::default());
+            let mut kept_bytes = 0usize;
+            for path in kept {
+                let resident = on.get(*path).and_then(Clone::clone).expect(*path);
+                ensure!(off.get(*path).is_none(), "{map}: {path} was prefetched with the key off");
+                let decoded = decode_clip(assets.read(path)?)?;
+                ensure!(resident.samples[..] == decoded.samples[..]
+                    && resident.rate == decoded.rate,
+                    "{map}: prefetched samples differ from a fresh decode: {path}");
+                kept_bytes += decoded.samples.len() * std::mem::size_of::<f32>();
+            }
+            let on_set: BTreeSet<&str> = on.keys().map(String::as_str).collect();
+            let kept_set: BTreeSet<&str> = kept.iter().copied().collect();
+            let gained: BTreeSet<&str> = on_set.difference(&off_set).copied().collect();
+            ensure!(on_clips == off_clips + kept.len() && on_bytes == off_bytes + kept_bytes,
+                "{map}: the kept clips were not all prefetched on top of the control \
+                 (on {on_clips}/{on_bytes} vs off {off_clips}/{off_bytes} + {kept_bytes})");
+            ensure!(gained == kept_set && off_set.difference(&on_set).next().is_none(),
+                "{map}: the key-on prefetched path set is not the control set plus the kept clips");
+            // Tight cue budget, exactly the control bytes: nothing is left for the
+            // extras, so the prefetched set stays the key-off one.
+            let (mut tight, mut tight_samples) = (base.clone(), base_samples);
+            let (tight_clips, tight_bytes) = prefetch_level_clips(
+                &mut assets, map, &bsp, &player, &mut tight, &mut tight_samples, off_bytes, true, &mut NamedPrefetch::default());
+            let tight_set: BTreeSet<&str> = tight.keys().map(String::as_str).collect();
+            ensure!(tight_clips == off_clips && tight_bytes == off_bytes && tight_set == off_set,
+                "{map}: a tight budget changed the legacy prefetched set ({tight_bytes} vs {off_bytes})");
+            // A deliberately tight cache cap: the legacy pass exactly fills the
+            // remaining cache, so every extra yields and the prefetched set stays
+            // the key-off one; one clip's worth of room admits only the first kept
+            // clip, in measured order.
+            let legacy_samples = off_samples - base_samples;
+            let (mut cap, mut cap_samples) = (base.clone(), CACHE_SAMPLES - legacy_samples);
+            let (cap_clips, cap_bytes) = prefetch_level_clips(
+                &mut assets, map, &bsp, &player, &mut cap, &mut cap_samples, PREFETCH_BYTES, true, &mut NamedPrefetch::default());
+            let cap_set: BTreeSet<&str> = cap.keys().map(String::as_str).collect();
+            ensure!(cap_clips == off_clips && cap_bytes == off_bytes && cap_set == off_set
+                && cap_samples == CACHE_SAMPLES,
+                "{map}: a saturated cache changed the legacy prefetched set");
+            if let Some(first) = kept.first() {
+                let first_samples = decode_clip(assets.read(first)?)?.samples.len();
+                let (mut one, mut one_samples) =
+                    (base, CACHE_SAMPLES - legacy_samples - first_samples);
+                let (one_clips, one_bytes) = prefetch_level_clips(
+                    &mut assets, map, &bsp, &player, &mut one, &mut one_samples, PREFETCH_BYTES, true, &mut NamedPrefetch::default());
+                let one_set: BTreeSet<&str> = one.keys().map(String::as_str).collect();
+                let expected: BTreeSet<&str> =
+                    off_set.union(&BTreeSet::from([*first])).copied().collect();
+                ensure!(one_clips == off_clips + 1
+                    && one_bytes == off_bytes + first_samples * std::mem::size_of::<f32>()
+                    && one_set == expected,
+                    "{map}: one clip of cache room admitted more than the first kept clip");
+            }
+        }
+        Ok(())
+    }
+    /// Through the configured load path — LOOKING_GLASS_TEST_AUDIO_CONFIG names the
+    /// config file, `block::settings` reads it inside `Audio::load` — with the real
+    /// game data: the key-off and key-on legacy prefetched path sets are equal on
+    /// every recorded map (the key-on set is the key-off one plus exactly the kept
+    /// measured clips, inside the budget the legacy pass left), the recorded
+    /// first-use workload produces the same transient (non-resident) decode count
+    /// in both arms, and a saturated cache counts one transient decode. The parent
+    /// runs two children of this same test, one config each, and compares their
+    /// rows. Run with LOOKING_GLASS_TEST_DATA.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn level_cues_extra_load_path_keeps_the_legacy_prefetch_set() -> Result<()> {
+        // Child arm: the parent hands the config over exactly as the device does.
+        if std::env::var_os("LOOKING_GLASS_TEST_AUDIO_ARM").is_some() {
+            #[cfg(feature = "native_timing")]
+            let _music_serial = output::native_music_test_guard();
+            let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+            let mut assets = Assets::open(&root)?;
+            for (map, recorded) in RECORDED_FIRST_USE_CLIPS.iter().copied() {
+                let bsp = match assets.read(&format!("maps/{map}.bsp"))
+                    .and_then(|bytes| Bsp::parse(&bytes)) {
+                    Ok(bsp) => bsp,
+                    Err(error) => {
+                        println!("AUDIO_ARM_SKIP map={map} error=\"{error:#}\"");
+                        continue;
+                    }
+                };
+                let mut audio = Audio::new(true, None);
+                let (mixer, _source) = output::mixer();
+                audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+                audio.load(&mut assets, map, &bsp, false);
+                println!("AUDIO_ARM_PREFETCH map={map} clips={} bytes={} cache_bytes={} transient={}",
+                    audio.prefetch_clips, audio.prefetch_bytes,
+                    audio.cache_samples * std::mem::size_of::<f32>(), audio.transient_decodes);
+                for path in audio.world_clips.keys() {
+                    println!("AUDIO_ARM_RESIDENT phase=load map={map} path={path}");
+                }
+                for path in measured_level_cues(map) {
+                    let bytes = decode_clip(assets.read(*path)?)?.samples.len()
+                        * std::mem::size_of::<f32>();
+                    println!("AUDIO_ARM_EXTRA map={map} path={path} bytes={bytes}");
+                }
+                // The recorded first-use workload: every clip the device logs show
+                // this map reading on first use, kept and dropped ones alike.
+                for path in recorded {
+                    audio.queue(path, Some(Vec3::ZERO), 1.);
+                }
+                audio.prepare(&mut assets, &World::fixture(&[]), Vec3::ZERO, false, 0.016);
+                println!("AUDIO_ARM_WORKLOAD map={map} transient={} cache_bytes={}",
+                    audio.transient_decodes, audio.cache_samples * std::mem::size_of::<f32>());
+                for path in audio.world_clips.keys() {
+                    println!("AUDIO_ARM_RESIDENT phase=played map={map} path={path}");
+                }
+                // Counter sanity at a saturated cache: one non-resident request is
+                // exactly one more transient decode and never becomes resident.
+                let forced = RECORDED_FIRST_USE_CLIPS.iter()
+                    .flat_map(|(_, clips)| clips.iter()).copied()
+                    .find(|path| !audio.world_clips.contains_key(*path))
+                    .unwrap_or_else(|| panic!("{map}: every recorded clip is resident"));
+                audio.cache_samples = CACHE_SAMPLES;
+                audio.queue(forced, Some(Vec3::ZERO), 1.);
+                audio.prepare(&mut assets, &World::fixture(&[]), Vec3::ZERO, false, 0.016);
+                ensure!(audio.transient_decodes >= 1 && !audio.world_clips.contains_key(forced),
+                    "{map}: a saturated cache did not count the transient decode of {forced}");
+                println!("AUDIO_ARM_FORCED map={map} path={forced} transient={}",
+                    audio.transient_decodes);
+            }
+            return Ok(());
+        }
+        // Parent: the shipped release-play config reaches the load path verbatim in
+        // the off arm; the on arm adds exactly the new key to the same config.
+        let root = PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("configs/PL-rc19-release-play.json");
+        let base: serde_json::Value = serde_json::from_slice(&std::fs::read(&shipped)?)?;
+        ensure!(base.get("audio_cue_prefetch") == Some(&serde_json::json!(true))
+            && base.get("audio_level_cues_extra").is_none(),
+            "the shipped release-play config changed its audio prefetch keys");
+        let mut extra = base.clone();
+        extra["audio_level_cues_extra"] = serde_json::json!(true);
+        let work = std::env::temp_dir().join("looking-glass-audio-arm-configs");
+        std::fs::create_dir_all(&work)?;
+        let configs = [
+            (work.join("pl-rc19-play-off.json"), base),
+            (work.join("pl-rc19-play-extra.json"), extra),
+        ];
+        for (path, config) in &configs {
+            std::fs::write(path, serde_json::to_vec(config)?)?;
+        }
+        let arm = |config: &std::path::Path| -> Result<Vec<String>> {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.args(["--exact",
+                "audio::tests::level_cues_extra_load_path_keeps_the_legacy_prefetch_set",
+                "--ignored", "--nocapture", "--test-threads=1"]);
+            command.env_clear();
+            for key in ["HOME", "USER", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            command.envs([
+                ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                ("LANG", std::ffi::OsStr::new("C")),
+                ("LOOKING_GLASS_TEST_DATA", root.as_os_str()),
+                ("LOOKING_GLASS_TEST_AUDIO_CONFIG", config.as_os_str()),
+                ("LOOKING_GLASS_TEST_AUDIO_ARM", std::ffi::OsStr::new("load-path")),
+            ]);
+            let output = command.output()?;
+            ensure!(output.status.success(), "the load-path child under {:?} failed:\n{}",
+                config, String::from_utf8_lossy(&output.stderr));
+            Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
+        };
+        let arms = [arm(&configs[0].0)?, arm(&configs[1].0)?];
+        #[derive(Default)]
+        struct Arm {
+            prefetch: BTreeMap<String, [usize; 4]>,
+            extras: BTreeMap<String, Vec<(String, usize)>>,
+            resident: BTreeMap<(&'static str, String), BTreeSet<String>>,
+            workload: BTreeMap<String, [usize; 2]>,
+            forced: BTreeMap<String, (String, usize)>,
+        }
+        fn arm_rows(rows: &[String]) -> Result<Arm> {
+            let mut arm = Arm::default();
+            for row in rows {
+                let Some((kind, rest)) = row.split_once(' ') else { continue };
+                let fields: BTreeMap<&str, &str> = rest.split_whitespace()
+                    .filter_map(|token| token.split_once('=')).collect();
+                let Some(map) = fields.get("map").copied() else { continue };
+                let map = map.to_owned();
+                match kind {
+                    "AUDIO_ARM_PREFETCH" => {
+                        arm.prefetch.insert(map, [
+                            fields["clips"].parse()?, fields["bytes"].parse()?,
+                            fields["cache_bytes"].parse()?, fields["transient"].parse()?]);
+                    }
+                    "AUDIO_ARM_EXTRA" => {
+                        arm.extras.entry(map).or_default()
+                            .push((fields["path"].to_owned(), fields["bytes"].parse()?));
+                    }
+                    "AUDIO_ARM_RESIDENT" => {
+                        arm.resident.entry((
+                            if fields["phase"] == "load" { "load" } else { "played" }, map))
+                            .or_default().insert(fields["path"].to_owned());
+                    }
+                    "AUDIO_ARM_WORKLOAD" => {
+                        arm.workload.insert(map, [
+                            fields["transient"].parse()?, fields["cache_bytes"].parse()?]);
+                    }
+                    "AUDIO_ARM_FORCED" => {
+                        arm.forced.insert(map,
+                            (fields["path"].to_owned(), fields["transient"].parse()?));
+                    }
+                    _ => continue,
+                };
+            }
+            Ok(arm)
+        }
+        let [off, on] = [&arm_rows(&arms[0])?, &arm_rows(&arms[1])?];
+        for (map, _) in RECORDED_FIRST_USE_CLIPS.iter().copied() {
+            let kept = measured_level_cues(map);
+            let (off_prefetch, on_prefetch) = (off.prefetch.get(map), on.prefetch.get(map));
+            ensure!(off_prefetch.is_some() && on_prefetch.is_some(), "{map}: a child skipped the map");
+            let [off_clips, off_bytes, off_cache, _] = *off_prefetch.unwrap();
+            let [on_clips, on_bytes, on_cache, _] = *on_prefetch.unwrap();
+            // The key-off arm reproduces the device measurement through the load path.
+            ensure!(off_bytes == DEVICE_PREFETCH_BYTES.iter().find(|(m, _)| *m == map)
+                    .map(|(_, bytes)| *bytes).unwrap_or_default(),
+                "{map}: key-off prefetch {off_bytes} differs from the device measurement");
+            // The key-on prefetch is the key-off one plus exactly the kept clips.
+            let extras = on.extras.get(map).map(std::clone::Clone::clone).unwrap_or_default();
+            ensure!(extras.iter().map(|(path, _)| path.as_str()).eq(kept.iter().copied()),
+                "{map}: the kept clip list differs between the code and the rows");
+            let extra_bytes: usize = extras.iter().map(|(_, bytes)| *bytes).sum();
+            ensure!(on_clips == off_clips + kept.len() && on_bytes == off_bytes + extra_bytes,
+                "{map}: the key-on prefetch is not the key-off one plus the kept clips \
+                 (on {on_clips}/{on_bytes} vs off {off_clips}/{off_bytes} + {extra_bytes})");
+            ensure!(on_cache == off_cache + extra_bytes,
+                "{map}: the load-time cache grew by more than the kept clips");
+            // The resident path set at load: no clip lost, exactly the kept gained.
+            let empty = BTreeSet::new();
+            let off_load = off.resident.get(&("load", map.to_string())).unwrap_or(&empty);
+            let on_load = on.resident.get(&("load", map.to_string())).unwrap_or(&empty);
+            ensure!(off_load.iter().all(|path| on_load.contains(path)),
+                "{map}: the key-on load lost a resident clip");
+            ensure!(on_load.iter().filter(|path| !off_load.contains(*path))
+                    .all(|path| kept.contains(&path.as_str()))
+                && on_load.len() == off_load.len() + kept.len(),
+                "{map}: the key-on load gained more than the kept clips");
+            // The recorded workload: the same transient decode count and the same
+            // final cache in both arms; the key only moved where the kept clips
+            // were decoded (load-time prefetch instead of first-use runtime).
+            let [off_transient, off_workload_cache] = *off.workload.get(map).unwrap();
+            let [on_transient, on_workload_cache] = *on.workload.get(map).unwrap();
+            ensure!(on_transient == off_transient,
+                "{map}: the key changed the transient decode count ({on_transient} vs {off_transient})");
+            ensure!(on_workload_cache == off_workload_cache,
+                "{map}: the key changed the recorded workload's final cache \
+                 ({on_workload_cache} vs {off_workload_cache})");
+            if !kept.is_empty() {
+                ensure!(on_workload_cache <= CACHE_SAMPLES * 4 - 4 * 1024 * 1024,
+                    "{map}: the key-on workload cache leaves under 4 MiB of the cap");
+            }
+            // The forced row proves the counter counts transient decodes.
+            ensure!(off.forced.get(map).is_some() && on.forced.get(map).is_some(),
+                "{map}: a child missed the forced row");
+            let (_, off_forced) = off.forced.get(map).unwrap();
+            let (_, on_forced) = on.forced.get(map).unwrap();
+            ensure!(*off_forced == off_transient + 1 && *on_forced == on_transient + 1,
+                "{map}: a saturated cache did not count one transient decode");
+        }
+        Ok(())
+    }
+    #[test]
+    fn speaker_speech_is_never_ranked_as_ambience() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        assert!(speech("sound/character/queen/q2_idle.wav"));
+        assert!(!speech("sound/ambience/background/bubbles1.wav"));
+        assert!(!speech("sound/world/machine/steamloop1.wav"));
+        let spec = |path: &str| Speaker { path: path.into(), origin: Vec3::ZERO, volume: 1., radius: 256., random: true, delay: (1., 2.), chance: 1. };
+        let mut audio = Audio::new(true, None);
+        let (mixer, _source) = output::mixer();
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        let clip = Clip { samples: vec![0.1; 64].into(), rate: 22050 };
+        audio.add_speakers(vec![spec("sound/character/queen/q2_idle.wav"), spec("sound/ambience/special/thermals.wav")], &BTreeMap::from([
+            ("sound/character/queen/q2_idle.wav".to_string(), Some(clip.clone())),
+            ("sound/ambience/special/thermals.wav".to_string(), Some(clip)),
+        ]));
+        let ambient: Vec<_> = audio.emitters.iter().map(|e| e.sink.is_ambient()).collect();
+        assert_eq!(ambient, [false, true]);
+    }
+    #[test]
+    fn level_music_stays_paused_until_presentation_even_if_update_runs() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
+        let mut audio = Audio::new(true, None);
+        let (sink, _queue) = Sink::new_idle();
+        sink.pause();
+        audio.music = Some((sink, Music { path: "fixture.mp3".into(), volume: 1., fade: 0., looping: true }));
+        audio.scene_presented = false;
+        audio.update(0.1, Vec3::ZERO, 0., false, false);
+        assert!(audio.music.as_ref().unwrap().0.is_paused());
+        assert_eq!(audio.fade_elapsed, 0.);
+        audio.scene_presented();
+        audio.update(0.1, Vec3::ZERO, 0., false, false);
+        assert!(!audio.music.as_ref().unwrap().0.is_paused());
+        assert_eq!(audio.fade_elapsed, 0.1);
+    }
     #[test]
     fn watch_keeps_pcm_playing_but_defers_random_speaker_events() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let mut audio = Audio::new(true, None);
         let (sink, _output) = Sink::new_idle();
         sink.append(rodio::buffer::SamplesBuffer::new(
@@ -1836,6 +3991,8 @@ mod tests {
     }
     #[test]
     fn alternate_music_preserves_authored_loop_and_fade_settings() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let cues = music_cues("path sound/music/final\nnormal queen.mp3\n!normal loop\n!normal fadetime 1\nsuspense finale.mp3\n!suspense volume .7\n!suspense fadetime 2")?;
         assert!(cues["normal"].looping);
         assert!(!cues["suspense"].looping);
@@ -1845,6 +4002,8 @@ mod tests {
     }
     #[test]
     fn outgoing_music_obeys_crossfade_pause_mute_and_cleanup() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let mut audio = Audio::new(true, None);
         audio.settings = Settings::default();
         let (sink, _queue) = Sink::new_idle();
@@ -1878,6 +4037,8 @@ mod tests {
     }
     #[test]
     fn dialogue_pauses_independently_mutes_and_releases_music_ducking() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let mut audio = Audio::new(true, None);
         audio.settings = Settings::default();
         let (voice, _voice_output) = Sink::new_idle();
@@ -1921,6 +4082,8 @@ mod tests {
     }
     #[test]
     fn parses_music_and_paths_with_spaces() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let m = music_spec("path sound/music\r\nnormal song.mp3\n!normal loop\n!normal volume .8\n!normal fadetime 5")?.unwrap();
         assert_eq!(m.path, "sound/music/song.mp3");
         assert!(m.looping);
@@ -1934,6 +4097,8 @@ mod tests {
     }
     #[test]
     fn migrated_speaker_reuses_sound_manager_but_keeps_distinct_sources() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let make = |x| {
             sound_specs(&format!(
                 "spawn TriggerSpeaker origin \"{x} 0 0\" spawnflags 1 sound sound/ambient.wav"
@@ -1953,6 +4118,8 @@ mod tests {
     }
     #[test]
     fn settings_reject_nan_and_clamp() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let s = Settings::parse("music=NaN\neffects=4\nmuted=true");
         assert_eq!(s.music, 0.5);
         assert_eq!(s.effects, 1.);
@@ -1960,6 +4127,8 @@ mod tests {
     }
     #[test]
     fn empty_speaker_reference_does_not_shift_key_value_pairs() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         assert_eq!(words("sound \"\" next 1")?, vec!["sound", "", "next", "1"]);
         assert!(sound_specs(
             "spawn TriggerSpeaker origin \"0 0 0\" spawnflags 1 sound \"\" _addtosoundmanager 0"
@@ -1969,6 +4138,8 @@ mod tests {
     }
     #[test]
     fn sink_controls_silence_and_resume_without_resetting() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let (sink, mut output) = Sink::new_idle();
         sink.append(Pcm {
             clip: Clip {
@@ -1996,6 +4167,8 @@ mod tests {
     }
     #[test]
     fn panning_rotates_and_falls_off_with_distance() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let (l, r, a) = spatial(vec3(0., -10., 0.), 0., 100.);
         assert_eq!(l, 0.);
         assert_eq!(r, 1.);
@@ -2006,6 +4179,8 @@ mod tests {
     }
     #[test]
     fn pcm_loops_and_preserves_stereo_pairing() {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let pan = Pan::new();
         pan.set(1., 0.5);
         let clip = Clip {
@@ -2027,6 +4202,8 @@ mod tests {
     }
     #[test]
     fn wav_decode_and_bounded_monitor() -> Result<()> {
+        #[cfg(feature="native_timing")]
+        let _music_serial=output::native_music_test_guard();
         let mut bytes = Cursor::new(Vec::new());
         {
             let mut w = hound::WavWriter::new(
@@ -2066,3 +4243,10 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "native_timing"))]
+#[path = "audio/binding_tests.rs"]
+mod binding_tests;
+
+#[cfg(test)]
+mod offmain_tests;

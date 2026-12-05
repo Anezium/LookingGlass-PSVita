@@ -1,4 +1,5 @@
 //! Alice's intact skin, locomotion animation and a collision-aware following camera.
+use crate::mesh::{Mesh, draw_mesh};
 pub use crate::weapons::WeaponInput;
 use crate::{
     assets::Assets,
@@ -6,14 +7,17 @@ use crate::{
     movement::Player,
     skeletal::{Animation, Definition, Skeleton, Transform},
     texture,
-    weapons::{Action, Actions, Visuals},
+    weapons::{Action, Actions, VisualArt, Visuals},
 };
 use anyhow::{Context, Result};
 use macroquad::{
     miniquad::{Comparison, PipelineParams, ShaderSource},
     prelude::*,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+pub(crate) mod skinning;
+pub(crate) fn skinning_bench_begin() {skinning::bench_begin();}
+pub(crate) fn skinning_bench_end() {skinning::bench_end();}
 
 pub(crate) const CLIPS: [&str; 32] = [
     "idle_base_01",
@@ -131,7 +135,7 @@ struct Animator {
     sound_clip: Option<usize>,
     resume_audio: bool,
     sound_span: Option<(usize, crate::audio::events::Span)>,
-    clips: Vec<Animation>,
+    clips: Arc<[Animation]>,
     motion: Motion,
     time: f32,
     transition: f32,
@@ -162,21 +166,24 @@ impl Animator {
         }
     }
     fn restore(&mut self, s: &AnimatorSave) {
-        self.last_feet = s.last_feet;
-        self.last_rope_length = s.last_rope_length;
-        self.sound_span = None;
-        self.sound_clip = None;
-        self.resume_audio = true;
-        self.motion = s.motion;
-        self.time = s.time;
-        self.transition = s.transition;
-        self.previous = s.previous.clone();
-        self.pose = s.pose.clone();
-        self.jumps = s.jumps;
-        self.landings = s.landings;
-        self.large = s.large;
-        self.offset = s.offset;
-        self.previous_offset = s.previous_offset;
+        let Self { last_feet, last_rope_length, scale: _, sound_clip, resume_audio,
+            sound_span, clips: _, motion, time, transition, previous, pose, jumps,
+            landings, large, unarmed: _, offset, previous_offset } = self;
+        *last_feet = s.last_feet;
+        *last_rope_length = s.last_rope_length;
+        *sound_span = None;
+        *sound_clip = None;
+        *resume_audio = true;
+        *motion = s.motion;
+        *time = s.time;
+        *transition = s.transition;
+        *previous = s.previous.clone();
+        *pose = s.pose.clone();
+        *jumps = s.jumps;
+        *landings = s.landings;
+        *large = s.large;
+        *offset = s.offset;
+        *previous_offset = s.previous_offset;
     }
     fn new(clips: Vec<Animation>) -> Self {
         let pose = clips[6].sample(0., true);
@@ -187,7 +194,7 @@ impl Animator {
             sound_clip: None,
             resume_audio: false,
             sound_span: None,
-            clips,
+            clips: clips.into(),
             motion: Motion::Idle,
             time: 0.,
             transition: 1.,
@@ -516,23 +523,65 @@ impl Animator {
     }
 }
 
+/// Single renderer resource slot, qualified by the Character lifetime/restore generation.
+/// No controller, texture, mesh or pointer is carried by this input.
+pub(crate) struct BodyInput {
+    visit: u64,
+    slot:usize,
+    pose: Vec<Transform>,
+    transform: Transform,
+    scale: f32,
+    face_time: f32,
+    alive: bool,
+    water_time: f32,
+    water: (bool, Option<f32>),
+    power: crate::power_pose::State,
+    power_remaining: f32,
+    frozen: bool,
+    effects: crate::weapons::EffectsInput,
+    held: crate::weapons::HeldInput,
+    show_held: bool,
+    attachments: Vec<(usize, usize, f32, f32)>,
+}
+impl Default for BodyInput {
+    fn default() -> Self {
+        Self { visit:0, slot:0, pose:Vec::new(), transform:Transform {translation:Vec3::ZERO,rotation:Quat::IDENTITY},
+            scale:1., face_time:0., alive:true, water_time:0., water:(false,None), power:Default::default(), power_remaining:0., frozen:false,
+            effects:Default::default(), held:Default::default(), show_held:false, attachments:Vec::new() }
+    }
+}
+impl BodyInput {
+    fn valid(&self, visit: u64, bones: usize) -> bool {
+        self.visit == visit && self.slot==0 && self.pose.len() == bones && bones <= 65536 && self.attachments.len() <= 1024
+            && self.attachments.iter().all(|&(_, bone, _, _)| bone < bones)
+    }
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.pose.len()*std::mem::size_of::<Transform>()
+            + self.attachments.len()*std::mem::size_of::<(usize, usize, f32, f32)>()
+            + self.effects.bytes()-std::mem::size_of::<crate::weapons::EffectsInput>()
+            + self.held.bytes()-std::mem::size_of::<crate::weapons::HeldInput>()
+    }
+}
 pub struct Character {
-    pub weapon_notice: Option<&'static str>,
-    _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
+    sim: AliceSim,
+    art: AliceArt,
+}
+
+pub(crate) struct AliceSim {
+    body_arena: BodyInput,
+    body_scratch: Vec<Transform>,
+    weapon_notice: Option<&'static str>,
     foot_rig: crate::footing::Rig,
     foot_state: crate::footing::State,
     acting: crate::acting::Acting,
-    face: crate::facial::Face,
+    face: crate::facial::Rig,
     mouth: f32,
     face_time: f32,
     sound_events: crate::audio::events::Model,
     power_pose: crate::power_pose::Performance,
-    power_art: crate::power_pose::Art,
-    water_art: crate::water_art::Art,
-    skeleton: Skeleton,
+    power_remaining: f32,
+    skeleton: Arc<Skeleton>,
     animator: Animator,
-    meshes: Vec<Option<Mesh>>,
-    material: SkinMaterial,
     scale: f32,
     facing: f32,
     actions: Actions,
@@ -540,9 +589,55 @@ pub struct Character {
     upper: Vec<bool>,
     tags: [usize; 3],
     anchors: [Transform; 3],
+    // Saved sway state also drives simulation-side muzzle and trail anchors.
     viewmodel: crate::viewmodel::ViewModel,
+    water: crate::water_art::State,
 }
-impl Character {
+
+/// Alice's render resources must be dropped on the owner thread. Texture2D is
+/// Send in our macroquad revision, but dropping it touches the GL context.
+/// The Rc-backed material layers keep AliceArt confined to the owner.
+pub(crate) struct AliceArt {
+    snapshot_visit: crate::render_snapshot::RenderVisit,
+    body_input: Option<BodyInput>,
+    skin_identity: skinning::identity::ActorId,
+    _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
+    power_art: crate::power_pose::Art,
+    water_art: crate::water_art::Art,
+    meshes: Vec<Option<Mesh>>,
+    material: SkinMaterial,
+    visual_art: VisualArt,
+    skeleton: Arc<Skeleton>,
+    face: crate::facial::FaceArt,
+    acting: crate::acting::Art,
+    #[cfg(any(debug_assertions, not(target_os = "vita")))]
+    require_body_input: bool,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<AliceSim>();
+
+    // This lookup becomes ambiguous if AliceArt gains Send. The live owner
+    // has Rc-backed material layers and SkinMaterial, both of which forbid it.
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    struct IsSend;
+    impl<T: ?Sized + Send> AmbiguousIfSend<IsSend> for T {}
+    let _ = <AliceArt as AmbiguousIfSend<_>>::check;
+};
+
+impl AliceSim {
+    pub(crate) fn take_weapon_notice(&mut self) -> Option<&'static str> {
+        self.weapon_notice.take()
+    }
+
+    pub(crate) fn recycle_body_input(&mut self, input: BodyInput) {
+        self.body_arena = input;
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             power: self.power_pose.state.clone(),
@@ -557,23 +652,30 @@ impl Character {
             viewmodel: self.viewmodel.clone(),
         }
     }
+
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         s.validate(self.skeleton.bones.len())?;
-        self.power_pose.state = s.power.clone();
+        self.power_pose.restore(&s.power);
         self.foot_state = s.feet.clone();
         self.actions.restore(&s.actions)?;
         self.acting.restore(&s.acting)?;
         self.visuals.restore(&s.projectiles)?;
+        self.restore_pose(s);
+        Ok(())
+    }
+
+    fn restore_pose(&mut self, s: &Snapshot) {
         self.animator.restore(&s.animator);
         self.face_time = s.face_time;
         self.mouth = 0.;
         self.facing = s.facing;
         self.anchors = s.anchors;
         self.viewmodel = s.viewmodel.clone();
-        self.water_art.reset();
-        Ok(())
+        self.water = Default::default();
     }
-    pub fn die(&mut self) {
+
+    #[must_use = "true means the owner must clear the heavy, ice and bomb emitter history (art-side write)"]
+    pub(crate) fn die(&mut self) -> bool {
         self.power_pose.state.sync(None);
         if !matches!(
             self.animator.motion,
@@ -587,138 +689,12 @@ impl Character {
             self.actions.reset(&self.animator.pose);
             self.visuals.cancel_staff();
             self.visuals.clear();
+            return true;
         }
+        false
     }
-    pub fn load(assets: &mut Assets) -> Result<Self> {
-        let def = Definition::alice(assets)?;
-        let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
-        let mut clips = Vec::new();
-        for name in CLIPS {
-            let path = format!("{}/{name}.ska", def.path);
-            clips.push(
-                Animation::parse(&assets.read(&path)?, skeleton.bones.len())
-                    .with_context(|| path)?,
-            );
-        }
-        let specs = texture::read_materials(assets)?;
-        let mut textures = BTreeMap::<String, Texture2D>::new();
-        let mut meshes = Vec::new();
-        let mut material_layers = Vec::new();
-        for surface in &skeleton.surfaces {
-            // The extra cap surfaces are only used by the original dismemberment system.
-            if ["material15", "material16", "material17"].contains(&surface.name.as_str()) {
-                meshes.push(None);
-                continue;
-            }
-            let skin = def
-                .skins
-                .get(&surface.name)
-                .context("Alice surface has no skin")?;
-            let path = texture::resolve(assets, &format!("{}/{skin}", def.path), &specs)
-                .or_else(|| texture::resolve(assets, skin, &specs))
-                .with_context(|| format!("Alice skin not found: {skin}"))?;
-            let tex = if let Some(tex) = textures.get(&path) {
-                tex.clone()
-            } else {
-                let image = texture::decode(assets, &path)?;
-                let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
-                tex.set_filter(FilterMode::Linear);
-                textures.insert(path, tex.clone());
-                tex
-            };
-            material_layers.push(crate::render_fx::register(
-                assets,
-                &tex,
-                &[format!("{}/{skin}", def.path), skin.clone()],
-                &specs,
-            )?);
-            meshes.push(Some(Mesh {
-                vertices: surface
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: Vec3::ZERO,
-                        uv: v.uv,
-                        color: [255; 4],
-                        normal: Vec4::ZERO,
-                    })
-                    .collect(),
-                indices: surface.indices.clone(),
-                texture: Some(tex),
-            }));
-        }
-        let face = crate::facial::Face::load(
-            assets,
-            "models/alice.tik",
-            &def,
-            &skeleton,
-            &meshes,
-            &specs,
-        )?;
-        let material = skin_material()?;
-        println!(
-            "Alice: {} bones, {} visible surfaces, {} locomotion clips",
-            skeleton.bones.len(),
-            meshes.iter().flatten().count(),
-            clips.len()
-        );
-        let tag = |name| {
-            skeleton
-                .bones
-                .iter()
-                .position(|b| b.name == name)
-                .with_context(|| format!("Missing Alice attachment {name}"))
-        };
-        let tags = [
-            tag("tag_weapon")?,
-            tag("tag_ball_linked")?,
-            tag("tag_ball_free")?,
-        ];
-        let power_pose = crate::power_pose::Performance::load(assets, &def, skeleton.bones.len())?;
-        let power_art = crate::power_pose::Art::load(assets, &skeleton, &meshes, &specs)?;
-        let water_art = crate::water_art::Art::load(assets, &skeleton, &specs)?;
-        let mut upper = Vec::new();
-        for b in &skeleton.bones {
-            upper.push(b.name == "Bip01 Spine" || b.parent.is_some_and(|p| upper[p]));
-        }
-        let mut animator = Animator::new(clips);
-        animator.scale = def.scale;
-        let foot_rig = crate::footing::Rig::new(&skeleton, &animator.pose, def.scale);
-        let actions = Actions::load(assets, skeleton.bones.len(), &animator.pose)?;
-        let visuals = Visuals::load(assets)?;
-        Ok(Self {
-            weapon_notice: None,
-            foot_rig,
-            _material_layers: material_layers,
-            foot_state: Default::default(),
-            acting: crate::acting::Acting::load(assets, &def, &skeleton, &specs)?,
-            face,
-            mouth: 0.,
-            face_time: 0.,
-            sound_events: crate::audio::events::Model::load(assets, "models/alice.tik")?,
-            power_pose,
-            power_art,
-            water_art,
-            skeleton,
-            animator,
-            meshes,
-            material,
-            scale: def.scale,
-            facing: 0.,
-            actions,
-            visuals,
-            upper,
-            tags,
-            anchors: [Transform {
-                rotation: Quat::IDENTITY,
-                translation: Vec3::ZERO,
-            }; 3],
-            viewmodel: crate::viewmodel::ViewModel::default(),
-        })
-    }
+
     pub fn reset(&mut self, player: &Player, yaw: f32) {
-        self.water_art.reset();
-        self.water_art.sync(player);
         self.power_pose.state.interrupt();
         self.foot_state = Default::default();
         self.acting.reset();
@@ -730,12 +706,26 @@ impl Character {
         self.visuals.clear();
         self.viewmodel.reset();
     }
+
+    /// Synchronize water state and report whether to emit ResetWaterEmitter.
+    #[must_use]
+    pub(crate) fn water_appearance(&mut self, player: &Player) -> bool {
+        self.water.sync(player)
+    }
+
+    /// Drop the old water state before synchronizing the reset player's appearance.
+    pub(crate) fn clear_water(&mut self) {
+        self.water = Default::default();
+    }
+
     pub fn notarget(&mut self, value: bool) {
         self.visuals.dice.notarget = value;
     }
+
     pub fn facing(&self) -> f32 {
         self.facing
     }
+
     pub fn rage_scene(&mut self, time: f32, finished: bool, player: &Player) {
         self.power_pose
             .rage_scene(time, finished, &mut self.actions.pose);
@@ -746,6 +736,7 @@ impl Character {
             self.visuals.cancel_staff();
         }
     }
+
     /// Resume from the actual last cinematic pose without clearing live effects.
     /// A distant cutaway or a scaled Alice cannot seed an ordinary body pose.
     pub fn resume_scene(
@@ -773,25 +764,13 @@ impl Character {
         }
         self.actions.reset(&self.animator.pose);
     }
+
     pub fn cancel_weapon_action(&mut self) {
         self.actions.reset(&self.animator.pose);
         self.visuals.cancel_staff();
         self.weapon_notice = None;
     }
-    pub fn update(
-        &mut self,
-        dt: f32,
-        player: &Player,
-        running: bool,
-        weapon: WeaponInput,
-        context: &crate::combat::Context<'_>,
-    ) -> Vec<&'static str> {
-        if !dt.is_finite() || dt <= 0. {
-            self.animator.sound_span = None;
-            return Vec::new();
-        }
-        self.update_funded(dt, player, running, weapon, context, None)
-    }
+
     pub fn update_funded(
         &mut self,
         dt: f32,
@@ -801,7 +780,6 @@ impl Character {
         context: &crate::combat::Context<'_>,
         mut stats: Option<&mut crate::inventory::Stats>,
     ) -> Vec<&'static str> {
-        self.water_art.sync(player);
         if let Some(stats) = stats.as_deref() {
             self.power_appearance(stats);
         }
@@ -1002,27 +980,35 @@ impl Character {
         self.actions.finish_frame();
         sounds
     }
+
     pub fn ice_locked(&self) -> bool {
         self.visuals.ice_locked()
     }
+
     pub fn attack_movement_locked(&self) -> bool {
         self.actions.movement_locked()
     }
+
     pub fn ice_targets(&self) -> Vec<crate::combat::Target> {
         self.visuals.ice_targets()
     }
+
     pub fn croquet_contacts(&self) -> bool {
         self.actions.equipment().0 == 2 || self.visuals.croquet_in_flight()
     }
+
     pub fn hit_ice(&mut self, hit: crate::combat::Hit) -> bool {
         self.visuals.hit_ice(hit)
     }
+
     pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
         self.visuals.audio_loops()
     }
+
     pub fn take_world_audio(&mut self) -> Vec<(&'static str, Vec3)> {
         std::mem::take(&mut self.visuals.spatial_sounds)
     }
+
     pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
         let mut cues = self.acting.take_audio();
         let Some((index, span)) = self.animator.sound_span.take() else {
@@ -1041,35 +1027,37 @@ impl Character {
         }
         cues
     }
+
     pub fn ready_to_attack(&self, selected: usize) -> bool {
         self.actions.ready_to_attack(selected)
             && self.animator.motion != Motion::Death
             && (selected != 6 || self.visuals.dice.ready())
     }
+
     pub fn summon_target(&self) -> Option<crate::combat::Target> {
         self.visuals.dice.target()
     }
+
     pub fn ally_target(&self) -> Option<crate::combat::Target> {
         self.visuals.dice.ally_target()
     }
+
     pub fn dismiss_summon(&mut self) {
         self.visuals.dice.dismiss();
     }
+
     pub fn hit_summon(&mut self, hit: crate::combat::Hit) {
         self.visuals.dice.hit(hit);
     }
+
     pub fn threatens(&self, world: &World, target: crate::combat::Target) -> bool {
         self.visuals.threatens(world, target)
     }
+
     pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
         std::mem::take(&mut self.visuals.hits)
     }
-    pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
-        self.water_art.atmosphere(atmosphere, camera);
-        self.material.atmosphere(atmosphere, camera);
-        self.visuals.atmosphere(atmosphere, camera);
-        self.power_art.atmosphere(camera);
-    }
+
     pub fn world_time(&mut self, dt: f32, world_dt: f32) {
         let frozen = world_dt == 0. && dt > 0.;
         self.visuals.time_stopped = frozen;
@@ -1080,8 +1068,9 @@ impl Character {
         });
         self.actions.time_stopped = frozen;
     }
+
     pub fn power_appearance(&mut self, stats: &crate::inventory::Stats) {
-        self.power_art.remaining(stats.powers.rage);
+        self.power_remaining=stats.powers.rage;
         self.visuals.dice.rage = stats.powers.rage > 0.;
         self.visuals.dice.difficulty = stats.difficulty;
         if !stats.alive() {
@@ -1093,9 +1082,7 @@ impl Character {
             self.actions.unarm(&self.animator.pose);
         }
     }
-    pub fn water_appearance(&mut self, player: &Player) {
-        self.water_art.sync(player);
-    }
+
     pub fn story_pose(&mut self, story: &crate::story::Story, dt: f32) {
         self.acting.dialogue(story);
         self.face_time += dt.max(0.);
@@ -1105,31 +1092,163 @@ impl Character {
             story.mouth(&["fakeplayer", "player", "alice"])
         };
     }
-    pub fn draw(&mut self, feet: Vec3, fullbright: bool) {
-        self.draw_ghost(feet, fullbright, false);
+
+    fn extract_body(
+        &mut self,
+        feet: Vec3,
+        visit: u64,
+        summon_art: Option<&crate::dice::Art>,
+    ) -> (usize, bool) {
+        let bones = self.skeleton.bones.len();
+        if self.actions.pose.len() != bones || bones > 65536 || self.visuals.render_effects_overflow() {
+            return (0, true);
+        }
+        let input = &mut self.body_arena;
+        input.visit = visit;
+        input.slot = 0;
+        self.face.pose_into(
+            &self.skeleton,
+            &self.actions.pose,
+            self.mouth,
+            &mut self.body_scratch,
+            &mut input.pose,
+        );
+        input.transform = Transform {
+            translation: feet + Vec3::Z * self.animator.offset,
+            rotation: Quat::from_rotation_z(self.facing),
+        };
+        input.scale = self.scale;
+        input.face_time = self.face_time;
+        input.alive = self.animator.motion != Motion::Death;
+        input.water_time = self.animator.time;
+        input.water = self.water.render_state();
+        input.power_remaining = self.power_remaining;
+        input.power = self.power_pose.state.render_state();
+        input.frozen = self.visuals.ice_locked();
+        self.acting.render_attachments(&mut input.attachments, &self.skeleton);
+        input.show_held = !matches!(self.animator.motion, Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship)
+            && !self.acting.hide_weapon() && !input.power.performing;
+        self.visuals.extract_held(&self.actions, &self.anchors, &mut input.held);
+        self.visuals.extract_effects(&mut input.effects, summon_art);
+
+        let overflow = !input.valid(visit, bones)
+            || !self.visuals.valid_body_inputs(&input.held, &input.effects, summon_art)
+            || !self.acting.valid_attachments(&input.attachments);
+        (input.bytes(), overflow)
     }
-    fn draw_body(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
-        let feet = feet + Vec3::Z * self.animator.offset;
-        let pose = self
-            .face
-            .pose(&self.skeleton, &self.actions.pose, self.mouth);
+
+    pub fn visual_counts(&self) -> (u64, u64) {
+        (self.visuals.shots, self.visuals.impacts)
+    }
+
+    pub fn lights(&self) -> Vec<crate::lighting::Light> {
+        self.visuals.lights()
+    }
+}
+
+/// Apply these commands on the graphics owner in the order emitted by simulation.
+/// The caller runs Alice's simulation methods and emits conditional resets only
+/// when the corresponding simulation transition requires them.
+pub(crate) enum ArtOp {
+    PickupCollected { item: crate::inventory::Pickup, clock: f32 },
+    ClearAliceEffects,
+    ResetWaterEmitter,
+    RetireAliceBody,
+}
+
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<ArtOp>();
+    send::<BodyInput>();
+};
+
+impl ArtOp {
+    /// A retired body packet can be reused as Alice's simulation capture arena.
+    #[must_use]
+    pub(crate) fn apply(
+        self,
+        alice: &mut AliceArt,
+        pickups: &mut crate::powerups::Art,
+    ) -> Option<BodyInput> {
+        match self {
+            Self::PickupCollected { item, clock } => pickups.collected(&item, clock),
+            Self::ClearAliceEffects => alice.visual_art.clear(),
+            Self::ResetWaterEmitter => alice.water_art.reset_emitter(),
+            Self::RetireAliceBody => {
+                alice.snapshot_visit = Default::default();
+                return alice.body_input.take();
+            }
+        }
+        None
+    }
+}
+
+impl AliceArt {
+    fn with_body(&mut self, draw: impl FnOnce(&mut Self, &BodyInput)) {
+        let input = self.body_input.take().expect("validated Alice snapshot");
+        assert!(self.valid_body_input(&input));
+        draw(self, &input);
+        self.body_input = Some(input);
+    }
+
+    pub(crate) fn draw_captured(&mut self, fullbright: bool, ghost: bool) {
+        if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
+        let material = self.material.clone();
+        material.draw(Appearance { ghost, ..Default::default() }, || {
+            self.with_body(|art, input| art.draw(input, fullbright, ghost));
+        });
+        if !skinning::overlap::gather_only() { gl_use_default_material(); }
+    }
+
+    pub(crate) fn draw_captured_effects(&mut self, camera: Vec3, fullbright: bool, show_alice: bool) {
+        self.with_body(|art, input| {
+            art.visual_art.draw_effects_input(&input.effects, &art.material, camera, fullbright, show_alice);
+        });
+    }
+
+    pub(crate) fn draw_captured_first_person(&mut self, fullbright: bool) {
+        self.with_body(|art, input| art.draw_viewmodel(input, fullbright));
+    }
+
+    pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
+        self.water_art.atmosphere(atmosphere, camera);
+        self.material.atmosphere(atmosphere, camera);
+        self.visual_art.atmosphere(atmosphere, camera);
+        self.power_art.atmosphere(camera);
+    }
+
+    fn draw_live(&mut self, sim: &AliceSim, feet: Vec3, fullbright: bool, ghost: bool) {
+        self.power_art.remaining(sim.power_remaining);
+        let _identity = self.skin_identity.scope();
+        let _skin_kind = skinning::timing::kind("protagonist");
+        #[cfg(feature="vita_renderer")]
+        let _gpu_skin_family = crate::render_fx::retained::gpu_skin::census::family("protagonist");
+        let feet = feet + Vec3::Z * sim.animator.offset;
+        let prepared = skinning::prepared::pose(
+            (Arc::as_ptr(&self.skeleton) as usize, &sim.face as *const _ as usize),
+            &sim.actions.pose, sim.mouth, &[],
+            || (sim.face.pose(&self.skeleton, &sim.actions.pose, sim.mouth, None), Vec::new()),
+        );
+        let pose = &prepared.pose;
         self.power_art
-            .skin(&mut self.meshes, &self.power_pose.state);
-        if self.power_pose.state.skin().is_none() {
+            .skin(&mut self.meshes, &sim.power_pose.state);
+        if sim.power_pose.state.skin().is_none() {
             self.face.blink(
                 &mut self.meshes,
-                self.face_time,
-                self.animator.motion != Motion::Death,
+                sim.face_time,
+                sim.animator.motion != Motion::Death,
             );
         }
         let mut hidden = Vec::new();
         for (i, surface) in self.skeleton.surfaces.iter().enumerate() {
-            if self.power_pose.state.hidden(&surface.name) {
+            if sim.power_pose.state.hidden(&surface.name) {
                 hidden.push((i, self.meshes[i].take()));
             }
         }
-        let rotation = Quat::from_rotation_z(self.facing);
-        draw_skin(
+        let rotation = Quat::from_rotation_z(sim.facing);
+        let _skin_guard = skinning::CullGuard::preserve(sim.visuals.ice_locked()
+            || sim.power_pose.state.form == Some(crate::power_pose::Form::Rage));
+        let skin_visible = draw_skin(
             &self.skeleton,
             &mut self.meshes,
             &pose,
@@ -1137,22 +1256,28 @@ impl Character {
                 translation: feet,
                 rotation,
             },
-            self.scale,
+            sim.scale,
             fullbright,
         );
-        self.visuals.frozen_body(&self.meshes);
-        self.power_art.surface_effects(&self.meshes, &self.power_pose.state);
+        if skinning::overlap::gather_only() {
+            for (i, mesh) in hidden { self.meshes[i] = mesh; }
+            return;
+        }
+        if skin_visible {
+            self.visual_art.frozen_body_input(&self.meshes, sim.visuals.ice_locked());
+            self.power_art.surface_effects(&self.meshes, &sim.power_pose.state);
+        }
         for (i, mesh) in hidden {
             self.meshes[i] = mesh;
         }
         self.power_art.draw(
-            &self.power_pose.state,
+            &sim.power_pose.state,
             &pose,
             Transform {
                 translation: feet,
                 rotation,
             },
-            self.scale,
+            sim.scale,
             fullbright,
         );
         self.material.bind_appearance(Appearance {
@@ -1160,64 +1285,636 @@ impl Character {
             ..Default::default()
         });
         self.acting.draw(
+            &sim.acting,
             &self.skeleton,
             &pose,
             Transform {
                 translation: feet,
                 rotation,
             },
-            self.scale,
+            sim.scale,
             fullbright,
         );
-        if self.animator.motion != Motion::Death {
-            self.water_art.draw(
+        if sim.animator.motion != Motion::Death {
+            self.water_art.draw_input(
+                sim.water.render_state(),
                 &pose,
-                Transform { translation: feet, rotation },
-                self.scale,
-                self.animator.time,
+                Transform {
+                    translation: feet,
+                    rotation,
+                },
+                sim.scale,
+                sim.animator.time,
                 fullbright,
             );
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
         if !matches!(
-            self.animator.motion,
+            sim.animator.motion,
             Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship
-        ) && !self.acting.hide_weapon()
-            && !self.power_pose.state.performing
+        ) && !sim.acting.hide_weapon()
+            && !sim.power_pose.state.performing
         {
-            self.visuals
-                .draw_held(&self.actions, &self.anchors, fullbright);
+            self.visual_art
+                .draw_held(&sim.visuals, &sim.actions, &sim.anchors, fullbright);
         }
         gl_use_default_material();
     }
-    pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
-        let material = self.material.clone();
-        material.draw(
-            Appearance {
-                ghost,
-                ..Default::default()
+
+    fn draw(&mut self, input: &BodyInput, fullbright: bool, ghost: bool) {
+        self.power_art.remaining(input.power_remaining);
+        let _identity = self.skin_identity.scope();
+        let pose = &input.pose;
+        let feet = input.transform.translation;
+        self.power_art
+            .skin(&mut self.meshes, &input.power);
+        if input.power.skin().is_none() {
+            self.face.blink(
+                &mut self.meshes,
+                input.face_time,
+                input.alive,
+            );
+        }
+        let mut hidden = Vec::new();
+        for (i, surface) in self.skeleton.surfaces.iter().enumerate() {
+            if input.power.hidden(&surface.name) {
+                hidden.push((i, self.meshes[i].take()));
+            }
+        }
+        let rotation = input.transform.rotation;
+        let _skin_guard = skinning::CullGuard::preserve(input.frozen
+            || input.power.form == Some(crate::power_pose::Form::Rage));
+        let skin_visible = draw_skin(
+            &self.skeleton,
+            &mut self.meshes,
+            &pose,
+            Transform {
+                translation: feet,
+                rotation,
             },
-            || self.draw_body(feet, fullbright, ghost),
+            input.scale,
+            fullbright,
         );
+        if skinning::overlap::gather_only() {
+            for (i, mesh) in hidden { self.meshes[i] = mesh; }
+            return;
+        }
+        if skin_visible {
+            self.visual_art.frozen_body_input(&self.meshes, input.frozen);
+            self.power_art.surface_effects(&self.meshes, &input.power);
+        }
+        for (i, mesh) in hidden {
+            self.meshes[i] = mesh;
+        }
+        self.power_art.draw(
+            &input.power,
+            &pose,
+            Transform {
+                translation: feet,
+                rotation,
+            },
+            input.scale,
+            fullbright,
+        );
+        self.material.bind_appearance(Appearance {
+            ghost,
+            ..Default::default()
+        });
+        self.acting.draw_attachments(&input.attachments, pose, input.transform, input.scale, fullbright);
+        if input.alive {
+            self.water_art.draw_input(
+                input.water, &pose,
+                Transform {
+                    translation: feet,
+                    rotation,
+                },
+                input.scale,
+                input.water_time,
+                fullbright,
+            );
+            self.material.bind_appearance(Appearance { ghost, ..Default::default() });
+        }
+        if input.show_held { self.visual_art.draw_held_input(&input.held, fullbright); }
         gl_use_default_material();
     }
-    pub fn draw_effects(&mut self, camera: Vec3, fullbright: bool, show_alice: bool) {
-        self.visuals
-            .draw_effects(&self.material, camera, fullbright, show_alice);
+
+    fn valid_body_input(&self, input: &BodyInput) -> bool {
+        input.valid(self.snapshot_visit.id(), self.skeleton.bones.len())
+            && self.visual_art.valid_effects_input(&input.effects)
+            && self.visual_art.valid_held_input(&input.held)
+            && self.acting.valid_attachments(&input.attachments)
     }
-    pub fn draw_first_person(&mut self, fullbright: bool) {
+
+    fn assert_live_fallback(&self) {
+        #[cfg(any(debug_assertions, not(target_os = "vita")))]
+        assert!(!self.require_body_input, "world-free Alice draw fell back to live simulation");
+    }
+
+    fn draw_first_person_live(&mut self, sim: &AliceSim, fullbright: bool) {
         self.material.bind();
-        self.visuals
-            .draw_held(&self.actions, &self.anchors, fullbright);
-        crate::render::depth_read_only(|| self.visuals.draw_view_trail());
+        self.visual_art
+            .draw_held(&sim.visuals, &sim.actions, &sim.anchors, fullbright);
+        crate::render::depth_read_only(|| self.visual_art.draw_view_trail(&sim.visuals));
         gl_use_default_material();
     }
+
+    fn draw_viewmodel(&mut self, input: &BodyInput, fullbright: bool) {
+        self.material.bind();
+        self.visual_art.draw_held_input(&input.held, fullbright);
+        crate::render::depth_read_only(|| self.visual_art.draw_view_trail_input(&input.effects));
+        gl_use_default_material();
+    }
+}
+
+impl Character {
+    pub(crate) fn art_mut(&mut self) -> &mut AliceArt { &mut self.art }
+
+    pub(crate) fn sim_mut(&mut self) -> &mut AliceSim { &mut self.sim }
+
+    pub(crate) fn body_ready(&self) -> bool {
+        self.art.body_input.as_ref().is_some_and(|input| self.art.valid_body_input(input))
+    }
+
+    pub(crate) fn into_parts(self) -> (AliceSim, AliceArt) {
+        (self.sim, self.art)
+    }
+
+    pub(crate) fn from_parts(sim: AliceSim, art: AliceArt) -> Self {
+        Self { sim, art }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.sim.snapshot()
+    }
+
+    pub fn restore(&mut self, snapshot: &Snapshot) -> Result<()> {
+        self.retire_body_input();
+        self.sim.restore(snapshot)?;
+        self.art.visual_art.clear();
+        self.art.water_art.reset_emitter();
+        Ok(())
+    }
+
+    pub(crate) fn validate_reuse(&self, snapshot: &Snapshot) -> Result<()> {
+        snapshot.validate(self.sim.skeleton.bones.len())?;
+        self.sim.actions.validate_snapshot(&snapshot.actions)?;
+        self.sim.acting.validate_snapshot(&snapshot.acting)?;
+        snapshot.projectiles.validate()
+    }
+
+    /// Commit a validated restore. The old runtime is still available for
+    /// rollback until the destination builder calls this after its final fault point.
+    pub(crate) fn restore_reused(self, snapshot: &Snapshot) -> Self {
+        let Self { sim, art } = self;
+        // Exhaustive so a new runtime field must be classified here.
+        let AliceSim {
+            foot_rig, mut acting, face, sound_events, mut power_pose, skeleton, mut animator,
+            scale, mut actions, visuals, upper, tags,
+            body_arena: _, body_scratch: _, weapon_notice: _, foot_state: _,
+            mouth: _, face_time: _, power_remaining: _, facing: _, anchors: _, viewmodel: _, water: _,
+        } = sim;
+        actions.time_stopped = false;
+        actions.restore_validated(&snapshot.actions);
+        acting.reset();
+        acting.restore_validated(&snapshot.acting);
+        animator.unarmed = false;
+        power_pose.restore(&snapshot.power);
+        let mut visuals = visuals.fresh_runtime();
+        visuals.restore_validated(&snapshot.projectiles);
+        let mut sim = AliceSim {
+            body_arena: Default::default(),
+            body_scratch: Vec::new(),
+            weapon_notice: None,
+            foot_rig,
+            foot_state: snapshot.feet.clone(),
+            acting,
+            face,
+            mouth: 0.,
+            face_time: snapshot.face_time,
+            sound_events,
+            power_pose,
+            power_remaining: 0.,
+            skeleton,
+            animator,
+            scale,
+            facing: snapshot.facing,
+            actions,
+            visuals,
+            upper,
+            tags,
+            anchors: snapshot.anchors,
+            viewmodel: snapshot.viewmodel.clone(),
+            water: Default::default(),
+        };
+        sim.animator.restore(&snapshot.animator);
+
+        let AliceArt {
+            snapshot_visit: _, body_input, skin_identity: _, _material_layers,
+            mut power_art, mut water_art, mut meshes, material, mut visual_art,
+            skeleton, face, acting: mut acting_art,
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            require_body_input: _,
+        } = art;
+        drop(body_input);
+        for layer in &_material_layers {
+            layer.reset_actor_cache();
+        }
+        power_art.reset_render_cache(&mut meshes);
+        face.apply(&mut meshes, 0., false);
+        water_art.reset_for_restore();
+        visual_art.reset_for_restore();
+        acting_art.reset_render_cache();
+        let art = AliceArt {
+            snapshot_visit: Default::default(),
+            body_input: None,
+            skin_identity: Default::default(),
+            _material_layers,
+            power_art,
+            water_art,
+            meshes,
+            material,
+            visual_art,
+            skeleton,
+            face,
+            acting: acting_art,
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            require_body_input: false,
+        };
+        art.atmosphere(&Default::default(), Vec3::ZERO);
+        Self { sim, art }
+    }
+
+    pub fn die(&mut self) {
+        if self.sim.die() {
+            self.art.visual_art.clear();
+        }
+    }
+
+    pub fn load(assets: &mut Assets) -> Result<Self> {
+        let _r13=crate::allocation_census::Scope::new(4);
+        let def = Definition::alice(assets)?;
+        let skeleton = Arc::new(Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?);
+        let mut clips = Vec::new();
+        for name in CLIPS {
+            let path = format!("{}/{name}.ska", def.path);
+            clips.push(
+                Animation::parse(&assets.read(&path)?, skeleton.bones.len())
+                    .with_context(|| path)?,
+            );
+        }
+        let specs = texture::read_materials(assets)?;
+        let mut textures = BTreeMap::<String, Texture2D>::new();
+        let mut meshes = Vec::new();
+        let mut material_layers = Vec::new();
+        for surface in &skeleton.surfaces {
+            // The extra cap surfaces are only used by the original dismemberment system.
+            if ["material15", "material16", "material17"].contains(&surface.name.as_str()) {
+                meshes.push(None);
+                continue;
+            }
+            let skin = def
+                .skins
+                .get(&surface.name)
+                .context("Alice surface has no skin")?;
+            let path = texture::resolve(assets, &format!("{}/{skin}", def.path), &specs)
+                .or_else(|| texture::resolve(assets, skin, &specs))
+                .with_context(|| format!("Alice skin not found: {skin}"))?;
+            let tex = if let Some(tex) = textures.get(&path) {
+                tex.clone()
+            } else {
+                let image = texture::decode(assets, &path)?;
+                let tex = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
+                tex.set_filter(FilterMode::Linear);
+                textures.insert(path, tex.clone());
+                tex
+            };
+            material_layers.push(crate::render_fx::register(
+                assets,
+                &tex,
+                &[format!("{}/{skin}", def.path), skin.clone()],
+                &specs,
+            )?);
+            meshes.push(Some(Mesh::from_skin(surface, Some(tex), None, material_layers.last().cloned())));
+        }
+        let (face, face_art) = crate::facial::Face::load(
+            assets,
+            "models/alice.tik",
+            &def,
+            &skeleton,
+            &meshes,
+            &specs,
+        )?.into_parts();
+        let material = skin_material()?;
+        println!(
+            "Alice: {} bones, {} visible surfaces, {} locomotion clips",
+            skeleton.bones.len(),
+            meshes.iter().flatten().count(),
+            clips.len()
+        );
+        let tag = |name| {
+            skeleton
+                .bones
+                .iter()
+                .position(|b| b.name == name)
+                .with_context(|| format!("Missing Alice attachment {name}"))
+        };
+        let tags = [
+            tag("tag_weapon")?,
+            tag("tag_ball_linked")?,
+            tag("tag_ball_free")?,
+        ];
+        let power_pose = crate::power_pose::Performance::load(assets, &def, skeleton.bones.len())?;
+        let power_art = crate::power_pose::Art::load(assets, &skeleton, &meshes, &specs)?;
+        let water_art = crate::water_art::Art::load(assets, &skeleton, &specs)?;
+        let mut upper = Vec::new();
+        for b in &skeleton.bones {
+            upper.push(b.name == "Bip01 Spine" || b.parent.is_some_and(|p| upper[p]));
+        }
+        let mut animator = Animator::new(clips);
+        animator.scale = def.scale;
+        let foot_rig = crate::footing::Rig::new(&skeleton, &animator.pose, def.scale);
+        let actions = Actions::load(assets, skeleton.bones.len(), &animator.pose)?;
+        let (visuals, visual_art) = Visuals::load(assets)?;
+        let (acting, acting_art) = crate::acting::Acting::load(assets, &def, &skeleton, &specs)?;
+        let sim = AliceSim {
+            body_arena: Default::default(),
+            body_scratch: Vec::new(),
+            weapon_notice: None,
+            foot_rig,
+            foot_state: Default::default(),
+            acting,
+            face,
+            mouth: 0.,
+            face_time: 0.,
+            sound_events: crate::audio::events::Model::load(assets, "models/alice.tik")?,
+            power_pose,
+            power_remaining: 0.,
+            skeleton: Arc::clone(&skeleton),
+            animator,
+            scale: def.scale,
+            facing: 0.,
+            actions,
+            visuals,
+            upper,
+            tags,
+            anchors: [Transform {
+                rotation: Quat::IDENTITY,
+                translation: Vec3::ZERO,
+            }; 3],
+            viewmodel: crate::viewmodel::ViewModel::default(),
+            water: Default::default(),
+        };
+        let art = AliceArt {
+            snapshot_visit: Default::default(),
+            body_input: None,
+            skin_identity: Default::default(),
+            _material_layers: material_layers,
+            power_art,
+            water_art,
+            meshes,
+            material,
+            visual_art,
+            skeleton,
+            face: face_art,
+            acting: acting_art,
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            require_body_input: false,
+        };
+        Ok(Self { sim, art })
+    }
+
+    pub fn reset(&mut self, player: &Player, yaw: f32) {
+        self.retire_body_input();
+        self.sim.water = Default::default();
+        self.art.water_art.reset_emitter();
+        self.water_appearance(player);
+        self.sim.reset(player, yaw);
+        self.art.visual_art.clear();
+    }
+
+    pub fn notarget(&mut self, value: bool) {
+        self.sim.notarget(value)
+    }
+
+    pub fn facing(&self) -> f32 {
+        self.sim.facing()
+    }
+
+    pub fn rage_scene(&mut self, time: f32, finished: bool, player: &Player) {
+        self.sim.rage_scene(time, finished, player)
+    }
+
+    /// Resume from the actual last cinematic pose without clearing live effects.
+    /// A distant cutaway or a scaled Alice cannot seed an ordinary body pose.
+    pub fn resume_scene(
+        &mut self,
+        player: &Player,
+        yaw: f32,
+        pose: Option<&crate::cinematic::ActorPose>,
+    ) {
+        self.sim.resume_scene(player, yaw, pose)
+    }
+
+    pub fn cancel_weapon_action(&mut self) {
+        self.sim.cancel_weapon_action()
+    }
+
+    pub fn update(
+        &mut self,
+        dt: f32,
+        player: &Player,
+        running: bool,
+        weapon: WeaponInput,
+        context: &crate::combat::Context<'_>,
+    ) -> Vec<&'static str> {
+        if !dt.is_finite() || dt <= 0. {
+            self.sim.animator.sound_span = None;
+            return Vec::new();
+        }
+        self.update_funded(dt, player, running, weapon, context, None)
+    }
+
+    pub fn update_funded(
+        &mut self,
+        dt: f32,
+        player: &Player,
+        running: bool,
+        weapon: WeaponInput,
+        context: &crate::combat::Context<'_>,
+        stats: Option<&mut crate::inventory::Stats>,
+    ) -> Vec<&'static str> {
+        self.water_appearance(player);
+        self.sim.update_funded(dt, player, running, weapon, context, stats)
+    }
+
+    pub fn ice_locked(&self) -> bool {
+        self.sim.ice_locked()
+    }
+
+    pub fn attack_movement_locked(&self) -> bool {
+        self.sim.attack_movement_locked()
+    }
+
+    pub fn ice_targets(&self) -> Vec<crate::combat::Target> {
+        self.sim.ice_targets()
+    }
+
+    pub fn croquet_contacts(&self) -> bool {
+        self.sim.croquet_contacts()
+    }
+
+    pub fn hit_ice(&mut self, hit: crate::combat::Hit) -> bool {
+        self.sim.hit_ice(hit)
+    }
+
+    pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
+        self.sim.audio_loops()
+    }
+
+    pub fn take_world_audio(&mut self) -> Vec<(&'static str, Vec3)> {
+        self.sim.take_world_audio()
+    }
+
+    pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
+        self.sim.take_audio()
+    }
+
+    pub fn ready_to_attack(&self, selected: usize) -> bool {
+        self.sim.ready_to_attack(selected)
+    }
+
+    pub fn summon_target(&self) -> Option<crate::combat::Target> {
+        self.sim.summon_target()
+    }
+
+    pub fn ally_target(&self) -> Option<crate::combat::Target> {
+        self.sim.ally_target()
+    }
+
+    pub fn dismiss_summon(&mut self) {
+        self.sim.dismiss_summon()
+    }
+
+    pub fn hit_summon(&mut self, hit: crate::combat::Hit) {
+        self.sim.hit_summon(hit)
+    }
+
+    pub fn threatens(&self, world: &World, target: crate::combat::Target) -> bool {
+        self.sim.threatens(world, target)
+    }
+
+    pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
+        self.sim.take_hits()
+    }
+
+    pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
+        self.art.atmosphere(atmosphere, camera);
+    }
+
+    pub fn world_time(&mut self, dt: f32, world_dt: f32) {
+        self.sim.world_time(dt, world_dt)
+    }
+
+    pub fn power_appearance(&mut self, stats: &crate::inventory::Stats) {
+        self.sim.power_appearance(stats)
+    }
+
+    pub fn water_appearance(&mut self, player: &Player) {
+        // Emitter history stays on the serial path at the original sync point.
+        if self.sim.water.sync(player) {
+            self.art.water_art.reset_emitter();
+        }
+    }
+
+    pub fn story_pose(&mut self, story: &crate::story::Story, dt: f32) {
+        self.sim.story_pose(story, dt)
+    }
+
+    fn retire_body_input(&mut self) {
+        self.clear_body_input();
+        self.art.snapshot_visit = Default::default();
+    }
+
+    pub(crate) fn clear_body_input(&mut self) {
+        if let Some(input) = self.art.body_input.take() {
+            self.sim.body_arena = input;
+        }
+    }
+
+    pub(crate) fn extract_body(&mut self, feet: Vec3) -> (usize, bool) {
+        self.clear_body_input();
+        let summon_art = self.has_live_summon().then(|| self.art.visual_art.summon_art());
+        let (bytes, overflow) = self.sim.extract_body(feet, self.art.snapshot_visit.id(), summon_art);
+        if !overflow {
+            self.art.body_input = Some(std::mem::take(&mut self.sim.body_arena));
+        }
+        (bytes, overflow)
+    }
+
+    pub(crate) fn has_live_summon(&self) -> bool {
+        self.sim.visuals.dice.demon.is_some()
+    }
+
+    pub(crate) fn take_weapon_notice(&mut self) -> Option<&'static str> {
+        self.sim.take_weapon_notice()
+    }
+
+    #[cfg(any(debug_assertions, not(target_os = "vita")))]
+    pub(crate) fn require_body_input(&mut self, required: bool) {
+        self.art.require_body_input = required;
+    }
+
+    pub fn draw(&mut self, feet: Vec3, fullbright: bool) {
+        self.draw_ghost(feet, fullbright, false);
+    }
+
+    pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
+        if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
+        let material = self.art.material.clone();
+        material.draw(Appearance { ghost, ..Default::default() }, || {
+            let input = self.art.body_input.take();
+            if let Some(input) = input.as_ref().filter(|input| self.art.valid_body_input(input)) {
+                self.art.draw(input, fullbright, ghost);
+            } else {
+                self.art.assert_live_fallback();
+                self.art.draw_live(&self.sim, feet, fullbright, ghost);
+            }
+            self.art.body_input = input;
+        });
+        if !skinning::overlap::gather_only() { gl_use_default_material(); }
+    }
+
+    pub fn draw_effects(&mut self, camera: Vec3, fullbright: bool, show_alice: bool) {
+        let art = &mut self.art;
+        let input = art.body_input.take();
+        if let Some(input) = input.as_ref().filter(|input| art.valid_body_input(input)) {
+            art.visual_art.draw_effects_input(&input.effects, &art.material, camera, fullbright, show_alice);
+        } else {
+            art.assert_live_fallback();
+            art.visual_art.draw_effects(&self.sim.visuals, &art.material, camera, fullbright, show_alice);
+        }
+        art.body_input = input;
+    }
+
+    pub fn draw_first_person(&mut self, fullbright: bool) {
+        let input = self.art.body_input.take();
+        if let Some(input) = input.as_ref().filter(|input| self.art.valid_body_input(input)) {
+            self.art.draw_viewmodel(input, fullbright);
+        } else {
+            self.art.assert_live_fallback();
+            self.art.draw_first_person_live(&self.sim, fullbright);
+        }
+        self.art.body_input = input;
+    }
+
     pub fn visual_counts(&self) -> (u64, u64) {
-        (self.visuals.shots, self.visuals.impacts)
+        self.sim.visual_counts()
     }
+
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.visuals.lights()
+        self.sim.lights()
     }
+
     /// Renderer regression after a staged scene; keep the live shared pipeline.
     pub(crate) async fn check_visible(&mut self, label: &str) -> Result<()> {
         let player = crate::movement::Player::new(Vec3::ZERO);
@@ -1373,6 +2070,9 @@ struct Appearance {
 
 impl SkinMaterial {
     pub(crate) fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, eye: Vec3) {
+        if skinning::overlap::gather_only() { return; }
+        #[cfg(feature="vita_renderer")]
+        if crate::render_fx::retained_active()&&crate::render::vita_renderer::config().actor_fast_path{return;}
         atmosphere.apply(&self.0, eye);
     }
 
@@ -1382,11 +2082,14 @@ impl SkinMaterial {
     }
 
     fn bind_appearance(&self, appearance: Appearance) {
+        if skinning::overlap::gather_only() { return; }
         crate::render_fx::appearance(crate::render_fx::Appearance {
             dissolve: appearance.dissolve,
             ghost: appearance.ghost,
             power: appearance.power,
         });
+        #[cfg(feature="vita_renderer")]
+        if crate::render_fx::retained_active()&&crate::render::vita_renderer::config().actor_fast_path{return;}
         self.0.set_uniform("Dissolve", appearance.dissolve);
         self.0
             .set_uniform("Ghost", if appearance.ghost { 1_f32 } else { 0_f32 });
@@ -1397,12 +2100,25 @@ impl SkinMaterial {
     fn draw(&self, appearance: Appearance, draw: impl FnOnce()) {
         self.bind_appearance(appearance);
         draw();
-        if appearance != Appearance::default() {
+        if skinning::overlap::gather_only() { return; }
+        if appearance != Appearance::default() && !crate::render_fx::retained_active() {
             // Macroquad writes queued uniforms back into the shared pipeline.
             // Flush before resetting, including when no later actor is drawn.
             unsafe {
-                get_internal_gl().flush();
+                {
+                    #[cfg(target_os = "vita")]
+                    crate::frame_profile::flush_boundary("flush_skin_appearance");
+                    #[cfg(target_os = "vita")]
+                    let _flush_profile = crate::frame_profile::span("gl_flush");
+                    #[cfg(target_os = "vita")]
+                    let _flush_site_profile = crate::frame_profile::span("flush_skin_appearance");
+
+                    get_internal_gl().flush();
+                }
             }
+            self.bind();
+        } else if appearance != Appearance::default() {
+            // Each retained packet already captured Appearance; reset without a flush.
             self.bind();
         }
     }
@@ -1435,17 +2151,17 @@ pub async fn render_animations(assets: &mut Assets) -> Result<()> {
         ("talk_gnomes_01", 0.8, crate::weapons::UNARMED),
         ("pain_front", 0.2, 0),
     ] {
-        alice.actions.selected = weapon;
-        alice.actions.playing = None;
-        alice.acting.stage(clip, time, weapon)?;
-        alice.actions.pose = alice.animator.pose.clone();
+        alice.sim.actions.selected = weapon;
+        alice.sim.actions.playing = None;
+        alice.sim.acting.stage(clip, time, weapon)?;
+        alice.sim.actions.pose = alice.sim.animator.pose.clone();
         alice
-            .acting
-            .apply(&mut alice.actions.pose, &alice.upper, true);
-        let pose = alice.skeleton.global_pose(&alice.actions.pose);
-        alice.anchors = alice.tags.map(|i| Transform {
+            .sim.acting
+            .apply(&mut alice.sim.actions.pose, &alice.sim.upper, true);
+        let pose = alice.sim.skeleton.global_pose(&alice.sim.actions.pose);
+        alice.sim.anchors = alice.sim.tags.map(|i| Transform {
             rotation: pose[i].rotation,
-            translation: pose[i].translation * alice.scale,
+            translation: pose[i].translation * alice.sim.scale,
         });
         for frame in 0..3 {
             animation_camera(clip);
@@ -1477,7 +2193,7 @@ pub async fn render_animations(assets: &mut Assets) -> Result<()> {
         for (label, speaking, time) in [("rest", false, 0.), ("gesture", true, 3.)] {
             for frame in 0..3 {
                 animation_camera_bounds(name, min, max);
-                alice.material.bind();
+                alice.art.material.bind();
                 actor.draw_performance(
                     speaking,
                     time,
@@ -1522,7 +2238,7 @@ pub async fn render_animations(assets: &mut Assets) -> Result<()> {
         for (label, time) in [("start", 0.), ("moving", 1.5)] {
             for frame in 0..3 {
                 animation_camera_bounds(name, min, max);
-                alice.material.bind();
+                alice.art.material.bind();
                 prop.draw_frame(
                     Transform {
                         translation: Vec3::ZERO,
@@ -1576,7 +2292,7 @@ pub(crate) fn skin_material() -> Result<SkinMaterial> {
         if let Some(material) = cache.borrow().upgrade() {
             return Ok(SkinMaterial(material));
         }
-        let material = load_material(
+        let material = crate::frame_profile::load_material(
             ShaderSource::Glsl {
                 vertex: VERTEX,
                 fragment: &crate::environment::fragment(FRAGMENT),
@@ -1628,8 +2344,8 @@ pub async fn check_shared_material() -> Result<()> {
         ..Default::default()
     };
     set_camera(&camera);
-    let white = Texture2D::from_rgba8(1, 1, &[255; 4]);
-    let quad = |x: f32| Mesh {
+    let white = crate::texture::upload_rgba8(1, 1, &[255; 4]);
+    let quad = |x: f32| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(x - 0.7, -1., 0.),
             vec3(x + 0.7, -1., 0.),
@@ -1646,7 +2362,7 @@ pub async fn check_shared_material() -> Result<()> {
         .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: Some(white.clone()),
-    };
+    });
     for (index, (x, power)) in [(-1_f32, 1_f32), (1., 0.)].into_iter().enumerate() {
         let m = &owners[index];
         m.atmosphere(
@@ -1832,7 +2548,7 @@ pub async fn check_visibility(assets: &mut Assets) -> Result<()> {
         alice.resume_scene(&player, 0., Some(end_pose));
         anyhow::ensure!(
             alice
-                .animator
+                .sim.animator
                 .pose
                 .iter()
                 .zip(&end_pose.local)
@@ -1842,7 +2558,7 @@ pub async fn check_visibility(assets: &mut Assets) -> Result<()> {
         let saved = alice.snapshot();
         alice.restore(&serde_json::from_slice(&serde_json::to_vec(&saved)?)?)?;
         anyhow::ensure!(
-            alice.animator.transition == 0.,
+            alice.sim.animator.transition == 0.,
             "Pose blend lost after saving"
         );
         visibility_camera(player.feet, 1.);
@@ -1904,60 +2620,156 @@ pub(crate) fn draw_skin(
     transform: Transform,
     scale: f32,
     fullbright: bool,
-) {
-    draw_skin_scaled(skeleton, meshes, pose, transform, scale, fullbright, &[]);
+) -> bool {
+    draw_skin_scaled(skeleton, meshes, pose, transform, scale, fullbright, &[], false)
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_skin_scaled(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
     transform: Transform, scale: f32, fullbright: bool, bone_scales: &[f32],
-) {
-    draw_skin_deformed(skeleton, meshes, pose, transform, scale, fullbright, (bone_scales, 1.));
+    glow_subset: bool,
+) -> bool {
+    draw_skin_deformed(
+        skeleton,
+        meshes,
+        pose,
+        transform,
+        scale,
+        fullbright,
+        (bone_scales, 1.),
+        glow_subset,
+    )
 }
 pub(crate) fn draw_skin_alpha(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
     transform: Transform, scale: f32, fullbright: bool, alpha: f32,
-) {
-    draw_skin_deformed(skeleton, meshes, pose, transform, scale, fullbright, (&[], alpha));
+) -> bool {
+    draw_skin_deformed(
+        skeleton,
+        meshes,
+        pose,
+        transform,
+        scale,
+        fullbright,
+        (&[], alpha),
+        false,
+    )
 }
+#[allow(clippy::too_many_arguments)]
 fn draw_skin_deformed(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
-    transform: Transform, scale: f32, fullbright: bool, (bone_scales, alpha): (&[f32], f32),
-) {
-    for (surface, mesh) in skeleton.surfaces.iter().zip(meshes) {
-        let Some(mesh) = mesh else {
-            continue;
-        };
-        for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
-            let position = if bone_scales.is_empty() { src.position(pose) } else {
-                src.weights.iter().map(|w| pose[w.bone].point(w.offset * bone_scales[w.bone]) * w.amount).sum()
-            };
-            dst.position = transform.point(position * scale);
-            dst.normal = Vec4::ZERO;
+    transform: Transform, scale: f32, fullbright: bool, (bone_scales, alpha): (&[f32], f32), glow_subset: bool,
+) -> bool {
+    #[cfg(feature = "vita_renderer")]
+    let use_palette = crate::render::vita_renderer::config().bone_palette;
+    #[cfg(not(feature = "vita_renderer"))]
+    let use_palette = false;
+    #[cfg(feature = "vita_renderer")]
+    let cull = crate::render::vita_renderer::config().skin_frustum_cull;
+    #[cfg(not(feature = "vita_renderer"))]
+    let cull = false;
+    #[cfg(feature = "vita_renderer")]
+    let flat = crate::render::vita_renderer::config().flat_actor_light;
+    #[cfg(not(feature = "vita_renderer"))]
+    let flat = false;
+    let setup_profile = crate::frame_profile::span("skin_setup");
+    let character_setup_profile = crate::frame_profile::characters_span("characters_skin_setup");
+    let (cull, flat) = skinning::visual_options(cull, flat, meshes);
+    #[cfg(feature = "vita_renderer")]
+    let glow_subset = glow_subset && crate::render_fx::actor_glow_subset_active();
+    let world_rotation = (use_palette || cull || glow_subset).then(|| skinning::rotation(transform.rotation));
+    #[cfg(feature="vita_renderer")]
+    if cull { crate::light_profile::render_add(crate::light_profile::RenderPhase::Actors,
+        crate::light_profile::RenderMetrics { visibility_tests: 1, ..Default::default() }); }
+    // Glow uses the culling box when one is already needed. A certified actor
+    // whose visibility must stay uncullable transforms the same load-time bone
+    // boxes for fog safety, without walking its skinned vertices or triangles.
+    let bounds = (cull || glow_subset).then(|| {
+        let world = world_rotation.unwrap();
+        #[cfg(feature = "vita_renderer")]
+        if let Some(boxes) = &skeleton.cull_boxes {
+            return skinning::world_bounds_prepared(boxes, skeleton.skin_bounds.len(), pose,
+                bone_scales, world, transform.translation, scale);
         }
-        for tri in mesh.indices.chunks_exact(3) {
-            let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-            let n = (mesh.vertices[b].position - mesh.vertices[a].position)
-                .cross(mesh.vertices[c].position - mesh.vertices[a].position);
-            for i in [a, b, c] {
-                mesh.vertices[i].normal += n.extend(0.);
+        skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose, bone_scales, world, transform.translation, scale)
+    }).flatten();
+    let visible = !(cull && bounds.is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi)));
+    #[cfg(feature="vita_renderer")]
+    let _glow_bounds = glow_subset.then(|| {
+        crate::render_fx::retained::zero_glow::cpu_bounds(bounds)
+    });
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    if std::env::var_os("LOOKING_GLASS_ACTOR_CENSUS").is_some() && crate::sim_maps::probe::frame()==300 {
+        println!("[lg/skin-census] identity={:?} bones={} visible={visible} cull={cull} allowed={} preserved_materials={} palette={use_palette} mutable={} surfaces={} triangles={} gathering={}",
+            skinning::identity::current(),pose.len(),skinning::culling_allowed(),meshes.iter().flatten().filter(|m|crate::render_fx::skin_requires_preservation(m)).count(),skinning::mutable_reasons(),meshes.iter().flatten().count(),meshes.iter().flatten().map(|m|m.indices.len()/3).sum::<usize>(),skinning::overlap::gather_only());
+    }
+    skinning::with_palette(use_palette, pose, bone_scales, |palette| {
+        drop(character_setup_profile);
+        drop(setup_profile);
+        let params = skinning::Params { pose, scales: bone_scales, palette, transform,
+            scale, flat, fullbright, alpha };
+        if let Some(visible) = skinning::overlap::handle(skeleton, meshes, params, visible) {
+            if !skinning::overlap::gathering() {
+                crate::frame_profile::skinned_draw(!visible);
+                if visible { skinning::overlap::submit(meshes); }
+            }
+            return visible;
+        }
+        crate::frame_profile::skinned_draw(!visible);
+        if !visible { return false; }
+        #[cfg(feature = "vita_renderer")]
+        let workers = if crate::render::vita_renderer::config().skin_overlap { 0 }
+            else { crate::render::vita_renderer::config().skin_workers };
+        #[cfg(not(feature = "vita_renderer"))]
+        let workers = 0;
+        #[cfg(feature="vita_renderer")]
+        let bench=crate::render::vita_renderer::config().skin_worker_bench;
+        #[cfg(not(feature="vita_renderer"))]
+        let bench=false;
+        if (workers > 0 || bench) && skeleton.surfaces.len() <= 128 {
+            let _batch = crate::frame_profile::span("skin_actor_batch");
+            let mut source=skeleton.surfaces.iter().zip(meshes.iter_mut());
+            let mut jobs: [Option<skinning::Job<'_>>;128]=std::array::from_fn(|_| {
+                source.next().and_then(|(s,m)|m.as_mut().map(|m| {
+                    let m = &mut **m;
+                    skinning::Job { input:&s.vertices,vertices:&mut m.vertices,indices:&m.indices }
+                }))
+            });
+            if bench { skinning::bench_capture(&jobs,params); }
+            let [main,service,wait]=if workers>0 {skinning::run_slots(&mut jobs,params,workers)}
+                else {for job in jobs.iter_mut().flatten() {skinning::kernel(job,params);} [0;3]};
+            #[cfg(feature = "vita_renderer")]
+            for (name, value) in [("skin_main_service_us", main),
+                ("skin_worker_service_us", service), ("skin_join_wait_us", wait)] {
+                crate::render_fx::retained::count(name, value);
+            }
+            #[cfg(not(feature = "vita_renderer"))]
+            let _ = (main, service, wait);
+            drop(jobs);
+            drop(source);
+            for mesh in meshes.iter().flatten() { crate::render_fx::skin(mesh); }
+        } else {
+            #[cfg(feature="vita_renderer")]
+            let mut share = crate::render_fx::GpuSkinShare::default();
+            for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
+                let Some(mesh) = mesh else { continue; };
+                #[cfg(feature="vita_renderer")]
+                if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha) { continue; }
+                let _skin = crate::frame_profile::span("skinning");
+                let positions = crate::frame_profile::characters_span("characters_skinning_positions");
+                {
+                    let data = &mut **mesh;
+                    skinning::positions(&mut skinning::Job { input: &surface.vertices,
+                        vertices: &mut data.vertices, indices: &data.indices }, params);
+                }
+                drop(positions);
+                skinning::shade(mesh, flat, fullbright, alpha);
+                drop(_skin);
+                crate::render_fx::skin(mesh);
             }
         }
-        for v in &mut mesh.vertices {
-            let n = v.normal.truncate().normalize_or_zero();
-            let light = if fullbright {
-                1.
-            } else {
-                0.65 + 0.35 * n.dot(vec3(0.3, -0.5, 1.).normalize()).max(0.)
-            };
-            v.color = [
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (alpha.clamp(0., 1.) * 255.) as u8,
-            ];
-        }
-        crate::render_fx::skin(mesh);
-    }
+        true
+    })
 }
 
 /// Sweep a small camera box along the view arm to avoid looking through walls.
@@ -2508,7 +3320,7 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
                 frame += 1;
             }
             anyhow::ensure!(
-                alice.power_pose.state.form == Some(form),
+                alice.sim.power_pose.state.form == Some(form),
                 "Power disappeared"
             );
             visibility_camera(Vec3::ZERO, 1.);
@@ -2546,7 +3358,7 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
         stats.update(60.);
         alice.power_appearance(&stats);
         anyhow::ensure!(
-            alice.power_pose.state.form.is_none(),
+            alice.sim.power_pose.state.form.is_none(),
             "Expired skin remained"
         );
         visibility_camera(Vec3::ZERO, 1.);
@@ -2557,7 +3369,7 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
         alice.power_appearance(&stats);
         alice.die();
         anyhow::ensure!(
-            alice.power_pose.state.form.is_none(),
+            alice.sim.power_pose.state.form.is_none(),
             "Power survived death"
         );
         println!("PASS native {name} growth, alternate skin, save pixel equality, pause, expiry and death");
@@ -2630,6 +3442,190 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod split_art_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Xvfb and LOOKING_GLASS_TEST_DATA with the local game archives"]
+    fn split_art_and_capture_fixtures() {
+        let data = std::env::var_os("LOOKING_GLASS_TEST_DATA").expect("game archive directory");
+        macroquad::Window::new("Overlap leaf fixtures", async move {
+            let mut assets = Assets::open(std::path::Path::new(&data)).unwrap();
+            character_round_trip_and_art_ops(&mut assets);
+            validate_reuse_matches_cold_restore(&mut assets);
+            restore_reused_scrubs_runtime(&mut assets);
+            crate::npc::test_split_and_owned_slots(&mut assets);
+            crate::cheshire::test_pure_capture(&mut assets);
+            crate::targeting::test_pure_capture(&mut assets);
+            crate::powerups::test_pickup_capture(&mut assets);
+            crate::level::test_hud_capture(&mut assets);
+            macroquad::miniquad::window::quit();
+        });
+    }
+
+    fn validate_reuse_matches_cold_restore(assets: &mut Assets) {
+        let alice = Character::load(assets).unwrap();
+        let valid = serde_json::to_value(alice.snapshot()).unwrap();
+        for (pointer, invalid, message) in [
+            ("/animator/time", serde_json::json!(-1), "Invalid saved Alice animation"),
+            ("/actions/selected", serde_json::json!(100), "Invalid saved weapon pose"),
+            ("/acting/idle", serde_json::json!(-1), "Invalid saved idle performance"),
+            ("/projectiles/dice_count", serde_json::json!(4), "Invalid saved Dice count"),
+        ] {
+            let mut invalid_save = valid.clone();
+            *invalid_save.pointer_mut(pointer).unwrap() = invalid;
+            let snapshot = serde_json::from_value(invalid_save).unwrap();
+            let reuse = alice.validate_reuse(&snapshot).unwrap_err();
+            assert_eq!(reuse.to_string(), message);
+            assert_eq!(serde_json::to_value(alice.snapshot()).unwrap(), valid);
+            let mut cold = Character::load(assets).unwrap();
+            assert_eq!(cold.restore(&snapshot).unwrap_err().to_string(), message);
+        }
+    }
+
+    fn restore_reused_scrubs_runtime(assets: &mut Assets) {
+        let mut cold = Character::load(assets).unwrap();
+        let snapshot = cold.snapshot();
+        cold.restore(&snapshot).unwrap();
+        let mut dirty = Character::load(assets).unwrap();
+        let skeleton = Arc::clone(&dirty.sim.skeleton);
+        let mut wet = Player::new(Vec3::ZERO);
+        wet.immersion.level = 3;
+        wet.immersion.kind = crate::water::Liquid::Water;
+        wet.breath.shell = true;
+        wet.breath.submerged = 15.25;
+        dirty.reset(&wet, 0.25);
+        assert!(dirty.sim.water.render_state().1.is_some());
+        let _ = dirty.extract_body(wet.feet);
+        assert!(dirty.art.body_input.is_some());
+        assert!(dirty.art.water_art.fixture_bubble_count(true) > 0);
+        dirty.art.require_body_input = true;
+        dirty.sim.body_scratch.push(snapshot.anchors[0]);
+        dirty.sim.weapon_notice = Some("stale weapon notice");
+        dirty.sim.mouth = 1.;
+        dirty.sim.power_pose.state.sync(Some(crate::power_pose::Form::Rage));
+        dirty.sim.power_remaining = 1.;
+        dirty.sim.animator.unarmed = true;
+        dirty.sim.animator.sound_clip = Some(0);
+        dirty.sim.actions.time_stopped = true;
+        dirty.sim.visuals.time_stopped = true;
+        dirty.sim.visuals.world_ratio = Some(0.5);
+        dirty.sim.visuals.shots = 17;
+        assert!(dirty.sim.visuals.dice.throw(1, Vec3::ZERO, Vec3::X));
+
+        dirty.validate_reuse(&snapshot).unwrap();
+        let outgoing_visit = dirty.art.snapshot_visit.id();
+        let mut reused = dirty.restore_reused(&snapshot);
+        assert_eq!(serde_json::to_vec(&reused.snapshot()).unwrap(),
+                   serde_json::to_vec(&cold.snapshot()).unwrap());
+        assert!(Arc::ptr_eq(&reused.sim.skeleton, &skeleton));
+        assert!(reused.sim.body_scratch.is_empty());
+        assert!(reused.sim.weapon_notice.is_none());
+        assert_eq!(reused.sim.mouth, 0.);
+        assert_eq!(reused.sim.power_remaining, 0.);
+        assert_eq!(reused.sim.water.render_state(), cold.sim.water.render_state());
+        assert!(!reused.sim.animator.unarmed);
+        assert!(reused.sim.animator.sound_clip.is_none());
+        assert!(!reused.sim.actions.time_stopped);
+        assert!(!reused.sim.visuals.time_stopped);
+        assert!(reused.sim.visuals.world_ratio.is_none());
+        assert!(reused.art.body_input.is_none());
+        assert_ne!(reused.art.snapshot_visit.id(), outgoing_visit);
+        assert!(!reused.art.require_body_input);
+        assert_eq!(reused.art.water_art.fixture_bubble_count(false), 0);
+    }
+
+    fn character_round_trip_and_art_ops(assets: &mut Assets) {
+        let mut direct = Character::load(assets).unwrap();
+        let mut deferred = Character::load(assets).unwrap();
+        let mut direct_pickups = crate::powerups::Art::load(assets).unwrap();
+        let mut deferred_pickups = crate::powerups::Art::load(assets).unwrap();
+        let mut wet = Player::new(vec3(1., 2., 3.));
+        wet.immersion.level = 3;
+        wet.immersion.kind = crate::water::Liquid::Water;
+        wet.breath.shell = true;
+        wet.breath.submerged = 15.25;
+        let dry = Player::new(Vec3::ZERO);
+        for alice in [&mut direct, &mut deferred] {
+            alice.reset(&wet, 0.25);
+            assert!(alice.sim.water.render_state().1.is_some());
+            assert!(!alice.extract_body(wet.feet).1);
+        }
+        let saved = |alice: &Character| serde_json::to_value(alice.snapshot()).unwrap();
+        let before = saved(&deferred);
+        let visit = deferred.art.snapshot_visit.id();
+        let pose = deferred.art.body_input.as_ref().unwrap().pose.as_ptr();
+        let identity = deferred.art.skin_identity;
+        let (mut sim, mut art) = deferred.into_parts();
+        let deferred = Character::from_parts(sim, art);
+        assert_eq!(before, saved(&deferred));
+        assert_eq!(visit, deferred.art.snapshot_visit.id());
+        assert_eq!(pose, deferred.art.body_input.as_ref().unwrap().pose.as_ptr());
+        assert!(identity == deferred.art.skin_identity);
+        (sim, art) = deferred.into_parts();
+
+        for owner in [&mut direct.art, &mut art] {
+            assert!(owner.water_art.fixture_bubble_count(true) > 0);
+        }
+        let pickup = |model: &str| crate::inventory::Pickup {
+            id: model.into(), model: model.into(), origin: Vec3::X,
+            kind: crate::inventory::PickupKind::Sanity, amount: 1.,
+        };
+        let world = World::fixture(&[]);
+        let context = crate::combat::Context { world: &world, targets: &[] };
+        for (clock, model) in [(1., "p_h2"), (2., "unbound"), (3., "p_h1")] {
+            direct_pickups.collected(&pickup(model), clock);
+        }
+        let direct_sounds = direct.update_funded(0., &dry, false, Default::default(), &context, None);
+        assert_eq!(direct.art.water_art.fixture_bubble_count(false), 0);
+        direct.water_appearance(&wet);
+        direct.water_appearance(&dry);
+        direct.die();
+        direct.die();
+        direct.reset(&wet, 0.75);
+
+        let mut ops: Vec<_> = [(1., "p_h2"), (2., "unbound"), (3., "p_h1")].into_iter()
+            .map(|(clock, model)| ArtOp::PickupCollected { item: pickup(model), clock })
+            .collect();
+        assert!(sim.water_appearance(&dry));
+        ops.push(ArtOp::ResetWaterEmitter);
+        let deferred_sounds = sim.update_funded(0., &dry, false, Default::default(), &context, None);
+        for player in [&wet, &dry] {
+            if sim.water_appearance(player) {
+                ops.push(ArtOp::ResetWaterEmitter);
+            }
+        }
+        assert!(sim.die());
+        ops.push(ArtOp::ClearAliceEffects);
+        assert!(!sim.die());
+        ops.push(ArtOp::RetireAliceBody);
+        ops.push(ArtOp::ResetWaterEmitter);
+        sim.clear_water();
+        assert!(!sim.water_appearance(&wet));
+        sim.reset(&wet, 0.75);
+        ops.push(ArtOp::ClearAliceEffects);
+
+        for op in ops {
+            if let Some(packet) = op.apply(&mut art, &mut deferred_pickups) {
+                sim.recycle_body_input(packet);
+            }
+        }
+        let mut deferred = Character::from_parts(sim, art);
+        assert_eq!(direct_sounds, deferred_sounds);
+        assert_eq!(saved(&direct), saved(&deferred));
+        assert_eq!(direct.sim.water.render_state(), deferred.sim.water.render_state());
+        assert_eq!(deferred.art.water_art.fixture_bubble_count(false), 0);
+        assert_eq!(deferred.sim.body_arena.visit, visit);
+        assert_eq!(deferred.sim.body_arena.pose.as_ptr(), pose);
+        assert!(direct.art.body_input.is_none() && deferred.art.body_input.is_none());
+        assert_ne!(deferred.art.snapshot_visit.id(), visit);
+        let direct_history = direct_pickups.capture_history().1;
+        assert_eq!(direct_history, deferred_pickups.capture_history().1);
+        assert_eq!(direct_history.iter().map(|event| event.3).collect::<Vec<_>>(), [0, 1]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2663,7 +3659,7 @@ mod tests {
                 a.unarmed = unarmed;
                 a.large = large;
                 // A one-second walk with the short root travel from issue #2.
-                a.clips[index].distance = 51.7;
+                Arc::get_mut(&mut a.clips).unwrap()[index].distance = 51.7;
                 let mut p = Player::new(Vec3::ZERO);
                 p.grounded = true;
                 p.velocity = Vec3::X * crate::movement::WALK_SPEED * fraction;
@@ -2691,8 +3687,8 @@ mod tests {
     fn walking_equipment_and_run_changes_preserve_stride_and_save_continuation() {
         let mut a = animator();
         a.unarmed = true;
-        a.clips[1].distance = 51.7;
-        a.clips[9].frame_time = 0.04;
+        Arc::get_mut(&mut a.clips).unwrap()[1].distance = 51.7;
+        Arc::get_mut(&mut a.clips).unwrap()[9].frame_time = 0.04;
         let mut p = Player::new(Vec3::ZERO);
         p.grounded = true;
         p.velocity = Vec3::X * crate::movement::WALK_SPEED;
@@ -2729,7 +3725,7 @@ mod tests {
     fn rope_cycle_uses_both_hands_and_only_distance_along_rope() {
         let mut a = animator();
         for i in [22, 23, 30, 31] {
-            for (j, frame) in a.clips[i].frames.iter_mut().enumerate() {
+            for (j, frame) in Arc::get_mut(&mut a.clips).unwrap()[i].frames.iter_mut().enumerate() {
                 // Stationary root frames must not skip the hand-placement pose.
                 frame.delta = if j % 2 == 0 { Vec3::ZERO } else { Vec3::Z * 5. };
                 frame.pose[0].translation.x = if i < 30 { j as f32 } else { 20. - j as f32 };
@@ -3094,4 +4090,72 @@ mod tests {
             LEGACY_FIXTURES.len()
         );
     }
+}
+
+#[cfg(test)]
+mod snapshot_input_tests {
+    use super::*;
+    #[test]
+    fn body_input_owns_values_and_rejects_stale_generation_shape_and_bones() {
+        fn owns_send_values<T:Send>(){} owns_send_values::<BodyInput>();owns_send_values::<crate::render_snapshot::DynamicInput>();
+        let visit=crate::render_snapshot::RenderVisit::default();
+        let replaced=crate::render_snapshot::RenderVisit::default();
+        let mut input=BodyInput::default();input.visit=visit.id();input.pose.push(input.transform);
+        assert!(input.valid(visit.id(),1));assert!(!input.valid(replaced.id(),1));assert!(!input.valid(visit.id(),2));
+        input.slot=1;assert!(!input.valid(visit.id(),1));input.slot=0;
+        input.attachments.push((0,1,1.,0.));assert!(!input.valid(visit.id(),1));
+        input.attachments.clear();input.pose.resize(65537,input.transform);assert!(!input.valid(visit.id(),65537));
+    }
+}
+
+/// Real-asset OFF/input mutation isolation; captures stay outside the repository.
+pub(crate) async fn snapshot_render_check(assets:&mut Assets)->Result<()> {
+    let world=World::fixture(&[(vec3(-4000.,-4000.,-40.),vec3(4000.,4000.,-10.))]);
+    let ctx=crate::combat::Context{world:&world,targets:&[]};
+    let atmosphere=crate::environment::Atmosphere::default();
+    let weapons=[crate::weapons::UNARMED,0,1,2,3,4,5,7,8,9,6];
+    let mut checked=0;
+    for case in 0..16 {
+        let mut reference=None;
+        for captured in [false,true] {
+            let mut alice=Character::load(assets)?;
+            let mut player=Player::new(Vec3::ZERO);if case==15 {player.immersion.level=3;}alice.reset(&player,0.);
+            let weapon=if case==15 {4}else{weapons[case%weapons.len()]};
+            for tick in 0..if case==10 {480}else{150} {
+                alice.update(1./60.,&player,false,WeaponInput{dice:3,selected:weapon,aim:Vec3::X,click:((case<11 && (case!=10 || tick<120)) || case==15).then_some(case%2==0 || case==15),first_person:case%3==0,..Default::default()},&ctx);
+            }
+            if case==11 || case==12 {
+                alice.sim.power_pose.state.form=Some(if case==11 {crate::power_pose::Form::Rage}else{crate::power_pose::Form::Tea});
+                alice.sim.power_pose.state.age=8.1;alice.sim.power_pose.state.performing=true;alice.sim.power_remaining=2.;
+            }
+            if case==13 {player.breath.shell=true;player.immersion.level=3;alice.water_appearance(&player);}
+            if case==14 {
+                let definition=Definition::alice(assets)?;
+                let gesture=crate::acting::clip_names(&definition).into_iter().next().context("Missing gesture control")?;
+                alice.sim.acting.stage(&gesture,0.4,weapon)?;
+                alice.sim.acting.apply(&mut alice.sim.actions.pose,&alice.sim.upper,true);
+            }
+            if case==10 {anyhow::ensure!(alice.sim.visuals.dice.demon.is_some(),"Summon control did not summon");if let Some(d)=&mut alice.sim.visuals.dice.demon {d.feet=Vec3::Y*50.;}}
+            if case==15 {anyhow::ensure!(alice.ice_locked(),"Ice shell control did not freeze");}
+            alice.sim.mouth=0.7;alice.sim.face_time=case as f32*0.37;
+            if captured {
+                let (_,overflow)=alice.extract_body(player.feet);anyhow::ensure!(!overflow,"Alice control overflow {case}");
+                alice.sim.actions.pose.clear();alice.sim.actions.selected=crate::weapons::UNARMED;alice.sim.scale=0.;alice.sim.facing=2.;
+                alice.sim.animator.motion=Motion::Death;alice.sim.power_pose.state=Default::default();alice.sim.power_remaining=0.;alice.sim.acting.reset();
+                alice.sim.visuals.clear();
+                alice.art.visual_art.clear();
+            }
+            let view=Camera3D{position:vec3(150.,-190.,85.),target:Vec3::Z*38.,up:Vec3::Z,fovy:65_f32.to_radians(),z_near:2.,z_far:30000.,..Default::default()};
+            clear_background(BLACK);set_camera(&view);crate::render_fx::begin_view(&view,2.5,&atmosphere,false);
+            alice.atmosphere(&atmosphere,view.position);alice.draw_ghost(player.feet,true,case==15);
+            alice.draw_effects(view.position,true,true);
+            if case%3==0 {crate::render::clear_view_depth();alice.draw_first_person(true);}
+            crate::render_fx::finish();set_default_camera();let image=get_screen_data();
+            anyhow::ensure!(image.bytes.chunks_exact(4).filter(|p|p[..3]!=[0,0,0]).count()>20,"Empty Alice control {case}");
+            if let Some(expected)=&reference {anyhow::ensure!(*expected==image.bytes,"Alice snapshot mutated control differs {case}");checked+=1;}
+            else {reference=Some(image.bytes);}
+            next_frame().await;
+        }
+    }
+    println!("PASS snapshot Alice: {checked} exact real-asset body/weapon/effect/view controls with live-state poisoning");Ok(())
 }

@@ -1,4 +1,5 @@
 //! Original Alice power-up performances and skins, independent of gameplay timers.
+use crate::mesh::Mesh;
 pub(crate) mod effects;
 use crate::{
     assets::Assets,
@@ -101,6 +102,10 @@ impl State {
     pub fn interrupt(&mut self) {
         self.performing = false;
     }
+    /// Render values only; animation blending and its local pose stay in simulation.
+    pub(crate) fn render_state(&self) -> Self {
+        Self { form: self.form, age: self.age, performing: self.performing, ..Self::default() }
+    }
     pub fn skin(&self) -> Option<Form> {
         self.form.filter(|_| self.age >= 2.5)
     }
@@ -129,10 +134,15 @@ impl State {
 }
 
 pub struct Performance {
-    clips: BTreeMap<String, Animation>,
+    clips: std::sync::Arc<BTreeMap<String, Animation>>,
     pub state: State,
 }
 impl Performance {
+    pub(crate) fn restore(&mut self, saved: &State) {
+        let Self { clips: _, state } = self;
+        *state = saved.clone();
+    }
+
     pub fn load(assets: &mut Assets, def: &Definition, bones: usize) -> Result<Self> {
         let mut clips = BTreeMap::new();
         for &name in RAGE.iter().chain(&TEA) {
@@ -154,7 +164,7 @@ impl Performance {
             );
         }
         Ok(Self {
-            clips,
+            clips: std::sync::Arc::new(clips),
             state: State::fresh(),
         })
     }
@@ -251,9 +261,9 @@ impl Performance {
 
 struct Skin {
     index: usize,
-    normal: Texture2D,
-    rage: Texture2D,
-    tea: Texture2D,
+    normal: (Texture2D, Option<std::rc::Rc<crate::render_fx::Surface>>),
+    rage: (Texture2D, Option<std::rc::Rc<crate::render_fx::Surface>>),
+    tea: (Texture2D, Option<std::rc::Rc<crate::render_fx::Surface>>),
 }
 fn skin_pixels(name: &str, image: &mut texture::RgbaImage) {
     // This opaque alternate arm skin has no authored alpha-test/blend shader.
@@ -295,10 +305,10 @@ impl Art {
                 .with_context(|| format!("Missing original skin {skin}"))?;
             let mut image = texture::decode(assets, &path)?;
             skin_pixels(name, &mut image);
-            let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+            let tex = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
             tex.set_filter(FilterMode::Linear);
             layers.push(crate::render_fx::register(assets, &tex, &[skin], specs)?);
-            textures.insert(name, tex);
+            textures.insert(name, (tex, layers.last().cloned()));
         }
         let mut skins = Vec::new();
         for (index, surface) in skeleton.surfaces.iter().enumerate() {
@@ -314,7 +324,7 @@ impl Art {
                     index,
                     normal: meshes[index]
                         .as_ref()
-                        .and_then(|m| m.texture.clone())
+                        .and_then(|m| m.texture.clone().map(|t| (t, m.surface.clone())))
                         .context("Power-up surface missing")?,
                     rage: textures[rage].clone(),
                     tea: textures[tea].clone(),
@@ -404,16 +414,27 @@ impl Art {
     pub fn skin(&self, meshes: &mut [Option<Mesh>], state: &State) {
         for skin in &self.skins {
             if let Some(mesh) = &mut meshes[skin.index] {
-                mesh.texture = Some(
-                    match state.skin() {
+                let (texture, surface) = match state.skin() {
                         Some(Form::Rage) if state.age < 2.85 => &skin.normal,
                         Some(Form::Rage) => &skin.rage,
                         Some(Form::Tea) => &skin.tea,
                         None => &skin.normal,
-                    }
-                    .clone(),
-                );
+                    }.clone();
+                mesh.texture = Some(texture);
+                mesh.surface = surface;
             }
+        }
+    }
+    pub(crate) fn reset_render_cache(&mut self, meshes: &mut [Option<Mesh>]) {
+        self.skin(meshes, &State::fresh());
+        let Self { skins: _, props, cup: (_, cup), aura, _layers } = self;
+        for layer in _layers {
+            layer.reset_actor_cache();
+        }
+        aura.reset_view();
+        cup.reset_render_cache();
+        for Attachment { form: _, tag: _, start: _, growth: _, scale: _, prop } in props {
+            prop.reset_render_cache();
         }
     }
     pub fn atmosphere(&self, camera: Vec3) {
@@ -428,7 +449,7 @@ impl Art {
         }
         for skin in &self.skins {
             if let Some(mesh) = &meshes[skin.index] {
-                effects::blend_skin(mesh, &skin.rage, effects::ease((state.age - 2.5) / 0.35));
+                effects::blend_skin(mesh, &skin.rage.0, effects::ease((state.age - 2.5) / 0.35));
             }
         }
         for mesh in meshes.iter().flatten() {

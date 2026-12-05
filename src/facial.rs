@@ -1,4 +1,5 @@
 //! Original LIP envelopes and mouth/eyelid presentation. No game code is executed.
+use crate::mesh::Mesh;
 use crate::{
     assets::Assets,
     bsp::tokens,
@@ -157,6 +158,9 @@ impl Rig {
         }
     }
     pub fn apply(&self, pose: &mut [Transform], amount: f32) {
+        self.apply_with_angle(pose, amount, None);
+    }
+    fn apply_with_angle(&self, pose: &mut [Transform], amount: f32, angle: Option<f32>) {
         if let Some(bone) = self.mouth.and_then(|i| pose.get_mut(i)) {
             let amount = if amount.is_finite() {
                 amount.clamp(0., 1.)
@@ -166,7 +170,23 @@ impl Rig {
             // Observed mouth tags use local X as the transverse jaw hinge.
             // Compose after the authored local rotation, preserving head acting.
             bone.rotation =
-                (bone.rotation * Quat::from_rotation_x(self.angle * amount)).normalize();
+                (bone.rotation * Quat::from_rotation_x(angle.unwrap_or(self.angle) * amount)).normalize();
+        }
+    }
+    pub(crate) fn pose(&self, skeleton: &Skeleton, local: &[Transform], mouth: f32, angle: Option<f32>) -> Vec<Transform> {
+        let mut local = local.to_vec();
+        self.apply_with_angle(&mut local, mouth, angle);
+        skeleton.global_pose(&local)
+    }
+    pub(crate) fn pose_into(&self, skeleton: &Skeleton, local: &[Transform], mouth: f32, scratch: &mut Vec<Transform>, world: &mut Vec<Transform>) {
+        scratch.clear(); scratch.extend_from_slice(local);
+        self.apply(scratch, mouth);
+        world.clear();
+        for (bone, &pose) in skeleton.bones.iter().zip(scratch.iter()) {
+            world.push(match bone.parent {
+                Some(p) => Transform { rotation: (world[p].rotation * pose.rotation).normalize(), translation: world[p].point(pose.translation) },
+                None => pose,
+            });
         }
     }
 }
@@ -175,12 +195,17 @@ struct Blink {
     surface: usize,
     period: f32,
     open: Texture2D,
+    open_surface: Option<std::rc::Rc<crate::render_fx::Surface>>,
     closed: Texture2D,
+    closed_upload_identity: u64,
+    open_upload_identity: Option<u64>,
 }
 pub struct Face {
     rig: Rig,
-    blink: Option<Blink>,
+    art: BlinkArt,
 }
+/// Alice's name for the owner-thread blink art; NPCs use the same type as `BlinkArt`.
+pub(crate) type FaceArt = BlinkArt;
 impl Face {
     pub fn load(
         assets: &mut Assets,
@@ -205,33 +230,47 @@ impl Face {
             let path = texture::resolve(assets, &format!("{}/{skin}", def.path), specs)
                 .or_else(|| texture::resolve(assets, &skin, specs))
                 .context("Missing blink texture")?;
-            let image = texture::decode(assets, &path)?;
-            let closed = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
-            closed.set_filter(FilterMode::Linear);
+            let closed = texture::decode_upload_shared_full(assets, &path)
+                .context("Blink texture upload")?;
             Some(Blink {
                 surface: index,
                 period,
                 open,
-                closed,
+                open_surface: meshes[index].as_ref().and_then(|m| m.surface.clone()),
+                closed_upload_identity: closed.upload_identity,
+                open_upload_identity: meshes[index].as_ref().and_then(|m| m.upload_identity),
+                closed: closed.texture,
             })
         } else {
             None
         };
-        Ok(Self { rig, blink })
+        Ok(Self { rig, art: BlinkArt(blink) })
     }
-    pub fn mouth_angle(&mut self, degrees: f32) {
-        if degrees.is_finite() && (0. ..=90.).contains(&degrees) {
-            self.rig.angle = degrees.to_radians();
-        }
+    pub(crate) fn into_parts(self) -> (Rig, BlinkArt) {
+        (self.rig, self.art)
     }
     pub fn pose(&self, skeleton: &Skeleton, local: &[Transform], mouth: f32) -> Vec<Transform> {
-        let mut local = local.to_vec();
-        self.rig.apply(&mut local, mouth);
-        skeleton.global_pose(&local)
+        self.rig.pose(skeleton, local, mouth, None)
     }
     pub fn blink(&self, meshes: &mut [Option<Mesh>], time: f32, alive: bool) {
-        if let Some(b) = &self.blink {
+        self.art.apply(meshes, time, alive);
+    }
+}
+pub(crate) struct BlinkArt(Option<Blink>);
+impl BlinkArt {
+    pub(crate) fn apply(&self, meshes: &mut [Option<Mesh>], time: f32, alive: bool) {
+        Blink::apply(self.0.as_ref(), meshes, time, alive);
+    }
+    pub fn blink(&self, meshes: &mut [Option<Mesh>], time: f32, alive: bool) {
+        self.apply(meshes, time, alive);
+    }
+}
+impl Blink {
+    fn apply(blink: Option<&Self>, meshes: &mut [Option<Mesh>], time: f32, alive: bool) {
+        if let Some(b) = blink {
             if let Some(mesh) = &mut meshes[b.surface] {
+                mesh.upload_identity = if alive && blinking(time, b.period) { Some(b.closed_upload_identity) } else { b.open_upload_identity };
+                mesh.surface = if alive && blinking(time, b.period) { None } else { b.open_surface.clone() };
                 mesh.texture = Some(
                     if alive && blinking(time, b.period) {
                         &b.closed
@@ -463,6 +502,9 @@ mod tests {
     #[test]
     fn authored_default_and_headwatch_are_bounded_pauseable_and_saved() {
         let sk = Skeleton {
+            skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             surfaces: vec![],
             bones: vec![],
         };
@@ -523,6 +565,9 @@ mod tests {
     fn jaw_layer_preserves_head_and_body_and_moves_its_children() {
         use crate::skeletal::Bone;
         let sk = Skeleton {
+            skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             surfaces: vec![],
             bones: vec![
                 Bone {
@@ -560,5 +605,23 @@ mod tests {
         assert_eq!(pose[0].rotation, before[0].rotation);
         assert_eq!(pose[1].translation, before[1].translation);
         assert!(sk.global_pose(&pose)[2].translation.z < -0.49);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_pose_tests {
+    use super::*;
+    #[test]
+    fn reused_facial_arena_matches_original_hierarchy_bits_after_changes() {
+        let skeleton=Skeleton{bones:vec![crate::skeletal::Bone{parent:None,name:"root".into()},crate::skeletal::Bone{parent:Some(0),name:"jaw".into()}],surfaces:Vec::new(),skin_bounds:Vec::new(),
+            #[cfg(feature = "vita_renderer")] cull_boxes:None};
+        let face=Rig{mouth:Some(1),angle:0.2};
+        let mut local=vec![Transform{translation:Vec3::X,rotation:Quat::from_rotation_z(0.37)},Transform{translation:Vec3::Y,rotation:Quat::from_rotation_x(0.2)}];
+        let mut scratch=Vec::new();let mut out=Vec::new();
+        for mouth in [0.,0.25,1.,f32::NAN,0.] {
+            let expected=face.pose(&skeleton,&local,mouth,None);face.pose_into(&skeleton,&local,mouth,&mut scratch,&mut out);
+            for (a,b) in expected.iter().zip(&out){assert_eq!(a.translation.to_array().map(f32::to_bits),b.translation.to_array().map(f32::to_bits));assert_eq!(a.rotation.to_array().map(f32::to_bits),b.rotation.to_array().map(f32::to_bits));}
+            local[0].translation+=Vec3::Z;
+        }
     }
 }

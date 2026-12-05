@@ -1,4 +1,5 @@
 //! Short, pose-following electrical shell using the original shock material.
+use crate::mesh::Mesh;
 use crate::{assets::Assets, render_fx, texture};
 use anyhow::{Context, Result};
 use macroquad::prelude::*;
@@ -22,6 +23,7 @@ pub struct Art {
 }
 thread_local! { static CACHE: std::cell::RefCell<std::rc::Weak<Art>> = Default::default(); }
 impl Art {
+    pub(crate) fn deformations(&self) -> &[crate::materials::Deform] { &self.deforms }
     pub fn load(
         assets: &mut Assets,
         specs: &BTreeMap<String, texture::MaterialSpec>,
@@ -33,7 +35,7 @@ impl Art {
         let path =
             texture::resolve(assets, name, specs).context("Missing electrical hit material")?;
         let image = texture::decode(assets, &path)?;
-        let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         texture.set_filter(FilterMode::Linear);
         let art = Rc::new(Self {
             _surface: render_fx::register(assets, &texture, &[name.into()], specs)?,
@@ -43,13 +45,20 @@ impl Art {
         CACHE.with(|c| *c.borrow_mut() = Rc::downgrade(&art));
         Ok(art)
     }
+    pub(crate) fn reset_render_cache(&self) {
+        let Self { texture: _, deforms: _, _surface } = self;
+        _surface.reset_actor_cache();
+    }
+
     pub fn draw(&self, mesh: &Mesh, remaining: f32) {
+    if crate::character::skinning::overlap::gather_only() { return; }
         if remaining <= 0. {
             return;
         }
         let age = LIFE - remaining;
         let mut copy = render_fx::copy_mesh(mesh);
         copy.texture = Some(self.texture.clone());
+        copy.surface = Some(self._surface.clone());
         for v in &mut copy.vertices {
             // These assets use clockwise triangles. The renderer rebuilds the
             // opposite of their authored outward normal; expanding along it

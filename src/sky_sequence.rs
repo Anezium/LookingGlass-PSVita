@@ -86,6 +86,17 @@ struct Action {
     fog: Option<(Vec4, f32)>,
 }
 impl Controller {
+    #[cfg(test)]
+    pub(crate) fn presentation_fixture(fog: Vec4, sky_origin: Vec3) -> Self {
+        let name = String::from("fixture");
+        Self {
+            state: State { sky: Some(name.clone()), to: fog.to_array(), ..Default::default() },
+            skies: BTreeMap::from([(name, sky_origin)]),
+            fog_owned: true,
+            ..Default::default()
+        }
+    }
+
     pub fn load(assets: &mut Assets, map: &Bsp, name: &str) -> Result<Self> {
         let text = script(assets, name)?;
         let mut c = Self::default();
@@ -235,12 +246,18 @@ impl Controller {
             },
         )
     }
+    pub(crate) fn inputs(&self) -> (Option<Vec4>, Option<Vec3>) {
+        let fog = self.fog_owned.then(|| self.distance());
+        let sky_origin = self.state.sky.as_ref().and_then(|s| self.skies.get(s)).copied();
+        (fog, sky_origin)
+    }
     pub fn apply(&self, scene: &mut crate::render::Scene) {
-        if self.fog_owned {
-            scene.atmosphere.distance = self.distance();
+        let (fog, sky_origin) = self.inputs();
+        if let Some(fog) = fog {
+            scene.atmosphere.distance = fog;
         }
-        if let Some(p) = self.state.sky.as_ref().and_then(|s| self.skies.get(s)) {
-            scene.set_sky_origin(*p);
+        if let Some(origin) = sky_origin {
+            scene.set_sky_origin(origin);
         }
     }
     pub fn restore(&mut self, state: &State) -> Result<()> {
@@ -294,6 +311,12 @@ pub struct Motion {
     shrink: Option<f32>,
 }
 impl Motion {
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn matrix(&self, time: f32) -> Mat4 {
+        let (origin, rotation, scale) = self.transform(time);
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, origin)
+            * Mat4::from_translation(-self.pivot)
+    }
     pub fn transform(&self, time: f32) -> (Vec3, Quat, f32) {
         let a = self.rotation * time;
         let r = Quat::from_rotation_z(a.y.to_radians())
@@ -436,6 +459,17 @@ pub fn motions(assets: &mut Assets, map: &Bsp, name: &str) -> Result<BTreeMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "vita_renderer")]
+    #[test]
+    fn retained_matrix_matches_rigid_and_scripted_motion() {
+        let m = Motion { pivot:vec3(30.,40.,5.), rotation:vec3(13.,-7.,22.), scale:1.3,
+            delay:0.2, path:vec![(vec3(30.,40.,5.),2.),(vec3(80.,20.,10.),3.)], shrink:None };
+        for time in [0.,0.1,0.8,2.3,7.7] {
+            for p in [Vec3::ZERO,vec3(-20.,80.,3.),m.pivot] {
+                assert!(m.matrix(time).transform_point3(p).distance(m.point(p,time))<0.0001);
+            }
+        }
+    }
     #[test]
     fn sky_path_delay_loop_and_shrink_are_bounded_and_repeatable() {
         let m = Motion {

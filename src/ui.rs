@@ -2,6 +2,7 @@
 use crate::{assets::Assets, bsp, texture};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
+use crate::replay::input::{mouse_position};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -45,12 +46,17 @@ impl Canvas {
 
 pub struct BitmapFont {
     texture: Texture2D,
+    metrics: FontMetrics,
+    fallback: Option<Rc<BitmapFont>>,
+}
+
+pub(crate) struct FontMetrics {
     indices: Vec<i32>,
     glyphs: Vec<Rect>,
     height: f32,
 }
-impl BitmapFont {
-    pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
+impl FontMetrics {
+    pub(crate) fn load(assets: &mut Assets, name: &str) -> Result<Self> {
         let tokens = bsp::tokens(&String::from_utf8_lossy(
             &assets.read(&format!("fonts/{name}.ritualfont"))?,
         ))?;
@@ -99,7 +105,6 @@ impl BitmapFont {
             "Invalid glyph reference"
         );
         Ok(Self {
-            texture: load_texture(assets, &format!("gfx/2d/fonts/{name}.tga"))?,
             indices,
             glyphs,
             height: tokens
@@ -109,27 +114,59 @@ impl BitmapFont {
                 .clamp(1., 128.),
         })
     }
-    pub fn glyph(&self, c: char) -> Rect {
+    pub(crate) fn strip_high_placeholders(&mut self) {
+        // Asrafel's 128..256 atlas entries are hollow notdef boxes; clear them so
+        // non-ASCII characters fall back to courier-14's real Latin-1 glyphs.
+        for index in &mut self.indices[128..] {
+            *index = -1;
+        }
+    }
+    pub(crate) fn glyph(&self, c: char) -> Option<Rect> {
         let c = match c {
             '’' | '‘' => '\'',
             '“' | '”' => '"',
             '—' | '–' => '-',
+            '¡' => '!',
             _ => c,
         };
-        let n = c as usize;
-        let i = self
-            .indices
-            .get(n)
-            .copied()
-            .unwrap_or(self.indices[b'?' as usize]);
-        if i < 0 {
-            Rect::default()
-        } else {
-            self.glyphs[i as usize]
-        }
+        let i = *self.indices.get(c as usize)?;
+        (i >= 0).then(|| self.glyphs[i as usize])
     }
+}
+
+impl BitmapFont {
+    pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
+        Ok(Self {
+            metrics: FontMetrics::load(assets, name)?,
+            texture: load_texture(assets, &format!("gfx/2d/fonts/{name}.tga"))?,
+            fallback: None,
+        })
+    }
+
+    fn glyph(&self, c: char) -> (&Texture2D, Rect, f32) {
+        if let Some(glyph) = self.metrics.glyph(c) {
+            return (&self.texture, glyph, 1.);
+        }
+        if let Some(font) = &self.fallback {
+            if let Some(glyph) = font.metrics.glyph(c) {
+                return (&font.texture, glyph, self.metrics.height / font.metrics.height);
+            }
+        }
+        let missing = if c as usize >= 256 {
+            self.metrics.glyph('?').unwrap_or_default()
+        } else { Rect::default() };
+        (&self.texture, missing, 1.)
+    }
+
+    fn advance(&self, c: char) -> f32 {
+        let (_, glyph, scale) = self.glyph(c);
+        glyph.w * scale
+    }
+
+    pub(crate) fn height(&self) -> f32 { self.metrics.height }
+
     pub fn width(&self, text: &str, size: f32) -> f32 {
-        text.chars().map(|c| self.glyph(c).w).sum::<f32>() * size / self.height
+        text.chars().map(|c| self.advance(c)).sum::<f32>() * size / self.metrics.height
     }
     pub fn left(&self, text: &str, x: f32, y: f32, size: f32, color: Color) {
         self.draw(
@@ -148,16 +185,40 @@ impl BitmapFont {
         self.draw(canvas, text, r, size, color);
     }
     pub fn draw(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color) {
-        let width: f32 = text.chars().map(|c| self.glyph(c).w).sum();
-        let scale = (size / self.height).min(r.w / width.max(1.));
-        let mut x = r.x + (r.w - width * scale) * 0.5;
-        let y = r.y + (r.h - self.height * scale) * 0.5;
+        self.draw_run(canvas, text, r, size, color, false);
+    }
+
+    /// The World Map uses Asrafel's small caps in a fixed-height title box.
+    /// Courier's lowercase ink sits lower and is taller when scaled by line
+    /// height alone. Match the ink band of Asrafel's small caps (about 11 px
+    /// high, bottom near y=16) instead. Leave other overlays unchanged.
+    pub(crate) fn draw_world_map_title(&self, canvas: Canvas, text: &str, r: Rect, color: Color) {
+        self.draw_run(canvas, text, r, r.h, color, true);
+    }
+
+    fn draw_run(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color, world_map: bool) {
+        let glyph_for = |c| {
+            let (texture, glyph, font_scale) = self.glyph(c);
+            let font_scale = if world_map && !std::ptr::eq(texture, &self.texture) {
+                font_scale * 0.65
+            } else {
+                font_scale
+            };
+            (texture, glyph, font_scale)
+        };
+        let width: f32 = text.chars().map(|c| {
+            let (_, glyph, font_scale) = glyph_for(c);
+            glyph.w * font_scale
+        }).sum();
+        let scale = (size / self.metrics.height).min(r.w / width.max(1.));
+        let mut x = if world_map { r.x } else { r.x + (r.w - width * scale) * 0.5 };
+        let y = r.y + (r.h - self.metrics.height * scale) * 0.5;
         for c in text.chars() {
-            let glyph = self.glyph(c);
+            let (texture, glyph, font_scale) = glyph_for(c);
             if glyph.w > 0. && glyph.h > 0. {
-                let dest = canvas.rect(Rect::new(x, y, glyph.w * scale, glyph.h * scale));
+                let dest = canvas.rect(Rect::new(x, y, glyph.w * font_scale * scale, glyph.h * font_scale * scale));
                 draw_texture_ex(
-                    &self.texture,
+                    texture,
                     dest.x,
                     dest.y,
                     color,
@@ -168,22 +229,23 @@ impl BitmapFont {
                     },
                 );
             }
-            x += glyph.w * scale;
+            x += glyph.w * font_scale * scale;
         }
     }
 }
 
 pub fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let im = texture::decode(assets, path)?;
-    let tex = Texture2D::from_rgba8(im.width, im.height, &im.pixels);
+    let tex = crate::texture::upload_rgba8(im.width, im.height, &im.pixels);
     tex.set_filter(FilterMode::Linear);
     Ok(tex)
 }
 
 pub struct Ui {
+    resource: crate::render_snapshot::RenderVisit,
     pub font: BitmapFont,
     pub body: BitmapFont,
-    pub courier: BitmapFont,
+    pub courier: Rc<BitmapFont>,
     left: Texture2D,
     right: Texture2D,
     talk: Texture2D,
@@ -199,10 +261,19 @@ impl Ui {
         if let Some(ui) = SHARED.with(|s| s.borrow().upgrade()) {
             return Ok(ui);
         }
+        let courier = Rc::new(BitmapFont::load(assets, "courier-14")?);
+        let mut font = BitmapFont::load(assets, "asrafel")?;
+        font.metrics.strip_high_placeholders();
+        font.fallback = Some(Rc::clone(&courier));
+        let mut body = BitmapFont::load(assets, "verdana-12")?;
+        // Verdana lacks Latin-1 letters and Asrafel's 128..256 entries are hollow boxes;
+        // courier-14 has real Latin-1 glyphs for French, German and Spanish text.
+        body.fallback = Some(Rc::clone(&courier));
         let ui = Rc::new(Self {
-            font: BitmapFont::load(assets, "asrafel")?,
-            body: BitmapFont::load(assets, "verdana-12")?,
-            courier: BitmapFont::load(assets, "courier-14")?,
+            resource: Default::default(),
+            font,
+            body,
+            courier,
             left: load_texture(assets, "ui/dialog/leftframe.tga")?,
             right: load_texture(assets, "ui/dialog/rightframe.tga")?,
             talk: load_texture(assets, "gfx/2d/talkmenu.tga")?,
@@ -217,6 +288,11 @@ impl Ui {
         });
         SHARED.with(|s| *s.borrow_mut() = Rc::downgrade(&ui));
         Ok(ui)
+    }
+    pub(crate) fn resource_id(&self) -> u64 { self.resource.id() }
+    /// The weak registry and all texture owners stay on the graphics thread.
+    pub(crate) fn resolve_resource(id: u64) -> Option<Rc<Self>> {
+        SHARED.with(|s| s.borrow().upgrade()).filter(|ui| ui.resource_id() == id)
     }
     pub fn panel(&self, r: Rect) {
         nine(&self.left, Rect::new(r.x, r.y, r.w * 0.5, r.h), 16.);

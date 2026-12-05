@@ -422,7 +422,12 @@ impl Player {
                 self.velocity += (target - self.velocity).clamp_length_max(700. * FIXED_DT);
             }
             world.traversal.push(self.feet, &mut self.velocity);
-            crate::traversal::current::apply(&world.traversal.currents, world, self.feet, &mut self.velocity);
+            crate::traversal::current::apply(
+                &world.traversal.currents,
+                world,
+                self.feet,
+                &mut self.velocity,
+            );
             let (mut next, mut velocity) = slide(world, self.feet, self.velocity, FIXED_DT);
             let bank = world.body_trace(next, next - Vec3::Z * 2.);
             let supported = !bank.start_solid
@@ -492,7 +497,12 @@ impl Player {
         }
         let before_push_z = self.velocity.z;
         let launch = world.traversal.push(self.feet, &mut self.velocity);
-        crate::traversal::current::apply(&world.traversal.currents, world, self.feet, &mut self.velocity);
+        crate::traversal::current::apply(
+            &world.traversal.currents,
+            world,
+            self.feet,
+            &mut self.velocity,
+        );
         if launch {
             self.knockback_time = 0.2;
         }
@@ -761,6 +771,12 @@ pub struct FixedClock {
 }
 impl FixedClock {
     pub fn advance(&mut self, seconds: f64, world: &World, player: &mut Player, input: Controls) {
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
+        let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
+        let _sweep_memo = world.sweep_memo_scope();
+        #[cfg(target_os = "vita")]
+        let _fixed_clock_profile = crate::frame_profile::span("fixed_clock");
+        let ticks_before = self.ticks;
         self.accumulator += if seconds.is_finite() {
             seconds.clamp(0., 0.25)
         } else {
@@ -781,6 +797,28 @@ impl FixedClock {
             self.accumulator -= STEP;
             self.ticks += 1;
         }
+        crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerTicks,self.ticks-ticks_before);
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[("fixed_clock_ticks", (self.ticks - ticks_before) as u64)]);
+    }
+    /// Diagnostic replay resolves timestamped controls at each ordinary physics tick.
+    #[cfg(feature="vita_renderer")]
+    pub fn advance_route(&mut self,seconds:f64,world:&World,player:&mut Player,mut input:impl FnMut(&Player)->Controls) {
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
+        let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
+        #[cfg(target_os="vita")]
+        let _span=crate::frame_profile::span("fixed_clock");
+        let before=self.ticks;
+        self.accumulator+=if seconds.is_finite(){seconds.clamp(0.,0.25)}else{0.};
+        const STEP:f64=1./120.;
+        while self.accumulator+1e-10>=STEP {
+            let controls=input(player);player.tick(world,controls);
+            self.accumulator-=STEP;self.ticks+=1;
+        }
+        crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerTicks,self.ticks-before);
+        self.jump_pending=false;self.use_pending=false;
+        #[cfg(target_os="vita")]
+        crate::frame_profile::counts(&[("fixed_clock_ticks",self.ticks-before)]);
     }
     pub fn pause(&mut self) {
         self.accumulator = 0.;

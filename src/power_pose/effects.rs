@@ -1,4 +1,5 @@
 //! Rage's supplied surface layer and the collected vial's cosmetic performance.
+use crate::mesh::Mesh;
 use super::*;
 use crate::{environment::Atmosphere, materials::Stage, particles::Attached, tan};
 use std::cell::Cell;
@@ -16,6 +17,12 @@ pub(super) struct Aura {
     pub remaining: Cell<f32>,
 }
 impl Aura {
+    pub(super) fn reset_view(&self) {
+        let Self { texture: _, stage: _, deforms: _, camera, remaining } = self;
+        camera.set(Vec3::ZERO);
+        remaining.set(0.);
+    }
+
     pub fn load(
         assets: &mut Assets,
         specs: &BTreeMap<String, texture::MaterialSpec>,
@@ -28,7 +35,7 @@ impl Aura {
             &texture::resolve(assets, &spec.stages[0].images[0], specs)
                 .context("Missing Rage reflection image")?,
         )?;
-        let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         texture.set_filter(FilterMode::Linear);
         unsafe {
             get_internal_gl().quad_context.texture_set_wrap(
@@ -113,7 +120,7 @@ impl Pickup {
                 }
                 stage.alpha_test = 0;
             }
-            let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+            let texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
             texture.set_filter(FilterMode::Linear);
             unsafe {
                 get_internal_gl().quad_context.texture_set_wrap(

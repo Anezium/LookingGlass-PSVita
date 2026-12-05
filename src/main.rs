@@ -1,8 +1,35 @@
+#![cfg_attr(target_arch="arm", feature(arm_target_feature))]
+// Both output streams reach the same Vita debug/file logging path. Keep each
+// formatted engine record, including its newline, in one serialized operation.
+#[macro_use]
+mod logging;
+#[cfg(any(all(target_os = "vita", feature = "vita_renderer"), test))]
+mod log_card;
+mod mesh;
+mod config_input;
+mod allocation_census;
+mod r13_survey;
+mod tls_count;
+mod gpu_timing;
+#[cfg(any(target_os = "vita", test))]
+mod display_gate;
+#[cfg(target_os = "vita")]
+mod display_timing;
+mod pass_clock;
+mod sim_maps;
+#[allow(dead_code)] // The viewer wires the protocol in I2.
+mod sim_pipeline;
 mod acting;
 mod ambient_animation;
 mod animation_events;
 mod ant;
 mod assets;
+#[cfg(any(target_os = "vita", test))]
+mod data_check;
+#[cfg(target_os = "vita")]
+mod first_start;
+mod startup;
+mod shader_cache;
 mod audio;
 mod beyond;
 mod beyond_check;
@@ -41,12 +68,15 @@ mod facial;
 mod falling_rock;
 mod fire_imp;
 mod flight;
+mod draw_diagnostics;
 mod footing;
 mod fortress;
 mod fortress_route;
 mod frozen;
 mod gym;
 mod hud;
+mod hud_view;
+mod render_snapshot;
 mod input;
 mod interaction;
 mod inventory;
@@ -77,6 +107,8 @@ mod power_pose;
 mod powerups;
 mod pickup_effects;
 mod preferences;
+mod presentation_input;
+mod prompts;
 mod progression_check;
 mod progression_render;
 mod recovery;
@@ -88,6 +120,8 @@ mod route;
 mod save;
 mod save_check;
 mod save_legacy_check;
+#[cfg(feature = "vita_renderer")]
+mod restore_diagnostic;
 mod save_preview;
 mod school;
 mod school2;
@@ -105,14 +139,39 @@ mod story;
 mod tan;
 mod targeting;
 mod texture;
+mod texture_cache;
 mod traversal;
 mod ui;
 mod viewer;
+mod transition_memory;
+mod loading_screen;
 mod frame_profile;
+mod frame_phases;
+mod spike_log;
+mod overlap_probe;
+mod phase_census;
+mod game_thread;
+mod skin_worker;
+#[cfg_attr(feature="frame_total_only", path="frame_total_profile.rs")]
+mod light_profile;
+#[cfg(feature = "native_timing")]
+mod native_timing;
+#[cfg(feature="vita_renderer")]
+#[cfg_attr(feature="frame_total_only", path="render_direct.rs")]
+mod render_tail;
+mod kernel_alloc;
+#[cfg(feature="vita_renderer")]
+mod route_replay;
+mod replay;
+#[cfg(feature="vita_renderer")]
+mod replay_capture;
+mod vita_sim;
 mod viewmodel;
 mod village;
 mod village_route;
 mod visibility;
+#[cfg(not(target_os = "vita"))]
+mod host_fixture;
 mod water;
 mod water_art;
 mod weapon_rules;
@@ -127,6 +186,8 @@ use std::path::PathBuf;
 pub struct Options {
     pub difficulty: powerups::Difficulty,
     pub save_dir: PathBuf,
+    #[cfg(not(target_os = "vita"))]
+    pub save_dir_explicit: bool,
     pub load: Option<save::Slot>,
     pub new_game: bool,
     pub data: PathBuf,
@@ -160,13 +221,16 @@ pub static SCE_USER_MAIN_THREAD_STACK_SIZE: u32 = 8 * 1024 * 1024;
 #[cfg(target_os = "vita")]
 #[used]
 #[unsafe(export_name = "_newlib_heap_size_user")]
-pub static NEWLIB_HEAP_SIZE_USER: u32 = 256 * 1024 * 1024;
+pub static NEWLIB_HEAP_SIZE_USER: u32 = 208 * 1024 * 1024;
 
 #[cfg(target_os = "vita")]
 fn main() {
+    #[cfg(feature="vita_renderer")]
+    if render::vita_renderer::config().worker_probe { skin_worker::inventory("entry", None); }
     // Keep startup on a small main frame; the game gets its own explicit stack.
-    // Both stacks (8 MiB each) plus newlib (256 MiB) request 272 MiB.
-    // vitaGL uses the remaining free memory through its existing threshold.
+    // Both stacks (8 MiB each) plus newlib (208 MiB) request 224 MiB.
+    // vitaGL uses the remaining free memory through its existing threshold, 16 MiB
+    // less than with the former 192 MiB heap (the dialog threshold is unchanged).
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(app_main)
@@ -181,10 +245,61 @@ fn main() {
 }
 
 fn app_main() {
+    // Read the renderer policy and apply clocks before run() mounts archives.
+    #[cfg(feature = "vita_renderer")]
+    {
+        let c = render::vita_renderer::config();
+        if c.play_log_buffer { spike_log::install_play_panic_hook(); }
+        tls_count::start_fast(tls_count::FastMode::parse(&c.tls_fast).unwrap_or(tls_count::FastMode::Off));
+        #[cfg(target_os="vita")]
+        light_profile::set_mode(frame_profile::Mode::read());
+        skin_worker::set_spin_us(c.worker_spin_us);
+        character::skinning::startup(c.skin_workers, c.worker_probe, c.skin_worker_bench, c.skin_overlap);
+        #[cfg(target_os = "vita")]
+        {
+            skin_worker::startup_inventory("game");
+            eprintln!("[lg/thread-layout] role=sim status=pending mask=na priority=na");
+        }
+        gpu_timing::before_gl_init();
+        frame_phases::initialize();
+        phase_census::initialize();
+    }
+    #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+    let _ = render::vita_renderer::config();
     #[cfg(target_os = "vita")]
-    macroquad::miniquad::native::vita::set_config(
-        macroquad::miniquad::native::vita::VitaConfig::default(),
-    );
+    {
+        use macroquad::miniquad::native::vita::{set_config, InputConfig, LeftStickMode, VitaConfig};
+        use macroquad::miniquad::KeyCode;
+        set_config(VitaConfig {
+            compact_stream_buffers: true,
+            // Release diagnostics stay off: do not inherit miniquad's Some(10) default,
+            // which would start the per-10-second memory line and its reporter thread.
+            log_memory_every: None,
+            // Every 10 frames unless the runtime config says otherwise. The r12c-era runners use
+            // these lines as a hang heartbeat; measurement configs set 0 (r15b: +3-5 ms p95).
+            log_frame_time_every: {
+                #[cfg(feature="vita_renderer")]
+                { render::vita_renderer::config().log_frame_time_every.filter(|&n|n>0) }
+                #[cfg(not(feature="vita_renderer"))]
+                { None }
+            },
+            diagnostic_active: Some(phase_census::active),
+            diagnostic_report: Some(phase_census::backend_report),
+            input: InputConfig {
+                left_stick: LeftStickMode::Keys {
+                    up: KeyCode::W,
+                    down: KeyCode::S,
+                    left: KeyCode::A,
+                    right: KeyCode::D,
+                },
+                cross_is_left_click: true,
+                // Gameplay reads the analog stick as angular velocity, not mouse counts.
+                right_stick_raw_speed: 0.,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
     if let Err(error) = run() {
         eprintln!("Looking Glass: {error:#}");
         std::process::exit(1);
@@ -219,6 +334,8 @@ fn run() -> Result<()> {
     let mut o = Options {
         difficulty: Default::default(),
         save_dir: default_save_dir(),
+        #[cfg(not(target_os = "vita"))]
+        save_dir_explicit: false,
         load: None,
         new_game: false,
         data: default_data_dir(),
@@ -241,19 +358,30 @@ fn run() -> Result<()> {
     };
     let mut args = std::env::args().skip(1);
     let mut mode = "view";
+    let mut water_view_dir: Option<std::path::PathBuf> = None;
     let mut registry = registry_check::Args::default();
     let mut chain = campaign_chain::Args::default();
     let mut level_check: Option<&'static levels::Check> = None;
     let mut movie_name = String::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            #[cfg(feature = "vita_renderer")]
+            "--vita-render-view" => mode = "vita-render-view",
+            #[cfg(all(feature = "vita_renderer",not(target_os = "vita")))]
+            "--vita-alpha-check" => mode = "vita-alpha-check",
+            #[cfg(all(feature = "vita_renderer",not(target_os = "vita")))]
+            "--allmaps-entry-check" => mode = "allmaps-entry-check",
+            #[cfg(all(feature="vita_renderer",not(target_os="vita")))]
+            "--vita-scale-check" => mode = "vita-scale-check",
             "--difficulty" => {
                 o.difficulty = powerups::Difficulty::parse(
                     &args.next().context("--difficulty requires a name")?,
                 )?
             }
             "--save-dir" => {
-                o.save_dir = args.next().context("--save-dir requires a folder")?.into()
+                o.save_dir = args.next().context("--save-dir requires a folder")?.into();
+                #[cfg(not(target_os = "vita"))]
+                { o.save_dir_explicit = true; }
             }
             "--load" => {
                 o.load = Some(save::Slot::parse(
@@ -361,9 +489,18 @@ fn run() -> Result<()> {
             "--no-audio" => o.no_audio = true,
             "--audio-check" => mode = "audio",
             "--character-check" => mode = "character",
+            "--skin-bench" => mode = "skin-bench",
+            "--skin-workers-check" => mode = "skin-workers-check",
+            "--renderer-host-check" => mode = "renderer-host-check",
+            "--skin-overlap-render-check" => mode = "skin-overlap-render-check",
             "--hud-check" => mode = "hud",
             "--loadout-check" => mode = "loadout",
             "--camera-check" => mode = "camera",
+            #[cfg(not(target_os = "vita"))]
+            "--camera-entry-probe" => {
+                mode = "camera-entry-probe";
+                movie_name = args.next().context("--camera-entry-probe requires a map")?;
+            }
             "--npc-check" => mode = "npc",
             "--npc-placement-check" => mode = "npc-placement",
             "--npc-placement-render-check" => mode = "npc-placement-render",
@@ -458,6 +595,26 @@ fn run() -> Result<()> {
             "--potears1-skip-route-check" => mode = "potears1-skip-route",
             "--potears1-render-check" => mode = "potears1-render",
             "--pool-render-check" => mode = "pool-render",
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            "--snapshot-npc-ambient-check" => mode = "snapshot-npc-ambient",
+            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+            "--snapshot-npc-ladybug-check" => mode = "snapshot-npc-ladybug",
+            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+            "--snapshot-npc-plant-check" => mode = "snapshot-npc-plant",
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            "--snapshot-npc-snark-check" => mode = "snapshot-npc-snark",
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            "--snapshot-npc-wildlife-check" => mode = "snapshot-npc-wildlife",
+            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+            "--snapshot-hud-resource-check" => mode = "snapshot-hud-resource",
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            "--snapshot-potears2-render-check" => mode = "snapshot-potears2-render",
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            "--snapshot-encounters-render-check" => mode = "snapshot-encounters",
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            "--snapshot-cheshire-render-check" => mode = "snapshot-cheshire-render",
+            "--snapshot-alice-render-check" => mode = "snapshot-alice-render",
+            "--snapshot-handoff-render-check" => mode = "snapshot-handoff-render",
             "--beyond-render-check" => mode = "beyond-render",
             "--village-route-check" => mode = "village-route",
             "--village-cinematic-check" => mode = "village-cinematic",
@@ -491,6 +648,11 @@ fn run() -> Result<()> {
             "--swim-render-check" => mode = "swim-render",
             "--items-check" => mode = "items",
             "--loot-render-check" => mode = "loot-render",
+            #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
+            "--pickup-fx-check" => mode = "pickup-fx",
+            #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
+            "--transition-loading-check" => mode = "transition-loading",
+            "--loading-screen-check" => mode = "loading-screen",
             "--traversal-check" => mode = "traversal",
             "--ledge-check" => mode = "ledge",
             "--ledge-render-check" => mode = "ledge-render",
@@ -499,6 +661,24 @@ fn run() -> Result<()> {
             "--fidelity-check" => mode = "fidelity",
             "--fidelity-render-check" => mode = "fidelity-render",
             "--water-render-check" => mode = "water-render",
+            "--water-view-capture" => {
+                mode = "water-view";
+                water_view_dir = Some(std::path::PathBuf::from(
+                    args.next().context("--water-view-capture requires an output folder")?,
+                ));
+            }
+            "--fog-view-capture" => {
+                mode = "fog-view";
+                water_view_dir = Some(std::path::PathBuf::from(
+                    args.next().context("--fog-view-capture requires an output folder")?,
+                ));
+            }
+            "--fidelity-view-pick" => {
+                mode = "fidelity-view-pick";
+                water_view_dir = Some(std::path::PathBuf::from(
+                    args.next().context("--fidelity-view-pick requires an output file")?,
+                ));
+            }
             "--render-fx-check" => mode = "render-fx",
             "--billboard-check" => mode = "billboard",
             "--sky-performance-check" => mode = "sky-performance",
@@ -557,7 +737,64 @@ fn run() -> Result<()> {
     if o.capture.is_some() && o.frames.is_none() {
         bail!("--capture requires --frames");
     }
-    let mut assets = Assets::open(&o.data)?;
+    // Before any archive is opened: tell the player on screen when the packs are not there.
+    #[cfg(target_os = "vita")]
+    first_start::check_or_exit(&o.data);
+    vita_sim::initialize(&o.save_dir);
+    #[cfg(feature = "vita_renderer")]
+    let (reopen, buffered, override_pack) = {
+        let config = render::vita_renderer::config();
+        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language)
+    };
+    #[cfg(not(feature = "vita_renderer"))]
+    let (reopen, buffered, override_pack) = (false, false, None);
+    let preferences = preferences::Preferences::load();
+    let available_languages = Assets::available_languages(&o.data);
+    let language = preferences.language.resolve(override_pack, &available_languages, preferences::system_language);
+    let mut assets = Assets::open_configured(&o.data, reopen, buffered, language)?;
+    #[cfg(feature = "vita_renderer")]
+    render::vita_renderer::config().warn_unknown_maps(&assets);
+    eprintln!("[lg/startup] assets ready mode={mode}");
+    #[cfg(feature = "vita_renderer")]
+    if mode == "vita-render-view" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = render::vita_renderer::visualizer(assets, o).await {
+                eprintln!("Retained world visualizer failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(all(feature = "vita_renderer",not(target_os = "vita")))]
+    if mode == "allmaps-entry-check" {
+        let mut conf = viewer::config();
+        conf.miniquad_conf.window_width = 960;
+        conf.miniquad_conf.window_height = 544;
+        conf.miniquad_conf.high_dpi = false;
+        macroquad::Window::from_config(conf, async move {
+            if let Err(e) = render::vita_renderer::allmaps::entry(assets, o).await {
+                eprintln!("Allmaps entry failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(all(feature = "vita_renderer",not(target_os = "vita")))]
+    if mode == "vita-alpha-check" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = render::vita_renderer::interop_check::check().await {
+                eprintln!("Retained alpha check failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(all(feature="vita_renderer",not(target_os="vita")))]
+    if mode=="vita-scale-check" {
+        macroquad::Window::from_config(viewer::config(),async move{
+            if let Err(e)=render::vita_renderer::interop_check::scale_check().await{eprintln!("Scaled 3D check failed: {e:#}");std::process::exit(1);}
+        });return Ok(());
+    }
     if mode == "campaign-playtest" {
         macroquad::Window::from_config(viewer::config(), async move {
             if let Err(e) = campaign_playtest::run(&mut assets, chain, o.difficulty).await {
@@ -598,6 +835,10 @@ fn run() -> Result<()> {
     }
     if mode == "camera" {
         return camera::check(&mut assets);
+    }
+    #[cfg(not(target_os = "vita"))]
+    if mode == "camera-entry-probe" {
+        return camera::entry_probe(&mut assets, &movie_name, o.entry.as_deref());
     }
     if mode == "duchess" {
         return duchess_check::check(&mut assets);
@@ -797,6 +1038,10 @@ fn run() -> Result<()> {
     if mode == "character" {
         return skeletal::check(&mut assets);
     }
+    if mode == "skin-workers-check" { return character::skinning::workers_check(&mut assets); }
+    if mode == "skin-bench" {
+        return character::skinning::bench(&mut assets);
+    }
     if mode == "hud" {
         return inventory::check(&mut assets);
     }
@@ -980,6 +1225,25 @@ fn run() -> Result<()> {
         return water::check(&mut assets);
     }
     let maps = assets.maps();
+    #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
+    if mode == "renderer-host-check" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = viewer::check_renderer_host(&mut assets, &o).await {
+                eprintln!("Renderer host check failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    if mode == "skin-overlap-render-check" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e)=viewer::check_skin_overlap(&mut assets,&o).await {
+                eprintln!("Skin overlap render check failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
     if mode == "save-preview" {
         macroquad::Window::from_config(viewer::config(), async move {
             if let Err(e) = save_preview::check(&mut assets).await {
@@ -1068,6 +1332,53 @@ fn run() -> Result<()> {
         macroquad::Window::from_config(viewer::config(), async move {
             if let Err(e) = beyond_render::check(&mut assets).await {
                 eprintln!("Beyond render failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+    if mode == "snapshot-encounters" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e)=encounters::snapshot_render_check(&mut assets).await {
+                eprintln!("Snapshot encounters failed: {e:#}"); std::process::exit(1);
+            }
+        }); return Ok(());
+    }
+    #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+    if let Some(family)=mode.strip_prefix("snapshot-npc-") {
+        let family=family.to_owned();
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e)=npc::snapshot_check::check(&mut assets,&family).await {eprintln!("Snapshot NPC failed: {e:#}");std::process::exit(1);}
+        });return Ok(());
+    }
+    #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+    if mode == "snapshot-hud-resource" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = render_snapshot::hud_resource_check(&mut assets).await { eprintln!("Snapshot HUD failed: {e:#}"); std::process::exit(1); }
+        }); return Ok(());
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    if mode == "snapshot-potears2-render" {
+        macroquad::Window::from_config(viewer::config(),async move {
+            if let Err(e)=levels::potears2::snapshot_render_check(&mut assets).await {eprintln!("Snapshot potears2 failed: {e:#}");std::process::exit(1);}
+        });return Ok(());
+    }
+    #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+    if mode == "snapshot-cheshire-render" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = cheshire::snapshot_render_check(&mut assets).await { eprintln!("Snapshot Cheshire failed: {e:#}"); std::process::exit(1); }
+        }); return Ok(());
+    }
+    if mode == "snapshot-alice-render" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e)=character::snapshot_render_check(&mut assets).await {eprintln!("Snapshot Alice check failed: {e:#}");std::process::exit(1);}
+        });return Ok(());
+    }
+    if mode == "snapshot-handoff-render" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            if let Err(e) = pool::cinema_check::snapshot_handoff_check(&mut assets).await {
+                eprintln!("Snapshot handoff check failed: {e:#}");
                 std::process::exit(1);
             }
         });
@@ -1288,6 +1599,48 @@ fn run() -> Result<()> {
         });
         return Ok(());
     }
+    #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
+    if mode == "pickup-fx" || mode == "transition-loading" || mode == "loading-screen" {
+        macroquad::Window::from_config(viewer::config(), async move {
+            let result = if mode == "pickup-fx" { pickup_effects::check(&mut assets).await }
+                else if mode == "loading-screen" { viewer::check_loading_screen(&mut assets, &o).await }
+                else { viewer::check_transition_loading(&mut assets, &o).await };
+            if let Err(e) = result {
+                eprintln!("Pickup fixture failed: {e:#}"); std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(not(target_os = "vita"))]
+    if mode == "water-view" {
+        let out = water_view_dir.clone().context("--water-view-capture requires an output folder")?;
+        let mut conf = viewer::config();
+        conf.miniquad_conf.window_width = 960;
+        conf.miniquad_conf.window_height = 544;
+        conf.miniquad_conf.high_dpi = false;
+        macroquad::Window::from_config(conf, async move {
+            if let Err(e) = render::capture_water_views(&mut assets, &out).await {
+                eprintln!("Water view capture failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(not(target_os = "vita"))]
+    if mode == "fog-view" {
+        let out = water_view_dir.clone().context("--fog-view-capture requires an output folder")?;
+        let mut conf = viewer::config();
+        conf.miniquad_conf.window_width = 960;
+        conf.miniquad_conf.window_height = 544;
+        conf.miniquad_conf.high_dpi = false;
+        macroquad::Window::from_config(conf, async move {
+            if let Err(e) = render::capture_fog_views(&mut assets, &out).await {
+                eprintln!("Fog view capture failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
     if matches!(
         mode,
         "fidelity-render"
@@ -1399,13 +1752,20 @@ fn run() -> Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{}.bsp", o.map))?)?;
         return movement::check_map(&map);
     }
+    #[cfg(not(target_os = "vita"))]
+    if mode == "fidelity-view-pick" {
+        let out = water_view_dir.clone().context("--fidelity-view-pick requires an output file")?;
+        return render::fidelity_view::pick(&mut assets, &out);
+    }
     if mode == "inspect" {
         let map = Bsp::parse(&assets.read(&format!("maps/{}.bsp", o.map))?)?;
         println!("Map: {}\nFormat: FAKK 42\nArchives: {}\nVertices: {}\nSurfaces: {} (world: {})\nEntities: {}\nLightmaps: {}\nSpawn: {:?}",o.map,assets.pack_count(),map.vertices.len(),map.surfaces.len(),map.world_surfaces.len(),map.entities.len(),map.lightmaps.len()/49152,map.spawn());
         return Ok(());
     }
+    // Box before Macroquad captures the future to avoid duplicate viewer storage.
+    let viewer_future = Box::pin(viewer::run(assets, o, preferences, available_languages));
     macroquad::Window::from_config(viewer::config(), async move {
-        if let Err(e) = viewer::run(assets, o).await {
+        if let Err(e) = viewer_future.await {
             eprintln!("Viewer failed: {e:#}");
             std::process::exit(1);
         }

@@ -125,6 +125,8 @@ struct Object {
     base: Vec3,
     pose: (Vec3, Quat),
     collider: Collider,
+    /// `mover_hull_cache` shapes for `collider`, built at the first change.
+    shape: Option<crate::collision::ModelShape>,
 }
 struct Prop {
     model: String,
@@ -155,9 +157,27 @@ pub fn supported(e: &BTreeMap<String, String>) -> bool {
         })
 }
 fn ride(n: &str) -> Option<usize> {
+    if crate::sim_maps::pool_name_match() {
+        // The same four names, matched without building one String per candidate.
+        let rest = n.strip_prefix("rideleaf")?.strip_suffix("obj")?;
+        return match rest.as_bytes() {
+            [b @ b'1'..=b'4'] => Some((b - b'1') as usize),
+            _ => None,
+        };
+    }
     (0..4).find(|i| n == format!("rideleaf{}obj", i + 1))
 }
 fn train(n: &str) -> Option<(usize, usize)> {
+    if crate::sim_maps::pool_name_match() {
+        // The same eight names, "leaftrain1a_obj" through "leaftrain2d_obj".
+        let rest = n.strip_prefix("leaftrain")?;
+        return match rest.as_bytes() {
+            [g @ (b'1' | b'2'), s @ b'a'..=b'd', b'_', b'o', b'b', b'j'] => {
+                Some(((g - b'1') as usize, (s - b'a') as usize))
+            }
+            _ => None,
+        };
+    }
     for group in 0..2 {
         for slot in 0..4 {
             if n == format!("leaftrain{}{}_obj", group + 1, (b'a' + slot as u8) as char) {
@@ -168,7 +188,18 @@ fn train(n: &str) -> Option<(usize, usize)> {
     None
 }
 impl Pool {
+    pub(crate) fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut World)) {
+        visit(&mut self.cinema.camera_world);
+        visit(&mut self.cinema.arrival.rabbit_world);
+    }
     pub fn load(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<Self> {
+        Self::load_with_player(assets, map, None)
+    }
+    pub(crate) fn load_with_player(
+        assets: &mut crate::assets::Assets,
+        map: &Bsp,
+        player: Option<&World>,
+    ) -> Result<Self> {
         let paths = (1..=4)
             .map(|i| Path::load(map, &format!("rideleaf{i}path")))
             .collect::<Result<Vec<_>>>()?;
@@ -188,6 +219,7 @@ impl Pool {
                 base,
                 pose: (base, Quat::IDENTITY),
                 collider: Collider::model(map, model, base, Quat::IDENTITY, true)?,
+                shape: None,
             });
         }
         let mut props = Vec::new();
@@ -221,7 +253,7 @@ impl Pool {
                 cinema: cinema::State::fresh(),
                 ..Default::default()
             },
-            cinema: cinema::Data::load(assets, map)?,
+            cinema: cinema::Data::load(assets, map, player)?,
             paths,
             turtle_path,
             objects,
@@ -264,11 +296,19 @@ impl Pool {
     fn train_time(&self, group: usize, slot: usize) -> Option<(usize, f32)> {
         let (path, start) = self.state.trains[group]?;
         let interval = [15., 15., 13., 8.][path];
-        let name = format!("leaftrain{}{}_obj", group + 1, (b'a' + slot as u8) as char);
-        let t = self.state.age
-            - self.state.blocked_time.get(&name).copied().unwrap_or(0.)
-            - start
-            - slot as f32 * interval;
+        let blocked = if crate::sim_maps::pool_name_match() {
+            // The blocked clock is keyed by the mover's name; find that entry without
+            // building the name. Keys are unique, so this is the get() the format! did.
+            self.state
+                .blocked_time
+                .iter()
+                .find(|(name, _)| train(name) == Some((group, slot)))
+                .map_or(0., |(_, time)| *time)
+        } else {
+            let name = format!("leaftrain{}{}_obj", group + 1, (b'a' + slot as u8) as char);
+            self.state.blocked_time.get(&name).copied().unwrap_or(0.)
+        };
+        let t = self.state.age - blocked - start - slot as f32 * interval;
         (t >= 0.).then_some((path, t.rem_euclid(4. * interval)))
     }
     fn active(&self, n: &str) -> bool {
@@ -431,7 +471,18 @@ impl Pool {
         for (o, (p, r)) in self.objects.iter_mut().zip(poses) {
             if o.pose != (p, r) {
                 o.pose = (p, r);
-                o.collider = Collider::model(map, o.model, p, r, true)?;
+                #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+                crate::sim_maps::probe::mover_pose(&o.name, p, r);
+                let cached = crate::sim_maps::mover_hull_cache();
+                o.collider = if cached {
+                    Collider::model_from(map, o.model, p, r, true, &mut o.shape)?
+                } else {
+                    Collider::model(map, o.model, p, r, true)?
+                };
+                if crate::spike_log::on() {
+                    let cached = cached && o.shape.as_ref().is_some_and(|s| s.fits(o.model, true));
+                    crate::spike_log::mover_colliders([1, u32::from(cached), 0]);
+                }
             }
         }
         Ok(())
@@ -496,14 +547,26 @@ impl Pool {
         player: &mut Player,
         fixed: &[Collider],
     ) -> Result<()> {
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _advance_span = crate::sim_maps::timer("pool_advance_ns");
         if dt <= 0. {
             return Ok(());
         }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _old_span = crate::sim_maps::timer("pool_old_colliders_ns");
         let old_colliders = self
             .objects
             .iter()
             .map(|o| o.collider.clone())
             .collect::<Vec<_>>();
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        {
+            drop(_old_span);
+            crate::sim_maps::count("pool_old_collider_clones", old_colliders.len() as u64);
+            crate::sim_maps::count("pool_advance_calls", 1);
+        }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _rider_span = crate::sim_maps::timer("pool_rider_ns");
         let rider = self
             .objects
             .iter()
@@ -524,16 +587,35 @@ impl Pool {
                     && hit.normal.z > 0.65
             })
             .map(|o| (o.name.clone(), o.pose));
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        {
+            drop(_rider_span);
+            crate::sim_maps::count("pool_rider_probes", self.objects.len() as u64);
+        }
         self.state.age += dt.min(0.1);
         let turtle_time = self.turtle_path.nodes[self.turtle_path.nodes.len() - 2].time + 0.5;
         if self.state.turtle[0].is_some_and(|t| self.state.age - t >= turtle_time) {
             let drop = self.state.turtle[0].unwrap() + turtle_time;
             self.state.drops[1].get_or_insert(drop);
         }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _rebuild_span = crate::sim_maps::timer("pool_rebuild_ns");
         self.rebuild(map)?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        drop(_rebuild_span);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _cinema_span = crate::sim_maps::timer("pool_cinema_ns");
         self.advance_cinema(dt.min(0.1), world, player)?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        drop(_cinema_span);
         if self.scene_id().is_some() {
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _boulder_span = crate::sim_maps::timer("pool_boulders_ns");
             self.advance_boulders(dt.min(0.1), player);
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            drop(_boulder_span);
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _publish_span = crate::sim_maps::timer("pool_publish_ns");
             world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
             return Ok(());
         }
@@ -549,7 +631,13 @@ impl Pool {
                 }
             }
         }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _publish_span = crate::sim_maps::timer("pool_publish_ns");
         world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        drop(_publish_span);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _clear_span = crate::sim_maps::timer("pool_body_clear_ns");
         if !world.body_clear(feet) && world.body_clear(player.feet) {
             feet = player.feet;
         }
@@ -562,6 +650,8 @@ impl Pool {
                 }
             }
         }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        drop(_clear_span);
         if world.body_clear(feet) {
             player.feet = feet;
         } else {
@@ -627,13 +717,24 @@ impl Pool {
         }
         // Resolve leaf carrying against last frame's rock hulls before moving
         // hazards. A rock contact must not rewind its own timer or damage cue.
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _boulders_span = crate::sim_maps::timer("pool_boulders_ns");
         self.advance_boulders(dt.min(0.1), player);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        drop(_boulders_span);
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _final_publish_span = crate::sim_maps::timer("pool_publish_ns");
         world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
         Ok(())
     }
 }
 
+struct PropInput { slot: usize, transform: Transform, scale: f32, age: f32 }
+struct ArtInput { generation: u64, props: Vec<PropInput>, cinema: cinema::Input }
 pub struct Art {
+    snapshot_visit: crate::render_snapshot::RenderVisit,
+    snapshot_props: Vec<String>,
+    snapshot_input: Option<ArtInput>,
     pub cinema: cinema::Art,
     props: BTreeMap<String, crate::weapons::Prop>,
     material: crate::character::SkinMaterial,
@@ -651,10 +752,50 @@ impl Art {
             }
         }
         Ok(Self {
+            snapshot_visit: Default::default(),
+            snapshot_props: props.keys().cloned().collect(),
+            snapshot_input: None,
             cinema: cinema::Art::load(assets)?,
             props,
             material: crate::character::skin_material()?,
         })
+    }
+    pub(crate) fn extract(&mut self, pool: &Pool) -> (usize, bool) {
+        let mut props = Vec::new();
+        for p in &pool.props {
+            if !pool.active(&p.owner) { continue; }
+            let (pos, r) = pool.pose(&p.owner, p.owner_base);
+            let slot = self.snapshot_props.binary_search(&p.model).expect("resident pool prop");
+            props.push(PropInput { slot, transform: Transform {
+                translation: pos+r*(p.base-p.owner_base), rotation: r }, scale: p.scale, age: pool.state.age });
+        }
+        let cinema = self.cinema.extract(pool);
+        let overflow = props.len()>16384 || cinema.overflow;
+        let bytes = std::mem::size_of::<ArtInput>() + props.len()*std::mem::size_of::<PropInput>() + cinema.bytes();
+        self.snapshot_input = (!overflow).then_some(ArtInput { generation: self.snapshot_visit.id(), props, cinema });
+        (bytes, overflow)
+    }
+    pub(crate) fn clear_input(&mut self) { self.snapshot_input = None; }
+    pub(crate) fn snapshot_ready(&self) -> bool {
+        self.snapshot_input.as_ref().is_some_and(|input| {
+            input.generation == self.snapshot_visit.id()
+                && input.props.iter().all(|p| p.slot < self.snapshot_props.len())
+                && self.cinema.valid_input(&input.cinema)
+        })
+    }
+
+    pub(crate) fn publish_input(&mut self, fullbright: bool, atmosphere: &crate::environment::Atmosphere, camera: Vec3) -> bool {
+        if !self.snapshot_ready() { return false; }
+        let input = self.snapshot_input.as_ref().unwrap();
+        self.material.atmosphere(atmosphere, camera);
+        self.material.bind();
+        for p in &input.props {
+            self.props.get_mut(&self.snapshot_props[p.slot]).unwrap().draw_frame(
+                p.transform, p.scale, fullbright, p.age, true);
+        }
+        gl_use_default_material();
+        self.cinema.draw_input(&input.cinema, atmosphere, camera, fullbright);
+        true
     }
     pub fn draw(
         &mut self,
@@ -663,6 +804,7 @@ impl Art {
         atmosphere: &crate::environment::Atmosphere,
         camera: Vec3,
     ) {
+        if self.publish_input(fullbright, atmosphere, camera) { return; }
         self.material.atmosphere(atmosphere, camera);
         self.material.bind();
         for p in &pool.props {
@@ -683,5 +825,44 @@ impl Art {
         }
         gl_use_default_material();
         self.cinema.draw(pool, atmosphere, camera, fullbright);
+    }
+}
+
+#[cfg(test)]
+mod name_match_tests {
+    use super::*;
+    /// The parsed match must accept exactly the names the format! loop accepted, and
+    /// nothing else. Every candidate and its near misses are compared in both arms.
+    #[test]
+    fn parsed_mover_names_match_the_allocating_loop_exactly() {
+        let mut names: Vec<String> = Vec::new();
+        for i in 1..=6 {
+            names.push(format!("rideleaf{i}obj"));
+            names.push(format!("rideleaf{i}objx"));
+            names.push(format!("rideleaf{i}"));
+            names.push(format!("xrideleaf{i}obj"));
+            names.push(format!("rideleaf{i}obj "));
+        }
+        for group in 1..=3 {
+            for slot in 'a'..='f' {
+                names.push(format!("leaftrain{group}{slot}_obj"));
+                names.push(format!("leaftrain{group}{slot}_objx"));
+                names.push(format!("leaftrain{group}{slot}"));
+                names.push(format!("leaftrain{group}{slot}_ob"));
+                names.push(format!("xleaftrain{group}{slot}_obj"));
+            }
+        }
+        names.extend(["".into(), "rideleafobj".into(), "leaftrain_obj".into(),
+                      "rideleaf10obj".into(), "leaftrain1e_obj".into(),
+                      "rideleaf1OBJ".into(), "woblily1obj".into(), "swingingbranchobj".into()]);
+        for name in &names {
+            let on = crate::sim_maps::with_arm_switch("pool_name_match", true, || {
+                (ride(name), train(name))
+            });
+            let off = crate::sim_maps::with_arm_switch("pool_name_match", false, || {
+                (ride(name), train(name))
+            });
+            assert_eq!(on, off, "{name}");
+        }
     }
 }

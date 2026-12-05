@@ -38,13 +38,16 @@ impl Controls {
     }
 }
 pub fn obstruction(world: &World, ear: Vec3, source: Vec3) -> f32 {
+    obstruction_with(ear, source, |a,b| world.sweep(a,b,Vec3::ZERO))
+}
+pub(super) fn obstruction_with(ear: Vec3, source: Vec3, mut sweep: impl FnMut(Vec3,Vec3)->crate::collision::Trace) -> f32 {
     let delta = source - ear;
     if delta.length() < 24. {
         return 0.;
     }
     // Many speakers are embedded slightly in their wall/vent surface.
     let end = source - delta.normalize() * 16.;
-    let hit = world.sweep(ear, end, Vec3::ZERO);
+    let hit = sweep(ear, end);
     if hit.start_solid || hit.fraction < 0.99 {
         1.
     } else {
@@ -52,10 +55,13 @@ pub fn obstruction(world: &World, ear: Vec3, source: Vec3) -> f32 {
     }
 }
 pub fn room(world: &World, ear: Vec3) -> f32 {
+    room_with(ear, |a,b| world.sweep(a,b,Vec3::ZERO))
+}
+pub(super) fn room_with(ear: Vec3, mut sweep: impl FnMut(Vec3,Vec3)->crate::collision::Trace) -> f32 {
     [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
         .into_iter()
         .map(|dir| {
-            let trace = world.sweep(ear, ear + dir * 600., Vec3::ZERO);
+            let trace = sweep(ear, ear + dir * 600.);
             if trace.start_solid {
                 0.
             } else {
@@ -65,19 +71,51 @@ pub fn room(world: &World, ear: Vec3) -> f32 {
         .sum::<f32>()
         / 6.
 }
+/// Shared DSP recurrence for the block path. Coefficients can be snapshotted
+/// once per 512-frame block (11.61 ms maximum control granularity); the wet
+/// gain then ramps from the previous block's value instead of stepping.
+pub struct FilterState {
+    controls: Arc<Controls>, low:[f32;2], delays:[Vec<f32>;2], cursors:[usize;2], rate:u32, cutoff:u32, alpha:f32, wet:f32, primed:bool,
+}
+impl FilterState {
+    pub fn new(rate:u32,controls:Arc<Controls>)->Self {let cutoff=controls.cutoff.load(Ordering::Relaxed);let alpha=1.-(-std::f32::consts::TAU*f32::from_bits(cutoff)/rate as f32).exp();Self{controls,cutoff,alpha,wet:0.,primed:false,low:[0.;2],delays:[vec![0.;(rate as f32*0.047) as usize],vec![0.;(rate as f32*0.071) as usize]],cursors:[0;2],rate}}
+    fn refresh(&mut self){let cutoff=self.controls.cutoff.load(Ordering::Relaxed);if cutoff!=self.cutoff{self.cutoff=cutoff;self.alpha=1.-(-std::f32::consts::TAU*f32::from_bits(cutoff)/self.rate as f32).exp();}self.wet=f32::from_bits(self.controls.wet.load(Ordering::Relaxed));}
+    pub fn clear(&mut self){self.low=[0.;2];for d in &mut self.delays{d.fill(0.);}self.primed=false;}
+    pub fn process(&mut self, samples:&mut[f32],block:bool){
+        let from=self.wet;
+        self.refresh();
+        let to=self.wet;
+        let from=if self.primed {from} else {to};
+        self.primed=true;
+        let step=(to-from)/(samples.len()/2).max(1) as f32;
+        for (i,v) in samples.iter_mut().enumerate(){
+            if !block {self.refresh();} else {self.wet=from+step*(i/2+1) as f32;}
+            let ch=i&1;self.low[ch]+=self.alpha*(*v-self.low[ch]);
+            let j=self.cursors[ch];let reflection=self.delays[ch][j];
+            self.delays[ch][j]=self.low[ch]+reflection*0.32;
+            self.cursors[ch]+=1;if self.cursors[ch]==self.delays[ch].len(){self.cursors[ch]=0;}
+            *v=self.low[ch]+reflection*self.wet;
+        }
+        if block {self.wet=to;}
+    }
+}
 pub struct Filter<S> {
     source: S,
     controls: Arc<Controls>,
     low: [f32; 2],
     delays: [Vec<f32>; 2],
-    cursor: usize,
+    cursors: [usize; 2],
     channel: usize,
     tail: usize,
     rate: u32,
+    cutoff: u32,
+    alpha: f32,
 }
 impl<S: Source<Item = f32>> Filter<S> {
     pub fn new(source: S, controls: Arc<Controls>) -> Self {
         let rate = source.sample_rate();
+        let cutoff = controls.cutoff.load(Ordering::Relaxed);
+        let alpha = 1. - (-std::f32::consts::TAU * f32::from_bits(cutoff) / rate as f32).exp();
         Self {
             source,
             controls,
@@ -86,10 +124,10 @@ impl<S: Source<Item = f32>> Filter<S> {
                 vec![0.; (rate as f32 * 0.047) as usize],
                 vec![0.; (rate as f32 * 0.071) as usize],
             ],
-            cursor: 0,
+            cursors: [0; 2],
             channel: 0,
             tail: 0,
-            rate,
+            rate, cutoff, alpha,
         }
     }
 }
@@ -107,19 +145,21 @@ impl<S: Source<Item = f32>> Iterator for Filter<S> {
             }
         };
         let ch = self.channel;
-        let cutoff = f32::from_bits(self.controls.cutoff.load(Ordering::Relaxed));
-        let alpha = 1. - (-std::f32::consts::TAU * cutoff / self.rate as f32).exp();
-        self.low[ch] += alpha * (dry - self.low[ch]);
+        let cutoff = self.controls.cutoff.load(Ordering::Relaxed);
+        if cutoff != self.cutoff {
+            self.cutoff = cutoff;
+            self.alpha = 1. - (-std::f32::consts::TAU * f32::from_bits(cutoff) / self.rate as f32).exp();
+        }
+        self.low[ch] += self.alpha * (dry - self.low[ch]);
         let wet = f32::from_bits(self.controls.wet.load(Ordering::Relaxed));
         let buffer = &mut self.delays[ch];
-        let index = self.cursor % buffer.len();
+        let index = self.cursors[ch];
+        self.cursors[ch] += 1;
+        if self.cursors[ch] == buffer.len() { self.cursors[ch] = 0; }
         let reflection = buffer[index];
         buffer[index] = self.low[ch] + reflection * 0.32;
         let sample = self.low[ch] + reflection * wet;
         self.channel ^= 1;
-        if self.channel == 0 {
-            self.cursor += 1;
-        }
         Some(sample)
     }
 }

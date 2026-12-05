@@ -1,4 +1,5 @@
 //! Saved impact/debris lifetimes; effects continue after their source actor disappears.
+use crate::mesh::Mesh;
 use super::*;
 use crate::{environment::Atmosphere, weapons::Prop};
 use std::collections::BTreeMap;
@@ -181,7 +182,7 @@ pub(super) struct Art {
     particles: BTreeMap<String, crate::particles::Attached>,
     bursts: BTreeMap<String, crate::particles::Attached>,
     children: BTreeMap<String, Vec<crate::particles::ModelBurst>>,
-    textures: BTreeMap<String, Texture2D>,
+    textures: BTreeMap<String, (Texture2D, std::rc::Rc<crate::render_fx::Surface>)>,
     _materials: Vec<std::rc::Rc<crate::render_fx::Surface>>,
 }
 impl Art {
@@ -269,14 +270,14 @@ impl Art {
         ] {
             if let Some(path) = crate::texture::resolve(a, name, &materials) {
                 let image = crate::texture::decode(a, &path)?;
-                let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+                let texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
                 layers.push(crate::render_fx::register(
                     a,
                     &texture,
                     &[name.to_owned()],
                     &materials,
                 )?);
-                textures.insert(name.into(), texture);
+                textures.insert(name.into(), (texture, layers.last().unwrap().clone()));
             }
             ensure!(
                 textures.contains_key(name),
@@ -381,12 +382,12 @@ impl Art {
             );
         }
     }
-    fn ribbon(&self, name: &str, a: Vec3, b: Vec3, c: Vec3, d: Vec3, alpha: f32) {
-        let Some(texture) = self.textures.get(name) else {
+    fn ribbon(&self, name: &str, a: Vec3, b: Vec3, c: Vec3, d: Vec3, alpha: f32, decal: bool) {
+        let Some((texture, surface)) = self.textures.get(name) else {
             return;
         };
         let color = Color::new(1., 1., 1., alpha);
-        let mesh = Mesh {
+        let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface.clone()),
             vertices: [
                 (a, vec2(0., 0.)),
                 (b, vec2(1., 0.)),
@@ -397,8 +398,9 @@ impl Art {
             .to_vec(),
             indices: vec![0, 1, 2, 0, 2, 3],
             texture: Some(texture.clone()),
-        };
-        crate::render_fx::skin_effect(&mesh, crate::render_fx::time(), alpha);
+        });
+        if decal { crate::render_fx::skin_decal(&mesh,crate::render_fx::time(),alpha); }
+        else { crate::render_fx::skin_effect(&mesh,crate::render_fx::time(),alpha); }
     }
     pub fn draw(&mut self, q: &Queen, camera: Vec3, atmosphere: &Atmosphere) {
         for p in &q.saved.debris {
@@ -424,6 +426,7 @@ impl Art {
             };
             self.effect(&impact.model, pose, impact.age, 1., 0.5, camera, atmosphere);
             if let Some(mark) = &impact.mark {
+                if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) { continue; }
                 let r = impact.mark_radius;
                 self.ribbon(
                     mark,
@@ -431,7 +434,7 @@ impl Art {
                     pose.point(vec3(r, -r, 0.)),
                     pose.point(vec3(r, r, 0.)),
                     pose.point(vec3(-r, r, 0.)),
-                    (1. - impact.age / 8.).min(0.8),
+                    (1. - impact.age / 8.).min(0.8), true,
                 );
             }
         }
@@ -444,7 +447,7 @@ impl Art {
                     end - side,
                     end + side,
                     shot.at + side,
-                    1.,
+                    1., false,
                 );
             }
         }
@@ -474,7 +477,7 @@ impl Art {
                     b,
                     c,
                     d,
-                    1. - i as f32 / 10.,
+                    1. - i as f32 / 10., false,
                 );
             }
         }

@@ -14,6 +14,29 @@ fn unit_scale() -> f32 {
 pub fn is_ant(model: &str) -> bool {
     matches!(model, "c_armyant" | "c_armyantcorp")
 }
+const ANT_SOUNDS: [&str; 7] = [
+    "sound/character/army_ant/pain1.wav",
+    "sound/character/army_ant/pain2.wav",
+    "sound/character/army_ant/pain3.wav",
+    "sound/character/army_ant/death1.wav",
+    "sound/character/army_ant/death2.wav",
+    "sound/character/army_ant/death3.wav",
+    "sound/character/army_ant/gunshot2.wav",
+];
+const CORPORAL_SOUNDS: [&str; 7] = [
+    "sound/character/army_ant_corp/pain1.wav",
+    "sound/character/army_ant_corp/pain2.wav",
+    "sound/character/army_ant_corp/pain3.wav",
+    "sound/character/army_ant_corp/death1.wav",
+    "sound/character/army_ant_corp/death2.wav",
+    "sound/character/army_ant_corp/death3.wav",
+    "sound/character/army_ant_corp/grenade.wav",
+];
+/// Every sound an Ant can request: three pain cries, three death cries, then its attack (a rifle
+/// shot, or the corporal's grenade).
+pub fn sounds(corporal: bool) -> &'static [&'static str; 7] {
+    if corporal { &CORPORAL_SOUNDS } else { &ANT_SOUNDS }
+}
 /// Placed actors whose source scene owns AI activation. They remain damageable.
 pub fn script_wait(map: &str, name: &str) -> bool {
     match map {
@@ -243,28 +266,8 @@ impl Ant {
         }
     }
     fn sound(&self, death: bool) -> &'static str {
-        (match (self.corporal, death) {
-            (false, false) => [
-                "sound/character/army_ant/pain1.wav",
-                "sound/character/army_ant/pain2.wav",
-                "sound/character/army_ant/pain3.wav",
-            ],
-            (false, true) => [
-                "sound/character/army_ant/death1.wav",
-                "sound/character/army_ant/death2.wav",
-                "sound/character/army_ant/death3.wav",
-            ],
-            (true, false) => [
-                "sound/character/army_ant_corp/pain1.wav",
-                "sound/character/army_ant_corp/pain2.wav",
-                "sound/character/army_ant_corp/pain3.wav",
-            ],
-            (true, true) => [
-                "sound/character/army_ant_corp/death1.wav",
-                "sound/character/army_ant_corp/death2.wav",
-                "sound/character/army_ant_corp/death3.wav",
-            ],
-        })[self.variant.min(2)]
+        let sounds = sounds(self.corporal);
+        sounds[usize::from(death) * 3 + self.variant.min(2)]
     }
     fn chance(&mut self) -> bool {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -291,15 +294,25 @@ impl Ant {
         if !self.enabled || !dt.is_finite() || dt <= 0. {
             return;
         }
+        let mut diagnostic_steps=0u64;
         self.accumulator += dt.min(0.1);
-        while self.accumulator + 0.000001 >= 1. / 120. {
-            self.accumulator = (self.accumulator - 1. / 120.).max(0.);
-            self.step(world, eye, data, out);
-        }
+        // `world` stays shared-borrowed across every substep, so identical sight
+        // traces inside this update are reused exactly (sim_sight_query_reuse).
+        world.with_sight_reuse(|| {
+            while self.accumulator + 0.000001 >= 1. / 120. {
+                self.accumulator = (self.accumulator - 1. / 120.).max(0.);
+                self.step(world, eye, data, out);
+                diagnostic_steps+=1;
+            }
+        });
+        crate::phase_census::path_count(crate::phase_census::Counter::AntUpdates,1);
+        crate::phase_census::path_count(crate::phase_census::Counter::AntSubsteps,diagnostic_steps);
     }
     fn step(&mut self, world: &World, player_eye: Vec3, data: &impl Timing, out: &mut Feedback) {
         self.electric = (self.electric - 1. / 120.).max(0.);
         let dt = 1. / 120.;
+        let _npc_gravity = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
+        let _gravity_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
         let half = HALF * self.scale;
         self.feet += self.recoil.step(dt, world, self.target(0));
         self.time += dt;
@@ -312,6 +325,9 @@ impl Ant {
         if down.start_solid || down.fraction < 1. {
             self.falling = 0.;
         }
+        drop(_npc_gravity);
+        drop(_gravity_category);
+        let _npc_section = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
         let bodies = self.opponents.bodies(player_eye);
         self.blasts.retain_mut(|b| {
             b.time += dt;
@@ -348,16 +364,23 @@ impl Ant {
                 if self.blasts.len() < 32 {
                     self.blasts.push(Blast { at: b.at, time: 0. });
                 }
-                out.spatial_sounds
-                    .push(("sound/character/army_ant_corp/grenade.wav", b.at));
+                out.spatial_sounds.push((CORPORAL_SOUNDS[6], b.at));
                 for body in &bodies {
+                    // Reference convention: the direct victim takes 5 only, and the
+                    // explosion excludes it with radius `radiusdamage + 60` = 140
+                    // (`src/levels/funhouse/battle.rs`, `src/levels/qlair/projectile.rs`,
+                    // `docs/MALLET_JACKBOMB.md`).
+                    if Some(body.id) == hit.map(|(id, _)| id) {
+                        continue;
+                    }
                     let distance = body.center.distance(b.at);
-                    let sight = world.sweep(b.at, body.center, Vec3::splat(0.5));
-                    if distance < 160. && !sight.start_solid && sight.fraction == 1. {
+                    let _sight_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
+                    let sight = world.sight_sweep(b.at, body.center, Vec3::splat(0.5));
+                    if distance < 140. && !sight.start_solid && sight.fraction == 1. {
                         let direction = (body.center - b.at).normalize_or_zero();
                         out.strike(
                             body.id,
-                            80. * (1. - distance / 160.),
+                            80. * (1. - distance / 140.),
                             direction * 100.,
                             DamageKind::Other,
                         );
@@ -373,6 +396,7 @@ impl Ant {
             }
             !wall.start_solid && (b.grenade || wall.fraction == 1.) && b.age < 5.
         });
+        drop(_npc_section);
         if self.phase == Phase::Dead {
             self.time = self.time.min(data.duration(self.model(), self.clip()) + 7.);
             return;
@@ -383,7 +407,8 @@ impl Ant {
             }
             // Keep the existing ambient look response without starting an encounter.
             let delta = player_eye - self.target(0).center;
-            let sight = world.sweep(self.target(0).center, player_eye, Vec3::splat(0.5));
+            let _sight_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
+            let sight = world.sight_sweep(self.target(0).center, player_eye, Vec3::splat(0.5));
             if self.phase == Phase::Idle
                 && delta.length() < 400.
                 && !sight.start_solid
@@ -396,6 +421,7 @@ impl Ant {
             }
             return;
         }
+        let _sight_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
         let (eye, notarget, victim) = self.opponents.aim(
             world,
             self.target(0).center,
@@ -405,7 +431,8 @@ impl Ant {
         );
         let mut delta = eye - self.target(0).center;
         let distance = delta.truncate().length();
-        let sight = world.sweep(self.target(0).center, eye, Vec3::splat(0.5));
+        let sight = world.sight_sweep(self.target(0).center, eye, Vec3::splat(0.5));
+        drop(_sight_category);
         let visible = !notarget
             && delta.length() < self.sight_range.unwrap_or(if self.corporal { 1200. } else { 1000. })
             && !sight.start_solid
@@ -434,6 +461,7 @@ impl Ant {
         let duration = data.duration(self.model(), self.clip());
         match self.phase {
             Phase::Melee => {
+                let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
                 if !self.fired
                     && self.time
                         >= data.frame(self.model(), "attack_1")
@@ -461,6 +489,7 @@ impl Ant {
             }
             Phase::Ready if self.time >= duration => self.set(Phase::Fire),
             Phase::Fire => {
+                let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
                 if !self.fired
                     && self.time
                         >= data.frame(self.model(), self.clip())
@@ -480,8 +509,7 @@ impl Ant {
                             age: 0.,
                         });
                         if !self.corporal {
-                            out.spatial_sounds
-                                .push(("sound/character/army_ant/gunshot2.wav", at));
+                            out.spatial_sounds.push((ANT_SOUNDS[6], at));
                         }
                     }
                 }
@@ -533,6 +561,7 @@ impl Ant {
         }
     }
     fn walk(&mut self, world: &World, delta: Vec3, step: f32) {
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         self.feet = self.detour.walk(world, self.feet, self.feet + delta.with_z(0.),
             HALF * self.scale, step * self.scale, 1. / 120.);
     }
@@ -604,14 +633,18 @@ pub fn draw_shot(props: &mut [crate::weapons::Prop; 2], shot: &Bullet, fullbrigh
 /// A bounded, depth-tested flash marks grenade damage while the original nested
 /// explosion emitters await shared projectile-event support.
 pub fn draw_blasts(ant: &Ant) {
-    if ant.blasts.is_empty() {
+    draw_blast_inputs(&ant.blasts);
+}
+
+pub(crate) fn draw_blast_inputs(blasts: &[Blast]) {
+    if blasts.is_empty() {
         return;
     }
     crate::render::depth_read_only(|| {
         gl_use_default_material();
-        for b in &ant.blasts {
+        for b in blasts {
             let f = b.time / 0.6;
-            draw_sphere(
+            crate::render_fx::legacy_sphere(
                 b.at,
                 6. + 50. * f,
                 None,
@@ -638,6 +671,130 @@ mod tests {
     }
     fn floor() -> World {
         World::fixture(&[(vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.))])
+    }
+    /// Isolate one real projectile from AI spawning another attack. Dead owners
+    /// still advance their existing shots through the same production path.
+    fn damage_review_shot(grenade: bool, at: Vec3, age: f32) -> Ant {
+        let mut ant = Ant::new(1, grenade, vec3(500., 0., 0.1), 0.);
+        ant.health = 0.;
+        ant.phase = Phase::Dead;
+        ant.shots.push(Bullet {
+            at, grenade, direction: if grenade { Vec3::ZERO } else { Vec3::X }, age,
+        });
+        ant
+    }
+    #[test]
+    fn ant_damage_review_musket_contact_is_single_across_substeps_and_frames() {
+        for fps in [10, 30, 60, 144] {
+            let mut ant = damage_review_shot(false, vec3(-40., 0., 28.), 0.);
+            let mut total = 0.;
+            let mut hit_frames = 0;
+            for _ in 0..fps {
+                let mut feedback = Feedback::default();
+                ant.update(1. / fps as f32, &floor(), vec3(0., 0., 48.), &Clips, &mut feedback);
+                total += feedback.damage;
+                hit_frames += usize::from(feedback.damage > 0.);
+            }
+            assert_eq!((total, hit_frames), (10., 1), "{fps}Hz");
+            assert!(ant.shots.is_empty() && ant.blasts.is_empty());
+        }
+    }
+    #[test]
+    fn ant_damage_review_grenade_contact_and_radius_happen_once_with_cover() {
+        for fps in [10, 30, 60, 144] {
+            for (at, age, expected) in [(vec3(0., 0., 28.), 0., 5.), (vec3(40., 0., 28.), 1.999, 57.142856)] {
+                let mut ant = damage_review_shot(true, at, age);
+                let mut total = 0.;
+                let mut hit_frames = 0;
+                let mut explosions = 0;
+                for _ in 0..fps {
+                    let mut feedback = Feedback::default();
+                    ant.update(1. / fps as f32, &floor(), vec3(0., 0., 48.), &Clips, &mut feedback);
+                    total += feedback.damage;
+                    hit_frames += usize::from(feedback.damage > 0.);
+                    explosions += feedback.spatial_sounds.len();
+                }
+                assert_eq!((hit_frames, explosions), (1, 1), "{fps}Hz at {at:?}");
+                assert!((total - expected).abs() < 0.0001, "{fps}Hz at {at:?}: {total}");
+                assert!(ant.shots.is_empty() && ant.blasts.is_empty());
+            }
+        }
+        let wall = World::fixture(&[
+            (vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.)),
+            (vec3(20., -100., 0.), vec3(25., 100., 100.)),
+        ]);
+        let mut ant = damage_review_shot(true, vec3(40., 0., 28.), 1.999);
+        let mut feedback = Feedback::default();
+        ant.update(0.1, &wall, vec3(0., 0., 48.), &Clips, &mut feedback);
+        assert_eq!(feedback.damage, 0.);
+        assert_eq!(feedback.spatial_sounds.len(), 1);
+        assert!(ant.shots.is_empty());
+    }
+    #[test]
+    fn ant_damage_review_grenade_radius_edge_and_cover() {
+        // 139 units is inside the reference 140 radius, 141 is outside.
+        for fps in [10, 60, 144] {
+            for (x, inside) in [(139., true), (141., false)] {
+                let mut ant = damage_review_shot(true, vec3(x, 0., 28.), 1.999);
+                let mut total = 0.;
+                let mut explosions = 0;
+                for _ in 0..fps {
+                    let mut feedback = Feedback::default();
+                    ant.update(1. / fps as f32, &floor(), vec3(0., 0., 48.), &Clips, &mut feedback);
+                    total += feedback.damage;
+                    explosions += feedback.spatial_sounds.len();
+                }
+                let expected = if inside { 80. * (1. - 139. / 140.) } else { 0. };
+                assert!((total - expected).abs() < 0.0001, "{fps}Hz at {x}: {total}");
+                assert_eq!(explosions, 1, "{fps}Hz at {x}");
+                assert!(ant.shots.is_empty() && ant.blasts.is_empty());
+            }
+        }
+        let wall = World::fixture(&[
+            (vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.)),
+            (vec3(60., -100., 0.), vec3(65., 100., 100.)),
+        ]);
+        let mut ant = damage_review_shot(true, vec3(139., 0., 28.), 1.999);
+        let mut feedback = Feedback::default();
+        ant.update(0.1, &wall, vec3(0., 0., 48.), &Clips, &mut feedback);
+        assert_eq!(feedback.damage, 0.);
+        assert_eq!(feedback.spatial_sounds.len(), 1);
+        assert!(ant.shots.is_empty());
+    }
+    #[test]
+    fn ant_damage_review_attended_sequence_matches_hard_without_hit_immunity() {
+        use crate::{inventory::Stats, powerups::Difficulty};
+        for (difficulty, expected) in [
+            (Difficulty::Normal, [90., 80., 60., 30.030235, 20.030235]),
+            (Difficulty::Hard, [86., 72., 44., 2.0423317, 0.]),
+        ] {
+            let mut stats = Stats::for_level("potears2", None);
+            stats.difficulty = difficulty;
+            assert_eq!(stats.sanity(), 100.);
+            for (damage, sanity) in [10., 10., 20., 29.969765, 10.].into_iter().zip(expected) {
+                stats.damage(damage);
+                assert!((stats.sanity() - sanity).abs() < 0.0001);
+            }
+            let mut stats = Stats::for_level("potears2", None);
+            stats.difficulty = difficulty;
+            stats.damage(10.);
+            stats.damage(65.83009);
+            assert_eq!(stats.alive(), difficulty == Difficulty::Normal);
+        }
+        // Ordinary damage does not arm a cooldown. Only explicit scripted
+        // protection suppresses it, until Stats' gameplay clock consumes it.
+        let mut stats = Stats::default();
+        stats.damage(10.);
+        stats.damage(10.);
+        assert_eq!(stats.sanity(), 80.);
+        stats.scripted_immunity = 1.;
+        stats.damage(10.);
+        stats.update(0.5);
+        stats.damage(10.);
+        assert_eq!(stats.sanity(), 80.);
+        stats.update(0.5);
+        stats.damage(10.);
+        assert_eq!(stats.sanity(), 70.);
     }
     #[test]
     fn ant_detours_without_oscillating_at_obstacle_corners() {
@@ -670,6 +827,122 @@ mod tests {
         assert!(script_wait("centipede2", "ant_guard2"));
         assert!(script_wait("garden1", "ant_nearstart1"));
         assert!(!script_wait("potears2", "antguards"));
+    }
+    /// Centipede1-like run: idle scripted runners and chasing ants stepping at
+    /// 1/120 s under uneven frame times, a door sliding through their lines of
+    /// sight, a destructible obstacle, a mid-run wave spawn and a removal.
+    fn centipede_run(reuse: bool) -> (Vec<crate::collision::sight_log::Record>, Vec<String>, u64) {
+        crate::sim_maps::with_sight_query_reuse(reuse, || {
+            let mut world = World::fixture(&[
+                (vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.)),
+                (vec3(300., -400., 0.), vec3(320., -40., 200.)),
+            ]);
+            let mut ants = Vec::new();
+            for (n, y) in [-300., -150., 150.].into_iter().enumerate() {
+                let mut a = Ant::new(n, false, vec3(600., y, 0.1), std::f32::consts::PI);
+                a.script_wait = true;
+                ants.push(a);
+            }
+            for (n, y) in [(3, -250.), (4, 250.)] {
+                let mut a = Ant::new(n, n == 4, vec3(900., y, 0.1), std::f32::consts::PI);
+                a.phase = Phase::Chase;
+                ants.push(a);
+            }
+            let frames = [1. / 20., 1. / 17., 0.07, 1. / 60., 0.12, 1. / 30., 0.051];
+            let mut states = Vec::new();
+            let (_, log) = crate::collision::sight_log::capture(|| {
+                for frame in 0..240usize {
+                    let t = frame as f32 / 20.;
+                    // A mover crossing the ants' sight lines, published like a door.
+                    let door = vec3(450., -350. + 140. * (t * 0.8).sin().abs() * 5., 0.);
+                    world.set_dynamic(vec![crate::collision::Collider::box_bounds(door, door + vec3(20., 60., 160.))]);
+                    // A destructible crate that appears and breaks, as weapon obstacles do.
+                    world.set_weapon_obstacles(if (frame / 25) % 3 == 1 {
+                        vec![Target { id: 77, center: vec3(500., 120., 50.), half: Vec3::splat(40.) }]
+                    } else { vec![] });
+                    if frame == 90 {
+                        let mut a = Ant::new(1000, false, vec3(700., 0., 0.1), std::f32::consts::PI);
+                        a.phase = Phase::Chase;
+                        ants.push(a);
+                    }
+                    if frame == 160 { ants[0].script_wait = false; }
+                    // Alice stands still for stretches (exact repeats), then strafes.
+                    let eye = if (frame / 40) % 2 == 0 { vec3(0., 0., 48.) }
+                        else { vec3(40. * (t * 1.3).cos(), 120. * (t * 0.7).sin(), 48.) };
+                    let mut out = Feedback::default();
+                    let dt = frames[frame % frames.len()];
+                    for a in &mut ants { a.update(dt, &world, eye, &Clips, &mut out); }
+                    if frame == 200 { ants.retain(|a| a.id != 3); }
+                    states.push(serde_json::to_string(&(&ants, &out)).unwrap());
+                }
+            });
+            (log, states, world.sight_memo_state().2)
+        })
+    }
+    #[test]
+    fn sight_reuse_matches_uncached_traces_and_game_state_exactly() {
+        let (off_log, off_states, off_hits) = centipede_run(false);
+        let (on_log, on_states, on_hits) = centipede_run(true);
+        assert_eq!(off_hits, 0);
+        assert_eq!(off_log.len(), on_log.len());
+        for (n, (a, b)) in off_log.iter().zip(&on_log).enumerate() {
+            assert_eq!(a, b, "sight query {n}");
+            assert_eq!(b.returned, b.fresh, "reused trace {n} differs from an uncached sweep");
+        }
+        for (frame, (a, b)) in off_states.iter().zip(&on_states).enumerate() {
+            assert_eq!(a, b, "game state after frame {frame}");
+        }
+        // The fixture must exercise the reuse, and repeat keys whose answer
+        // changes between frames, or it would not catch stale reuse.
+        assert!(on_hits * 2 > on_log.len() as u64, "{on_hits} hits of {}", on_log.len());
+        let mut answers = std::collections::HashMap::new();
+        let changed = on_log.iter().filter(|r| *answers.entry(r.key).or_insert(r.returned) != r.returned).count();
+        assert!(changed > 0, "no repeated key changed its answer across frames");
+        for phase in ["\"Ready\"", "\"Fire\"", "\"Chase\""] {
+            assert!(on_states.iter().any(|s| s.contains(phase)), "no ant reached {phase}");
+        }
+        assert!(on_states.iter().any(|s| s.contains("\"grenade\":true")), "no grenade in flight");
+    }
+    /// Release-mode check that entries end with their update. Nothing is
+    /// published between the two updates, so a memo kept past the first one
+    /// would answer the second update's first query from the first update.
+    /// In release `with_sight_reuse` has no debug_assert to trip, so this
+    /// counts executed sweeps instead of inspecting memo state.
+    #[test]
+    fn identical_sight_query_in_the_next_update_runs_a_fresh_sweep() {
+        crate::sim_maps::with_sight_query_reuse(true, || {
+            let world = World::fixture(&[(vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.))]);
+            let mut ant = Ant::new(0, false, vec3(600., 0., 0.1), std::f32::consts::PI);
+            ant.script_wait = true;
+            let eye = vec3(0., 0., 48.);
+            let mut update = || {
+                let before = world.sight_memo_counts();
+                let (_, log) = crate::collision::sight_log::capture(|| {
+                    ant.update(3. / 120., &world, eye, &Clips, &mut Feedback::default());
+                });
+                let after = world.sight_memo_counts();
+                (log, after.0 - before.0, after.1 - before.1)
+            };
+            let keys = |log: &[crate::collision::sight_log::Record]| log.iter().map(|r| r.key).collect::<Vec<_>>();
+            // Let the ant land and settle until two consecutive updates issue
+            // the same sight queries; those two updates are the test.
+            let (mut first, mut first_hits, mut first_misses) = update();
+            let mut settled = None;
+            for _ in 0..240 {
+                let next = update();
+                if keys(&next.0) == keys(&first) { settled = Some(next); break; }
+                (first, first_hits, first_misses) = next;
+            }
+            let (second, second_hits, second_misses) = settled.expect("ant never settled");
+            assert!(first.len() >= 2, "{} sight queries in one update", first.len());
+            let distinct = keys(&first).into_iter().collect::<std::collections::HashSet<_>>().len() as u64;
+            assert!(distinct < first.len() as u64, "no repeat inside an update, so reuse is not exercised");
+            for (hits, misses) in [(first_hits, first_misses), (second_hits, second_misses)] {
+                assert_eq!(misses, distinct, "each distinct query runs one fresh sweep per update");
+                assert_eq!(hits + misses, first.len() as u64);
+            }
+            for r in &second { assert_eq!(r.returned, r.fresh); }
+        });
     }
     fn hit(damage: f32, kind: DamageKind) -> Hit {
         Hit {

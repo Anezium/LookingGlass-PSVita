@@ -328,6 +328,9 @@ impl Queen {
         )]
     }
 }
+impl Queen {
+}
+
 impl LevelController for Queen {
     fn id(&self) -> &'static str {
         "qlair"
@@ -335,7 +338,7 @@ impl LevelController for Queen {
     fn allow_cheshire(&self) -> bool {
         false
     }
-    fn particles(&self, steam: &mut crate::particles::Steam) {
+    fn particles(&self, steam: &mut crate::particles::SteamSim) {
         let active = matches!(
             self.saved.phase,
             Phase::Queen2 | Phase::Death | Phase::Ending
@@ -550,6 +553,9 @@ impl LevelController for Queen {
     }
     fn checkpoint_written(&mut self) {
         self.saved.checkpoint_saved = true;
+    }
+    fn checkpoint_failed(&mut self) {
+        self.saved.checkpoint_saved = false;
     }
     fn ending_ready(&self) -> bool {
         self.saved.phase == Phase::Done

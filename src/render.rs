@@ -1,10 +1,16 @@
 //! World batches, animated material layers and inline door models.
+use crate::mesh::{Mesh, draw_mesh};
+#[cfg(feature = "vita_renderer")]
+pub(crate) mod uniform_fields;
+#[cfg(feature = "vita_renderer")]
+pub(crate) mod submit_gl;
 use crate::{
     assets::Assets,
     bsp::Bsp,
     collision::World,
     environment::Atmosphere,
     materials::{Blend, Stage},
+    presentation_input::PresentationInput,
     texture,
 };
 use anyhow::{Context, Result};
@@ -18,25 +24,48 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 mod billboard_check;
 mod sky_face_check;
+#[cfg(feature = "vita_renderer")]
+mod authored_sky;
+#[cfg(feature = "vita_renderer")]
+pub(crate) mod sky_cube;
+#[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+mod sky_stats;
+#[cfg(test)]
+mod visibility_tests;
 pub use sky_face_check::check_school_floor;
 mod water_check;
 pub use water_check::check as check_water;
+#[cfg(not(target_os = "vita"))]
+mod water_view;
+#[cfg(not(target_os = "vita"))]
+pub use water_view::capture as capture_water_views;
+#[cfg(not(target_os = "vita"))]
+mod fog_view;
+#[cfg(not(target_os = "vita"))]
+pub use fog_view::capture as capture_fog_views;
+#[cfg(not(target_os = "vita"))]
+pub(crate) mod fidelity_view;
 mod camera_portal;
+mod texture_prep;
+mod room_sky;
+#[cfg(feature = "vita_renderer")]
+pub(crate) mod vita_renderer;
 pub use billboard_check::check as check_billboards;
 
 pub(crate) const BLEND_COUNT: usize = 109;
 
-const VERTEX: &str = r#"#version 100
+pub(crate) const VERTEX: &str = r#"#version 100
 attribute vec3 position; attribute vec2 texcoord; attribute vec4 color0; attribute vec4 normal;
 uniform mat4 Model; uniform mat4 Projection;
 varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;
 void main(){worldPosition=(Model*vec4(position,1.0)).xyz; gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=normal.xyz;color=color0/255.0;}
 "#;
-const FRAGMENT: &str = r#"#version 100
+pub(crate) const FRAGMENT: &str = r#"#version 100
 precision mediump float;
 varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color;
 uniform sampler2D Texture; uniform sampler2D LightAtlas; uniform vec2 AtlasGrid;
@@ -76,6 +105,27 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// FRAGMENT for an effect pass that is unlit, unclamped and uncut, with no dissolve, ghost,
+/// power tint or filter fade (`fx_lite`). For such a pass every removed line is a no-op in
+/// FRAGMENT: Lit=0 makes the lighting factor exactly 1, the packed lights are zero so
+/// dynamicLight adds 0, ClampUV=0 leaves uv as is, and SkyFade is always 0 in the retained
+/// payload. The uniform block is FRAGMENT's; the unused fields have no location.
+pub(crate) const FX_LITE_FRAGMENT: &str = r#"#version 100
+precision mediump float;
+varying highp vec2 uv; varying lowp vec4 color;
+uniform sampler2D Texture; uniform vec4 Gain; uniform float FogMode; uniform float FxModel;
+// FOG
+void main(){
+ vec4 diffuse=texture2D(Texture,uv);
+ float alpha=diffuse.a*Gain.a*color.a;
+ vec3 rgb=diffuse.rgb*Gain.rgb;
+ if(FxModel>0.5)rgb*=color.rgb;
+ if(FogMode>3.5){
+  float visible=fogged(vec3(1.0),1.0).r;
+  rgb=mix(vec3(1.0),rgb,visible);alpha*=visible;
+ }else if(FogMode>=0.0)rgb=fogged(rgb,FogMode);
+ gl_FragColor=vec4(rgb,alpha);
+}"#;
 struct Layer {
     spec: Stage,
     textures: Vec<Texture2D>,
@@ -83,10 +133,13 @@ struct Layer {
     lit: bool,
 }
 struct Batch {
+    #[cfg(target_os = "vita")]
+    static_offset: Option<Vec3>,
     face_side: crate::materials::FaceSide,
     motion: Option<crate::sky_sequence::Motion>,
     full_indices: Vec<u16>,
     parts: Vec<Part>,
+    visibility_work: VisibilityWork,
     bounds: (Vec3, Vec3),
     detail: Vec<crate::model_detail::Level>,
     animation: Option<crate::ambient_animation::Frames>,
@@ -96,19 +149,50 @@ struct Batch {
     deforms: Vec<crate::materials::Deform>,
     sky: bool,
     portal: bool,
+    cloud_height: f32,
     layers: Vec<Layer>,
     center: Vec3,
     model: Option<usize>,
+    /// The BSP shader of a brush-model batch, whose `parts` stay empty; world batches name
+    /// theirs per part. The retained world matches it against `extra_layer_shaders`.
+    #[cfg(feature = "vita_renderer")]
+    model_shader: Option<u16>,
 }
+pub struct Loaded {
+    pub scene: Scene,
+    pub world: World,
+}
+
+#[cfg(feature = "vita_renderer")]
+impl Loaded {
+    fn into_map_world(self) -> (Arc<Bsp>, World) {
+        (self.scene.map, self.world)
+    }
+}
+
 pub struct Scene {
+    /// The actor skinning decision for this visit, selected from the map at load.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) gpu_skin_actors: bool,
+    #[cfg(feature = "vita_renderer")]
+    actor_glow_subset: bool,
+    /// Boxed: `draw` trades this field through a take/put-back pair every frame,
+    /// and the box keeps those moves one pointer wide.
+    #[cfg(feature = "vita_renderer")]
+    retained: Option<Box<vita_renderer::Renderer>>,
+    #[cfg(feature = "vita_renderer")]
+    authored_sky: bool,
+    #[cfg(feature = "vita_renderer")]
+    sky_cube: Option<sky_cube::SkyCube>,
+    world_material_keepalive: WorldMaterialKeepalive,
     camera_portals: Vec<camera_portal::Portal>,
     rope_shapes: Vec<crate::rope::Strand>,
     pub optimize: bool,
     pub stats: DrawStats,
-    pub map: Bsp,
-    pub world: World,
+    pub map: Arc<Bsp>,
     pub atmosphere: Atmosphere,
     batches: Vec<Batch>,
+    face_mask_cache: FaceMaskCache,
     decoration_start: usize,
     materials: Vec<Rc<Material>>,
     bound_materials: Vec<Rc<Material>>,
@@ -117,6 +201,9 @@ pub struct Scene {
     pub missing: Vec<String>,
     pub triangles: usize,
     sky_origin: Option<Vec3>,
+    /// `sky_live`: every point the level may use as its sky camera, read once at load.
+    #[cfg(feature = "vita_renderer")]
+    sky_candidates: Vec<Vec3>,
     sky_rotation: Quat,
     sky_motion: Option<crate::sky_sequence::Motion>,
     sky_props: Vec<Batch>,
@@ -135,13 +222,184 @@ struct Part {
     min: Vec3,
     max: Vec3,
 }
+#[derive(Default)]
+struct VisibilityWork {
+    pvs_parts: Vec<usize>,
+    visible_parts: Vec<usize>,
+    pvs: Option<PvsEntry>,
+    parts_cover_full: bool,
+}
+enum PvsParts {
+    All,
+    Empty,
+    SomeParts(Vec<usize>),
+}
+enum PvsResult {
+    Parts(PvsParts),
+    Bounds(bool),
+}
+struct PvsEntry {
+    cluster: Option<usize>,
+    result: PvsResult,
+    bounds: Option<(Vec3, Vec3)>,
+}
+impl VisibilityWork {
+    fn invalidate(&mut self) {
+        if let Some(PvsEntry {
+            result: PvsResult::Parts(PvsParts::SomeParts(parts)),
+            ..
+        }) = self.pvs.take()
+        {
+            self.pvs_parts = parts;
+        }
+        self.pvs_parts.clear();
+        self.visible_parts.clear();
+    }
+    fn parts(&mut self, parts: &[Part], cluster: Option<usize>, faces: Option<&[bool]>) {
+        if self
+            .pvs
+            .as_ref()
+            .is_some_and(|e| e.cluster == cluster && matches!(e.result, PvsResult::Parts(_)))
+        {
+            return;
+        }
+        self.invalidate();
+        for (i, p) in parts.iter().enumerate() {
+            if !faces.is_some_and(|v| !v[p.face]) {
+                self.pvs_parts.push(i);
+            }
+        }
+        let result = if self.pvs_parts.len() == parts.len() {
+            PvsParts::All
+        } else if self.pvs_parts.is_empty() {
+            PvsParts::Empty
+        } else {
+            PvsParts::SomeParts(std::mem::take(&mut self.pvs_parts))
+        };
+        self.pvs = Some(PvsEntry {
+            cluster,
+            result: PvsResult::Parts(result),
+            bounds: None,
+        });
+    }
+    fn bounds(
+        &mut self,
+        visibility: &crate::visibility::Visibility,
+        cluster: Option<usize>,
+        min: Vec3,
+        max: Vec3,
+    ) -> bool {
+        if let Some(PvsEntry {
+            cluster: key,
+            result: PvsResult::Bounds(visible),
+            bounds,
+        }) = &self.pvs
+        {
+            if *key == cluster && *bounds == Some((min, max)) {
+                return *visible;
+            }
+        }
+        self.invalidate();
+        let visible = visibility.bounds(cluster, min, max);
+        self.pvs = Some(PvsEntry {
+            cluster,
+            result: PvsResult::Bounds(visible),
+            bounds: Some((min, max)),
+        });
+        visible
+    }
+}
+#[derive(Default)]
+struct FaceMaskCache {
+    // The outer None is uninitialised; a None cluster is a valid fail-open key.
+    entry: Option<(Option<usize>, Option<Rc<[bool]>>)>,
+}
+impl FaceMaskCache {
+    fn faces(
+        &mut self,
+        visibility: &crate::visibility::Visibility,
+        cluster: Option<usize>,
+    ) -> Option<Rc<[bool]>> {
+        if let Some((key, faces)) = &self.entry {
+            if *key == cluster {
+                return faces.clone();
+            }
+        }
+        let faces = visibility.faces(cluster).map(Rc::<[bool]>::from);
+        self.entry = Some((cluster, faces.clone()));
+        faces
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexSelection {
+    Full,
+    Filtered,
+    Detail(usize),
+}
+// This guard owns the batch borrow until all submissions have finished. A return
+// or unwind restores both Vecs, so the immutable source cannot be lost.
+struct IndexLease<'a> {
+    batch: &'a mut Batch,
+    swapped: bool,
+}
+impl std::ops::Deref for IndexLease<'_> {
+    type Target = Batch;
+    fn deref(&self) -> &Batch {
+        self.batch
+    }
+}
+impl std::ops::DerefMut for IndexLease<'_> {
+    fn deref_mut(&mut self) -> &mut Batch {
+        self.batch
+    }
+}
+impl Drop for IndexLease<'_> {
+    fn drop(&mut self) {
+        if self.swapped {
+            std::mem::swap(&mut self.batch.mesh.indices, &mut self.batch.full_indices);
+        }
+    }
+}
+impl<'a> IndexLease<'a> {
+    fn new(batch: &'a mut Batch, selection: IndexSelection, read_only: bool) -> Self {
+        let _indices = crate::frame_profile::span("world_visibility_indices");
+        let swapped = selection == IndexSelection::Full && read_only;
+        if swapped {
+            std::mem::swap(&mut batch.mesh.indices, &mut batch.full_indices);
+        } else {
+            batch.mesh.indices.clear();
+            match selection {
+                IndexSelection::Full => batch.mesh.indices.extend_from_slice(&batch.full_indices),
+                IndexSelection::Filtered => {
+                    for &i in &batch.visibility_work.visible_parts {
+                        batch
+                            .mesh
+                            .indices
+                            .extend_from_slice(&batch.full_indices[batch.parts[i].indices.clone()]);
+                    }
+                }
+                IndexSelection::Detail(i) => batch
+                    .mesh
+                    .indices
+                    .extend_from_slice(&batch.detail[i].indices),
+            }
+        }
+        Self { batch, swapped }
+    }
+}
 struct DrawContext<'a> {
     enabled: bool,
     required_pvs: bool,
-    faces: Option<Vec<bool>>,
+    faces: Option<Rc<[bool]>>,
     cluster: Option<usize>,
     visibility: &'a crate::visibility::Visibility,
     stats: DrawStats,
+}
+/// Lossy visual cap; collision, navigation, sound and simulation are unchanged.
+pub(crate) fn draw_distance_far(original: f32) -> f32 {
+    #[cfg(feature="vita_renderer")]
+    if let Some(cap) = vita_renderer::config().draw_distance_cap { return original.min(cap); }
+    original
 }
 fn transform_bounds(
     min: Vec3,
@@ -149,6 +407,10 @@ fn transform_bounds(
     transform: Option<&(usize, Vec3, Quat)>,
     offset: Vec3,
 ) -> (Vec3, Vec3) {
+    #[cfg(feature = "vita_renderer")]
+    if vita_renderer::config().fast_frustum && transform.is_none() {
+        return (min.min(max) + offset, min.max(max) + offset);
+    }
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
     for x in [min.x, max.x] {
@@ -163,10 +425,18 @@ fn transform_bounds(
     }
     (lo, hi)
 }
-fn outside_bounds(min: Vec3, max: Vec3) -> bool {
+pub(crate) fn outside_bounds(min: Vec3, max: Vec3) -> bool {
     let Some(m) = crate::render_fx::projection() else {
         return false;
     };
+    outside_matrix(m, min, max)
+}
+pub(crate) fn outside_matrix(m: Mat4, min: Vec3, max: Vec3) -> bool {
+    #[cfg(feature = "vita_renderer")]
+    if vita_renderer::config().fast_frustum { return aabb_outside_matrix(m, min, max); }
+    corner_outside_matrix(m, min, max)
+}
+fn corner_outside_matrix(m: Mat4, min: Vec3, max: Vec3) -> bool {
     let points = [
         vec3(min.x, min.y, min.z),
         vec3(min.x, min.y, max.z),
@@ -179,6 +449,89 @@ fn outside_bounds(min: Vec3, max: Vec3) -> bool {
     ]
     .map(|p| m * p.extend(1.));
     (0..3).any(|a| points.iter().all(|p| p[a] < -p.w) || points.iter().all(|p| p[a] > p.w))
+}
+/// The longer side, in pixels of the 960x544 screen, of the screen rectangle around a box seen
+/// through `m`. None when a corner is not in front of the eye, so the rectangle is unbounded.
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn projected_pixels(m: Mat4, min: Vec3, max: Vec3) -> Option<f32> {
+    let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    for i in 0..8 {
+        let corner = vec3(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z });
+        let clip = m * corner.extend(1.);
+        if !clip.is_finite() || clip.w <= 1e-3 { return None; }
+        let ndc = clip.truncate().truncate() / clip.w;
+        lo = lo.min(ndc);
+        hi = hi.max(ndc);
+    }
+    Some(((hi - lo) * vec2(480., 272.)).max_element())
+}
+// Adapted from NextOs-Ports/Looking-Glass-NextOS 668de14 (felc18-blip).
+fn aabb_outside_matrix(m: Mat4, min: Vec3, max: Vec3) -> bool {
+    if !(m.is_finite() && min.is_finite() && max.is_finite()) { return false; }
+    let center = min * 0.5 + max * 0.5;
+    let extent = (max * 0.5 - min * 0.5).abs();
+    let rows = m.transpose();
+    for row in [rows.x_axis, rows.y_axis, rows.z_axis] {
+        for sign in [-1., 1.] {
+            let plane = rows.w_axis + row * sign;
+            let distance = plane.truncate().dot(center) + plane.w;
+            let radius = plane.truncate().abs().dot(extent);
+            // Bound uncancelled corner/plane arithmetic, including oblique views.
+            let magnitude = (rows.w_axis.abs() + row.abs()).truncate().dot(center.abs() + extent)
+                + rows.w_axis.w.abs() + row.w.abs() + 1.;
+            let slack = 32. * f32::EPSILON * magnitude;
+            if distance + radius < -slack { return true; }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod fast_frustum_tests {
+    use super::*;
+    #[test]
+    fn ten_thousand_boxes_never_reject_corner_reference_visibility() {
+        let projection = Mat4::perspective_rh_gl(1.1, 16. / 9., 0.1, 10000.);
+        let view = Mat4::look_at_rh(vec3(100., 200., 300.), Vec3::ZERO, Vec3::Z);
+        let mut seed = 7_u32;
+        for i in 0..10000 {
+            let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216. };
+            let center = vec3(random(), random(), random()) * 20000. - Vec3::splat(10000.);
+            let extent = vec3(random(), random(), random()) * 500. + Vec3::ONE;
+            let mut m = projection * view;
+            // Reflected and oblique clip matrices use the same homogeneous planes.
+            if i % 3 == 1 { m = m * Mat4::from_scale(vec3(-1., 1., 1.)); }
+            if i % 3 == 2 { m.z_axis += m.x_axis * 0.37; }
+            let lo = center - extent; let hi = center + extent;
+            assert!(!aabb_outside_matrix(m, lo, hi) || corner_outside_matrix(m, lo, hi), "box {i}");
+            assert_eq!(aabb_outside_matrix(m, lo, hi), aabb_outside_matrix(m, hi, lo));
+        }
+    }
+    #[test]
+    fn near_plane_camera_crossing_behind_camera_and_ambiguous_edges() {
+        let m = Mat4::perspective_rh_gl(1.1, 16. / 9., 0.1, 10000.);
+        for (lo, hi, outside) in [
+            (vec3(-0.01,-0.01,-0.10001),vec3(0.01,0.01,-0.09999),false),
+            (vec3(-1.,-1.,-2.),vec3(1.,1.,2.),false),
+            (vec3(-0.01,-0.01,1.),vec3(0.01,0.01,2.),true),
+            (vec3(-0.001,-0.001,-0.05),vec3(0.001,0.001,-0.01),true),
+            (vec3(-1.,-1.,-100.),vec3(1.,1.,-90.),false),
+        ] {
+            assert_eq!(aabb_outside_matrix(m,lo,hi),outside);
+            assert!(!aabb_outside_matrix(m,lo,hi) || corner_outside_matrix(m,lo,hi));
+        }
+        assert!(!aabb_outside_matrix(Mat4::IDENTITY,Vec3::splat(-1.),Vec3::ONE));
+        assert!(aabb_outside_matrix(Mat4::IDENTITY,Vec3::splat(2.),Vec3::splat(3.)));
+        assert!(!aabb_outside_matrix(m,Vec3::splat(f32::NAN),Vec3::ONE));
+        assert!(!aabb_outside_matrix(m,Vec3::splat(-f32::MAX),Vec3::splat(f32::MAX)));
+    }
+    #[test]
+    fn identity_bounds_shortcut_matches_corner_arithmetic() {
+        let lo = vec3(-17., 12., -3.); let hi = vec3(35., 47., 83.); let offset = vec3(100.,-400.,21.);
+        assert_eq!(transform_bounds(lo,hi,None,offset),(lo+offset,hi+offset));
+        assert_eq!(transform_bounds(hi,lo,None,offset),(lo+offset,hi+offset));
+    }
 }
 fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
     if !compact {
@@ -198,14 +551,14 @@ fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
             *next
         })
         .collect();
-    Mesh {
+    Mesh::new(crate::mesh::MeshData { upload_identity: mesh.upload_identity, surface: mesh.surface.clone(),
         vertices,
         indices,
         texture: mesh.texture.clone(),
-    }
+    })
 }
 fn upload(image: texture::RgbaImage) -> Texture2D {
-    let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+    let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
     t.set_filter(FilterMode::Linear);
     // World UVs tile. Use the sampler's wrap instead of fract() in the shader:
     // fract introduces derivative discontinuities and incorrect mip levels.
@@ -240,7 +593,7 @@ pub(crate) fn blend_index(b: Blend) -> usize {
         Blend::Factors(s, d) => 9 + s as usize * 10 + d as usize,
     }
 }
-fn blend(i: usize) -> Option<BlendState> {
+pub(crate) fn blend(i: usize) -> Option<BlendState> {
     if i >= 9 {
         let factor = |i| match i {
             0 => BlendFactor::Zero,
@@ -291,15 +644,25 @@ fn blend(i: usize) -> Option<BlendState> {
     };
     Some(BlendState::new(Equation::Add, s, d))
 }
+pub(crate) type WorldMaterialKeepalive = Rc<RefCell<BTreeMap<usize, Rc<Material>>>>;
+pub(crate) fn activate_world_materials(owner:&WorldMaterialKeepalive) {
+    ACTIVE_WORLD_MATERIALS.with(|active| *active.borrow_mut()=Rc::downgrade(owner));
+}
 thread_local! {
+    static ACTIVE_WORLD_MATERIALS: RefCell<Weak<RefCell<BTreeMap<usize,Rc<Material>>>>> = RefCell::default();
     // Macroquad has only 32 simultaneous pipeline slots. Save restoration and
     // map transitions keep two scenes alive; share immutable pipeline definitions.
-    // Weak entries release GPU resources when the last scene goes away.
+    // Weak sharing avoids permanently consuming Macroquad slots. Each active
+    // scene also owns its effect materials: a weak-only cache recompiles passes
+    // after the retained renderer releases the old world materials.
     static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
 }
 pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+    let owner=ACTIVE_WORLD_MATERIALS.with(|active| active.borrow().upgrade());
+    if let Some(material)=owner.as_ref().and_then(|o|o.borrow().get(&index).cloned()) { return Ok(material); }
     WORLD_MATERIALS.with(|cache| {
         if let Some(material) = cache.borrow().get(&index).and_then(Weak::upgrade) {
+            if let Some(owner)=&owner { owner.borrow_mut().insert(index,material.clone()); }
             return Ok(material);
         }
         let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
@@ -320,7 +683,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
         uniforms.extend(crate::lighting::uniforms());
         uniforms.extend(crate::environment::uniforms());
         let material = Rc::new(
-            load_material(
+            crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: VERTEX,
                     fragment: &fragment,
@@ -341,6 +704,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
             .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
         );
         cache.borrow_mut().insert(index, Rc::downgrade(&material));
+        if let Some(owner)=&owner { owner.borrow_mut().insert(index,material.clone()); }
         Ok(material)
     })
 }
@@ -354,19 +718,15 @@ fn load_layers(
     fallback: &Texture2D,
     white: &Texture2D,
     missing: &mut Vec<String>,
+    prep: Option<&mut texture_prep::Prep>,
 ) -> Result<Vec<Layer>> {
     let lightmapped = spec.is_some_and(|s| {
         s.stages
             .iter()
             .any(|p| p.images.iter().any(|i| i == "$lightmap"))
     });
-    let mut stages = world_stages(spec);
-    if stages.is_empty() {
-        stages.push(Stage {
-            images: vec![name.to_owned()],
-            ..Default::default()
-        });
-    }
+    let stages = world_layer_stages(name, spec);
+    let mut prep = prep;
     let mut layers = Vec::new();
     for (index, mut stage) in stages.into_iter().enumerate() {
         if index == 0
@@ -382,21 +742,24 @@ fn load_layers(
                 textures.push(white.clone());
                 continue;
             }
-            // Stage names resolve directly, never recursively through their material.
-            let path = texture::resolve(assets, image, &BTreeMap::new()).or_else(|| {
-                if image == name {
-                    texture::resolve(assets, image, specs)
-                } else {
-                    None
-                }
-            });
+            let path = world_layer_path(assets, image, name, specs);
             let tex = if let Some(path) = path {
                 if let Some(tex) = cache.get(&path) {
                     tex.clone()
                 } else {
-                    match texture::decode(assets, &path) {
-                        Ok(img) => {
-                            let tex = upload(img);
+                    let result = if let Some(prep) = prep.as_deref_mut() {
+                        prep.upload(assets, &path)
+                    } else {
+                        texture::decode(assets, &path).map(|img| {
+                            #[cfg(not(target_os = "vita"))]
+                            if crate::startup::in_phase() {
+                                texture_prep::host_serial_dxt(&path, &img);
+                            }
+                            upload(img)
+                        })
+                    };
+                    match result {
+                        Ok(tex) => {
                             cache.insert(path, tex.clone());
                             tex
                         }
@@ -428,13 +791,42 @@ fn load_layers(
     }
     Ok(layers)
 }
+fn world_layer_stages(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
+    let mut stages = world_stages(spec);
+    if stages.is_empty() {
+        stages.push(Stage { images: vec![name.to_owned()], ..Default::default() });
+    }
+    stages
+}
+
+fn world_layer_path(
+    assets: &Assets, image: &str, name: &str, specs: &BTreeMap<String, texture::MaterialSpec>,
+) -> Option<String> {
+    // Stage names resolve directly, never recursively through their material.
+    texture::resolve(assets, image, &BTreeMap::new()).or_else(|| {
+        if image == name { texture::resolve(assets, image, specs) } else { None }
+    })
+}
+
+fn portal_layers(white: &Texture2D) -> Vec<Layer> {
+    vec![Layer {
+        spec: Stage { blend: Blend::Invisible, ..Default::default() },
+        textures: vec![white.clone()], material: 7, lit: false,
+    }]
+}
+
 fn world_stages(spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     let Some(spec) = spec else { return Vec::new() };
-    let mut stages: Vec<_> = spec.stages.iter()
+    let mut stages: Vec<_> = spec
+        .stages
+        .iter()
         .filter(|s| !s.images.iter().any(|i| i == "$lightmap") && !s.unsupported)
-        .cloned().collect();
-    if let Some(base) = spec.stages.first().filter(|s|
-        s.images.iter().any(|i| i == "$lightmap") && s.blend == Blend::Opaque)
+        .cloned()
+        .collect();
+    if let Some(base) = spec
+        .stages
+        .first()
+        .filter(|s| s.images.iter().any(|i| i == "$lightmap") && s.blend == Blend::Opaque)
     {
         // Only an immediately following filter can absorb the lightmap into
         // its diffuse draw. Detail/additive stages need the original opaque
@@ -448,6 +840,46 @@ fn world_stages(spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     stages
 }
 impl Batch {
+    /// Retained construction: the legacy draw copy and its detail levels, which nothing reads
+    /// once the retained renderer takes over.
+    #[cfg(feature = "vita_renderer")]
+    fn release_draw_geometry(&mut self) {
+        self.mesh.vertices = Vec::new();
+        self.mesh.indices = Vec::new();
+        self.detail = Vec::new();
+    }
+    /// Retained construction: the source vertices and indices, after their last reader.
+    #[cfg(feature = "vita_renderer")]
+    fn release_source_geometry(&mut self) {
+        self.base = Vec::new();
+        self.normals = Vec::new();
+        self.full_indices = Vec::new();
+    }
+    fn prepare_visibility(&mut self) {
+        self.visibility_work.invalidate();
+        self.visibility_work.pvs_parts.reserve(self.parts.len());
+        self.visibility_work.visible_parts.reserve(self.parts.len());
+        let existing_indices = self.mesh.indices.len();
+        self.mesh.indices.reserve(
+            self.full_indices
+                .len()
+                .saturating_sub(existing_indices),
+        );
+        let mut end = 0;
+        self.visibility_work.parts_cover_full = self.parts.iter().all(|p| {
+            let contiguous = p.indices.start == end;
+            end = p.indices.end;
+            contiguous
+        }) && end == self.full_indices.len();
+    }
+    fn indices_read_only(&self, queue_active: bool) -> bool {
+        self.face_side == crate::materials::FaceSide::Both && (!self.transparent() || queue_active)
+    }
+    fn room_sky(&self) -> bool {
+        self.sky && !self.portal && self.model.is_none()
+            && self.layers.iter().any(|layer| layer.spec.blend != Blend::Invisible)
+    }
+
     fn transparent(&self) -> bool {
         let s = &self.layers[0].spec;
         !self.sky && s.blend != Blend::Opaque && !(s.depth_write && s.alpha_test > 0)
@@ -455,20 +887,34 @@ impl Batch {
 }
 // Autosprite2 turns around the quad's long axis, preserving its two edge
 // midpoints. UVs may be offset/tiled/animated and must never drive geometry.
+// The positions math is shared with the retained renderer's `autosprite_live`
+// stream, so the two paths cannot drift apart.
 fn axial_billboard(quad: &mut [Vertex], camera: Vec3) {
-    let first = if quad[0].position.distance_squared(quad[1].position)
-        <= quad[1].position.distance_squared(quad[2].position)
+    let corners = [
+        quad[0].position,
+        quad[1].position,
+        quad[2].position,
+        quad[3].position,
+    ];
+    for (v, position) in quad.iter_mut().zip(axial_positions(&corners, camera)) {
+        v.position = position;
+    }
+}
+/// Autosprite2 in authored corner order. A degenerate axis leaves the quad as it is.
+pub(crate) fn axial_positions(corners: &[Vec3; 4], camera: Vec3) -> [Vec3; 4] {
+    let first = if corners[0].distance_squared(corners[1])
+        <= corners[1].distance_squared(corners[2])
     {
         0
     } else {
         1
     };
     let ids = [first, (first + 1) % 4, (first + 2) % 4, (first + 3) % 4];
-    let [a, b, c, d] = ids.map(|i| quad[i].position);
+    let [a, b, c, d] = ids.map(|i| corners[i]);
     let lower = (a + b) * 0.5;
     let upper = (c + d) * 0.5;
     let Some(axis) = (upper - lower).try_normalize() else {
-        return;
+        return *corners;
     };
     let authored_right = (b - a).normalize_or_zero();
     let mut right = axis
@@ -484,16 +930,206 @@ fn axial_billboard(quad: &mut [Vertex], camera: Vec3) {
     }
     let low_radius = a.distance(b) * 0.5;
     let high_radius = c.distance(d) * 0.5;
+    let mut out = *corners;
     for (i, position) in ids.into_iter().zip([
         lower - right * low_radius,
         lower + right * low_radius,
         upper + right * high_radius,
         upper - right * high_radius,
     ]) {
-        quad[i].position = position;
+        out[i] = position;
     }
+    out
+}
+/// The free autosprite: the quad turns to face the camera, its new corners placed by UV
+/// from the center the authored corners define. Also shared with `autosprite_live`; UVs
+/// may be offset or tiled and never drove geometry.
+pub(crate) fn facing_positions(corners: &[Vec3; 4], uvs: &[Vec2; 4], camera: Vec3) -> [Vec3; 4] {
+    let center = corners.iter().map(|&p| p).sum::<Vec3>() / 4.;
+    let direction = (camera - center).normalize_or_zero();
+    let right = Vec3::Z.cross(direction).try_normalize().unwrap_or(Vec3::X);
+    let up = direction.cross(right).normalize_or_zero();
+    let radius = corners[0].distance(center) * 0.70710677;
+    let mut out = [Vec3::ZERO; 4];
+    for (position, uv) in out.iter_mut().zip(uvs) {
+        *position = center
+            + right * ((uv.x - 0.5) * 2. * radius)
+            + up * ((0.5 - uv.y) * 2. * radius);
+    }
+    out
 }
 
+// The production callbacks use the current projection. Tests supply the same
+// geometry calculations without requiring a window or game archives.
+fn select_batch_indices(
+    batch: &mut Batch,
+    transform: Option<&(usize, Vec3, Quat)>,
+    offset: Vec3,
+    backdrop: bool,
+    context: &mut DrawContext<'_>,
+) -> Option<IndexSelection> {
+    select_batch_indices_for(
+        batch,
+        transform,
+        offset,
+        backdrop,
+        context,
+        outside_bounds,
+        crate::render_fx::projected_error,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn select_batch_indices_for(
+    batch: &mut Batch,
+    transform: Option<&(usize, Vec3, Quat)>,
+    offset: Vec3,
+    backdrop: bool,
+    context: &mut DrawContext<'_>,
+    outside: impl Fn(Vec3, Vec3) -> bool,
+    projected_error: impl Fn(Vec3, f32, f32) -> f32,
+) -> Option<IndexSelection> {
+    let bounds_profile = crate::frame_profile::span("world_visibility_bounds");
+    let (min, max) = transform_bounds(batch.bounds.0, batch.bounds.1, transform, offset);
+    let can_cull = (context.enabled || context.required_pvs)
+        && !batch
+            .deforms
+            .iter()
+            .any(crate::materials::Deform::moves_vertices)
+        && batch.motion.is_none();
+    if can_cull && context.enabled && outside(min, max) {
+        return None;
+    }
+    drop(bounds_profile);
+    let selection = if can_cull && !batch.parts.is_empty() {
+        {
+            let _pvs = crate::frame_profile::span("world_visibility_pvs");
+            batch
+                .visibility_work
+                .parts(&batch.parts, context.cluster, context.faces.as_deref());
+        }
+        let _bounds = crate::frame_profile::span("world_visibility_bounds");
+        let work = &mut batch.visibility_work;
+        work.visible_parts.clear();
+        let mut index_count = 0;
+        let mut visit = |i: usize| {
+            let p = &batch.parts[i];
+            let (lo, hi) = transform_bounds(p.min, p.max, transform, offset);
+            if !context.enabled || !outside(lo, hi) {
+                work.visible_parts.push(i);
+                index_count += p.indices.len();
+            }
+        };
+        match &work.pvs.as_ref().unwrap().result {
+            PvsResult::Parts(PvsParts::All) => (0..batch.parts.len()).for_each(&mut visit),
+            PvsResult::Parts(PvsParts::SomeParts(parts)) => {
+                parts.iter().copied().for_each(&mut visit)
+            }
+            PvsResult::Parts(PvsParts::Empty) => {}
+            PvsResult::Bounds(_) => unreachable!(),
+        }
+        if index_count == 0 {
+            return None;
+        }
+        if work.visible_parts.len() == batch.parts.len() && work.parts_cover_full {
+            IndexSelection::Full
+        } else {
+            IndexSelection::Filtered
+        }
+    } else {
+        {
+            let _pvs = crate::frame_profile::span("world_visibility_pvs");
+            // Preserve the original mover, animation, deformation and sky guards.
+            if can_cull
+                && batch.model.is_none()
+                && batch.animation.is_none()
+                && batch.parts.is_empty()
+                && !backdrop
+            {
+                // Only the normal fixed pose may reuse bounds membership. A
+                // transformed view computes it directly and leaves the cache intact.
+                let visible = if transform.is_none() && offset == Vec3::ZERO {
+                    batch
+                        .visibility_work
+                        .bounds(context.visibility, context.cluster, min, max)
+                } else {
+                    context.visibility.bounds(context.cluster, min, max)
+                };
+                if !visible {
+                    return None;
+                }
+            }
+        }
+        if batch.full_indices.is_empty() {
+            return None;
+        }
+        IndexSelection::Full
+    };
+    let _bounds = crate::frame_profile::span("world_visibility_bounds");
+    if can_cull && context.enabled && !backdrop && batch.parts.is_empty() {
+        let center = (min + max) * 0.5;
+        let radius = (max - min).length() * 0.5;
+        if let Some(i) = batch
+            .detail
+            .iter()
+            .rposition(|l| projected_error(center, radius, l.error) <= 0.35)
+        {
+            context.stats.detail_saved +=
+                (batch.full_indices.len() - batch.detail[i].indices.len()) / 3;
+            return Some(IndexSelection::Detail(i));
+        }
+    }
+    Some(selection)
+}
+
+/// CPU bytes of the legacy geometry arrays kept for the sky, counted as the retained renderer's
+/// load record counts `old_scene_geometry_capacity_bytes`. Excludes materials and textures.
+#[cfg(feature = "vita_renderer")]
+fn legacy_geometry_bytes(batches: &[Batch], props: &[Batch]) -> usize {
+    batches.iter().chain(props).map(|b| {
+        (b.base.capacity() + b.mesh.vertices.capacity()) * std::mem::size_of::<Vertex>()
+            + (b.full_indices.capacity() + b.mesh.indices.capacity()) * 2
+            + b.normals.capacity() * std::mem::size_of::<Vec3>()
+            + b.detail.iter().map(|d| d.indices.capacity() * 2).sum::<usize>()
+            + b.animation.as_ref().map_or(0, |a| a.positions.iter().map(|f| f.capacity() * std::mem::size_of::<Vec3>()).sum::<usize>())
+    }).sum()
+}
+/// `sky_cube`: draw `batch`'s sky shader on a closed cube around `camera` instead of its own
+/// faces, so every direction gets the sky projection. The batch's geometry is put back after.
+#[cfg(feature = "vita_renderer")]
+fn draw_sky_dome(batch: &mut Batch, materials: &[Rc<Material>], camera: Vec3, time: f32, context: &mut DrawContext<'_>) {
+    const HALF: f32 = 4096.;
+    let (vertices, indices) = sky_cube::dome(camera, HALF, 16);
+    let normals = vec![Vec3::Z; vertices.len()];
+    let saved_mesh = std::mem::replace(&mut batch.mesh.vertices, vertices.clone());
+    let saved_mesh_indices = std::mem::replace(&mut batch.mesh.indices, indices.clone());
+    let saved_base = std::mem::replace(&mut batch.base, vertices);
+    let saved_indices = std::mem::replace(&mut batch.full_indices, indices);
+    let saved_normals = std::mem::replace(&mut batch.normals, normals);
+    let saved_parts = std::mem::take(&mut batch.parts);
+    let saved_detail = std::mem::take(&mut batch.detail);
+    let saved_animation = batch.animation.take();
+    let saved_motion = batch.motion.take();
+    let saved_model = batch.model.take();
+    let saved_side = std::mem::replace(&mut batch.face_side, crate::materials::FaceSide::Both);
+    let saved_bounds = std::mem::replace(&mut batch.bounds, (camera - Vec3::splat(HALF), camera + Vec3::splat(HALF)));
+    #[cfg(target_os = "vita")]
+    let saved_offset = batch.static_offset.take();
+    draw_batch(batch, materials, camera, time, None, Vec3::ZERO, false, context);
+    batch.mesh.vertices = saved_mesh;
+    batch.mesh.indices = saved_mesh_indices;
+    batch.base = saved_base;
+    batch.full_indices = saved_indices;
+    batch.normals = saved_normals;
+    batch.parts = saved_parts;
+    batch.detail = saved_detail;
+    batch.animation = saved_animation;
+    batch.motion = saved_motion;
+    batch.model = saved_model;
+    batch.face_side = saved_side;
+    batch.bounds = saved_bounds;
+    #[cfg(target_os = "vita")]
+    { batch.static_offset = saved_offset; }
+}
 #[allow(clippy::too_many_arguments)]
 fn draw_batch(
     batch: &mut Batch,
@@ -505,76 +1141,60 @@ fn draw_batch(
     backdrop: bool,
     context: &mut DrawContext<'_>,
 ) {
+    #[cfg(feature="vita_renderer")]
+    if (backdrop || batch.sky) && vita_renderer::config().diag_skip_sky { return; }
+    #[cfg(feature="vita_renderer")]
+    if vita_renderer::config().diag_skip_alpha_world && batch.transparent() && !backdrop { return; }
+    let _visibility_profile = crate::frame_profile::span("world_visibility");
     context.stats.batches += 1;
-    let (min, max) = transform_bounds(batch.bounds.0, batch.bounds.1, transform, offset);
-    let can_cull = (context.enabled || context.required_pvs)
-        && !batch.deforms.iter().any(crate::materials::Deform::moves_vertices)
-        && batch.motion.is_none();
-    if can_cull && context.enabled && outside_bounds(min, max) {
+    let Some(selection) = select_batch_indices(batch, transform, offset, backdrop, context) else {
         context.stats.culled += 1;
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::record_culled();
         return;
-    }
-    batch.mesh.indices.clear();
-    if can_cull && !batch.parts.is_empty() {
-        for p in &batch.parts {
-            if context.faces.as_ref().is_some_and(|v| !v[p.face]) {
-                continue;
-            }
-            let (lo, hi) = transform_bounds(p.min, p.max, transform, offset);
-            if !context.enabled || !outside_bounds(lo, hi) {
-                batch
-                    .mesh
-                    .indices
-                    .extend_from_slice(&batch.full_indices[p.indices.clone()]);
-            }
-        }
-    } else {
-        // Inline movers and animated props are never culled from stale leaf membership.
-        if can_cull
-            && batch.model.is_none()
-            && batch.animation.is_none()
-            && batch.parts.is_empty()
-            && !backdrop
-            && !context.visibility.bounds(context.cluster, min, max)
-        {
-            context.stats.culled += 1;
-            return;
-        }
-        batch.mesh.indices.extend_from_slice(&batch.full_indices);
-    }
-    if batch.mesh.indices.is_empty() {
-        context.stats.culled += 1;
-        return;
-    }
-    if can_cull && context.enabled && !backdrop && batch.parts.is_empty() {
-        let center = (min + max) * 0.5;
-        let radius = (max - min).length() * 0.5;
-        if let Some(level) = batch
-            .detail
-            .iter()
-            .rev()
-            .find(|l| crate::render_fx::projected_error(center, radius, l.error) <= 0.35)
-        {
-            context.stats.detail_saved += (batch.mesh.indices.len() - level.indices.len()) / 3;
-            batch.mesh.indices.clone_from(&level.indices);
-        }
-    }
+    };
+    let full_index_count = batch.full_indices.len();
+    let read_only = batch.indices_read_only(crate::render_fx::active());
+    let mut index_lease = IndexLease::new(batch, selection, read_only);
+    let batch = &mut *index_lease;
+    drop(_visibility_profile);
     context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
-    for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
-        // Billboards use source UV corners to build geometry. Animated layer
-        // UVs from the previous frame must not move or rotate those corners.
-        v.uv = base.uv;
-        let mut p = batch
-            .animation
-            .as_ref()
-            .map_or(base.position, |animation| animation.position(j, time));
-        for deform in &batch.deforms {
-            p = deform.position(p, batch.normals[j], base.uv, time);
+    #[cfg(target_os = "vita")]
+    let static_batch = batch.animation.is_none()
+        && batch.deforms.is_empty()
+        && batch.motion.is_none()
+        && transform.is_none();
+    #[cfg(target_os = "vita")]
+    let retransform = !(crate::frame_profile::mode().skip_static_prep()
+        && static_batch
+        && batch.static_offset == Some(offset));
+    #[cfg(not(target_os = "vita"))]
+    let retransform = true;
+    #[cfg(target_os = "vita")]
+    let prep_profile = crate::frame_profile::world_span("world_prep", static_batch);
+    #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+    if sky_stats::enabled() { sky_stats::add_vertices(batch.mesh.vertices.len() * (usize::from(retransform) + batch.layers.len())); }
+    if retransform {
+        for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
+            // Billboards use source UV corners to build geometry. Animated layer
+            // UVs from the previous frame must not move or rotate those corners.
+            v.uv = base.uv;
+            let mut p = batch
+                .animation
+                .as_ref()
+                .map_or(base.position, |animation| animation.position(j, time));
+            for deform in &batch.deforms {
+                p = deform.position(p, batch.normals[j], base.uv, time);
+            }
+            if let Some(motion) = &batch.motion {
+                p = motion.point(p, time);
+            }
+            v.position = transform.map_or(p, |(_, o, r)| *o + *r * p) + offset;
         }
-        if let Some(motion) = &batch.motion {
-            p = motion.point(p, time);
-        }
-        v.position = transform.map_or(p, |(_, o, r)| *o + *r * p) + offset;
+    }
+    #[cfg(target_os = "vita")]
+    {
+        batch.static_offset = if static_batch { Some(offset) } else { None };
     }
     if let Some(locked) = batch.deforms.iter().find_map(|d| {
         if let crate::materials::Deform::Sprite(lock) = d {
@@ -588,15 +1208,15 @@ fn draw_batch(
                 axial_billboard(quad, camera);
                 continue;
             }
-            let center = quad.iter().map(|v| v.position).sum::<Vec3>() / 4.;
-            let direction = (camera - center).normalize_or_zero();
-            let right = Vec3::Z.cross(direction).try_normalize().unwrap_or(Vec3::X);
-            let up = direction.cross(right).normalize_or_zero();
-            let radius = quad[0].position.distance(center) * 0.70710677;
-            for v in quad {
-                v.position = center
-                    + right * ((v.uv.x - 0.5) * 2. * radius)
-                    + up * ((0.5 - v.uv.y) * 2. * radius);
+            let corners = [
+                quad[0].position,
+                quad[1].position,
+                quad[2].position,
+                quad[3].position,
+            ];
+            let uvs = [quad[0].uv, quad[1].uv, quad[2].uv, quad[3].uv];
+            for (v, position) in quad.iter_mut().zip(facing_positions(&corners, &uvs, camera)) {
+                v.position = position;
             }
         }
     }
@@ -634,22 +1254,40 @@ fn draw_batch(
                 .distance_squared(camera)
         };
         triangles.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
-        batch.mesh.indices = triangles.into_iter().flatten().collect();
+        #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+        if sky_stats::enabled() { sky_stats::add_sorted(triangles.len()); }
+        batch.mesh.indices.clear();
+        batch.mesh.indices.extend(triangles.into_iter().flatten());
+    }
+    #[cfg(target_os = "vita")]
+    drop(prep_profile);
+    #[cfg(target_os = "vita")]
+    if batch.mesh.indices.is_empty() {
+        crate::frame_profile::record_culled();
+    } else {
+        crate::frame_profile::record_batch(static_batch, retransform);
     }
     let mut queued = Vec::new();
     for layer in &batch.layers {
         let material = &materials[layer.material];
+        #[cfg(target_os = "vita")]
+        let layer_prep = crate::frame_profile::world_span("world_prep", static_batch);
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[
+            ("world_layer_vertices", batch.mesh.vertices.len() as u64),
+            ("world_prep_layers", 1),
+        ]);
+
         for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
             let mut n = batch.normals[j];
             for deform in &batch.deforms {
                 n = deform.normal(base.position, n, time);
             }
-            let n = batch
-                .motion
-                .as_ref()
-                .map_or(n, |m| m.normal(n, time));
+            let n = batch.motion.as_ref().map_or(n, |m| m.normal(n, time));
             let normal = transform.map_or(n, |(_, _, r)| *r * n);
-            let uv = if batch.sky && !batch.portal {
+            let uv = if backdrop && batch.sky {
+                room_sky::uv(base.position - (camera - offset), base.uv, batch.cloud_height)
+            } else if batch.sky && !batch.portal {
                 let ray = (v.position - camera).normalize_or_zero();
                 // Infinite, curved cloud projection; no translation with player motion.
                 ray.truncate() / (ray.z.abs() + 0.25) * 0.25 + Vec2::splat(0.5)
@@ -666,18 +1304,23 @@ fn draw_batch(
                 )) as u8;
         }
         batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
+        #[cfg(target_os = "vita")]
+        drop(layer_prep);
+        #[cfg(target_os = "vita")]
+        let _submit = crate::frame_profile::world_span("world_submit", static_batch);
         if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
             if let Ok(mut pass) = crate::render_fx::pass(
-                selected_mesh(
-                    &batch.mesh,
-                    batch.mesh.indices.len() < batch.full_indices.len(),
-                ),
+                selected_mesh(&batch.mesh, batch.mesh.indices.len() < full_index_count),
                 &layer.spec,
                 false,
                 layer.lit,
                 Default::default(),
             ) {
-                pass.material = material.clone();
+                #[cfg(target_os = "vita")]
+                {
+                    pass.world_static = Some(static_batch);
+                }
+                pass.material = Some(material.clone());
                 queued.push(pass);
             }
             continue;
@@ -736,18 +1379,70 @@ fn draw_batch(
             },
         );
         gl_use_material(material);
-        if batch.mesh.indices.len() < batch.full_indices.len() {
-            draw_mesh(&selected_mesh(&batch.mesh, true));
+        if batch.mesh.indices.len() < full_index_count {
+            let mesh = selected_mesh(&batch.mesh, true);
+            #[cfg(target_os = "vita")]
+            if !mesh.indices.is_empty() {
+                crate::frame_profile::record_layer(
+                    mesh.indices.len() / 3,
+                    mesh.vertices.len(),
+                    static_batch,
+                );
+            }
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::record_lg_submission();
+            #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+            if sky_stats::enabled() { sky_stats::add_submission(mesh.vertices.len(), mesh.indices.len()); }
+            draw_mesh(&mesh);
         } else {
+            #[cfg(target_os = "vita")]
+            if !batch.mesh.indices.is_empty() {
+                crate::frame_profile::record_layer(
+                    batch.mesh.indices.len() / 3,
+                    batch.mesh.vertices.len(),
+                    static_batch,
+                );
+            }
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::record_lg_submission();
+            #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+            if sky_stats::enabled() { sky_stats::add_submission(batch.mesh.vertices.len(), batch.mesh.indices.len()); }
             draw_mesh(&batch.mesh);
         }
     }
     if !queued.is_empty() {
+        #[cfg(target_os = "vita")]
+        let _submit = crate::frame_profile::world_span("world_submit", static_batch);
         crate::render_fx::submit(queued, true);
     }
 }
 
 impl Scene {
+    pub(crate) fn map_mut(&mut self) -> &mut Bsp {
+        Arc::get_mut(&mut self.map).expect("map is not shared while the level loads")
+    }
+
+    /// Final loading work on the GL owner, using this visit's GPU-skin selection.
+    pub(crate) fn prepare_level_gpu(&mut self) {
+        #[cfg(feature = "vita_renderer")]
+        if vita_renderer::config().eager_level_gpu {
+            crate::game_thread::assert_current();
+            vita_renderer::prewarm_3d();
+            if vita_renderer::config().alpha_interop && !vita_renderer::world_only() {
+                if let Some(renderer) = &mut self.retained {
+                    renderer.prewarm_fx(self.gpu_skin_actors);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retained_active(&self) -> bool {
+        #[cfg(feature = "vita_renderer")]
+        { self.retained.is_some() }
+        #[cfg(not(feature = "vita_renderer"))]
+        { false }
+    }
+
     /// An isolated original prop proves the detail threshold independently of
     /// whether the entrance camera happens to contain a distant decoration.
     pub async fn check_detail(&mut self) -> Result<()> {
@@ -844,9 +1539,21 @@ impl Scene {
     pub fn set_sky_origin(&mut self, origin: Vec3) {
         self.sky_origin = Some(origin);
     }
+    pub(crate) fn apply_presentation(&mut self, input: &PresentationInput) {
+        input.apply_atmosphere(&mut self.atmosphere);
+        if let Some(origin) = input.script_sky_origin {
+            self.set_sky_origin(origin);
+        }
+        if let Some(origin) = input.controller_sky_origin {
+            self.set_sky_origin(origin);
+        }
+        let (extra, hide) = &input.reflection;
+        self.set_reflection_lists(extra, hide);
+        self.set_reflection_actor(input.reflection_actor);
+    }
     pub async fn fortress_check(assets: &mut Assets) -> Result<()> {
         camera_portal::check(assets).await?;
-        let mut scene = Self::load(assets, "fortress1")?;
+        let Loaded { mut scene, world } = Self::load(assets, "fortress1")?;
         check_layers(&scene).await?;
         let mut interactions = crate::interaction::Interactions::load(&scene.map)?;
         interactions.set_entry(assets, &scene.map, "fortress1", None)?;
@@ -908,7 +1615,7 @@ impl Scene {
                         ..Default::default()
                     };
                     set_camera(&camera);
-                    crate::lighting::select(vec![], eye, &scene.world);
+                    crate::lighting::select(vec![], eye, &world);
                     crate::render_fx::begin_view(&camera, 1., &scene.atmosphere, false);
                     let poses = interactions.transforms();
                     scene.draw(eye, 1., false, false, &poses);
@@ -956,7 +1663,16 @@ impl Scene {
         // Extra sampler bindings are read when Macroquad flushes, unlike copied
         // per-draw uniforms. Finish an older scene before changing shared samplers.
         unsafe {
-            get_internal_gl().flush();
+            {
+                #[cfg(target_os = "vita")]
+                crate::frame_profile::flush_boundary("flush_atlas");
+                #[cfg(target_os = "vita")]
+                let _flush_profile = crate::frame_profile::span("gl_flush");
+                #[cfg(target_os = "vita")]
+                let _flush_site_profile = crate::frame_profile::span("flush_atlas");
+
+                get_internal_gl().flush();
+            }
         }
         for material in &self.bound_materials {
             material.set_texture("LightAtlas", self.atlas.clone());
@@ -990,12 +1706,53 @@ impl Scene {
         transforms: &[(usize, Vec3, Quat)],
         particles: &crate::particles::Steam,
     ) {
+        self.draw_particle_frame(camera, direction, time, fullbright, transforms, particles.live_draw());
+    }
+
+    pub(crate) fn draw_particle_frame(
+        &mut self,
+        camera: Vec3,
+        direction: Vec3,
+        time: f32,
+        fullbright: bool,
+        transforms: &[(usize, Vec3, Quat)],
+        particles: crate::particles::SteamDraw<'_>,
+    ) {
+        #[cfg(target_os = "vita")]
+        if crate::frame_profile::mode().no_world() {
+            return;
+        }
+        #[cfg(feature = "vita_renderer")]
+        {
+            if self.retained.is_some() {
+                self.draw(camera, time, fullbright, true, transforms);
+                if !vita_renderer::world_only() {
+                    let _producer = crate::light_profile::fx_timer(crate::light_profile::FxMetric::Producer);
+                    let _render_timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Fx);
+                    let _world_particles=crate::phase_census::span(crate::phase_census::Region::FxWorld);
+                    crate::phase_census::count_under(crate::phase_census::Region::Fx,crate::phase_census::Counter::WorldSets,1);
+                    crate::phase_census::path_count(crate::phase_census::Counter::WorldLive,particles.live_puffs());
+                    particles.prepare_draw(camera, &self.atmosphere);
+                    particles.prepare_quads(camera, Some(direction));
+                    let _registration=crate::phase_census::span(crate::phase_census::Region::FxRegistration);
+                    crate::phase_census::count_under(crate::phase_census::Region::Fx,crate::phase_census::Counter::Registrations,1);
+                    for (i, _) in particles.depths(camera, direction) { particles.draw_one(i, camera, direction); }
+                }
+                return;
+            }
+            if vita_renderer::world_only() {
+                self.draw(camera, time, fullbright, true, transforms);
+                return;
+            }
+        }
+        #[cfg(target_os = "vita")]
+        let _profile = crate::frame_profile::span("world_draw");
         self.bind_atlas();
         let cluster = self.map.visibility.cluster(camera, &self.map.planes);
         let mut context = DrawContext {
             enabled: self.optimize,
             required_pvs: self.sky_backdrop.is_some(),
-            faces: self.map.visibility.faces(cluster),
+            faces: self.face_mask_cache.faces(&self.map.visibility, cluster),
             cluster,
             visibility: &self.map.visibility,
             stats: DrawStats::default(),
@@ -1051,27 +1808,66 @@ impl Scene {
         self.stats.triangles += context.stats.triangles;
         self.stats.detail_saved += context.stats.detail_saved;
     }
-    pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
+    pub fn load(assets: &mut Assets, name: &str) -> Result<Loaded> {
         Self::load_for(assets, name, Default::default())
     }
     pub fn load_for(
         assets: &mut Assets,
         name: &str,
         difficulty: crate::powerups::Difficulty,
-    ) -> Result<Self> {
-        let mut map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)
+    ) -> Result<Loaded> {
+        Self::load_retry(assets, name, difficulty, None)
+    }
+
+    pub(crate) fn load_retry(
+        assets: &mut Assets,
+        name: &str,
+        difficulty: crate::powerups::Difficulty,
+        collision: Option<crate::collision::RetryCollision>,
+    ) -> Result<Loaded> {
+        let mut timing = crate::startup::Phase::new("map_load");
+        let _r13_memory = crate::allocation_census::Scope::new(0);
+        let (map, world) = Self::load_retry_map(assets, name, difficulty, collision, &mut timing)?;
+        Self::from_parts_selected(assets, name, map, world, true)
+    }
+    /// The BSP and collision stage, before scene construction needs the graphics context.
+    pub(crate) fn load_retry_map(
+        assets: &mut Assets,
+        name: &str,
+        difficulty: crate::powerups::Difficulty,
+        collision: Option<crate::collision::RetryCollision>,
+        timing: &mut crate::startup::Phase,
+    ) -> Result<(Arc<Bsp>, World)> {
+        eprintln!("[lg/startup] map_load map={name}");
+        let bytes = assets.read(&format!("maps/{name}.bsp"))?;
+        timing.mark("bsp_read");
+        let mut map = Bsp::parse(&bytes)
             .with_context(|| format!("Loading {name}"))?;
+        drop(bytes);
+        timing.mark("bsp_parse");
         map.difficulty = difficulty;
-        let world = World::from_bsp(&map)?;
-        Self::from_parts(assets, name, map, world)
+        let map = Arc::new(map);
+        let world = World::from_bsp_retry(&map, collision)?;
+        timing.mark("collision_world");
+        Ok((map, world))
     }
     /// The window half of loading a scene, for a map and collision that `campaign::load_visit`
     /// already built (with the difficulty applied) so that the viewer and a headless route share
     /// one copy of them.
-    pub fn from_parts(assets: &mut Assets, name: &str, map: Bsp, world: World) -> Result<Self> {
+    pub fn from_parts(assets: &mut Assets, name: &str, map: Bsp, world: World) -> Result<Loaded> {
+        Self::from_parts_selected(assets, name, Arc::new(map), world, true)
+    }
+    fn from_parts_selected(assets: &mut Assets, name: &str, map: Arc<Bsp>, world: World, allow_retained: bool) -> Result<Loaded> {
+        let _r13_memory = crate::allocation_census::Scope::new(1);
+        #[cfg(not(feature = "vita_renderer"))]
+        let _ = allow_retained;
+        #[cfg(feature="vita_renderer")]
+        crate::character::skinning::overlap::reset_publications();
+        let mut timing = crate::startup::Phase::new("scene_build");
         crate::lighting::load_art(assets)?;
         let specs = texture::read_materials(assets)?;
         let atmosphere = Atmosphere::load(assets, name, &map, &specs)?;
+        timing.mark("lighting_material_specs_atmosphere");
         let count = map.lightmaps.len() / 49152;
         let cols = 8usize;
         let rows = count.div_ceil(cols).max(1);
@@ -1086,16 +1882,17 @@ impl Scene {
                 }
             }
         }
-        let atlas = Texture2D::from_rgba8((cols * 128) as u16, (rows * 128) as u16, &atlas);
+        let atlas = crate::texture::upload_rgba8((cols * 128) as u16, (rows * 128) as u16, &atlas);
         atlas.set_filter(FilterMode::Linear);
-        let fallback = Texture2D::from_rgba8(
+        let fallback = crate::texture::upload_rgba8(
             2,
             2,
             &[
                 120, 80, 135, 255, 65, 48, 80, 255, 65, 48, 80, 255, 120, 80, 135, 255,
             ],
         );
-        let white = Texture2D::from_rgba8(1, 1, &[255; 4]);
+        let white = crate::texture::upload_rgba8(1, 1, &[255; 4]);
+        timing.mark("lightmap_textures");
         let mut models = vec![0usize];
         for e in &map.entities {
             if e.get("classname")
@@ -1128,10 +1925,28 @@ impl Scene {
         let mut cache = BTreeMap::<String, Texture2D>::new();
         let mut missing = Vec::new();
         let mut batches = Vec::<Batch>::new();
-        let camera_portals = camera_portal::load(assets, name, &map, &world, &specs)?;
+        #[cfg(feature = "vita_renderer")]
+        let (retained_world, selection_rule) = if allow_retained {
+            vita_renderer::config().selection(name)
+        } else { (false, "construction-fallback") };
+        #[cfg(not(feature = "vita_renderer"))]
+        let retained_world = false;
+        #[cfg(feature = "vita_renderer")]
+        println!("[lg/vita-renderer] selected map={name} renderer={} reason={}",
+            if retained_world { "vita" } else { "legacy" },
+            selection_rule);
+        let camera_portals = if retained_world { Vec::new() } else { camera_portal::load(assets, name, &map, &world, &specs)? };
         let mut groups = BTreeMap::<(usize, usize), usize>::new();
         let sky_origin = crate::sky::origin(assets, name, &map)?;
+        #[cfg(feature = "vita_renderer")]
+        let sky_candidates = if retained_world && vita_renderer::config().sky_live {
+            crate::sky::candidates(assets, name, &map)?
+        } else { Vec::new() };
         let mut sky_motions = crate::sky_sequence::motions(assets, &map, name)?;
+        timing.mark("inline_models_portals_sky");
+        let mut prep = texture_prep::Prep::begin();
+        let mut pending_layers = Vec::new();
+        let mut planned_shaders = std::collections::BTreeSet::new();
         for model in models {
             if world.traversal.ropes.iter().any(|r| r.model == model) {
                 continue;
@@ -1165,7 +1980,9 @@ impl Scene {
                 let separate = sky
                     || spec.is_some_and(|s| {
                         s.transparent
-                            || s.deforms.iter().any(crate::materials::Deform::moves_vertices)
+                            || s.deforms
+                                .iter()
+                                .any(crate::materials::Deform::moves_vertices)
                             || s.stages.first().is_some_and(|s| s.blend != Blend::Opaque)
                     });
                 let existing = groups
@@ -1179,49 +1996,54 @@ impl Scene {
                 let bi = if let Some(i) = existing {
                     i
                 } else {
-                    let mut layers = load_layers(
-                        assets,
-                        &shader.name,
-                        spec,
-                        &specs,
-                        &mut cache,
-                        &fallback,
-                        &white,
-                        &mut missing,
-                    )?;
-                    if sky && portal && sky_origin.is_some() {
-                        layers = vec![Layer {
-                            spec: Stage {
-                                blend: Blend::Invisible,
-                                ..Default::default()
-                            },
-                            textures: vec![white.clone()],
-                            material: 7,
-                            lit: false,
-                        }];
-                    }
                     let i = batches.len();
+                    let hide_portal = sky && portal && sky_origin.is_some();
+                    let layers = if let Some(prep) = &mut prep {
+                        if planned_shaders.insert(surface.shader) {
+                            for stage in world_layer_stages(&shader.name, spec) {
+                                for image in stage.images {
+                                    if image == "$whiteimage" || image == "*white" { continue; }
+                                    if let Some(path) = world_layer_path(assets, &image, &shader.name, &specs) {
+                                        prep.add(assets, path);
+                                    }
+                                }
+                            }
+                            prep.prime(assets);
+                        }
+                        pending_layers.push((i, &shader.name, spec, hide_portal));
+                        Vec::new()
+                    } else {
+                        let layers = load_layers(assets, &shader.name, spec, &specs,
+                            &mut cache, &fallback, &white, &mut missing, None)?;
+                        if hide_portal { portal_layers(&white) } else { layers }
+                    };
                     batches.push(Batch {
+                        #[cfg(target_os = "vita")]
+                        static_offset: None,
                         face_side: crate::materials::FaceSide::Both,
                         motion: None,
                         full_indices: Vec::new(),
                         parts: Vec::new(),
+                        visibility_work: VisibilityWork::default(),
                         bounds: (Vec3::ZERO, Vec3::ZERO),
                         detail: Vec::new(),
                         animation: None,
-                        mesh: Mesh {
+                        mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                             vertices: Vec::new(),
                             indices: Vec::new(),
                             texture: None,
-                        },
+                        }),
                         base: Vec::new(),
                         normals: Vec::new(),
                         deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
                         sky,
                         portal,
+                        cloud_height: spec.map_or(0., |s| s.cloud_height),
                         layers,
                         center: Vec3::ZERO,
                         model: if model == 0 { None } else { Some(model) },
+                        #[cfg(feature = "vita_renderer")]
+                        model_shader: u16::try_from(surface.shader).ok().filter(|_| model != 0),
                     });
                     // Per-face sky overrides must never absorb later opaque
                     // faces that happen to use the same black material.
@@ -1258,6 +2080,12 @@ impl Scene {
                     .extend(indices.iter().map(|i| i + offset));
             }
         }
+        for (i, shader, spec, hide_portal) in pending_layers {
+            let layers = load_layers(assets, shader, spec, &specs, &mut cache,
+                &fallback, &white, &mut missing, prep.as_mut())?;
+            batches[i].layers = if hide_portal { portal_layers(&white) } else { layers };
+        }
+        drop(prep);
         // The brush supplies the climbing bounds, never the rope's visible width.
         let rope_shapes: Vec<_> = world
             .traversal
@@ -1281,23 +2109,27 @@ impl Scene {
             let vertices = shape.vertices(rope.origin, Quat::IDENTITY);
             let count = vertices.len();
             batches.push(Batch {
+                #[cfg(target_os = "vita")]
+                static_offset: None,
                 face_side: crate::materials::FaceSide::Both,
                 motion: None,
                 full_indices: Vec::new(),
                 parts: Vec::new(),
+                visibility_work: VisibilityWork::default(),
                 bounds: (Vec3::ZERO, Vec3::ZERO),
                 detail: Vec::new(),
                 animation: None,
-                mesh: Mesh {
+                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices,
                     indices: shape.indices(),
                     texture: None,
-                },
+                }),
                 base: Vec::new(),
                 normals: vec![Vec3::Z; count],
                 deforms: Vec::new(),
                 sky: false,
                 portal: false,
+                cloud_height: 0.,
                 layers: vec![Layer {
                     spec: Stage::default(),
                     textures: vec![image],
@@ -1306,11 +2138,14 @@ impl Scene {
                 }],
                 center: Vec3::ZERO,
                 model: Some(rope.model),
+                #[cfg(feature = "vita_renderer")]
+                model_shader: None,
             });
         }
         let mut sky_props = Vec::new();
         let decoration_start = batches.len();
         let decorations = crate::decorations::Catalog::load(assets, &map, name)?;
+        timing.mark("world_meshes_textures_decoration_models");
         println!("Decorations {name}: {} placements, {} baked duplicates avoided, {} scripted props deferred", decorations.placements.len(), decorations.baked, decorations.deferred.len());
         for placement in &decorations.placements {
             let def = &placement.model.def;
@@ -1338,6 +2173,7 @@ impl Scene {
                     &fallback,
                     &white,
                     &mut missing,
+                    None,
                 )?;
                 let vertices = surface.frames[0]
                     .iter()
@@ -1362,6 +2198,8 @@ impl Scene {
                     *n = n.normalize_or_zero();
                 }
                 let batch = Batch {
+                    #[cfg(target_os = "vita")]
+                    static_offset: None,
                     face_side: if placement.sky {
                         spec.map_or(crate::materials::FaceSide::Front, |s| s.face_side)
                     } else {
@@ -1373,6 +2211,7 @@ impl Scene {
                         .cloned(),
                     full_indices: surface.indices.clone(),
                     parts: Vec::new(),
+                    visibility_work: VisibilityWork::default(),
                     bounds: surface
                         .frames
                         .iter()
@@ -1401,16 +2240,19 @@ impl Scene {
                     center: placement.pose.translation,
                     base: vertices.clone(),
                     normals,
-                    mesh: Mesh {
+                    mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         vertices,
                         indices: surface.indices.clone(),
                         texture: None,
-                    },
+                    }),
                     layers,
                     deforms: spec.map(|s| s.deforms.clone()).unwrap_or_default(),
                     sky: false,
                     portal: false,
+                    cloud_height: 0.,
                     model: placement.parent,
+                    #[cfg(feature = "vita_renderer")]
+                    model_shader: None,
                 };
                 if placement.sky && sky_origin.is_some() {
                     sky_props.push(batch);
@@ -1431,6 +2273,9 @@ impl Scene {
             batch.center =
                 batch.base.iter().map(|v| v.position).sum::<Vec3>() / batch.base.len() as f32;
         }
+        for batch in batches.iter_mut().chain(&mut sky_props) {
+            batch.prepare_visibility();
+        }
         missing.sort();
         missing.dedup();
         let triangles = batches.iter().map(|b| b.mesh.indices.len() / 3).sum();
@@ -1442,6 +2287,7 @@ impl Scene {
                     .any(|l| l.spec.images.len() > 1 || !l.spec.mods.is_empty())
             })
             .count();
+        timing.mark("decoration_meshes_visibility");
         let mut materials = (0..BLEND_COUNT)
             .map(|i| {
                 world_material(
@@ -1473,19 +2319,31 @@ impl Scene {
             );
         }
         let mut bound_materials = Vec::new();
+        timing.mark("world_shaders");
         for material in &materials {
             if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
                 bound_materials.push(material.clone());
             }
         }
         println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
-        Ok(Self {
+        let mut scene = Self {
+            #[cfg(feature = "vita_renderer")]
+            gpu_skin_actors: vita_renderer::config().gpu_skin_actors_for_map(name),
+    #[cfg(feature = "vita_renderer")]
+            actor_glow_subset: vita_renderer::config().actor_glow_subset_for_map(name),
+            #[cfg(feature = "vita_renderer")]
+            retained: None,
+            #[cfg(feature = "vita_renderer")]
+            authored_sky: false,
+            #[cfg(feature = "vita_renderer")]
+            sky_cube: None,
+            world_material_keepalive: Default::default(),
             camera_portals,
+            face_mask_cache: FaceMaskCache::default(),
             rope_shapes,
             optimize: true,
             stats: DrawStats::default(),
             map,
-            world,
             atmosphere,
             batches,
             decoration_start,
@@ -1496,24 +2354,288 @@ impl Scene {
             missing,
             triangles,
             sky_origin,
+            #[cfg(feature = "vita_renderer")]
+            sky_candidates,
             sky_rotation: crate::sky::rotation(name),
             sky_motion: sky_motions.remove("skycamera01"),
             sky_props,
             sky_backdrop: (name == "fortress1")
-                .then(|| Texture2D::from_rgba8(1, 1, &[0, 0, 0, 255])),
-        })
+                .then(|| crate::texture::upload_rgba8(1, 1, &[0, 0, 0, 255])),
+        };
+        #[cfg(feature = "vita_renderer")]
+        if retained_world {
+            let c = vita_renderer::config();
+            // `sky_cube` keeps the same legacy sky geometry until its first capture.
+            let cube = c.sky_cube && !c.authored_sky;
+            let has_origin = scene.sky_origin.is_some();
+            // The batches `retain_geometry` drops below: the renderer frees their CPU geometry
+            // as soon as it has read it, so it is not held through the whole construction.
+            let release = authored_sky::kept(c.authored_sky || cube, c.sky, has_origin,
+                &scene.batches, &scene.sky_props, |b| (b.sky, b.model.is_none()))
+                .into_iter().map(|kept| !kept).collect::<Vec<_>>();
+            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release));
+            match retained {
+                Ok(renderer) => scene.retained = Some(Box::new(renderer)),
+                Err(error) => {
+                    vita_renderer::construction_failed(name, &error);
+                    // Rebuild with portals enabled and their aperture surfaces excluded.
+                    // Consuming the failed scene drops its old art before legacy rebuild.
+                    let (map, world) = Loaded { scene, world }.into_map_world();
+                    return Self::from_parts_selected(assets, name, map, world, false);
+                }
+            }
+            // The retained path owns its immutable buffers and material recipes.
+            // Release the old CPU geometry and unused Macroquad world materials.
+            let legacy = authored_sky::retain_geometry(
+                c.authored_sky || cube, c.sky,
+                has_origin, &mut scene.batches, &mut scene.sky_props,
+                |b| (b.sky, b.model.is_none()));
+            scene.authored_sky = legacy && !cube;
+            if legacy && cube {
+                let keep = c.sky_cube_retain || sky_cube::keeps_geometry(name, c.sky_cube_refresh);
+                // The sky shader drawn on the dome: the one on the most sky triangles, told apart by
+                // first texture. Entries: (first texture, first batch, triangles).
+                let mut shaders: Vec<(Option<macroquad::miniquad::TextureId>, usize, usize)> = Vec::new();
+                for (i, b) in scene.batches.iter().enumerate() {
+                    if !b.sky || b.layers.iter().all(|l| l.spec.blend == Blend::Invisible) { continue; }
+                    let key = b.layers.first().and_then(|l| l.textures.first()).map(|t| t.raw_miniquad_id());
+                    match shaders.iter_mut().find(|e| e.0 == key) {
+                        Some(e) => e.2 += b.full_indices.len() / 3,
+                        None => shaders.push((key, i, b.full_indices.len() / 3)),
+                    }
+                }
+                let layer_batch = shaders.iter().max_by_key(|e| e.2).map(|e| e.1);
+                let mut sky = sky_cube::SkyCube::new(name, c.sky_cube_size, keep, scene.sky_origin.is_some(), layer_batch.is_some());
+                sky.layer_batch = layer_batch;
+                println!("[lg/sky-cube] map={name} legacy_batches={} sky_props={} legacy_geometry_bytes={} portal={} layer_shaders={} face={} target={}x{} keep_geometry={keep} refresh={}",
+                    scene.batches.len(), scene.sky_props.len(), legacy_geometry_bytes(&scene.batches, &scene.sky_props),
+                    scene.sky_origin.is_some(), shaders.len(), c.sky_cube_size,
+                    3 * c.sky_cube_size, sky.rows() * c.sky_cube_size, c.sky_cube_refresh);
+                scene.sky_cube = Some(sky);
+            } else if !scene.authored_sky {
+                scene.bound_materials.clear();
+                scene.materials.clear();
+            } else {
+                println!("[lg/authored-sky] map={name} legacy_batches={} sky_props={} legacy_geometry_bytes={} portal={} stage_policy=legacy-unlimited correction_unqualified=true",
+                    scene.batches.len(), scene.sky_props.len(), legacy_geometry_bytes(&scene.batches, &scene.sky_props), scene.sky_origin.is_some());
+            }
+        }
+        timing.mark("retained_renderer");
+        Ok(Loaded { scene, world })
     }
+    /// Submit the existing legacy sky into the currently selected scaled camera.
+    /// Miniature scenery first, clear only its depth, then authored aperture faces
+    /// BEFORE retained opaque geometry. A depth-only aperture submitted afterwards
+    /// could not remove already visible distant geometry.
+    #[cfg(feature = "vita_renderer")]
+    fn draw_retained_authored_sky(&mut self, camera: Vec3, time: f32,
+        transforms: &[(usize, Vec3, Quat)]) -> DrawStats {
+        self.draw_legacy_sky(camera, time, transforms, None, &|| clear_view_depth())
+    }
+    /// Submit the portal's sky stages before the room, with depth at the far plane.
+    fn draw_room_sky(
+        batches: &mut [Batch],
+        materials: &[Rc<Material>],
+        camera: Vec3,
+        time: f32,
+        transform: &(usize, Vec3, Quat),
+        offset: Vec3,
+        context: &mut DrawContext<'_>,
+    ) {
+        if !room_sky::enabled() {
+            return;
+        }
+        let faces = context.faces.clone();
+        let visible = |b: &&mut Batch| b.room_sky() && b.parts.iter().any(|p| {
+            faces.as_ref().is_none_or(|faces| faces.get(p.face).copied().unwrap_or(true))
+        });
+        let mut batches = batches.iter_mut().filter(visible).peekable();
+        if batches.peek().is_none() {
+            return;
+        }
+        unsafe { get_internal_gl().flush(); }
+        // Selection reads the regular view frustum. The far-plane projection
+        // applies only when Macroquad submits these queued sky draws.
+        for b in batches {
+            draw_batch(b, materials, camera, time, Some(transform), offset, true, context);
+        }
+        unsafe {
+            let gl = get_internal_gl();
+            let projection = room_sky::far_projection(gl.quad_gl.get_projection_matrix());
+            gl.quad_gl.draw(gl.quad_context, projection);
+        }
+    }
+
+    /// The legacy sky as `authored_sky` draws it. `capture` (`sky_cube`): no sky rotation, so the
+    /// picture is in the sky room's own frame; then for `Set::Room` nothing more, for
+    /// `Set::Layers` the dome in the map's sky shader instead of the sky faces. `clear_depth`
+    /// clears the depth of the target being drawn between the sky room and the sky faces.
+    #[cfg(feature = "vita_renderer")]
+    fn draw_legacy_sky(&mut self, camera: Vec3, time: f32, transforms: &[(usize, Vec3, Quat)],
+        set: Option<sky_cube::Set>, clear_depth: &dyn Fn()) -> DrawStats {
+        let capture = set.is_some();
+        crate::render_tail::end();
+        self.bind_atlas();
+        let cluster = self.map.visibility.cluster(camera, &self.map.planes);
+        let mut context = DrawContext {
+            enabled: self.optimize, required_pvs: self.sky_backdrop.is_some(),
+            faces: self.face_mask_cache.faces(&self.map.visibility, cluster), cluster,
+            visibility: &self.map.visibility, stats: DrawStats::default(),
+        };
+        #[cfg(not(target_os = "vita"))]
+        let mut phases = sky_stats::Phases::new();
+        if let Some(origin) = self.sky_origin {
+            context.enabled = true;
+            context.cluster = self.map.visibility.cluster(origin, &self.map.planes);
+            context.faces = self.face_mask_cache.faces(&self.map.visibility, context.cluster);
+            let (rotation, motion) = if capture { (Quat::IDENTITY, Quat::IDENTITY) } else {
+                (self.sky_rotation, self.sky_motion.as_ref().map_or(Quat::IDENTITY, |m| m.transform(time).1))
+            };
+            let (offset, sky_transform) = authored_sky::portal_pose(camera, origin, rotation, motion);
+            let plain = Atmosphere::default();
+            for m in &self.bound_materials {
+                plain.apply(m, camera);m.set_uniform("Fullbright", 1_f32);m.set_uniform("SkyFade", 0_f32);
+            }
+            Self::draw_room_sky(&mut self.batches, &self.materials, camera, time, &sky_transform, offset, &mut context);
+            for b in self.batches.iter_mut().filter(|b| !b.sky && b.model.is_none() && !b.transparent()) {
+                draw_batch(b, &self.materials, camera, time, Some(&sky_transform), offset, true, &mut context);
+            }
+            for b in self.sky_props.iter_mut().filter(|b| !b.transparent()) {
+                draw_batch(b, &self.materials, camera, time, Some(&sky_transform), offset, true, &mut context);
+            }
+            #[cfg(not(target_os = "vita"))]
+            if let Some(p) = &mut phases { p.mark("room_opaque", &context.stats); }
+            // These are immediate Macroquad sky draws, never deferred FX packets.
+            // Do not use the retained_depth_scope marker, which only affects packets.
+            immediate_depth_read_only(|| {
+                for b in self.batches.iter_mut().filter(|b| !b.sky && b.model.is_none() && b.transparent()) {
+                    draw_batch(b, &self.materials, camera, time, Some(&sky_transform), offset, true, &mut context);
+                }
+                for b in self.sky_props.iter_mut().filter(|b| b.transparent()) {
+                    draw_batch(b, &self.materials, camera, time, Some(&sky_transform), offset, true, &mut context);
+                }
+            });
+            #[cfg(not(target_os = "vita"))]
+            if let Some(p) = &mut phases { p.mark("room_alpha", &context.stats); }
+            clear_depth();
+            #[cfg(not(target_os = "vita"))]
+            if let Some(p) = &mut phases { p.mark("depth_clear", &context.stats); }
+        }
+        for m in &self.bound_materials {
+            self.atmosphere.apply(m, camera);m.set_uniform("Fullbright", 1_f32);
+        }
+        context.enabled = self.optimize && !capture;context.cluster = cluster;
+        context.required_pvs &= !capture;
+        context.faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
+        if set == Some(sky_cube::Set::Layers) {
+            if let Some(batch) = self.sky_cube.as_ref().and_then(|c| c.layer_batch).and_then(|i| self.batches.get_mut(i)) {
+                draw_sky_dome(batch, &self.materials, camera, time, &mut context);
+            }
+        } else if set.is_none() {
+            for batch in self.batches.iter_mut().filter(|b| b.sky) {
+                let transform = batch.model.and_then(|i| transforms.iter().find(|t| t.0 == i));
+                if batch.model.is_some() && transform.is_none() { continue; }
+                draw_batch(batch, &self.materials, camera, time, transform, Vec3::ZERO, false, &mut context);
+            }
+        }
+        #[cfg(not(target_os = "vita"))]
+        if let Some(p) = &mut phases { p.mark("sky_faces", &context.stats); }
+        gl_use_default_material();
+        // Flush into the existing ScaledCamera pass before the raw retained pass.
+        // No new render target, viewport, resolve, or screen copy is introduced.
+        unsafe { get_internal_gl().flush(); }
+        #[cfg(not(target_os = "vita"))]
+        if let Some(p) = &mut phases { p.mark("flush", &context.stats); }
+        context.stats
+    }
+    /// `sky_cube`: draw the planned faces of the capture target with the legacy sky, then restore
+    /// the world camera, viewport and frustum. A full capture of a map whose sky camera never moves
+    /// releases the legacy sky geometry and materials, which nothing else draws.
+    #[cfg(feature = "vita_renderer")]
+    fn capture_sky_cube(&mut self, camera: Vec3, time: f32, transforms: &[(usize, Vec3, Quat)], plan: sky_cube::Plan) {
+        let faces: Vec<usize> = match plan {
+            sky_cube::Plan::Nothing => return,
+            sky_cube::Plan::All => (0..6).collect(),
+            sky_cube::Plan::Face(face) => vec![face],
+        };
+        let started = std::time::Instant::now();
+        let config = vita_renderer::config();
+        crate::render_tail::end();
+        unsafe { get_internal_gl().flush(); }
+        let saved = crate::render_fx::projection();
+        push_camera_state();
+        let cube = self.sky_cube.as_ref().unwrap();
+        let pass = cube.target.render_pass.raw_miniquad_id();
+        let clear = move |color: Option<(f32, f32, f32, f32)>| unsafe {
+            let mut gl = get_internal_gl();
+            gl.flush();
+            macroquad::miniquad::gl::glDepthMask(1);
+            gl.quad_context.begin_pass(Some(pass), macroquad::miniquad::PassAction::Clear { color, depth: Some(1.), stencil: None });
+            gl.quad_context.end_render_pass();
+        };
+        if plan == sky_cube::Plan::All || config.sky_cube_clear_only {
+            let bg = self.atmosphere.background();
+            clear(Some((bg.r, bg.g, bg.b, 1.)));
+        }
+        let cameras = cube.sets().flat_map(|set| faces.iter().map(move |&f| (set, f)))
+            .map(|(set, f)| (set, cube.camera(camera, set, f, draw_distance_far(30000.)))).collect::<Vec<_>>();
+        let mut stats = DrawStats::default();
+        for (set, view) in &cameras {
+            if config.sky_cube_clear_only { break; }
+            set_camera(view);
+            crate::render_fx::set_projection(view.matrix());
+            // Faces never overlap, so clearing the whole depth between a face's two parts is safe.
+            let s = self.draw_legacy_sky(camera, time, transforms, Some(*set), &|| clear(None));
+            stats.batches += s.batches; stats.culled += s.culled; stats.triangles += s.triangles;
+        }
+        pop_camera_state();
+        unsafe { get_internal_gl().quad_gl.viewport(vita_renderer::world_viewport()); }
+        crate::render_fx::restore_projection(saved);
+        // pop_camera_state submits the last face, but miniquad end_render_pass only changes the
+        // GL binding. vitaGL still has that GXM scene open until the next draw/clear or glFinish.
+        // Deleting a legacy material here calls glDeleteProgram -> sceGxmFinish without first
+        // closing that scene. Close and complete it before its shaders/textures can be retired.
+        // Keeping this explicit also isolates a capture-to-sampler dependency from retirement.
+        let finish_ms = if config.sky_cube_finish {
+            let start = std::time::Instant::now();
+            unsafe {
+                get_internal_gl().flush();
+                macroquad::miniquad::gl::glFinish();
+            }
+            start.elapsed().as_secs_f64() * 1000.
+        } else { 0. };
+        let cube = self.sky_cube.as_mut().unwrap();
+        let release = plan == sky_cube::Plan::All && !cube.keep_geometry;
+        println!("[lg/sky-cube] capture faces={} ms={:.3} batches={} culled={} triangles={} captures={} face_draws={} release_geometry={release} finish={} finish_ms={finish_ms:.3} capture_only={} clear_only={}",
+            faces.len(), started.elapsed().as_secs_f64() * 1000., stats.batches, stats.culled, stats.triangles,
+            cube.captures, cube.face_draws, config.sky_cube_finish, config.sky_cube_capture_only, config.sky_cube_clear_only);
+        #[cfg(not(target_os = "vita"))]
+        if plan == sky_cube::Plan::All { sky_stats::dump_cube(&cube.target.texture, &cube.map, cube.captures); }
+        if release {
+            self.batches = Vec::new();
+            self.sky_props = Vec::new();
+            self.bound_materials = Vec::new();
+            self.materials = Vec::new();
+        }
+    }
+
     pub fn update_ropes(
         &mut self,
+        world: &World,
         dt: f32,
         hand: Option<(usize, Vec3)>,
         transforms: &[(usize, Vec3, Quat)],
     ) {
+        #[cfg(feature = "vita_renderer")]
+        if let Some(renderer) = self.retained.as_mut() {
+            renderer.update_rope(&mut self.rope_shapes, world, dt, hand, transforms);
+            return;
+        }
         for shape in &mut self.rope_shapes {
             shape.update(
                 dt,
                 hand.filter(|h| h.0 == shape.model).map(|h| h.1),
-                &self.world,
+                world,
             );
             let Some((_, origin, rotation)) = transforms.iter().find(|t| t.0 == shape.model) else {
                 continue;
@@ -1528,9 +2650,55 @@ impl Scene {
                     (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
                     |(lo, hi), v| (lo.min(v.position), hi.max(v.position)),
                 );
+                batch.visibility_work.invalidate();
                 batch.center = (batch.bounds.0 + batch.bounds.1) * 0.5;
             }
         }
+    }
+    /// The retained scheduler owns all actor/world alpha; other scenes keep the legacy queue.
+    pub(crate) fn begin_fx_view(
+        &mut self,
+        camera: &Camera3D,
+        time: f32,
+        fullbright: bool,
+        flush: bool,
+    ) {
+        #[cfg(target_os="vita")]
+        activate_world_materials(&self.world_material_keepalive);
+        #[cfg(not(target_os="vita"))]
+        if std::env::var_os("LOOKING_GLASS_REPRO_M2_LEAK").is_none() { activate_world_materials(&self.world_material_keepalive); }
+        #[cfg(not(feature = "vita_renderer"))]
+        let _ = flush;
+        #[cfg(feature = "vita_renderer")]
+        if vita_renderer::config().alpha_interop
+            && self.retained.is_some()
+            && !vita_renderer::world_only()
+        {
+            self.retained.as_mut().unwrap().begin_fx();
+            crate::render_fx::retained::begin_scene_view(
+                camera,
+                time,
+                &self.atmosphere,
+                fullbright,
+                flush,
+                self.gpu_skin_actors,
+                self.actor_glow_subset,
+            );
+            return;
+        }
+        crate::render_fx::begin_view(camera, time, &self.atmosphere, fullbright);
+    }
+    pub(crate) fn finish_fx(&mut self, flush: bool) {
+        #[cfg(not(feature = "vita_renderer"))]
+        let _ = flush;
+        #[cfg(feature = "vita_renderer")]
+        if crate::render_fx::retained_active() {
+            if let Some(renderer) = self.retained.as_mut() {
+                renderer.finish_fx(flush);
+                return;
+            }
+        }
+        crate::render_fx::finish();
     }
     pub fn draw(
         &mut self,
@@ -1540,7 +2708,39 @@ impl Scene {
         transparent: bool,
         transforms: &[(usize, Vec3, Quat)],
     ) {
+        #[cfg(target_os = "vita")]
+        if crate::frame_profile::mode().no_world() {
+            self.stats = DrawStats::default();
+            return;
+        }
         let _profile = crate::frame_profile::span("world_draw");
+        #[cfg(feature = "vita_renderer")]
+        if let Some(mut renderer) = self.retained.take() {
+            if !transparent && !vita_renderer::config().diag_skip_sky {
+                let refresh = vita_renderer::config().sky_cube_refresh;
+                if let Some(plan) = self.sky_cube.as_mut().map(|c| c.plan(self.sky_origin, refresh)) {
+                    self.capture_sky_cube(camera, time, transforms, plan);
+                }
+            }
+            let sky_stats = if !transparent && self.authored_sky && !vita_renderer::config().diag_skip_sky {
+                #[cfg(not(target_os = "vita"))]
+                let probe = sky_stats::begin(true);
+                let stats = self.draw_retained_authored_sky(camera, time, transforms);
+                #[cfg(not(target_os = "vita"))]
+                sky_stats::end(probe, "legacy", &format!("batches={} culled={} layer_triangles={}{}", stats.batches, stats.culled, stats.triangles, sky_stats::phases()));
+                stats
+            } else { DrawStats::default() };
+            let stats = renderer.draw(self, camera, time, fullbright, transparent, transforms);
+            self.retained = Some(renderer);
+            if !transparent { self.stats = DrawStats::default(); }
+            self.stats.batches += stats.batches;
+            self.stats.culled += stats.culled;
+            self.stats.triangles += stats.triangles;
+            self.stats.batches += sky_stats.batches;
+            self.stats.culled += sky_stats.culled;
+            self.stats.triangles += sky_stats.triangles;
+            return;
+        }
         self.bind_atlas();
         if !transparent {
             self.stats = DrawStats::default();
@@ -1552,7 +2752,7 @@ impl Scene {
             // rooms. Their authored PVS is required even in the uncapped
             // diagnostic baseline; only optional frustum/LOD work is toggled.
             required_pvs: self.sky_backdrop.is_some(),
-            faces: self.map.visibility.faces(cluster),
+            faces: self.face_mask_cache.faces(&self.map.visibility, cluster),
             cluster,
             visibility: &self.map.visibility,
             stats: DrawStats::default(),
@@ -1565,7 +2765,7 @@ impl Scene {
                 context.enabled = true;
                 let cluster = self.map.visibility.cluster(origin, &self.map.planes);
                 context.cluster = cluster;
-                context.faces = self.map.visibility.faces(cluster);
+                context.faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
                 // Portal scene uses the view rotation but its authored fixed origin.
                 // Translating geometry is equivalent and preserves the caller's projection.
                 let offset = camera - origin;
@@ -1582,6 +2782,7 @@ impl Scene {
                     m.set_uniform("Fullbright", 1_f32);
                     m.set_uniform("SkyFade", 0_f32);
                 }
+                Self::draw_room_sky(&mut self.batches, &self.materials, camera, time, &sky_transform, offset, &mut context);
                 for b in self
                     .batches
                     .iter_mut()
@@ -1662,7 +2863,7 @@ impl Scene {
         }
         context.cluster = cluster;
         context.enabled = self.optimize;
-        context.faces = self.map.visibility.faces(cluster);
+        context.faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
         let transform = |b: &Batch| b.model.and_then(|i| transforms.iter().find(|t| t.0 == i));
         let center = |b: &Batch| transform(b).map_or(b.center, |(_, p, r)| *p + *r * b.center);
         let mut order = (0..self.batches.len())
@@ -1711,8 +2912,28 @@ impl Scene {
 /// This is specific to our OpenGL renderer; do not replace with a Metal backend
 /// without supplying an equivalent read-only depth attachment.
 pub fn depth_read_only(draw: impl FnOnce()) {
+    #[cfg(feature = "vita_renderer")]
+    if crate::render_fx::retained_active() {
+        crate::render_fx::retained_depth_scope(draw);
+        return;
+    }
+    immediate_depth_read_only(draw);
+}
+
+// This helper is only entered at the legacy immediate boundary. The opaque
+// sky phase starts with writable depth and restores it before retained world.
+fn immediate_depth_read_only(draw: impl FnOnce()) {
     unsafe {
-        get_internal_gl().flush();
+        {
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::flush_boundary("flush_depth_begin");
+            #[cfg(target_os = "vita")]
+            let _flush_profile = crate::frame_profile::span("gl_flush");
+            #[cfg(target_os = "vita")]
+            let _flush_site_profile = crate::frame_profile::span("flush_depth_begin");
+
+            get_internal_gl().flush();
+        }
         macroquad::miniquad::gl::glDepthMask(0);
     }
     struct Restore;
@@ -1726,7 +2947,16 @@ pub fn depth_read_only(draw: impl FnOnce()) {
     let _restore = Restore;
     draw();
     unsafe {
-        get_internal_gl().flush();
+        {
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::flush_boundary("flush_depth_end");
+            #[cfg(target_os = "vita")]
+            let _flush_profile = crate::frame_profile::span("gl_flush");
+            #[cfg(target_os = "vita")]
+            let _flush_site_profile = crate::frame_profile::span("flush_depth_end");
+
+            get_internal_gl().flush();
+        }
     }
 }
 
@@ -1739,12 +2969,37 @@ pub fn depth_pipeline(color_blend: Option<BlendState>) -> PipelineParams {
     }
 }
 
+/// Direct 3-D has already submitted its packets. Bind the intended target even
+/// after a readback, clear depth without colour, and leave the Macroquad queue alone.
+pub(crate) fn clear_direct_view_depth() {
+    unsafe {
+        macroquad::miniquad::gl::glDepthMask(1);
+        #[cfg(feature="vita_renderer")]
+        vita_renderer::begin_3d_pass(macroquad::miniquad::PassAction::Clear {color:None,depth:Some(1.),stencil:None});
+        #[cfg(not(feature="vita_renderer"))]
+        get_internal_gl().quad_context.begin_default_pass(macroquad::miniquad::PassAction::Clear {color:None,depth:Some(1.),stencil:None});
+        get_internal_gl().quad_context.end_render_pass();
+    }
+}
+
 /// Run only after every world draw/effect has flushed. Keep colour, give the local
 /// first-person toy its own depth layer, then draw only the 2-D HUD afterwards.
 pub fn clear_view_depth() {
     unsafe {
-        get_internal_gl().flush();
+        {
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::flush_boundary("flush_clear_depth");
+            #[cfg(target_os = "vita")]
+            let _flush_profile = crate::frame_profile::span("gl_flush");
+            #[cfg(target_os = "vita")]
+            let _flush_site_profile = crate::frame_profile::span("flush_clear_depth");
+
+            get_internal_gl().flush();
+        }
         macroquad::miniquad::gl::glDepthMask(1);
+        #[cfg(feature="vita_renderer")]
+        { vita_renderer::begin_3d_pass(macroquad::miniquad::PassAction::Clear{color:None,depth:Some(1.),stencil:None});get_internal_gl().quad_context.end_render_pass(); }
+        #[cfg(not(feature="vita_renderer"))]
         macroquad::miniquad::gl::glClear(macroquad::miniquad::gl::GL_DEPTH_BUFFER_BIT);
     }
 }
@@ -1782,10 +3037,13 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
         })
         .collect::<Vec<_>>();
         let mut b = Batch {
+            #[cfg(target_os = "vita")]
+            static_offset: None,
             face_side: crate::materials::FaceSide::Both,
             motion: None,
             full_indices: vec![0, 1, 2, 0, 2, 3],
             parts: vec![],
+            visibility_work: VisibilityWork::default(),
             bounds: (Vec3::ZERO, Vec3::ZERO),
             detail: vec![],
             animation: None,
@@ -1794,15 +3052,18 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
             deforms: Vec::new(),
             sky,
             portal: sky,
+            cloud_height: 0.,
             center: Vec3::ZERO,
             model: None,
-            mesh: Mesh {
+            #[cfg(feature = "vita_renderer")]
+            model_shader: None,
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices,
                 indices: vec![0, 1, 2, 0, 2, 3],
                 texture: None,
-            },
+            }),
             layers: vec![Layer {
-                textures: vec![Texture2D::from_rgba8(1, 1, &rgba)],
+                textures: vec![crate::texture::upload_rgba8(1, 1, &rgba)],
                 spec: Stage {
                     blend: blend_mode,
                     alpha_test: test,
@@ -1942,7 +3203,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
     // The ordinary fog regression above must stay unchanged in other maps.
     // Fortress alone substitutes the sky at the fully fogged end of the ramp.
     clear_background(BLACK);
-    let sky = Texture2D::from_rgba8(1, 1, &[32, 96, 160, 255]);
+    let sky = crate::texture::upload_rgba8(1, 1, &[32, 96, 160, 255]);
     for m in &scene.materials {
         m.set_texture("SkyBackdrop", sky.clone());
         m.set_uniform("SkySize", Vec2::ONE);
@@ -1978,7 +3239,7 @@ pub async fn check_decorations(assets: &mut Assets) -> Result<()> {
         ("hatter1", 661),
         ("fortress1", 142),
     ] {
-        let mut scene = Scene::load(assets, name)?;
+        let Loaded { mut scene, mut world } = Scene::load(assets, name)?;
         let catalog = crate::decorations::Catalog::load(assets, &scene.map, name)?;
         let prop = catalog
             .placements
@@ -1987,7 +3248,7 @@ pub async fn check_decorations(assets: &mut Assets) -> Result<()> {
             .context("Missing staged decoration")?;
         let mut interactions = crate::interaction::Interactions::load(&scene.map)?;
         interactions.set_entry(assets, &scene.map, name, None)?;
-        interactions.sync(&mut scene.world);
+        interactions.sync(&mut world);
         let poses = interactions.transforms();
         let parent = prop
             .parent
@@ -2017,7 +3278,7 @@ pub async fn check_decorations(assets: &mut Assets) -> Result<()> {
                 let eye = target + vec3(a.cos(), a.sin(), 0.22) * distance;
                 // Several missing furnishings already have authored clip brushes.
                 // Inspect from outside them; their centre need not be walkable.
-                let hit = scene.world.sweep(eye, target, Vec3::splat(2.));
+                let hit = world.sweep(eye, target, Vec3::splat(2.));
                 (!hit.start_solid && hit.fraction > 0.65).then_some(eye)
             })
             .with_context(|| format!("No clear decoration camera {name}/{entity}"))?;
@@ -2080,7 +3341,7 @@ pub async fn check_depth() -> Result<()> {
     let mut materials = Vec::new();
     for i in 0..7 {
         materials.push(
-            load_material(
+            crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: crate::character::VERTEX,
                     fragment: &source,
@@ -2104,7 +3365,7 @@ pub async fn check_depth() -> Result<()> {
         z_far: 50.,
         ..Default::default()
     };
-    let quad = |z: f32, color: Color| Mesh {
+    let quad = |z: f32, color: Color| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
         vertices: [
             vec3(-1., -1., z),
             vec3(1., -1., z),
@@ -2121,7 +3382,7 @@ pub async fn check_depth() -> Result<()> {
         .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         texture: None,
-    };
+    });
     let plain = Atmosphere::default();
     let fog = Atmosphere {
         distance: vec4(0.7, 0.3, 0.4, 15.),
@@ -2210,8 +3471,15 @@ mod billboard_tests {
     fn leading_lightmap_keeps_opaque_destination_before_clock_detail_and_glow() {
         let specs = crate::materials::parse("clock\n{\nsurfaceparm nolightmap\n{\nmap $lightmap\nrgbGen identity\n}\n{\nmap detail\nblendfunc GL_DST_COLOR GL_SRC_COLOR\n}\n{\nmap face\nblendfunc filter\n}\n{\nmap face\nblendfunc add\n}\n}\nstone\n{\n{\nmap $lightmap\n}\n{\nmap stone\nblendfunc filter\n}\n}").unwrap();
         let clock = world_stages(Some(&specs["clock"]));
-        assert_eq!(clock.iter().map(|s| s.blend).collect::<Vec<_>>(),
-            [Blend::Opaque, Blend::DoubleFilter, Blend::Filter, Blend::Add]);
+        assert_eq!(
+            clock.iter().map(|s| s.blend).collect::<Vec<_>>(),
+            [
+                Blend::Opaque,
+                Blend::DoubleFilter,
+                Blend::Filter,
+                Blend::Add
+            ]
+        );
         assert_eq!(clock[0].images, ["$whiteimage"]);
         // Ordinary lightmapped walls retain their single-draw fast path.
         assert_eq!(world_stages(Some(&specs["stone"])).len(), 1);

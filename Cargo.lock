@@ -215,8 +215,7 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
+source = "git+https://github.com/Anezium/cpal?rev=512acf2e66667059eda67b265ce9d80f68e02b3f#512acf2e66667059eda67b265ce9d80f68e02b3f"
 dependencies = [
  "alsa",
  "core-foundation-sys",
@@ -579,7 +578,9 @@ dependencies = [
  "glam",
  "hound",
  "image",
+ "libc",
  "macroquad",
+ "once_cell",
  "rodio",
  "serde",
  "serde_json",
@@ -599,8 +600,7 @@ dependencies = [
 [[package]]
 name = "macroquad"
 version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2befbae373456143ef55aa93a73594d080adfb111dc32ec96a1123a3e4ff4ae"
+source = "git+https://github.com/Anezium/macroquad?rev=7133e53d00240d2bb4b1f718fa02f9327085590f#7133e53d00240d2bb4b1f718fa02f9327085590f"
 dependencies = [
  "fontdue",
  "glam",
@@ -640,7 +640,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miniquad"
 version = "0.4.8"
-source = "git+https://github.com/Anezium/miniquad?rev=39d52acd2bcd8f8c88404d7314a946f0df7aa13a#39d52acd2bcd8f8c88404d7314a946f0df7aa13a"
+source = "git+https://github.com/Anezium/miniquad?rev=b753b73c6030e6a39943342587d7efe97aef300d#b753b73c6030e6a39943342587d7efe97aef300d"
 dependencies = [
  "libc",
  "ndk-sys 0.2.2",

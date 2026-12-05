@@ -1,4 +1,5 @@
 //! Weapon presentation with swept contacts for supported Rust combat actors.
+use crate::mesh::Mesh;
 mod blast;
 mod bomb;
 mod bomb_art;
@@ -32,6 +33,7 @@ use macroquad::{
     prelude::*,
 };
 pub(crate) use projectile::Projectile;
+use std::sync::Arc;
 
 /// The Vorpal Blade's melee volume (40 units, native +-15 X/Y and 0..24 Z) for
 /// headless route drivers, which use the same contact rules as the live weapon.
@@ -72,6 +74,9 @@ pub const ACTION_CLIPS: [&str; 20] = [
     "staff_att_alt_end",
     "buss_att",
 ];
+pub(crate) const KNIFE_SPIN: &str = "sound/weapon/knife/knife_spin.wav";
+pub(crate) const WEAPON_REAPPEAR: &str = "sound/weapon/shared/weapon_reappear.wav";
+
 const EXTRA_MODELS: [&str; 7] = [
     "w_card_loose",
     "croquetball",
@@ -191,7 +196,7 @@ impl Playing {
     }
 }
 pub struct Actions {
-    clips: Vec<Animation>,
+    clips: Arc<[Animation]>,
     pub playing: Option<Playing>,
     pub selected: usize,
     pub pose: Vec<Transform>,
@@ -258,7 +263,7 @@ impl Actions {
             jacks_clock: self.jacks_clock,
         }
     }
-    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+    pub(crate) fn validate_snapshot(&self, s: &Snapshot) -> Result<()> {
         ensure!(
             s.selected <= UNARMED
                 && s.pose.len() == self.pose.len()
@@ -319,33 +324,42 @@ impl Actions {
                 .all(|t| t.is_finite() && (0.0..=360.).contains(t)),
             "Invalid saved weapon cooldown"
         );
-        self.playing = s.playing.clone();
-        self.selected = s.selected;
-        self.pose = s.pose.clone();
-        self.start = s.start.clone();
-        self.variation = s.variation;
         ensure!(
             s.blade_clock
                 .is_none_or(|t| t.is_finite() && (0. ..=4.8).contains(&t)),
             "Invalid saved Blade recovery"
         );
-        self.blade_clock = s.migrated_blade_clock();
-        self.return_pending = false;
         ensure!(
             s.jack_clock
                 .is_none_or(|[age, cycle]| (cycle == 3. || cycle == 8.)
                     && (0. ..=cycle + 1.3).contains(&age)),
             "Invalid saved Jackbomb recovery"
         );
-        self.jack_clock = s.jack_clock;
-        self.jacks_clock = s.jacks_clock;
         ensure!(
             s.jacks_clock
                 .is_none_or(|[a, c]| (c == 2.5 || c == 6.5) && (0. ..=c + 1.3).contains(&a)),
             "Invalid saved Jacks recovery"
         );
-        self.cooldowns = s.cooldowns;
         Ok(())
+    }
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        self.validate_snapshot(s)?;
+        self.restore_validated(s);
+        Ok(())
+    }
+    pub(crate) fn restore_validated(&mut self, s: &Snapshot) {
+        let Self { clips: _, playing, selected, pose, start, variation, cooldowns,
+            blade_clock, jack_clock, jacks_clock, return_pending, time_stopped: _, available: _ } = self;
+        *playing = s.playing.clone();
+        *selected = s.selected;
+        *pose = s.pose.clone();
+        *start = s.start.clone();
+        *variation = s.variation;
+        *blade_clock = s.migrated_blade_clock();
+        *return_pending = false;
+        *jack_clock = s.jack_clock;
+        *jacks_clock = s.jacks_clock;
+        *cooldowns = s.cooldowns;
     }
     pub fn ready_to_attack(&self, selected: usize) -> bool {
         selected < 10
@@ -355,12 +369,12 @@ impl Actions {
             && self.cooldowns[selected] <= 0.00001
     }
     pub fn load(assets: &mut Assets, bones: usize, pose: &[Transform]) -> Result<Self> {
-        let clips = ACTION_CLIPS
+        let clips: Vec<_> = ACTION_CLIPS
             .iter()
             .map(|name| Animation::parse(&assets.read(&format!("models/alice/{name}.ska"))?, bones))
             .collect::<Result<_>>()?;
         Ok(Self {
-            clips,
+            clips: clips.into(),
             playing: None,
             selected: 0,
             pose: pose.to_vec(),
@@ -814,23 +828,189 @@ fn action_duration(weapon: usize, stage: crate::weapon_rules::Stage, clip: f32, 
 
 pub(crate) struct Prop {
     _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
-    model: tan::Model,
+    geometry: Arc<PropGeometry>,
     meshes: Vec<Mesh>,
+    occurrences: PropOccurrences,
+    /// Model-space box of every vertex of every frame, for `prop_frustum_cull`.
+    bounds: (Vec3, Vec3),
+    /// The last draw_frame was cut by `prop_frustum_cull`: no mesh holds this frame's vertices.
+    culled: bool,
+}
+struct PropGeometry {
+    model: crate::assets::Parsed<tan::Model>,
     scale: f32,
+    /// Single-frame positions after the original interpolation and authored scale.
+    /// Draw-time scale and pose are deliberately not folded into this data.
+    rigid: Vec<Option<Vec<Vec3>>>,
+}
+fn rigid_prop_frames(model: &tan::Model, scale: f32) -> Vec<Option<Vec<Vec3>>> {
+    model.surfaces.iter().map(|s| {
+        if let [positions] = s.frames.as_slice() {
+            if positions.iter().all(|p| p.is_finite()) && scale.is_finite() {
+                return Some(positions.iter().map(|&p| p.lerp(p, 0.) * scale).collect());
+            }
+        }
+        None
+    }).collect()
+}
+impl PropGeometry {
+    fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
+        attachment.point(self.model.tags.get(tag).map_or(Vec3::ZERO, |v| v[0]) * self.scale * scale)
+    }
+}
+/// The world box of every vertex `animate_meshes` can write for this placement: the model box's
+/// eight corners through the same linear map, `attachment.point(p * scale)`.
+fn placed_box((lo, hi): (Vec3, Vec3), scale: f32, attachment: Transform) -> (Vec3, Vec3) {
+    let (mut a, mut b) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for i in 0..8 {
+        let corner = vec3(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+        let p = attachment.point(corner * scale);
+        a = a.min(p);
+        b = b.max(p);
+    }
+    (a, b)
+}
+/// Model-space box of every vertex of every frame. Empty (min above max) for a model without one.
+fn model_bounds(model: &tan::Model) -> (Vec3, Vec3) {
+    model.surfaces.iter().flat_map(|s| s.frames.iter().flatten())
+        .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+}
+/// Bound on the draws of one Prop per frame that get their own copy.
+#[cfg(feature="vita_renderer")]
+const PROP_OCCURRENCES: usize = 8;
+/// prop_occurrence_reuse: the n-th draw_frame of a Prop in a frame. A draw whose exact inputs
+/// repeated from the previous frame gets its own animated copy, so a Prop placed several
+/// times no longer overwrites one mesh and re-publishes it per placement every frame.
+#[derive(Default)]
+struct PropOccurrence {
+    /// Attachment bits, scale bits, fullbright.
+    pose: [u32; 9],
+    /// Per surface: the two frames and the lerp factor, 0 when both frames are the same one.
+    frames: Vec<[u32; 3]>,
+    inputs_known: bool,
+    /// Empty until the inputs first repeat.
+    meshes: Vec<Mesh>,
+}
+#[derive(Default)]
+struct PropOccurrences {
+    epoch: u64,
+    next: usize,
+    entries: Vec<PropOccurrence>,
+    /// The entry holding the vertices last written; None is Prop::meshes.
+    last: Option<usize>,
+}
+/// Default on since r25. Tests: a scoped override, else the shipped default;
+/// LOOKING_GLASS_TEST_PROP_OCCURRENCE_REUSE=off runs the whole suite with it off.
+#[cfg(feature="vita_renderer")]
+fn prop_occurrence_reuse() -> bool {
+    #[cfg(test)]
+    { PROP_REUSE_TEST.with(std::cell::Cell::get).unwrap_or_else(|| match std::env::var("LOOKING_GLASS_TEST_PROP_OCCURRENCE_REUSE").as_deref() {
+        Ok("off") => false,
+        Err(std::env::VarError::NotPresent) | Ok("on") => true,
+        _ => panic!("LOOKING_GLASS_TEST_PROP_OCCURRENCE_REUSE must be off or on"),
+    }) }
+    #[cfg(not(test))]
+    { crate::render::vita_renderer::config().prop_occurrence_reuse }
+}
+#[cfg(all(test,feature="vita_renderer"))]
+thread_local! { static PROP_REUSE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+/// The frame position of one surface, as the animation reads it.
+fn surface_frame(s: &tan::Surface, frame_time: f32, time: f32, looping: bool) -> (f32, usize, usize) {
+    let frame = time.max(0.) / frame_time.max(0.001);
+    let frame = if looping {
+        frame % s.frames.len() as f32
+    } else {
+        frame.min((s.frames.len() - 1) as f32)
+    };
+    let a = frame.floor() as usize;
+    let b = if looping {
+        (a + 1) % s.frames.len()
+    } else {
+        (a + 1).min(s.frames.len() - 1)
+    };
+    (frame, a, b)
+}
+#[allow(clippy::too_many_arguments)]
+fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Transform,
+    scale: f32, fullbright: bool, time: f32, looping: bool) {
+    let model = &geometry.model;
+    for (i, (s, m)) in model.surfaces.iter().zip(meshes).enumerate() {
+        let m = &mut **m;
+        let (frame, a, b) = surface_frame(s, model.frame_time, time, looping);
+        let rigid = geometry.rigid.get(i).and_then(Option::as_ref);
+        // For finite one-frame data p - p is +0. The sign guard preserves the
+        // original signed-zero behavior even for a negative-zero frame input.
+        if let Some(positions) = rigid.filter(|_| frame.is_finite() && !frame.is_sign_negative()) {
+            for (v, &p) in m.vertices.iter_mut().zip(positions) {
+                v.position = attachment.point(p * scale);
+                v.normal = Vec4::ZERO;
+            }
+        } else {
+            for ((v, &p), &q) in m.vertices.iter_mut().zip(&s.frames[a]).zip(&s.frames[b]) {
+                let p = p.lerp(q, frame.fract());
+                v.position = attachment.point(p * geometry.scale * scale);
+                v.normal = Vec4::ZERO;
+            }
+        }
+        for tri in m.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            let n = (m.vertices[b].position - m.vertices[a].position)
+                .cross(m.vertices[c].position - m.vertices[a].position);
+            for i in [a, b, c] {
+                m.vertices[i].normal += n.extend(0.);
+            }
+        }
+        for (v, &uv) in m.vertices.iter_mut().zip(&s.uv) {
+            v.uv = uv;
+            let light = if fullbright {
+                1.
+            } else {
+                0.65 + 0.35
+                    * v.normal
+                        .truncate()
+                        .normalize_or_zero()
+                        .dot(vec3(0.3, -0.5, 1.).normalize())
+                        .max(0.)
+            };
+            v.color = [
+                (light * 255.) as u8,
+                (light * 255.) as u8,
+                (light * 255.) as u8,
+                255,
+            ];
+        }
+    }
 }
 fn draw_mesh(mesh: &Mesh) {
     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
 }
 impl Prop {
     pub(crate) fn draw_electric(&self, art: &crate::electric::Art, remaining: f32) {
-        for mesh in &self.meshes {
+        for mesh in self.last_meshes() {
             art.draw(mesh, remaining);
         }
+    }
+    /// The vertices of the last draw that wrote any, wherever they live. None after a draw that
+    /// `prop_frustum_cull` cut: that draw, and an overlay on it, could not reach the view.
+    fn last_meshes(&self) -> &[Mesh] {
+        if self.culled { return &[]; }
+        self.occurrences.last.map_or(&self.meshes, |i| &self.occurrences.entries[i].meshes)
+    }
+    /// `prop_frustum_cull`: true when every vertex this draw could write lies outside the view.
+    /// Vertices are `attachment.point(frame position * scale)`, frame positions sit in the model
+    /// box (a blend of two frames stays in it), and the map is linear, so the eight transformed
+    /// corners bound them. The view is the one the retained actor pass will draw with.
+    #[cfg(feature = "vita_renderer")]
+    fn outside_view(&self, attachment: Transform, scale: f32) -> bool {
+        if !crate::render::vita_renderer::config().prop_frustum_cull || !crate::render_fx::retained_active() { return false; }
+        if !self.bounds.0.cmple(self.bounds.1).all() { return false; }
+        let (a, b) = placed_box(self.bounds, self.geometry.scale * scale, attachment);
+        crate::render::outside_bounds(a, b)
     }
     /// Centre world pickup art independently of the first-person hand anchor.
     pub(crate) fn draw_pickup(&mut self, center: Vec3, angle: f32) {
         let (lo, hi) = self
-            .model
+            .geometry.model
             .surfaces
             .iter()
             .flat_map(|s| s.frames[0].iter())
@@ -844,15 +1024,15 @@ impl Prop {
             translation: center - rotation * ((lo + hi) * 0.5 * size),
             rotation,
         };
-        self.draw(attachment, size / self.scale, true);
+        self.draw(attachment, size / self.geometry.scale, true);
     }
     pub(crate) fn load(
         assets: &mut Assets,
         name: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model(assets, name)?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, None, true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn load_animation(
         assets: &mut Assets,
@@ -860,14 +1040,35 @@ impl Prop {
         clip: &str,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let (def, model) = read_model_clip(assets, name, Some(clip))?;
-        Self::build(assets, def, model, specs)
+        let (def, model) = read_model_clip_inner(assets, name, Some(clip), true)?;
+        Self::build_parsed(assets, def, model, specs, texture::Sampler::Clamp)
     }
     pub(crate) fn build(
         assets: &mut Assets,
         def: Definition,
         model: tan::Model,
         specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+    ) -> Result<Self> {
+        Self::build_sampled(assets, def, model, specs, texture::Sampler::Clamp)
+    }
+    /// Build with the base skins uploaded for `sampler`. A caller that samples its
+    /// base texture with repeat wrap must ask for [`texture::Sampler::Repeat`]: a
+    /// shared upload's wrap is set at upload and never changed afterwards.
+    pub(crate) fn build_sampled(
+        assets: &mut Assets,
+        def: Definition,
+        model: tan::Model,
+        specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+        sampler: texture::Sampler,
+    ) -> Result<Self> {
+        Self::build_parsed(assets, def, crate::assets::Parsed::Owned(model), specs, sampler)
+    }
+    fn build_parsed(
+        assets: &mut Assets,
+        def: Definition,
+        model: crate::assets::Parsed<tan::Model>,
+        specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+        sampler: texture::Sampler,
     ) -> Result<Self> {
         let mut meshes = Vec::new();
         let mut material_layers = Vec::new();
@@ -880,16 +1081,16 @@ impl Prop {
             let path = texture::resolve(assets, &format!("{}/{skin}", def.path), specs)
                 .or_else(|| texture::resolve(assets, skin, specs))
                 .with_context(|| format!("Weapon texture {skin}"))?;
-            let image = texture::decode(assets, &path)?;
-            let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
-            tex.set_filter(FilterMode::Linear);
-            material_layers.push(crate::render_fx::register(
+            let tex = texture::decode_upload_keyed(assets, &path, sampler)?;
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _census = crate::sim_maps::probe::draw_query::prop_scope();
+            material_layers.push(crate::render_fx::register_identified(
                 assets,
-                &tex,
+                &tex.texture, Some(tex.upload_identity),
                 &[format!("{}/{skin}", def.path), skin.clone()],
                 specs,
             )?);
-            meshes.push(Mesh {
+            meshes.push(Mesh::new(crate::mesh::MeshData { upload_identity: Some(tex.upload_identity), surface: material_layers.last().cloned(),
                 vertices: s
                     .uv
                     .iter()
@@ -901,26 +1102,43 @@ impl Prop {
                     })
                     .collect(),
                 indices: s.indices.clone(),
-                texture: Some(tex),
-            });
+                texture: Some(tex.texture),
+            }));
         }
+        #[cfg(feature = "vita_renderer")]
+        let rigid = if crate::render::vita_renderer::config().actor_cpu_fast {
+            rigid_prop_frames(&model, def.scale)
+        } else { Vec::new() };
+        #[cfg(not(feature = "vita_renderer"))]
+        let rigid = Vec::new();
         Ok(Self {
-            model,
+            bounds: model_bounds(&model),
+            culled: false,
+            geometry: Arc::new(PropGeometry { model, scale: def.scale, rigid }),
             _material_layers: material_layers,
             meshes,
-            scale: def.scale,
+            occurrences: PropOccurrences::default(),
         })
     }
+    pub(crate) fn reset_render_cache(&mut self) {
+        // Every draw that uses the scratch meshes animates them first.
+        let Self { _material_layers, geometry: _, meshes: _, occurrences, bounds: _, culled } = self;
+        *occurrences = PropOccurrences::default();
+        *culled = false;
+        for layer in _material_layers {
+            layer.reset_actor_cache();
+        }
+    }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
-        attachment.point(self.model.tags.get(tag).map_or(Vec3::ZERO, |v| v[0]) * self.scale * scale)
+        self.geometry.point(attachment, tag, scale)
     }
     fn point_at(&self, attachment: Transform, tag: &str, time: f32) -> Vec3 {
-        let position = self.model.tags.get(tag).map_or(Vec3::ZERO, |v| {
-            let f = (time.max(0.) / self.model.frame_time).min((v.len() - 1) as f32);
+        let position = self.geometry.model.tags.get(tag).map_or(Vec3::ZERO, |v| {
+            let f = (time.max(0.) / self.geometry.model.frame_time).min((v.len() - 1) as f32);
             let a = f as usize;
             v[a].lerp(v[(a + 1).min(v.len() - 1)], f.fract())
         });
-        attachment.point(position * self.scale)
+        attachment.point(position * self.geometry.scale)
     }
     pub(crate) fn draw(&mut self, attachment: Transform, scale: f32, fullbright: bool) {
         self.draw_frame(attachment, scale, fullbright, 0., false);
@@ -933,9 +1151,93 @@ impl Prop {
         time: f32,
         looping: bool,
     ) {
-        for mesh in self.meshes_at(attachment, scale, fullbright, time, looping) {
+        if crate::character::skinning::overlap::gather_only() { return; }
+        #[cfg(feature="vita_renderer")]
+        {
+            self.culled = self.outside_view(attachment, scale);
+            if self.culled {
+                crate::sim_maps::count("prop_draws_cut_outside", 1);
+                return;
+            }
+        }
+        #[cfg(feature="vita_renderer")]
+        if self.draw_occurrence(attachment, scale, fullbright, time, looping) { return; }
+        for mesh in self.animate(attachment, scale, fullbright, time, looping) {
             crate::render_fx::skin(mesh);
         }
+    }
+    /// Returns false when the draw is the plain one: lever off, outside single preparation,
+    /// a faded draw, a non-finite animation position, past the occurrence bound or inputs that
+    /// do not repeat. A faded draw skips the layer cache, so it leaves the memo untouched: the
+    /// copy and the cache stay in step, which is what skin_unchanged() vouches for.
+    #[cfg(feature="vita_renderer")]
+    fn draw_occurrence(&mut self, attachment: Transform, scale: f32, fullbright: bool, time: f32, looping: bool) -> bool {
+        if !prop_occurrence_reuse() || scale <= 0. || !crate::render_fx::skin_fully_opaque()
+            || !crate::character::skinning::overlap::single_preparing() {
+            return false;
+        }
+        let memo = &mut self.occurrences;
+        let epoch = crate::render_fx::actor_publication::frame_epoch();
+        if memo.epoch != epoch {
+            memo.epoch = epoch;
+            memo.next = 0;
+        }
+        let index = memo.next;
+        if index >= PROP_OCCURRENCES {
+            return false;
+        }
+        memo.next += 1;
+        if index == memo.entries.len() {
+            memo.entries.push(PropOccurrence::default());
+        }
+        let entry = &mut memo.entries[index];
+        let [tx, ty, tz] = attachment.translation.to_array().map(f32::to_bits);
+        let [rx, ry, rz, rw] = attachment.rotation.to_array().map(f32::to_bits);
+        let pose = [tx, ty, tz, rx, ry, rz, rw, scale.to_bits(), u32::from(fullbright)];
+        let mut repeated = entry.inputs_known && entry.pose == pose && entry.frames.len() == self.geometry.model.surfaces.len();
+        entry.pose = pose;
+        entry.frames.resize(self.geometry.model.surfaces.len(), [0; 3]);
+        for (slot, s) in entry.frames.iter_mut().zip(&self.geometry.model.surfaces) {
+            let (frame, a, b) = surface_frame(s, self.geometry.model.frame_time, time, looping);
+            if !frame.is_finite() {
+                entry.inputs_known = false;
+                return false;
+            }
+            // p.lerp(q, f) is p + (q - p) * f, so with q == p the factor cannot reach the result.
+            let key = [a as u32, b as u32, if a == b { 0 } else { frame.fract().to_bits() }];
+            repeated &= *slot == key;
+            *slot = key;
+        }
+        entry.inputs_known = true;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let repeated = repeated || crate::sim_maps::probe::negative_control() == Some("prop-pose");
+        if repeated && !entry.meshes.is_empty() {
+            memo.last = Some(index);
+            for mesh in &entry.meshes {
+                crate::sim_maps::count("prop_occurrence_reused_vertices", mesh.vertices.len() as u64);
+                crate::render_fx::skin_unchanged(mesh);
+            }
+            return true;
+        }
+        if !repeated && entry.meshes.is_empty() {
+            return false;
+        }
+        if entry.meshes.is_empty() {
+            entry.meshes = self.meshes.iter().map(|m| Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity, surface: m.surface.clone(),
+                vertices: m.vertices.clone(), indices: m.indices.clone(), texture: m.texture.clone() })).collect();
+            crate::sim_maps::count("prop_occurrence_copied_vertices", entry.meshes.iter().map(|m| m.vertices.len() as u64).sum());
+        }
+        animate_meshes(&self.geometry, &mut entry.meshes, attachment, scale, fullbright, time, looping);
+        memo.last = Some(index);
+        for mesh in &entry.meshes {
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if crate::sim_maps::probe::negative_control() == Some("prop-observe") {
+                crate::render_fx::skin_unchanged(mesh);
+                continue;
+            }
+            crate::render_fx::skin(mesh);
+        }
+        true
     }
     /// Animate once; callers with layered materials may draw the same geometry
     /// several times. Always reset authored UVs before applying per-pass tcMods.
@@ -947,55 +1249,21 @@ impl Prop {
         time: f32,
         looping: bool,
     ) -> &mut [Mesh] {
-        if scale <= 0. {
+        // The caller may keep editing these meshes (per-pass UVs, textures). The occurrence
+        // copies were taken from them, so copies from before this call are forgotten.
+        let writes = scale > 0. && !crate::character::skinning::overlap::gather_only();
+        if writes && !self.occurrences.entries.is_empty() {
+            self.occurrences = PropOccurrences::default();
+        }
+        self.animate(attachment, scale, fullbright, time, looping)
+    }
+    fn animate(&mut self, attachment: Transform, scale: f32, fullbright: bool, time: f32, looping: bool) -> &mut [Mesh] {
+        if scale <= 0. || crate::character::skinning::overlap::gather_only() {
             return &mut self.meshes[..0];
         }
-        for (s, m) in self.model.surfaces.iter().zip(&mut self.meshes) {
-            let frame = time.max(0.) / self.model.frame_time.max(0.001);
-            let frame = if looping {
-                frame % s.frames.len() as f32
-            } else {
-                frame.min((s.frames.len() - 1) as f32)
-            };
-            let a = frame.floor() as usize;
-            let b = if looping {
-                (a + 1) % s.frames.len()
-            } else {
-                (a + 1).min(s.frames.len() - 1)
-            };
-            for ((v, &p), &q) in m.vertices.iter_mut().zip(&s.frames[a]).zip(&s.frames[b]) {
-                let p = p.lerp(q, frame.fract());
-                v.position = attachment.point(p * self.scale * scale);
-                v.normal = Vec4::ZERO;
-            }
-            for tri in m.indices.chunks_exact(3) {
-                let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                let n = (m.vertices[b].position - m.vertices[a].position)
-                    .cross(m.vertices[c].position - m.vertices[a].position);
-                for i in [a, b, c] {
-                    m.vertices[i].normal += n.extend(0.);
-                }
-            }
-            for (v, &uv) in m.vertices.iter_mut().zip(&s.uv) {
-                v.uv = uv;
-                let light = if fullbright {
-                    1.
-                } else {
-                    0.65 + 0.35
-                        * v.normal
-                            .truncate()
-                            .normalize_or_zero()
-                            .dot(vec3(0.3, -0.5, 1.).normalize())
-                            .max(0.)
-                };
-                v.color = [
-                    (light * 255.) as u8,
-                    (light * 255.) as u8,
-                    (light * 255.) as u8,
-                    255,
-                ];
-            }
-        }
+        self.culled = false;
+        animate_meshes(&self.geometry, &mut self.meshes, attachment, scale, fullbright, time, looping);
+        self.occurrences.last = None;
         &mut self.meshes
     }
 }
@@ -1007,6 +1275,13 @@ pub(crate) fn read_model_clip(
     name: &str,
     selected: Option<&str>,
 ) -> Result<(Definition, tan::Model)> {
+    let (definition, model) = read_model_clip_inner(assets, name, selected, false)?;
+    let crate::assets::Parsed::Owned(model) = model else { unreachable!("uncached prop read") };
+    Ok((definition, model))
+}
+fn read_model_clip_inner(
+    assets: &mut Assets, name: &str, selected: Option<&str>, reuse: bool,
+) -> Result<(Definition, crate::assets::Parsed<tan::Model>)> {
     let def = Definition::load(assets, &format!("models/{name}.tik"))?;
     let selected = selected
         .map(|clip| {
@@ -1087,7 +1362,7 @@ pub(crate) fn read_model_clip(
                 .collect(),
             frame_time: clip.frame_time,
         };
-        return Ok((def, model));
+        return Ok((def, crate::assets::Parsed::Owned(model)));
     }
     let file = selected
         .or_else(|| {
@@ -1098,7 +1373,11 @@ pub(crate) fn read_model_clip(
         })
         .context("Prop TAN model missing")?;
     let path = format!("{}/{file}", def.path);
-    let model = tan::Model::parse(&assets.read(&path)?).with_context(|| path)?;
+    let model = if reuse {
+        assets.parsed_tan(&path).with_context(|| path)?
+    } else {
+        crate::assets::Parsed::Owned(tan::Model::parse(&assets.read(&path)?).with_context(|| path)?)
+    };
     Ok((def, model))
 }
 
@@ -1125,12 +1404,14 @@ fn launch_from_eye(
         (target - origin).try_normalize().unwrap_or(direction),
     )
 }
+#[derive(Clone)]
 struct Spark {
     position: Vec3,
     velocity: Vec3,
     life: f32,
     color: Color,
 }
+#[derive(Clone)]
 struct Trail {
     a: Vec3,
     b: Vec3,
@@ -1184,19 +1465,53 @@ fn projectile_impact_sound(model: usize, flesh: bool) -> &'static str {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct HeldInput {
+    commands: Vec<(usize, Transform, f32, f32, bool)>,
+    cannon: Option<(Transform, f32, f32)>,
+    wand: Option<(Transform, f32, f32)>,
+    mist: Option<(Transform, f32, f32)>,
+    returning: Option<(Transform, f32)>,
+    eye: Vec3,
+    view_scale: f32,
+}
+impl HeldInput {
+    fn valid_slots(&self, props: usize) -> bool {
+        self.commands.len() <= 3 && self.commands.iter().all(|&(slot, _, _, _, _)| slot < props)
+    }
+    pub(crate) fn bytes(&self) -> usize { std::mem::size_of::<Self>() + self.commands.len() * std::mem::size_of::<(usize, Transform, f32, f32, bool)>() }
+}
+#[derive(Default)]
+pub(crate) struct EffectsInput {
+    heavy: heavy::RenderInput, ice: ice::RenderInput, jacks: jacks::RenderInput,
+    bombs: bomb::RenderInput, dice: crate::dice::RenderInput,
+    projectiles: Vec<Projectile>, blasts: Vec<blast::Blast>, sparks: Vec<Spark>,
+    trail: Vec<Trail>, flight_trails: Vec<Trail>, first_person: bool, view_muzzle: Option<Vec3>,
+}
+impl EffectsInput {
+    fn valid_slots(&self, props: usize) -> bool {
+        self.heavy.records() + self.ice.records() + self.jacks.records() + self.bombs.records()
+            + self.dice.records() + self.projectiles.len() + self.blasts.len() + self.sparks.len()
+            + self.trail.len() + self.flight_trails.len() <= 16384
+            && self.projectiles.iter().all(|p| p.prop() < props)
+    }
+    pub(crate) fn bytes(&self)->usize {
+        std::mem::size_of::<Self>() + self.heavy.heap_bytes()+self.ice.heap_bytes()+self.jacks.heap_bytes()+self.bombs.heap_bytes()+self.dice.heap_bytes()
+            + self.projectiles.len()*std::mem::size_of::<Projectile>() + self.projectiles.iter().map(|p|p.trail.bytes()).sum::<usize>()
+            + self.blasts.len()*std::mem::size_of::<blast::Blast>() + self.sparks.len()*std::mem::size_of::<Spark>()
+            + (self.trail.len()+self.flight_trails.len())*std::mem::size_of::<Trail>()
+    }
+}
 pub struct Visuals {
     heavy: heavy::State,
-    heavy_art: heavy_art::Art,
     ice: ice::State,
-    ice_data: ice::Data,
+    ice_data: Arc<ice::Data>,
     jacks: jacks::State,
-    ice_art: ice_jacks_art::Art,
     pub ice_refund: f32,
     pub ice_drain: bool,
     pub owner_immersed: bool,
     bombs: bomb::State,
-    bomb_data: bomb::Data,
-    bomb_art: bomb_art::Art,
+    bomb_data: Arc<bomb::Data>,
     blasts: Vec<blast::Blast>,
     pub owner_velocity: Vec3,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
@@ -1204,18 +1519,11 @@ pub struct Visuals {
     pub world_ratio: Option<f32>,
     pub dice: crate::dice::State,
     dice_data: crate::dice::Data,
-    dice_art: crate::dice::Art,
     pub dice_count: u8,
-    props: Vec<Prop>,
     projectiles: Vec<Projectile>,
     sparks: Vec<Spark>,
     trail: Vec<Trail>,
     flight_trails: Vec<Trail>,
-    effect_material: Material,
-    spark_texture: Texture2D,
-    swipe_texture: Texture2D,
-    _swipe_surface: std::rc::Rc<crate::render_fx::Surface>,
-    return_texture: Texture2D,
     eye: Vec3,
     first_person: bool,
     view_scale: f32,
@@ -1224,7 +1532,27 @@ pub struct Visuals {
     pub shots: u64,
     pub impacts: u64,
     pub hits: Vec<Hit>,
+    prop_geometry: Vec<Arc<PropGeometry>>,
+    view_muzzle: Option<Vec3>,
 }
+pub(crate) struct VisualArt {
+    heavy_art: heavy_art::Art,
+    ice_art: ice_jacks_art::Art,
+    bomb_art: bomb_art::Art,
+    dice_art: crate::dice::Art,
+    props: Vec<Prop>,
+    effect_material: Material,
+    spark_texture: Texture2D,
+    swipe_texture: Texture2D,
+    _swipe_surface: std::rc::Rc<crate::render_fx::Surface>,
+    return_texture: Texture2D,
+    ice_data: Arc<ice::Data>,
+    bomb_data: Arc<bomb::Data>,
+}
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Visuals>();
+};
 impl Visuals {
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
@@ -1268,7 +1596,7 @@ impl Visuals {
                 id: p.audio_id,
                 origin: p.position,
                 path: if p.model == 0 {
-                    "sound/weapon/knife/knife_spin.wav"
+                    KNIFE_SPIN
                 } else if p.model == 10 {
                     "sound/weapon/cards/cards_loop1.wav"
                 } else {
@@ -1330,11 +1658,6 @@ impl Visuals {
     pub fn stop_ice(&mut self) {
         self.ice.stop();
     }
-    pub fn frozen_body(&self, meshes: &[Option<Mesh>]) {
-        if self.ice.locked() {
-            self.ice_art.frozen_body(meshes);
-        }
-    }
     pub fn ice_targets(&self) -> Vec<combat::Target> {
         self.ice.targets()
     }
@@ -1367,6 +1690,10 @@ impl Visuals {
     }
     pub fn restore(&mut self, s: &ProjectileSave) -> Result<()> {
         s.validate()?;
+        self.restore_validated(s);
+        Ok(())
+    }
+    pub(crate) fn restore_validated(&mut self, s: &ProjectileSave) {
         let s = s.migrated();
         self.clear();
         self.heavy = s.heavy;
@@ -1379,9 +1706,8 @@ impl Visuals {
         self.projectiles = s.projectiles;
         self.shots = s.shots;
         self.impacts = s.impacts;
-        Ok(())
     }
-    pub fn load(assets: &mut Assets) -> Result<Self> {
+    pub(crate) fn load(assets: &mut Assets) -> Result<(Self, VisualArt)> {
         let mut props = Vec::new();
         let specs = texture::read_materials(assets)?;
         for name in WEAPONS
@@ -1391,7 +1717,7 @@ impl Visuals {
         {
             props.push(Prop::load(assets, &name, &specs)?);
         }
-        let effect_material = load_material(
+        let effect_material = crate::frame_profile::load_material(
             ShaderSource::Glsl {
                 vertex: crate::character::VERTEX,
                 fragment: &crate::environment::fragment(EFFECT_FRAGMENT),
@@ -1414,51 +1740,72 @@ impl Visuals {
                 pixels.extend_from_slice(&[255, 255, 255, ((1. - d).max(0.).powi(3) * 255.) as u8]);
             }
         }
-        let spark_texture = Texture2D::from_rgba8(32, 32, &pixels);
+        let spark_texture = crate::texture::upload_rgba8(32, 32, &pixels);
         spark_texture.set_filter(FilterMode::Linear);
         let path = texture::resolve(assets, "meta", &specs)
             .context("Missing Blade reappearance sprite")?;
         let image = texture::decode(assets, &path)?;
-        let return_texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let return_texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         return_texture.set_filter(FilterMode::Linear);
         let swipe_name = "powerups/lightningswipe";
         let path = texture::resolve(assets, swipe_name, &specs).context("Missing Mallet swipe")?;
         let image = texture::decode(assets, &path)?;
-        let swipe_texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let swipe_texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         swipe_texture.set_filter(FilterMode::Linear);
         let swipe_surface =
             crate::render_fx::register(assets, &swipe_texture, &[swipe_name.into()], &specs)?;
-        Ok(Self {
+        let heavy_art = heavy_art::Art::load(assets, &specs)?;
+        let ice_data = Arc::new(ice::Data::load(assets)?);
+        let ice_art = ice_jacks_art::Art::load(assets, &specs)?;
+        let bomb_data = Arc::new(bomb::Data::load(assets)?);
+        let bomb_art = bomb_art::Art::load(assets, &specs)?;
+        let dice_data = crate::dice::Data::load(assets)?;
+        let dice_art = crate::dice::Art::load(assets, &specs)?;
+        let prop_geometry = props.iter().map(|p| Arc::clone(&p.geometry)).collect();
+        let sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        let art = VisualArt {
             swipe_texture,
             _swipe_surface: swipe_surface,
+            heavy_art,
+            ice_art,
+            bomb_art,
+            dice_art,
+            props,
+            effect_material,
+            spark_texture,
+            return_texture,
+            ice_data,
+            bomb_data,
+        };
+        Ok((sim, art))
+    }
+    fn with_assets(
+        ice_data: Arc<ice::Data>,
+        bomb_data: Arc<bomb::Data>,
+        dice_data: crate::dice::Data,
+        prop_geometry: Vec<Arc<PropGeometry>>,
+    ) -> Self {
+        Self {
             time_stopped: false,
             world_ratio: None,
             heavy: Default::default(),
-            heavy_art: heavy_art::Art::load(assets, &specs)?,
             ice: Default::default(),
-            ice_data: ice::Data::load(assets)?,
+            ice_data,
             jacks: Default::default(),
-            ice_art: ice_jacks_art::Art::load(assets, &specs)?,
             ice_refund: 0.,
             ice_drain: false,
             owner_immersed: false,
             bombs: bomb::State::default(),
-            bomb_data: bomb::Data::load(assets)?,
-            bomb_art: bomb_art::Art::load(assets, &specs)?,
+            bomb_data,
             blasts: Vec::new(),
             owner_velocity: Vec3::ZERO,
             dice: crate::dice::State::default(),
-            dice_data: crate::dice::Data::load(assets)?,
-            dice_art: crate::dice::Art::load(assets, &specs)?,
+            dice_data,
             dice_count: 1,
-            props,
             projectiles: Vec::new(),
             sparks: Vec::new(),
             trail: Vec::new(),
             flight_trails: Vec::new(),
-            effect_material,
-            spark_texture,
-            return_texture,
             eye: Vec3::ZERO,
             first_person: false,
             view_scale: 1.,
@@ -1471,14 +1818,20 @@ impl Visuals {
             impacts: 0,
             spatial_sounds: Vec::new(),
             hits: Vec::new(),
-        })
+            prop_geometry,
+            view_muzzle: None,
+        }
     }
-    pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
-        *self.bomb_art.atmosphere.borrow_mut() = atmosphere.clone();
-        *self.ice_art.atmosphere.borrow_mut() = atmosphere.clone();
-        *self.heavy_art.atmosphere.borrow_mut() = atmosphere.clone();
-        *self.dice_art.atmosphere.borrow_mut() = atmosphere.clone();
-        atmosphere.apply(&self.effect_material, camera);
+    pub(crate) fn fresh_runtime(self) -> Self {
+        let Self {
+            ice_data, bomb_data, dice_data, prop_geometry,
+            heavy: _, ice: _, jacks: _, ice_refund: _, ice_drain: _, owner_immersed: _,
+            bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
+            world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
+            flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+        } = self;
+        Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry)
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
         self.jacks
@@ -1582,13 +1935,10 @@ impl Visuals {
     }
     pub fn clear(&mut self) {
         self.heavy = Default::default();
-        self.heavy_art.clear();
         self.ice = Default::default();
         self.jacks = Default::default();
-        self.ice_art.clear();
         self.ice_refund = 0.;
         self.ice_drain = false;
-        self.bomb_art.clear();
         self.bombs = bomb::State::default();
         self.blasts.clear();
         self.spatial_sounds.clear();
@@ -1638,12 +1988,12 @@ impl Visuals {
         self.eye = eye;
         // Draw the Staff from the visible first-person muzzle while retaining
         // the body-space collision ray and its resolved hit point.
-        self.heavy_art.view_muzzle = self.first_person.then(|| {
-            self.props[7].point(anchors[0], "tag_barrel", self.view_scale)
+        self.view_muzzle = self.first_person.then(|| {
+            self.prop_geometry[7].point(anchors[0], "tag_barrel", self.view_scale)
         });
         let mut sounds = Vec::new();
         if events.blade_return {
-            sounds.push("sound/weapon/shared/weapon_reappear.wav");
+            sounds.push(WEAPON_REAPPEAR);
         }
         let dice_events = self.dice.advance_clocks(
             dt,
@@ -1698,7 +2048,7 @@ impl Visuals {
                 _ => false,
             };
             if swipe {
-                let prop = &self.props[weapon];
+                let prop = &self.prop_geometry[weapon];
                 self.trail.push(Trail {
                     a: prop.point(
                         anchors[0],
@@ -1742,7 +2092,7 @@ impl Visuals {
         if sound && weapon == 4 && p.alternate() {
             self.ice.pulse(
                 Transform {
-                    translation: self.props[4].point(combat_anchors[0], "tag_barrel", 1.),
+                    translation: self.prop_geometry[4].point(combat_anchors[0], "tag_barrel", 1.),
                     rotation: Quat::from_rotation_arc(Vec3::X, p.aim.normalize_or_zero()),
                 },
                 true,
@@ -1785,7 +2135,7 @@ impl Visuals {
             self.shots += 1;
             let direction = p.aim.normalize_or_zero();
             if weapon == 7 || weapon == 8 {
-                let raw = self.props[weapon].point(combat_anchors[0], "tag_barrel", 1.);
+                let raw = self.prop_geometry[weapon].point(combat_anchors[0], "tag_barrel", 1.);
                 let (origin, aimed) = launch_from_eye(
                     world,
                     eye,
@@ -1808,7 +2158,7 @@ impl Visuals {
                 return;
             }
             if weapon == 4 {
-                let raw = self.props[4].point(combat_anchors[0], "tag_barrel", 1.);
+                let raw = self.prop_geometry[4].point(combat_anchors[0], "tag_barrel", 1.);
                 let (origin, aimed) =
                     launch_from_eye(world, eye, raw, direction, self.first_person, 1.);
                 if self.owner_immersed {
@@ -1880,7 +2230,7 @@ impl Visuals {
                 return;
             }
             if weapon == 1 || p.alternate() {
-                let raw = { self.props[weapon].point(combat_anchors[0], "tag_barrel", 1.) };
+                let raw = { self.prop_geometry[weapon].point(combat_anchors[0], "tag_barrel", 1.) };
                 // Attachments can reach through a wall; trace from Alice before spawning a visual.
                 let (origin, aimed) =
                     launch_from_eye(world, eye, raw, direction, self.first_person, 8.);
@@ -1994,7 +2344,7 @@ impl Visuals {
             center: self.eye - Vec3::Z * 20.,
             half: vec3(15., 15., 28.),
         };
-        let raw = self.props[7].point(self.combat_anchors[0], "tag_barrel", 1.);
+        let raw = self.prop_geometry[7].point(self.combat_anchors[0], "tag_barrel", 1.);
         let (origin, aim) = launch_from_eye(
             context.world,
             self.eye,
@@ -2124,7 +2474,98 @@ impl Visuals {
             self.blasts.drain(..self.blasts.len() - 64);
         }
     }
-    pub fn draw_held(&mut self, actions: &Actions, anchors: &[Transform; 3], fullbright: bool) {
+    pub(crate) fn extract_held(&self, actions: &Actions, anchors: &[Transform; 3], out: &mut HeldInput) {
+        out.commands.clear(); out.cannon=None; out.wand=None; out.mist=None; out.returning=None;
+        out.eye=self.eye; out.view_scale=self.view_scale;
+        let (index, scale) = actions.equipment();
+        if index == UNARMED { return; }
+        let size=scale*self.view_scale;
+        if index == 8 && actions.playing.as_ref().is_some_and(|p| p.clip==19 && p.time>=0.05 && p.time<1.10) {
+            out.cannon=Some((anchors[0],size,actions.playing.as_ref().unwrap().time-0.05));
+        } else if index==4 && actions.playing.as_ref().is_some_and(|p|p.clip==12) {
+            out.wand=Some((anchors[0],size,self.ice.clock as f32));
+        } else {
+            let time=if index==9 { actions.playing.as_ref().filter(|p|p.clip==11).map_or(0.,|p|p.time) } else { 0. };
+            out.commands.push((index,anchors[0],size,time,false));
+        }
+        if let Some(p)=&actions.playing {
+            if p.clip==9 && (3.0..13.0).contains(&p.frame()) { out.commands.push((11,anchors[if p.frame()<7. {1}else{2}],1.,0.,false)); }
+            if p.clip==6 && (3.0..7.0).contains(&p.frame()) { out.commands.push((10,anchors[1],1.,0.,false)); }
+        }
+        if [0,3,5].contains(&index) { out.returning=actions.return_age().map(|age|(anchors[0],age)); }
+        if index==4 { out.mist=Some((anchors[0],size,self.ice.clock as f32)); }
+    }
+    pub(crate) fn render_effects_overflow(&self)->bool {
+        self.heavy.render_records()+self.ice.render_records()+self.jacks.render_records()+self.bombs.render_records()+self.dice.render_records()
+            +self.projectiles.len()+self.blasts.len()+self.sparks.len()+self.trail.len()+self.flight_trails.len()>16384
+    }
+    pub(crate) fn valid_body_inputs(
+        &self,
+        held: &HeldInput,
+        effects: &EffectsInput,
+        summon_art: Option<&crate::dice::Art>,
+    ) -> bool {
+        let props = self.prop_geometry.len();
+        held.valid_slots(props) && effects.valid_slots(props)
+            && summon_art.map_or_else(
+                || effects.dice.demon.is_none() && effects.dice.puppet.is_none(),
+                |art| art.valid_render_input(&effects.dice),
+            )
+    }
+    pub(crate) fn extract_effects(&self, out: &mut EffectsInput, summon_art: Option<&crate::dice::Art>) {
+        self.heavy.extract_render(&mut out.heavy); self.ice.extract_render(&mut out.ice);
+        self.jacks.extract_render(&mut out.jacks); self.bombs.extract_render(&mut out.bombs);
+        self.dice.extract_render(&mut out.dice);
+        // overlap: summon extraction still reads art (step 2 provides a CPU PuppetInput producer)
+        if let Some(art) = summon_art {
+            art.extract_render_pose(&mut out.dice);
+        } else {
+            out.dice.puppet = None;
+        }
+        out.projectiles.clone_from(&self.projectiles); out.blasts.clone_from(&self.blasts);
+        out.sparks.clone_from(&self.sparks); out.trail.clone_from(&self.trail); out.flight_trails.clone_from(&self.flight_trails);
+        out.first_person=self.first_person; out.view_muzzle=self.view_muzzle;
+    }
+}
+impl VisualArt {
+    pub(crate) fn frozen_body_input(&self, meshes: &[Option<Mesh>], frozen: bool) {
+        if frozen { self.ice_art.frozen_body(meshes); }
+    }
+    pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
+        *self.bomb_art.atmosphere.borrow_mut() = atmosphere.clone();
+        *self.ice_art.atmosphere.borrow_mut() = atmosphere.clone();
+        *self.heavy_art.atmosphere.borrow_mut() = atmosphere.clone();
+        *self.dice_art.atmosphere.borrow_mut() = atmosphere.clone();
+        atmosphere.apply(&self.effect_material, camera);
+    }
+    pub(crate) fn clear(&mut self) {
+        self.heavy_art.clear();
+        self.ice_art.clear();
+        self.bomb_art.clear();
+    }
+    pub(crate) fn reset_for_restore(&mut self) {
+        let Self {
+            heavy_art, ice_art, bomb_art, dice_art, props, _swipe_surface,
+            effect_material: _, spark_texture: _, swipe_texture: _, return_texture: _,
+            ice_data: _, bomb_data: _,
+        } = self;
+        heavy_art.reset_for_restore();
+        ice_art.reset_for_restore();
+        bomb_art.reset_for_restore();
+        dice_art.reset_for_restore();
+        _swipe_surface.reset_actor_cache();
+        for prop in props {
+            prop.reset_render_cache();
+        }
+    }
+    pub(crate) fn draw_held_input(&mut self, input: &HeldInput, fullbright: bool) {
+        if let Some((at,size,time))=input.cannon { self.heavy_art.cannon(at,size,time,fullbright); }
+        if let Some((at,size,time))=input.wand { self.ice_art.wand(at,size,time,fullbright); }
+        for &(slot,at,size,time,looping) in &input.commands { self.props[slot].draw_frame(at,size,fullbright,time,looping); }
+        if let Some((at,age))=input.returning { crate::render::depth_read_only(||self.draw_return_input(at,age,input.eye,input.view_scale)); }
+        if let Some((at,size,time))=input.mist { self.ice_art.held_mist(at,size,time,input.eye); }
+    }
+    pub fn draw_held(&mut self, sim: &Visuals, actions: &Actions, anchors: &[Transform; 3], fullbright: bool) {
         let (index, scale) = actions.equipment();
         if index == UNARMED {
             return;
@@ -2137,15 +2578,15 @@ impl Visuals {
         {
             self.heavy_art.cannon(
                 anchors[0],
-                scale * self.view_scale,
+                scale * sim.view_scale,
                 actions.playing.as_ref().unwrap().time - 0.05,
                 fullbright,
             );
         } else if index == 4 && actions.playing.as_ref().is_some_and(|p| p.clip == 12) {
             self.ice_art.wand(
                 anchors[0],
-                scale * self.view_scale,
-                self.ice.clock as f32,
+                scale * sim.view_scale,
+                sim.ice.clock as f32,
                 fullbright,
             );
         } else if index == 9 {
@@ -2156,13 +2597,13 @@ impl Visuals {
                 .map_or(0., |p| p.time);
             self.props[index].draw_frame(
                 anchors[0],
-                scale * self.view_scale,
+                scale * sim.view_scale,
                 fullbright,
                 time,
                 false,
             );
         } else {
-            self.props[index].draw(anchors[0], scale * self.view_scale, fullbright);
+            self.props[index].draw(anchors[0], scale * sim.view_scale, fullbright);
         }
         if let Some(p) = &actions.playing {
             if p.clip == 9 && (3.0..13.0).contains(&p.frame()) {
@@ -2174,20 +2615,20 @@ impl Visuals {
         }
         if [0, 3, 5].contains(&index) {
             if let Some(age) = actions.return_age() {
-                crate::render::depth_read_only(|| self.draw_return(anchors[0], age));
+                crate::render::depth_read_only(|| self.draw_return_input(anchors[0], age, sim.eye, sim.view_scale));
             }
         }
         if index == 4 {
             self.ice_art.held_mist(
                 anchors[0],
-                scale * self.view_scale,
-                self.ice.clock as f32,
-                self.eye,
+                scale * sim.view_scale,
+                sim.ice.clock as f32,
+                sim.eye,
             );
         }
     }
-    fn draw_return(&self, anchor: Transform, age: f32) {
-        let forward = (self.eye - anchor.translation)
+    fn draw_return_input(&self, anchor: Transform, age: f32, eye: Vec3, view_scale: f32) {
+        let forward = (eye - anchor.translation)
             .try_normalize()
             .unwrap_or(Vec3::X);
         let right = forward.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::Y);
@@ -2210,14 +2651,14 @@ impl Visuals {
                     continue;
                 }
                 let center =
-                    anchor.point((direction * (radius - speed * t) + offset) * self.view_scale);
+                    anchor.point((direction * (radius - speed * t) + offset) * view_scale);
                 let alpha = (t / 0.2).min(1.) * (1. - t / 0.6);
                 let color = Color::new(1., 1., 1., alpha).into();
                 let corners = [-right - up, right - up, right + up, -right + up];
                 let uv = [vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)];
                 for i in [0, 1, 2, 0, 2, 3] {
                     vertices.push(Vertex {
-                        position: center + corners[i] * 2. * self.view_scale,
+                        position: center + corners[i] * 2. * view_scale,
                         uv: uv[i],
                         color,
                         normal: Vec4::ZERO,
@@ -2227,57 +2668,85 @@ impl Visuals {
         }
         if !vertices.is_empty() {
             gl_use_material(&self.effect_material);
-            draw_mesh(&Mesh {
+            crate::sim_maps::count("imm_weapon_mesh", 1);
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.return_texture.clone()),
-            });
+            }));
             gl_use_default_material();
         }
     }
     /// Only the local swing ribbon belongs in the weapon pass. World effects stay depth-tested.
-    fn draw_electric_trail(&self) {
+    fn draw_electric_trail(&self, sim: &Visuals) { self.draw_electric_trail_input(&sim.trail); }
+    fn draw_electric_trail_input(&self, trail: &[Trail]) {
         let mut vertices = Vec::new();
-        append_swing(&mut vertices, &self.trail, true);
+        append_swing(&mut vertices, trail, true);
         if !vertices.is_empty() {
-            let age = self.trail.first().map_or(0., |t| 0.2 - t.life);
+            let age = trail.first().map_or(0., |t| 0.2 - t.life);
             crate::render_fx::skin_effect(
-                &Mesh {
+                &Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(self._swipe_surface.clone()),
                     indices: (0..vertices.len() as u16).collect(),
                     vertices,
                     texture: Some(self.swipe_texture.clone()),
-                },
+                }),
                 age,
                 1.,
             );
         }
     }
-    pub fn draw_view_trail(&self) {
-        self.draw_electric_trail();
+    pub fn draw_view_trail(&self, sim: &Visuals) {
+        self.draw_electric_trail(sim);
         gl_use_material(&self.effect_material);
         let mut vertices = Vec::new();
-        append_swing(&mut vertices, &self.trail, false);
+        append_swing(&mut vertices, &sim.trail, false);
         if !vertices.is_empty() {
-            draw_mesh(&Mesh {
+            crate::sim_maps::count("imm_weapon_mesh", 1);
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
         gl_use_default_material();
     }
+    pub(crate) fn draw_view_trail_input(&self,input:&EffectsInput) {
+        self.draw_electric_trail_input(&input.trail);
+        gl_use_material(&self.effect_material);
+        let mut vertices = Vec::new();
+        append_swing(&mut vertices, &input.trail, false);
+        if !vertices.is_empty() {
+            crate::sim_maps::count("imm_weapon_mesh", 1);
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                indices: (0..vertices.len() as u16).collect(),
+                vertices,
+                texture: Some(self.spark_texture.clone()),
+            }));
+        }
+        gl_use_default_material();
+    }
+    pub(crate) fn valid_held_input(&self, input: &HeldInput) -> bool {
+        input.valid_slots(self.props.len())
+    }
+    pub(crate) fn valid_effects_input(&self, input: &EffectsInput) -> bool {
+        input.valid_slots(self.props.len()) && self.dice_art.valid_render_input(&input.dice)
+    }
+    pub(crate) fn summon_art(&self) -> &crate::dice::Art {
+        &self.dice_art
+    }
     pub fn draw_effects(
         &mut self,
+        sim: &Visuals,
         body_material: &crate::character::SkinMaterial,
         camera: Vec3,
         fullbright: bool,
         show_trail: bool,
     ) {
         body_material.bind();
-        self.dice_art.draw(&self.dice, fullbright);
-        self.dice_art.effects(&self.dice, camera);
+        self.dice_art.draw(&sim.dice, fullbright);
+        self.dice_art.effects(&sim.dice, camera);
         body_material.bind();
-        for d in &self.dice.dice {
+        for d in &sim.dice.dice {
             self.props[12].draw(
                 Transform {
                     translation: d.position,
@@ -2288,7 +2757,7 @@ impl Visuals {
                 fullbright,
             );
         }
-        for p in &self.projectiles {
+        for p in &sim.projectiles {
             self.props[p.prop()].draw_frame(p.pose(), 1., fullbright, p.age as f32, true);
         }
         gl_use_material(&self.effect_material);
@@ -2303,7 +2772,7 @@ impl Visuals {
                 });
             }
         };
-        for beam in &self.dice.beams {
+        for beam in &sim.dice.beams {
             let side = (camera - beam.b).cross(beam.b - beam.a).normalize_or_zero()
                 * if beam.kind == 1 { 4. } else { 1.8 };
             let color = if beam.kind == 1 {
@@ -2314,17 +2783,17 @@ impl Visuals {
             triangle([beam.a - side, beam.b - side, beam.b + side], color);
             triangle([beam.a - side, beam.b + side, beam.a + side], color);
         }
-        for t in &self.flight_trails {
+        for t in &sim.flight_trails {
             let right = (camera - t.b).cross(t.b - t.a).normalize_or_zero() * 0.8;
             let c = Color::new(t.color.r, t.color.g, t.color.b, t.life / 0.18 * 0.6);
             triangle([t.a - right, t.b - right, t.b + right], c);
             triangle([t.a - right, t.b + right, t.a + right], c);
         }
         if show_trail {
-            self.draw_electric_trail();
-            append_swing(&mut vertices, &self.trail, false);
+            self.draw_electric_trail(sim);
+            append_swing(&mut vertices, &sim.trail, false);
         }
-        for s in &self.sparks {
+        for s in &sim.sparks {
             let right = (camera - s.position).cross(Vec3::Z).normalize_or_zero() * 2.5;
             let up = Vec3::Z * 2.5;
             let proximity = ((camera.distance(s.position) - 8.) / 32.).clamp(0., 1.);
@@ -2351,31 +2820,151 @@ impl Visuals {
             }
         }
         if !vertices.is_empty() {
-            draw_mesh(&Mesh {
+            crate::sim_maps::count("imm_weapon_mesh", 1);
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 indices: (0..vertices.len() as u16).collect(),
                 vertices,
                 texture: Some(self.spark_texture.clone()),
-            });
+            }));
         }
-        self.heavy_art.draw(
-            &self.heavy,
+        self.heavy_art.draw_input(
+            sim.heavy.render_view(),
+            sim.view_muzzle,
             camera,
             fullbright,
-            self.first_person,
+            sim.first_person,
             body_material,
         );
         self.ice_art.draw(
-            &self.ice,
+            &sim.ice,
             &self.ice_data,
-            &self.jacks,
+            &sim.jacks,
             camera,
             fullbright,
             body_material,
         );
         self.bomb_art.draw(
-            (&self.bombs, &self.bomb_data),
-            &self.projectiles,
-            &self.blasts,
+            (&sim.bombs, &self.bomb_data),
+            &sim.projectiles,
+            &sim.blasts,
+            camera,
+            fullbright,
+            body_material,
+        );
+        gl_use_default_material();
+    }
+    pub(crate) fn draw_effects_input(
+        &mut self,
+        input: &EffectsInput,
+        body_material: &crate::character::SkinMaterial,
+        camera: Vec3,
+        fullbright: bool,
+        show_trail: bool,
+    ) {
+        body_material.bind();
+        self.dice_art.draw_owned(&input.dice, fullbright);
+        self.dice_art.effects_input(input.dice.view(), camera);
+        body_material.bind();
+        for d in &input.dice.dice {
+            self.props[12].draw(
+                Transform {
+                    translation: d.position,
+                    rotation: Quat::from_rotation_x(d.age * 7.)
+                        * Quat::from_rotation_y(d.age * 11.),
+                },
+                1.,
+                fullbright,
+            );
+        }
+        for p in &input.projectiles {
+            self.props[p.prop()].draw_frame(p.pose(), 1., fullbright, p.age as f32, true);
+        }
+        gl_use_material(&self.effect_material);
+        let mut vertices = Vec::new();
+        let mut triangle = |points: [Vec3; 3], color: Color| {
+            for position in points {
+                vertices.push(Vertex {
+                    position,
+                    uv: Vec2::splat(0.5),
+                    color: color.into(),
+                    normal: Vec4::ZERO,
+                });
+            }
+        };
+        for beam in &input.dice.beams {
+            let side = (camera - beam.b).cross(beam.b - beam.a).normalize_or_zero()
+                * if beam.kind == 1 { 4. } else { 1.8 };
+            let color = if beam.kind == 1 {
+                Color::new(1., 0.3, 0.06, 0.8)
+            } else {
+                Color::new(0.55, 0.75, 1., 0.9)
+            };
+            triangle([beam.a - side, beam.b - side, beam.b + side], color);
+            triangle([beam.a - side, beam.b + side, beam.a + side], color);
+        }
+        for t in &input.flight_trails {
+            let right = (camera - t.b).cross(t.b - t.a).normalize_or_zero() * 0.8;
+            let c = Color::new(t.color.r, t.color.g, t.color.b, t.life / 0.18 * 0.6);
+            triangle([t.a - right, t.b - right, t.b + right], c);
+            triangle([t.a - right, t.b + right, t.a + right], c);
+        }
+        if show_trail {
+            self.draw_electric_trail_input(&input.trail);
+            append_swing(&mut vertices, &input.trail, false);
+        }
+        for s in &input.sparks {
+            let right = (camera - s.position).cross(Vec3::Z).normalize_or_zero() * 2.5;
+            let up = Vec3::Z * 2.5;
+            let proximity = ((camera.distance(s.position) - 8.) / 32.).clamp(0., 1.);
+            let c = Color::new(
+                s.color.r,
+                s.color.g,
+                s.color.b,
+                (s.life * 3.).min(1.) * proximity,
+            );
+            let corners = [
+                s.position - right - up,
+                s.position + right - up,
+                s.position + right + up,
+                s.position - right + up,
+            ];
+            let uv = [vec2(0., 0.), vec2(1., 0.), vec2(1., 1.), vec2(0., 1.)];
+            for i in [0, 1, 2, 0, 2, 3] {
+                vertices.push(Vertex {
+                    position: corners[i],
+                    uv: uv[i],
+                    color: c.into(),
+                    normal: Vec4::ZERO,
+                });
+            }
+        }
+        if !vertices.is_empty() {
+            crate::sim_maps::count("imm_weapon_mesh", 1);
+            draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                indices: (0..vertices.len() as u16).collect(),
+                vertices,
+                texture: Some(self.spark_texture.clone()),
+            }));
+        }
+        self.heavy_art.draw_input(
+            input.heavy.view(), input.view_muzzle,
+            camera,
+            fullbright,
+            input.first_person,
+            body_material,
+        );
+        self.ice_art.draw_input(
+            input.ice.view(),
+            &self.ice_data,
+            input.jacks.view(),
+            camera,
+            fullbright,
+            body_material,
+        );
+        self.bomb_art.draw_input(
+            (input.bombs.view(), &self.bomb_data),
+            &input.projectiles,
+            &input.blasts,
             camera,
             fullbright,
             body_material,
@@ -2621,7 +3210,7 @@ pub(crate) fn test_actions_with_bones(bones: usize) -> Actions {
         };
         bones
     ];
-    let clips = (0..ACTION_CLIPS.len())
+    let clips: Vec<_> = (0..ACTION_CLIPS.len())
         .map(|i| Animation {
             frames: (0..[
                 9, 21, 21, 21, 21, 5, 17, 16, 16, 27, 18, 43, 1, 32, 5, 18, 12, 5, 16, 73,
@@ -2644,7 +3233,7 @@ pub(crate) fn test_actions_with_bones(bones: usize) -> Actions {
         })
         .collect();
     Actions {
-        clips,
+        clips: clips.into(),
         playing: None,
         selected: 0,
         pose: base.clone(),
@@ -3428,5 +4017,227 @@ mod tests {
         .unwrap();
         empty.validate().unwrap();
         assert_eq!(saved_json(&empty.migrated()), saved_json(&empty));
+    }
+}
+
+#[cfg(all(test, feature = "vita_renderer"))]
+mod prop_occurrence_tests {
+    use super::*;
+    use crate::character::skinning::overlap;
+    use crate::render_fx::test_support as ts;
+    #[derive(Clone, Copy, Debug)]
+    struct Call { pose: Transform, scale: f32, bright: bool, time: f32, looping: bool, opacity: f32 }
+    fn surface(frames: usize) -> tan::Surface {
+        let shape = |f: usize, n: usize| vec3(n as f32 + f as f32 * 0.5, (n * n) as f32 * 0.25, 1. + f as f32);
+        tan::Surface {
+            detail: Vec::new(), name: "s".into(),
+            uv: (0..4).map(|i| vec2(i as f32 * 0.25, 1. - i as f32 * 0.25)).collect(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            frames: (0..frames).map(|f| (0..4).map(|n| shape(f, n)).collect()).collect(),
+        }
+    }
+    fn prop(frames: usize, texture: u32) -> (Prop, Vec<std::rc::Rc<crate::render_fx::Surface>>) {
+        let base = ts::texture(texture);
+        let stage = crate::materials::Stage::default();
+        let keep = ts::register(&base, vec![(stage.clone(), vec![ts::texture(texture + 100)])], false);
+        // A second registered texture for a caller to swap in.
+        let swapped = ts::register(&ts::texture(texture + 300), vec![(stage, vec![ts::texture(texture + 400)])], false);
+        let model = tan::Model { surfaces: vec![surface(frames)], tags: Default::default(), tag_rotations: Default::default(), frame_time: 0.1 };
+        let meshes = model.surfaces.iter().map(|s| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices: s.uv.iter().map(|&uv| Vertex { position: Vec3::ZERO, uv, color: [255; 4], normal: Vec4::ZERO }).collect(),
+            indices: s.indices.clone(), texture: Some(base.clone()) })).collect();
+        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model: crate::assets::Parsed::Owned(model), scale: 1.25, rigid: Vec::new() }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
+    }
+    fn at(x: f32) -> Transform { Transform { translation: vec3(x, 2., 3.), rotation: Quat::from_rotation_z(x * 0.1) } }
+    #[test]
+    fn actor_cpu_rigid_prop_keeps_vertex_bits_and_animated_fallback() {
+        for frames in [1, 5] {
+            let (mut original, _) = prop(frames, 7100);
+            let (mut prepared, _) = prop(frames, 7100);
+            let g = Arc::get_mut(&mut prepared.geometry).unwrap();
+            g.rigid = rigid_prop_frames(&g.model, g.scale);
+            assert_eq!(g.rigid[0].is_some(), frames == 1);
+            for t in [-0., 0., 0.31, 99., f32::INFINITY] {
+                for looping in [false, true] {
+                    let a = original.animate(at(7.), 0.73, false, t, looping);
+                    let b = prepared.animate(at(7.), 0.73, false, t, looping);
+                    assert_eq!(a[0].vertices.len(), b[0].vertices.len());
+                    for (a, b) in a[0].vertices.iter().zip(&b[0].vertices) {
+                        assert_eq!(a.position.to_array().map(f32::to_bits), b.position.to_array().map(f32::to_bits));
+                        assert_eq!(a.normal.to_array().map(f32::to_bits), b.normal.to_array().map(f32::to_bits));
+                        assert_eq!(a.uv.to_array().map(f32::to_bits), b.uv.to_array().map(f32::to_bits));
+                        assert_eq!(a.color, b.color);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_frustum_box_holds_every_animated_vertex() {
+        let (mut p, _keep) = prop(5, 7100);
+        let model_box = p.bounds;
+        assert!(model_box.0.cmple(model_box.1).all());
+        for (i, time) in [0., 0.03, 0.17, 0.26, 0.41, 0.49, 0.77].into_iter().enumerate() {
+            let attachment = Transform { translation: vec3(i as f32 * 37. - 50., 9., -4.),
+                rotation: Quat::from_euler(EulerRot::XYZ, 0.3 * i as f32, -0.7, 1.1 * i as f32) };
+            for (scale, looping) in [(1., true), (0.4, false), (2.5, true)] {
+                let (lo, hi) = placed_box(p.bounds, p.geometry.scale * scale, attachment);
+                let meshes = p.meshes_at(attachment, scale, true, time, looping);
+                for v in meshes.iter().flat_map(|m| &m.vertices) {
+                    let slack = 1e-4 * (1. + v.position.abs().max_element());
+                    assert!(v.position.cmpge(lo - slack).all() && v.position.cmple(hi + slack).all(), "{:?} outside {lo:?}..{hi:?}", v.position);
+                }
+            }
+        }
+        // A cut draw leaves no stale vertices for an overlay such as draw_electric.
+        p.culled = true;
+        assert!(p.last_meshes().is_empty());
+        let _ = p.meshes_at(at(1.), 1., true, 0., true);
+        assert!(!p.culled && !p.last_meshes().is_empty(), "the next written draw clears the cut");
+    }
+    fn call(x: f32, time: f32, looping: bool) -> Call { Call { pose: at(x), scale: 1., bright: false, time, looping, opacity: 1. } }
+    fn with_arm<T>(on: bool, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<bool>);
+        impl Drop for Reset { fn drop(&mut self) { PROP_REUSE_TEST.with(|s| s.set(self.0)); } }
+        let _reset = Reset(PROP_REUSE_TEST.with(|s| s.replace(Some(on))));
+        run()
+    }
+    /// What each frame published, plus the vertices last written, for one arm on a fresh Prop.
+    fn run(on: bool, frames: &[Vec<Call>], between: impl Fn(usize, &mut Prop)) -> (Vec<ts::FrameSnapshot>, Vec<Vec<[u32; 3]>>, Prop) {
+        overlap::startup(2, false);
+        overlap::reset_publications();
+        ts::clear();
+        let (mut p, _keep) = prop(4, 7000);
+        let mut out = Vec::new();
+        let mut last = Vec::new();
+        with_arm(on, || {
+            for (index, calls) in frames.iter().enumerate() {
+                ts::begin_direct(vec3(0., -60., 15.), Vec3::Y, 4.5, crate::render_fx::Appearance::default());
+                crate::render_fx::retained::host_reset();
+                let mut frame = overlap::Frame::begin();
+                assert!(overlap::single_preparing());
+                for c in calls { crate::render_fx::with_skin_opacity(c.opacity, || p.draw_frame(c.pose, c.scale, c.bright, c.time, c.looping)); }
+                frame.dispatch();
+                frame.collect();
+                out.push(ts::snapshot());
+                last.push(p.last_meshes().iter().flat_map(|m| &m.vertices).map(|v| v.position.to_array().map(f32::to_bits)).collect());
+                drop(frame);
+                between(index, &mut p);
+            }
+        });
+        (out, last, p)
+    }
+    fn same_output(frames: &[Vec<Call>], between: impl Fn(usize, &mut Prop) + Copy) -> Prop {
+        let (off, off_last, _) = run(false, frames, between);
+        let (on, on_last, p) = run(true, frames, between);
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() { assert_eq!(a, b, "published frame {i}"); }
+        assert_eq!(off_last, on_last, "last written vertices");
+        p
+    }
+    #[test]
+    fn static_placements_publish_the_same_packets_and_skip_animation() {
+        let frames: Vec<_> = (0..8).map(|_| vec![call(1., 0., false), call(2., 0., false), call(3., 0., false)]).collect();
+        let p = same_output(&frames, |_, _| {});
+        assert_eq!(p.occurrences.entries.len(), 3);
+        assert!(p.occurrences.entries.iter().all(|e| !e.meshes.is_empty()), "every repeated placement got its copy");
+        assert_eq!(p.occurrences.last, Some(2));
+    }
+    #[test]
+    fn every_input_change_recomputes_exactly() {
+        let mut frames: Vec<Vec<Call>> = Vec::new();
+        for i in 0..4 { frames.push(vec![call(1., 0.25, true), call(2., 0.25, false)]); let _ = i; }
+        frames.push(vec![call(1.5, 0.25, true), call(2., 0.25, false)]); // pose
+        frames.push(vec![call(1.5, 0.25, true), call(2., 0.25, false)]);
+        frames.push(vec![call(1.5, 0.35, true), call(2., 0.25, false)]); // time, lerp factor
+        frames.push(vec![call(1.5, 0.35, true), Call { scale: 2., ..call(2., 0.25, false) }]); // scale
+        frames.push(vec![call(1.5, 0.35, true), Call { bright: true, ..call(2., 0.25, false) }]); // fullbright
+        frames.push(vec![call(1.5, 0.35, false), call(2., 0.25, false)]); // looping
+        frames.push(vec![call(2., 0.25, false), call(1.5, 0.35, false)]); // order
+        frames.push(vec![call(2., 0.25, false)]); // fewer draws
+        frames.push(vec![call(2., 0.25, false), call(1.5, 0.35, false), call(9., 0.1, true)]); // more draws
+        same_output(&frames, |_, _| {});
+    }
+    #[test]
+    fn a_finished_clamped_clip_stays_reused_while_its_clock_runs() {
+        let frames: Vec<_> = (0..6).map(|i| vec![call(1., 9. + i as f32, false)]).collect();
+        let p = same_output(&frames, |_, _| {});
+        assert!(!p.occurrences.entries[0].meshes.is_empty(), "the clamped frame repeated");
+        // A single-frame model ignores the clock even while it loops: q - p is zero.
+        let (single, _keep) = prop(1, 7500);
+        let [a, b] = [0.13_f32, 0.77].map(|time| surface_frame(&single.geometry.model.surfaces[0], 0.1, time, true));
+        assert_eq!((a.1, a.2), (b.1, b.2));
+        assert_ne!(a.0.fract().to_bits(), b.0.fract().to_bits());
+        let lerp = |f: f32| single.geometry.model.surfaces[0].frames[0][3].lerp(single.geometry.model.surfaces[0].frames[0][3], f).to_array().map(f32::to_bits);
+        assert_eq!(lerp(a.0.fract()), lerp(b.0.fract()));
+    }
+    #[test]
+    fn invisible_non_finite_and_over_bound_draws_stay_on_the_plain_path() {
+        let many: Vec<Call> = (0..PROP_OCCURRENCES + 3).map(|i| call(i as f32, 0.25, true)).collect();
+        let frames = vec![many.clone(), many.clone(), many.clone(), many,
+            vec![Call { scale: 0., ..call(1., 0.25, true) }], vec![call(0., 0.25, true)],
+            vec![call(0., f32::NAN, true)], vec![call(0., 0.25, true)], vec![call(0., f32::INFINITY, true)], vec![call(0., 0.25, true)]];
+        let p = same_output(&frames, |_, _| {});
+        assert_eq!(p.occurrences.entries.len(), PROP_OCCURRENCES);
+    }
+    #[test]
+    fn opaque_draw_after_a_faded_draw_at_the_same_key() {
+        // The faded draw reaches layer_passes, not the layer cache. If it updated the memo,
+        // the next opaque draw at its key would vouch for geometry the cache never saw.
+        let faded = |x: f32| Call { opacity: 0.75, ..call(x, 0.25, true) };
+        let frames = vec![vec![call(1., 0.25, true)], vec![call(1., 0.25, true)], vec![call(1., 0.25, true)],
+            vec![faded(2.)], vec![call(2., 0.25, true)], vec![call(2., 0.25, true)],
+            vec![faded(2.)], vec![call(2., 0.25, true)], vec![faded(3.)], vec![call(1., 0.25, true)]];
+        same_output(&frames, |_, _| {});
+    }
+    #[test]
+    fn a_faded_draw_leaves_the_memo_untouched_and_writes_the_plain_meshes() {
+        let opaque: Vec<_> = (0..3).map(|_| vec![call(1., 0.25, true)]).collect();
+        let (_, _, before) = run(true, &opaque, |_, _| {});
+        let mut frames = opaque.clone();
+        frames.push(vec![Call { opacity: 0.75, ..call(2., 0.25, true) }]);
+        let (_, _, after) = run(true, &frames, |_, _| {});
+        let (a, b) = (&before.occurrences.entries[0], &after.occurrences.entries[0]);
+        assert_eq!(a.pose, b.pose);
+        assert_eq!(a.frames, b.frames);
+        let positions = |e: &PropOccurrence| e.meshes[0].vertices.iter().map(|v| v.position.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+        assert_eq!(positions(a), positions(b));
+        assert_eq!(before.occurrences.last, Some(0));
+        assert_eq!(after.occurrences.last, None, "draw_electric must read the faded draw's plain meshes");
+    }
+    #[test]
+    fn caller_edits_through_meshes_at_reach_later_draws_in_both_arms() {
+        let frames: Vec<_> = (0..10).map(|_| vec![call(1., 0.25, true)]).collect();
+        let replacement = ts::texture(7300);
+        let p = same_output(&frames, |index, p| {
+            if index == 4 {
+                let meshes = p.meshes_at(at(5.), 1., true, 0.25, true);
+                meshes[0].vertices[0].uv = Vec2::new(-9., 9.);
+                meshes[0].texture = Some(replacement.clone());
+            }
+        });
+        assert_eq!(p.occurrences.entries.len(), 1, "the memo restarted after the caller's edit");
+        assert_eq!(p.last_meshes()[0].texture, Some(replacement));
+    }
+    #[test]
+    fn negative_control_a_changed_copy_stays_published_only_through_the_vouched_path() {
+        // The vouched path must really skip the compare: edit the copy behind it and see it stale.
+        let frames: Vec<_> = (0..6).map(|_| vec![call(1., 0.25, true)]).collect();
+        let (clean, _, _) = run(true, &frames, |_, _| {});
+        let (edited, _, _) = run(true, &frames, |index, p| {
+            if index == 3 { p.occurrences.entries[0].meshes[0].vertices[0].uv = Vec2::new(-7., 7.); }
+        });
+        assert_eq!(clean, edited, "skin_unchanged compared the mesh after all");
+        // The plain path publishes the same edit, so a stale copy is visible to the comparison.
+        let (plain, _, _) = run(false, &frames, |index, p| {
+            if index == 3 { p.meshes[0].indices.swap(0, 1); }
+        });
+        assert_ne!(plain, clean, "the comparison cannot see a change in the mesh");
+    }
+    #[test]
+    fn the_occurrence_memo_is_not_touched_with_the_lever_off() {
+        let frames: Vec<_> = (0..4).map(|_| vec![call(1., 0.25, true), call(2., 0.25, true)]).collect();
+        let (_, _, p) = run(false, &frames, |_, _| {});
+        assert!(p.occurrences.entries.is_empty() && p.occurrences.last.is_none());
     }
 }

@@ -382,8 +382,14 @@ impl Encounter {
         self.saved.wave_count += 1;
     }
 }
+impl Encounter {
+}
+
 impl LevelController for Encounter {
-    fn particles(&self, steam: &mut crate::particles::Steam) {
+    fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
+        visit(&mut self.data.arena);
+    }
+    fn particles(&self, steam: &mut crate::particles::SteamSim) {
         // The reward scene draws this altar itself. Its placed copy must never
         // emit as ambient scenery, including before the reward and after pickup.
         if let Some(id) = self.data.eye_altar {
@@ -570,6 +576,9 @@ impl LevelController for Encounter {
     }
     fn checkpoint_written(&mut self) {
         self.saved.checkpoint = false;
+    }
+    fn checkpoint_failed(&mut self) {
+        self.saved.checkpoint = true;
     }
     fn advance(
         &mut self,

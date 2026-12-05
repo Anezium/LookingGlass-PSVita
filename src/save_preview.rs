@@ -9,12 +9,11 @@ pub struct Preview {
     jpeg: Vec<u8>,
 }
 impl Preview {
-    fn encode(frame: Image) -> Result<Self> {
+    fn encode_oriented(frame: Image, flip: bool) -> Result<Self> {
         let mut pixels =
             image::RgbaImage::from_raw(frame.width.into(), frame.height.into(), frame.bytes)
                 .context("Invalid preview frame")?;
-        // OpenGL texture readback starts with the bottom row.
-        image::imageops::flip_vertical_in_place(&mut pixels);
+        if flip { image::imageops::flip_vertical_in_place(&mut pixels); }
         let small = image::DynamicImage::ImageRgba8(pixels)
             .resize(320, 240, image::imageops::FilterType::Triangle)
             .to_rgb8();
@@ -27,6 +26,10 @@ impl Preview {
         )?;
         ensure!(jpeg.len() <= MAX_BYTES, "Preview is too large");
         Ok(Self { jpeg })
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(color: Color) -> Self {
+        Readback::fixture(color).encode().unwrap()
     }
     pub fn from_value(value: serde_json::Value) -> Option<Self> {
         serde_json::from_value::<Self>(value)
@@ -48,9 +51,53 @@ impl Preview {
     }
     pub fn texture(&self) -> Option<Texture2D> {
         let image = self.image().ok()?;
-        let texture = Texture2D::from_rgba8(image.width() as u16, image.height() as u16, &image);
+        let texture =
+            crate::texture::upload_rgba8(image.width() as u16, image.height() as u16, &image);
         texture.set_filter(FilterMode::Linear);
         Some(texture)
+    }
+}
+
+// grab_screen copies the DEFAULT framebuffer with glCopyTexImage2D (VitaGL
+// glReadPixels + glTexImage2D). get_texture_data reads that copy through an FBO.
+// With the pinned HAVE_UNFLIPPED_FBOS driver these two bottom-up readbacks
+// cancel: the resulting bytes are already top-down. Capture is AFTER present_3d,
+// so the scaled target's shader V correction has already happened. Scale does
+// not enter this decision. Desktop's ordinary GL copy/read convention is kept.
+#[cfg(any(test, all(target_os = "vita", feature = "vita_renderer")))]
+fn flip_readback(vita: bool, setting: &str) -> bool {
+    !vita || setting == "off"
+}
+
+/// Owned CPU pixels and their orientation. The GL texture stays with the frame.
+pub(crate) struct Readback {
+    frame: Image,
+    flip: bool,
+}
+
+impl Readback {
+    fn new(frame: Image) -> Self {
+        #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+        let flip = flip_readback(true, &crate::render::vita_renderer::config().preview_flip);
+        #[cfg(not(all(target_os = "vita", feature = "vita_renderer")))]
+        let flip = true;
+        Self { frame, flip }
+    }
+
+    pub(crate) fn encode(self) -> Option<Preview> {
+        Preview::encode_oriented(self.frame, self.flip)
+            .map_err(|error| eprintln!("Save preview unavailable: {error:#}"))
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(color: Color) -> Self {
+        Self::new(Image::gen_image_color(32, 24, color))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(frame: Image, flip: bool) -> Self {
+        Self { frame, flip }
     }
 }
 
@@ -66,12 +113,12 @@ pub async fn check(assets: &mut crate::assets::Assets) -> Result<()> {
         save::{Campaign, Game, Level, Slot, Store, View},
     };
     use std::{collections::BTreeMap, fs, path::Path};
-    let mut scene = crate::render::Scene::load(assets, "skool1")?;
+    let crate::render::Loaded { mut scene, mut world } = crate::render::Scene::load(assets, "skool1")?;
     let mut interactions = crate::interaction::Interactions::load(&scene.map)?;
     interactions.set_entry(assets, &scene.map, "skool1", None)?;
-    interactions.sync(&mut scene.world);
+    interactions.sync(&mut world);
     let (spawn, yaw) = crate::interaction::spawn(&scene.map, None);
-    let player = Player::spawn(&scene.world, spawn).context("Preview fixture spawn obstructed")?;
+    let player = Player::spawn(&world, spawn).context("Preview fixture spawn obstructed")?;
     let mut alice = crate::character::Character::load(assets)?;
     alice.reset(&player, yaw);
     let npcs = crate::npc::Npcs::load(assets, &scene.map, "skool1", None, false, false)?;
@@ -111,11 +158,12 @@ pub async fn check(assets: &mut crate::assets::Assets) -> Result<()> {
     let fingerprint = assets.fingerprint()?;
     let store = Store::new(root.into(), fingerprint.clone());
     let mut frame = Frame::default();
+    let mut throttle = crate::frame_profile::PreviewThrottle::default();
     let mut previews = Vec::new();
     for (index, turn) in [0_f32, 1.2].into_iter().enumerate() {
         clear_background(BLACK);
         let direction = vec3((yaw + turn).cos(), (yaw + turn).sin(), 0.);
-        set_camera(&Camera3D {
+        let camera = Camera3D {
             position: player.eye(),
             target: player.eye() + direction,
             up: Vec3::Z,
@@ -123,11 +171,21 @@ pub async fn check(assets: &mut crate::assets::Assets) -> Result<()> {
             z_near: 2.,
             z_far: 30000.,
             ..Default::default()
-        });
-        scene.draw(player.eye(), 0., false, false, &interactions.transforms());
-        crate::render::depth_read_only(|| {
-            scene.draw(player.eye(), 0., false, true, &interactions.transforms())
-        });
+        };
+        set_camera(&camera);
+        // Non-village maps now use retained draws too; initialize the same view
+        // and alpha scheduler as gameplay before capturing the clean frame.
+        scene.begin_fx_view(&camera, 0., false, true);
+        let transforms = interactions.transforms();
+        scene.draw(player.eye(), 0., false, false, &transforms);
+        if scene.retained_active() {
+            scene.draw(player.eye(), 0., false, true, &transforms);
+        } else {
+            crate::render::depth_read_only(|| scene.draw(player.eye(), 0., false, true, &transforms));
+        }
+        scene.finish_fx(true);
+        throttle.advance_frame();
+        ensure!(throttle.capture_requested(crate::frame_profile::Mode::Full, true, true), "Save/menu request did not force a preview");
         frame.update();
         let preview = frame.preview().context("No clean frame captured")?;
         set_default_camera();
@@ -142,6 +200,8 @@ pub async fn check(assets: &mut crate::assets::Assets) -> Result<()> {
             .save(format!("private/save-preview-view-{index}.png"))?;
         previews.push(preview);
         next_frame().await;
+        throttle.advance_frame();
+        ensure!(!throttle.capture_requested(crate::frame_profile::Mode::Full, true, false), "Normal play captured again too soon");
     }
     ensure!(
         previews[0].jpeg != previews[1].jpeg,
@@ -205,6 +265,7 @@ pub async fn check(assets: &mut crate::assets::Assets) -> Result<()> {
     Ok(())
 }
 impl Frame {
+    pub fn has_frame(&self) -> bool { self.texture.is_some() }
     pub fn clear(&mut self) {
         self.texture = None;
     }
@@ -215,7 +276,16 @@ impl Frame {
             return;
         }
         unsafe {
-            get_internal_gl().flush();
+            {
+                #[cfg(target_os = "vita")]
+                crate::frame_profile::flush_boundary("flush_save_preview");
+                #[cfg(target_os = "vita")]
+                let _flush_profile = crate::frame_profile::span("gl_flush");
+                #[cfg(target_os = "vita")]
+                let _flush_site_profile = crate::frame_profile::span("flush_save_preview");
+
+                get_internal_gl().flush();
+            }
         }
         if self
             .texture
@@ -226,20 +296,51 @@ impl Frame {
                 w as u16, h as u16, BLACK,
             )));
         }
-        self.texture.as_ref().unwrap().grab_screen();
+        {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("save_grab_screen");
+            self.texture.as_ref().unwrap().grab_screen();
+        }
     }
     pub fn preview(&self) -> Option<Preview> {
-        Preview::encode(self.texture.as_ref()?.get_texture_data())
-            .map_err(|e| {
-                eprintln!("Save preview unavailable: {e:#}");
-            })
-            .ok()
+        self.readback().and_then(Readback::encode)
+    }
+
+    pub(crate) fn readback(&self) -> Option<Readback> {
+        Some(Readback::new(self.texture.as_ref()?.get_texture_data()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vita_double_readback_is_upright_at_every_scale_and_off_restores_j10() {
+        for scale in [0.25, 0.5, 0.75, 1.] {
+            for vita in [false, true] {
+                for setting in ["auto", "on", "off"] {
+                    // Upright default framebuffer: red top, blue bottom. GL
+                    // texture readback is bottom-up on desktop; the pinned
+                    // Vita copy/read pair has already canceled its inversions.
+                    let mut source = image::RgbaImage::new(64, 48);
+                    for (x, y, pixel) in source.enumerate_pixels_mut() {
+                        *pixel = image::Rgba(if y < 24 { [255,0,0,255] } else { [0,0,255,255] });
+                        let _ = x;
+                    }
+                    if !vita { image::imageops::flip_vertical_in_place(&mut source); }
+                    let preview = Preview::encode_oriented(Image {
+                        width: 64, height: 48, bytes: source.into_raw(),
+                    }, flip_readback(vita, setting)).unwrap();
+                    let decoded = preview.image().unwrap();
+                    let top = decoded.get_pixel(10, 5);
+                    let bottom = decoded.get_pixel(10, decoded.height()-6);
+                    let legacy_inverted = vita && setting == "off";
+                    assert!(top[if legacy_inverted {2} else {0}] > 240, "scale={scale} vita={vita} setting={setting}");
+                    assert!(bottom[if legacy_inverted {0} else {2}] > 240);
+                }
+            }
+        }
+    }
     #[test]
     fn preview_preserves_aspect_and_corrects_gl_orientation() {
         let mut bytes = Vec::new();
@@ -252,11 +353,12 @@ mod tests {
                 });
             }
         }
-        let preview = Preview::encode(Image {
+        let preview = Readback::new(Image {
             width: 640,
             height: 360,
             bytes,
         })
+        .encode()
         .unwrap();
         let saved = serde_json::to_value(&preview).unwrap();
         let decoded = Preview::from_value(saved).unwrap().image().unwrap();

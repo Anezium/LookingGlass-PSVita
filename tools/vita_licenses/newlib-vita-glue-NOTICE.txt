@@ -1,0 +1,80 @@
+PS Vita glue in newlib/libc/sys/vita
+====================================
+
+Measured in the source tree of https://github.com/vitasdk/newlib at
+64aa7aa33d4f380451a1f100d19589226cdad334, the revision of the VitaSDK build of
+2026-08-25 that this release links. The newlib core files are covered by
+COPYING.NEWLIB and COPYING.LIBGLOSS, shipped beside this notice. The Vita glue
+is a fork addition: it is not in upstream newlib.
+
+Files with an MIT-style notice in the source
+--------------------------------------------
+
+The release link loads objects compiled from twelve libc/sys/vita source files.
+Seven of them carry this notice, with these copyright lines:
+
+  dirent.c       Copyright (C) 2016, David "Davee" Morgan
+  clock.c        Copyright (C) 2019, Martin Larralde
+  error.c        Copyright (C) 2017, David "Davee" Morgan
+                 Copyright (C) 2018, Sunguk Lee
+  fs.c           Copyright (C) 2021, vitasdk
+  getentropy.c   Copyright (C) 2021, vitasdk
+  lcltime_r.c    Copyright (C) 2019, Martin Larralde
+  sysconf.c      Copyright (C) 2022, vitasdk
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+Files with no licence notice in the source
+------------------------------------------
+
+Five further linked files carry no copyright or licence statement at that
+revision:
+
+  io.c, mlock.c, sbrk.c, syscalls.c, threading.c
+
+They were added to the fork in 2015-2016: syscalls.c in Ilya Zhuravlev's first
+Vita commit, sbrk.c, mlock.c and threading.c in his next commits, and io.c by
+Yifan Lu. They were later changed by Ilya Zhuravlev, Ivan Epifanov, Francisco
+José García García, Davee, Glenn Anderson, Sergi Granell, Yifan Lu and others.
+They are not named in COPYING.NEWLIB. Its preamble says that, unless a file
+states otherwise, the notices it lists apply to the contents of the newlib
+subdirectory; whether that applies to these files is a legal question that this
+notice does not resolve. No separate written permission from these authors is
+recorded in this repository.
+
+Newlib's maintainer stated on the public mailing list that files in the newlib
+directory without a notice default to the Red Hat 3-clause BSD text (Jeff
+Johnston, 25 June 2014,
+https://sourceware.org/pipermail/newlib/2014/011490.html). That statement
+concerns upstream newlib; the Vita glue was added to the vitasdk fork, and no
+VitaSDK statement applying it to these five files was found.
+
+crt0.c
+------
+
+crt0.c carries this attribution and no licence text:
+
+  Code below is based on the PSPSDK implementation
+  Copyright (c) 2005 Marcus R. Brown <mrbrown@ocgnet.org>
+
+The release does not claim a licence for the five unnotified files or for the
+PSPSDK-derived part of crt0.c. The authors recorded in the public Git history of
+https://github.com/vitasdk/newlib are credited in the CREDITS section of
+THIRD_PARTY_NOTICES-vita.txt and in CREDITS.txt; that credit is an attribution,
+not a licence grant.

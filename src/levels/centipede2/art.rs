@@ -1,3 +1,4 @@
+use crate::mesh::Mesh;
 use super::*;
 use crate::{npc::Puppet, particles::Attached, weapons::Prop};
 use std::collections::BTreeMap;
@@ -24,7 +25,7 @@ impl Art {
                     name,
                     &rig.clips.keys().map(String::as_str).collect::<Vec<_>>(),
                     &specs,
-                )?,
+                ).map(|p| if name == "c_cheshire" { p.with_afterimages() } else { p })?,
             );
         }
         actors
@@ -34,7 +35,7 @@ impl Art {
         let path = crate::texture::resolve(a, "acid_splat_decal", &specs)
             .context("Missing acid impact material")?;
         let image = crate::texture::decode(a, &path)?;
-        let mark = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+        let mark = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         Ok(Self {
             ui: crate::ui::Ui::load(a)?,
             actors,
@@ -243,7 +244,7 @@ impl LevelArt for Art {
             }
             for s in &b.shots {
                 if let Some(end) = s.ended {
-                    if s.normal.length_squared() < 0.9 {
+                    if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) || s.normal.length_squared() < 0.9 {
                         continue;
                     }
                     let radius = if s.fragment { 16. } else { 24. };
@@ -251,7 +252,7 @@ impl LevelArt for Art {
                     let y = s.normal.cross(x);
                     let center = s.at - s.normal * (if s.fragment { 8. } else { 16. } - 0.25);
                     let alpha = (1. - (s.age - end)).clamp(0., 1.);
-                    let mesh = Mesh {
+                    let mesh = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                         vertices: [
                             (center - x - y, vec2(0., 0.)),
                             (center + x - y, vec2(1., 0.)),
@@ -262,11 +263,14 @@ impl LevelArt for Art {
                         .to_vec(),
                         indices: vec![0, 1, 2, 0, 2, 3],
                         texture: Some(self.mark.clone()),
-                    };
-                    crate::render_fx::skin_effect(&mesh, o.saved.clock, alpha);
+                    });
+                    crate::render_fx::skin_decal(&mesh, o.saved.clock, alpha);
                 }
             }
         }
+    }
+    fn hud_capture_source(&self) -> Option<crate::level::HudSource> {
+        Some(crate::level::HudSource { resource: self.ui.resource_id(), capture: capture_hud })
     }
     fn hud(&mut self, l: &dyn LevelController) {
         let o = l.downcast_ref::<Centipede>().unwrap();
@@ -284,5 +288,20 @@ impl LevelArt for Art {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+fn capture_hud(
+    l: &dyn LevelController,
+    _view: crate::level::HudCaptureView,
+    paint: &mut crate::render_snapshot::Painter<'_>,
+) {
+    let o = l.downcast_ref::<Centipede>().unwrap();
+    if o.saved.phase == Phase::Fight && o.saved.battle.hits < 6 {
+        // Each of the six accepted weak-point reactions advances the fight.
+        paint.boss(
+            "CENTIPEDE",
+            (6 - o.saved.battle.hits) as f32 / 6.,
+        );
     }
 }

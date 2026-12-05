@@ -249,21 +249,41 @@ pub fn load_visit(
     difficulty: Difficulty,
     play_entry: bool,
 ) -> Result<Loaded> {
-    let mut map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)
+    crate::loading_screen::run_ready(load_visit_async(assets, name, entry, cached, difficulty, play_entry, false))
+}
+
+/// `load_visit` with its two stage boundaries open to a loading frame.
+pub async fn load_visit_async(
+    assets: &mut Assets,
+    name: &str,
+    entry: Option<&str>,
+    cached: Option<&Level>,
+    difficulty: Difficulty,
+    play_entry: bool,
+    install_voices: bool,
+) -> Result<Loaded> {
+    let mut timing = crate::startup::Phase::new("campaign_map_load");
+    let bytes = assets.read(&format!("maps/{name}.bsp"))?;
+    timing.mark("bsp_read");
+    let mut map = Bsp::parse(&bytes)
         .with_context(|| format!("Loading {name}"))?;
+    drop(bytes);
+    timing.mark("bsp_parse");
     map.difficulty = difficulty;
     let mut world = World::from_bsp(&map)?;
+    timing.mark("collision_world");
+    crate::loading_screen::between("collision_world").await;
     save::validate_entry(&map, entry)?;
     let (mut interactions, mut story, hints) = if let Some(saved) = cached {
         let mut saved = saved.clone();
         saved.entry = entry.map(str::to_owned);
-        saved.restore_logic(assets, &map)?
+        saved.restore_logic_with_voices(assets, &map, install_voices, Some(&world))?
     } else {
         let mut i = Interactions::load(&map)?;
-        i.set_entry(assets, &map, name, entry)?;
+        i.set_entry_with_player(assets, &map, name, entry, Some(&world))?;
         (
             i,
-            Story::load(assets, name),
+            Story::load_with_voices(assets, name, install_voices),
             Hints::load(assets, &map, name)?,
         )
     };
@@ -271,6 +291,8 @@ pub fn load_visit(
         interactions.entry_story(&mut story);
     }
     interactions.sync(&mut world);
+    timing.mark("entities_logic_story");
+    crate::loading_screen::between("entities_logic_story").await;
     Ok(Loaded {
         map,
         world,
@@ -317,11 +339,24 @@ pub fn arrive(
     exit: &Exit,
     strict: bool,
 ) -> Result<NextVisit> {
+    crate::loading_screen::run_ready(arrive_async(assets, stats, ledger, leaving, exit, strict, false))
+}
+
+/// `arrive` with `load_visit`'s stage boundaries open to a loading frame.
+pub async fn arrive_async(
+    assets: &mut Assets,
+    stats: &mut Stats,
+    ledger: &mut Campaign,
+    leaving: Level,
+    exit: &Exit,
+    strict: bool,
+    install_voices: bool,
+) -> Result<NextVisit> {
     let (name, entry) = (exit.0.as_str(), exit.1.as_deref());
     let key = save::visit_key(name, entry);
     let cached = ledger.levels.get(&key).cloned();
-    let loaded = load_visit(assets, name, entry, cached.as_ref(), stats.difficulty, true)?;
-    let (eye, yaw) = interaction::spawn(&loaded.map, entry);
+    let loaded = load_visit_async(assets, name, entry, cached.as_ref(), stats.difficulty, true, install_voices).await?;
+    let (eye, yaw) = interaction::spawn_with_static(&loaded.map, entry, Some(loaded.world.audio_geometry()));
     let player = clear_entrance(&loaded.world, eye, &key)?;
     ledger.completed.insert(leaving.key());
     ledger.levels.insert(leaving.key(), leaving);

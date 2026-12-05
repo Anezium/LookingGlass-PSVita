@@ -10,6 +10,7 @@ pub struct Target {
     pub half: Vec3,
 }
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), derive(serde::Serialize))]
 pub struct Hit {
     pub id: usize,
     pub damage: f32,
@@ -18,6 +19,7 @@ pub struct Hit {
     pub knockback: Vec3,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), derive(serde::Serialize))]
 pub enum DamageKind {
     Other,
     Blunderbuss,
@@ -68,6 +70,8 @@ impl Recoil {
         }
     }
     pub fn step(&mut self, dt: f32, world: &World, body: Target) -> Vec3 {
+        let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
+    let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         if dt <= 0. { return Vec3::ZERO; }
         for push in &world.traversal.actor_pushes {
             if push.enabled && push.volume.touches(body.center, body.center + self.velocity * dt, body.half) {
@@ -100,6 +104,7 @@ pub fn contact(ctx: &Context<'_>, start: Vec3, end: Vec3, radius: f32) -> Option
     contact_box(ctx, start, end, Vec3::splat(radius))
 }
 pub fn contact_box(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Option<(usize, f32)> {
+    let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
     let candidate = ctx
         .targets
         .iter()
@@ -182,6 +187,7 @@ pub struct Timing {
     pub death: f32,
 }
 #[derive(Default)]
+#[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), derive(serde::Serialize))]
 pub struct Feedback {
     pub will_drain: f32,
     pub cue_sounds: Vec<(String, Vec3)>,
@@ -215,8 +221,31 @@ pub struct Opponents {
     pub summon: Option<Target>,
     pub demon: bool,
 }
+/// Same Alice-then-summon order as `bodies`, with no heap work in the opt-in arm.
+pub(crate) enum ThinkBodies {
+    Heap(Vec<Target>),
+    Stack([Target; 2], usize),
+}
+impl std::ops::Deref for ThinkBodies {
+    type Target = [Target];
+    fn deref(&self) -> &[Target] {
+        match self { Self::Heap(v) => v, Self::Stack(v, n) => &v[..*n] }
+    }
+}
 impl Opponents {
+    pub(crate) fn think_bodies(&self, eye: Vec3) -> ThinkBodies {
+        if !crate::sim_maps::npc_target_stack() { return ThinkBodies::Heap(self.bodies(eye)); }
+        let alice = Target {
+            id: crate::dice::ALICE,
+            center: eye - Vec3::Z * 20.,
+            half: crate::collision::PLAYER_HALF,
+        };
+        crate::sim_maps::count("opponent_body_stack_calls", 1);
+        ThinkBodies::Stack([alice, self.summon.unwrap_or(alice)], 1 + usize::from(self.summon.is_some()))
+    }
     pub fn bodies(&self, eye: Vec3) -> Vec<Target> {
+        crate::sim_maps::count("opponent_body_vec_allocations", 1);
+        crate::sim_maps::count("opponent_body_vec_reallocations", u64::from(self.summon.is_some()));
         let mut bodies = vec![Target {
             id: crate::dice::ALICE,
             center: eye - Vec3::Z * 20.,
@@ -233,13 +262,19 @@ impl Opponents {
         notarget: bool,
         committed: bool,
     ) -> (Vec3, bool, usize) {
+        crate::sim_maps::count("opponent_aim_calls", 1);
         if self.summon.is_none() {
             self.demon = false;
         }
         if !committed && !self.demon {
             if let Some(d) = self.summon {
+                crate::sim_maps::count("opponent_summon_sight_requests", 1);
                 let distance = from.distance_squared(d.center);
-                let sight = world.sweep(from, d.center, Vec3::splat(0.5));
+                let candidate = distance < 1200_f32.powi(2)
+                    && (notarget || distance < from.distance_squared(eye));
+                let sight = if !crate::sim_maps::npc_sight_candidates() || candidate {
+                    world.npc_sight(from, d.center)
+                } else { crate::collision::Trace::default() };
                 if distance < 1200_f32.powi(2)
                     && (notarget || distance < from.distance_squared(eye))
                     && !sight.start_solid
@@ -493,6 +528,8 @@ impl Guard {
             .retain_mut(|s| s.advance(dt, world, &bodies, out));
         // Authored actor starts can sit above the floor; settle with a swept body,
         // including after a platform moves away, instead of firing while suspended.
+        let _gravity_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
+        let _npc_gravity = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         self.falling = (self.falling + 800. * dt).min(800.);
         let body = self.target(0);
         let down = world.sweep(
@@ -506,6 +543,8 @@ impl Guard {
         if down.start_solid || down.fraction < 1. {
             self.falling = 0.;
         }
+        drop(_npc_gravity);
+        drop(_gravity_category);
         if self.state == State::Dead {
             if self.cut {
                 let recipe = timing
@@ -572,6 +611,7 @@ impl Guard {
                 };
         // Distant actors should not trace across the entire level at 120 Hz.
         let visible = aware && {
+            let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
             let sight = world.sweep(self.target(0).center, eye, Vec3::splat(0.5));
             !sight.start_solid && sight.fraction >= 1.
         };
@@ -595,6 +635,7 @@ impl Guard {
             State::Alert if self.time >= timing.alert => self.set_state(State::Chase),
             State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
             State::Attack => {
+                let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
                 if !self.hit && self.time >= timing.hit {
                     self.hit = true;
                     if self.ranged && visible {
@@ -656,6 +697,7 @@ pub struct Bolt {
 }
 impl Bolt {
     fn advance(&mut self, dt: f32, world: &World, targets: &[Target], out: &mut Feedback) -> bool {
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
         let next = self.position + self.direction * 700. * dt;
         if let Some((id, _)) = contact(&Context { world, targets }, self.position, next, 8.) {
             out.strike(id, 7., self.direction * 150., DamageKind::Electric);
@@ -685,18 +727,27 @@ pub(crate) fn walk_body_liquids(
     half: Vec3,
     allowed: i32,
 ) -> Vec3 {
+    walk_body_with_navigation(world, feet, delta, half, allowed, None)
+}
+
+fn walk_body_with_navigation(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    mut nav: Option<&mut crate::collision::NavSweepCache>,
+) -> Vec3 {
+    let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let up = world.sweep(center, center + lift, half);
+    let up = world.sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return feet;
     }
     let raised = center.lerp(center + lift, up.fraction);
-    let across = world.sweep(raised, raised + delta, half);
-    if across.start_solid || across.fraction < 1. {
+    if world.sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
         return feet;
     }
-    let down = world.sweep(raised + delta, raised + delta - Vec3::Z * 34., half);
+    let down = world.sweep_with_navigation(
+        raised + delta, raised + delta - Vec3::Z * 34., half, nav.as_deref_mut(),
+    );
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
         return feet;
     }
@@ -706,7 +757,9 @@ pub(crate) fn walk_body_liquids(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = world.sweep(p, p - Vec3::Z * 18., Vec3::ZERO);
+            let support = world.sweep_with_navigation(
+                p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
+            );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
                 return feet;
             }

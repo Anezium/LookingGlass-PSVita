@@ -55,12 +55,79 @@ pub struct SkinVertex {
 }
 pub struct Surface {
     pub name: String,
+    cpu: std::sync::Arc<SkinSurface>,
+}
+/// Load-time CPU data, shared by owning handles; it contains no render resources.
+pub struct SkinSurface {
+    #[cfg(feature="vita_renderer")]
+    pub(crate) gpu_ant: bool,
+    #[cfg(feature="vita_renderer")]
+    pub(crate) stored_normals: Vec<Vec3>,
     pub vertices: Vec<SkinVertex>,
     pub indices: Vec<u16>,
+    pub bind_vertices: Vec<Vertex>,
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) used_bones: Vec<usize>,
 }
+impl Surface {
+    pub(crate) fn new(name: String, vertices: Vec<SkinVertex>, indices: Vec<u16>) -> Self {
+        #[cfg(feature = "vita_renderer")]
+        let used_bones = {
+            // Include zero-weight entries too: the exact kernel still evaluates them.
+            let mut bones = vertices.iter().flat_map(|v| v.weights.iter().map(|w| w.bone)).collect::<Vec<_>>();
+            bones.sort_unstable(); bones.dedup(); bones
+        };
+        let bind_vertices = vertices.iter().map(|v| Vertex {
+            position: Vec3::ZERO, uv: v.uv, normal: Vec4::ZERO, color: [255; 4],
+        }).collect();
+        Self { name, cpu: std::sync::Arc::new(SkinSurface { vertices, indices, bind_vertices,
+            #[cfg(feature="vita_renderer")] gpu_ant: false,
+            #[cfg(feature="vita_renderer")] stored_normals: Vec::new(),
+            #[cfg(feature = "vita_renderer")] used_bones }) }
+    }
+    #[cfg(feature="vita_renderer")]
+    pub(crate) fn mark_gpu_ant(&mut self) { std::sync::Arc::get_mut(&mut self.cpu).expect("unshared load-time surface").gpu_ant=true; }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn topology_token(&self) -> std::sync::Weak<SkinSurface> { std::sync::Arc::downgrade(&self.cpu) }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn matches_topology_token(&self, proof: &std::sync::Weak<SkinSurface>) -> bool {
+        proof.as_ptr() == std::sync::Arc::as_ptr(&self.cpu)
+    }
+    pub(crate) fn cpu(&self) -> std::sync::Arc<SkinSurface> { self.cpu.clone() }
+    pub(crate) fn shares_cpu(&self, cpu: &std::sync::Arc<SkinSurface>) -> bool {
+        std::sync::Arc::ptr_eq(&self.cpu, cpu)
+    }
+}
+impl std::ops::Deref for Surface {
+    type Target = SkinSurface;
+    fn deref(&self) -> &Self::Target { &self.cpu }
+}
+#[cfg(feature = "vita_renderer")]
+pub(crate) struct CullBox {
+    pub bone: usize,
+    pub center: Vec3,
+    pub half: Vec3,
+    pub max_abs: f32,
+}
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn prepare_cull_boxes(bounds: &[(Vec3, Vec3)]) -> Option<Vec<CullBox>> {
+    let mut boxes = Vec::new();
+    for (bone, &(lo, hi)) in bounds.iter().enumerate() {
+        if lo == Vec3::splat(f32::INFINITY) && hi == Vec3::splat(f32::NEG_INFINITY) { continue; }
+        if !(lo.is_finite() && hi.is_finite()) { return None; }
+        boxes.push(CullBox { bone, center: lo * 0.5 + hi * 0.5,
+            half: (hi * 0.5 - lo * 0.5).abs(), max_abs: lo.abs().max(hi.abs()).max_element() });
+    }
+    Some(boxes)
+}
+
 pub struct Skeleton {
     pub bones: Vec<Bone>,
     pub surfaces: Vec<Surface>,
+    /// Bone-local boxes of positive offsets; their transformed union encloses skin.
+    pub skin_bounds: Vec<(Vec3, Vec3)>,
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) cull_boxes: Option<Vec<CullBox>>,
 }
 
 impl Skeleton {
@@ -124,9 +191,15 @@ impl Skeleton {
                 indices.push(b.count(p + ot + j * 4, nv - 1)? as u16);
             }
             let mut vertices = Vec::with_capacity(nv);
+            #[cfg(feature="vita_renderer")]
+            let mut stored_normals = Vec::with_capacity(nv);
             let mut v = p + ov;
             for _ in 0..nv {
-                b.vec3(v)?; // Stored normals are not needed: animated normals are rebuilt.
+                let stored_normal = b.vec3(v)?;
+                #[cfg(feature="vita_renderer")]
+                stored_normals.push(stored_normal);
+                #[cfg(not(feature="vita_renderer"))]
+                let _ = stored_normal;
                 let uv = vec2(b.float(v + 12)?, b.float(v + 16)?);
                 let nw = b.count(v + 20, nb)?;
                 ensure!(
@@ -162,15 +235,27 @@ impl Skeleton {
                 vertices.push(SkinVertex { uv, weights });
             }
             ensure!(v == p + oc, "Unexpected vertex payload size");
-            surfaces.push(Surface {
-                name,
-                vertices,
-                indices,
-            });
+            let surface = Surface::new(name, vertices, indices);
+            #[cfg(feature="vita_renderer")]
+            let surface = { let mut surface=surface; std::sync::Arc::get_mut(&mut surface.cpu).unwrap().stored_normals=stored_normals; surface };
+            surfaces.push(surface);
             p += end;
         }
         ensure!(p == data.len(), "Unexpected trailing skeleton data");
-        Ok(Self { bones, surfaces })
+        // Adapted from NextOs-Ports/Looking-Glass-NextOS 51b6224 (felc18-blip).
+        let mut skin_bounds = vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); nb];
+        for w in surfaces.iter().flat_map(|s| &s.vertices).flat_map(|v| &v.weights) {
+            if w.amount > 0. {
+                let (lo, hi) = &mut skin_bounds[w.bone];
+                *lo = lo.min(w.offset);
+                *hi = hi.max(w.offset);
+            }
+        }
+        #[cfg(feature = "vita_renderer")]
+        let cull_boxes = crate::render::vita_renderer::config().actor_cpu_fast
+            .then(|| prepare_cull_boxes(&skin_bounds)).flatten();
+        Ok(Self { bones, surfaces, skin_bounds,
+            #[cfg(feature = "vita_renderer")] cull_boxes })
     }
     /// Flags bones that are unskinned attachment tags: named `tag_*` and carrying
     /// no skin weight. Only these may store a non-unit packed rotation
@@ -192,6 +277,7 @@ impl Skeleton {
             .collect()
     }
     pub fn global_pose(&self, local: &[Transform]) -> Vec<Transform> {
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Animation);
         let mut world: Vec<Transform> = Vec::with_capacity(self.bones.len());
         for (bone, &pose) in self.bones.iter().zip(local) {
             world.push(match bone.parent {
@@ -226,6 +312,40 @@ pub(crate) fn scale_pose(skeleton: &Skeleton, pose: &mut [Transform], roots: &[(
         }
     }
     scales
+}
+
+/// `scale_pose(skeleton, global_pose(animation.sample(time, looping)), roots)[bone]`, built
+/// along the bone's parent chain only. Each chain bone goes through the same blend,
+/// composition and subtree-scale operations in the same order, so the result has the same bits.
+pub(crate) fn scaled_bone_pose(
+    skeleton: &Skeleton, animation: &Animation, time: f32, looping: bool, bone: usize, roots: &[(usize, f32)],
+) -> Transform {
+    #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+    crate::viewer::sim_audit::sample_stack("skeletal_sample");
+    let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Animation);
+    let _census = crate::phase_census::span(crate::phase_census::Region::ActorPose);
+    let (a, b, t) = animation.frame_pair(time, looping);
+    let local = |i: usize| animation.frames[a].pose[i].blend(animation.frames[b].pose[i], t);
+    let (world, translation, _) = chain_pose(skeleton, &local, bone, roots);
+    Transform { rotation: world.rotation, translation }
+}
+/// (global transform, subtree-scaled translation, subtree scale) of bone `i`.
+fn chain_pose(
+    skeleton: &Skeleton, local: &impl Fn(usize) -> Transform, i: usize, roots: &[(usize, f32)],
+) -> (Transform, Vec3, f32) {
+    let pose = local(i);
+    let own = roots.iter().find(|(n, _)| *n == i).map_or(1., |(_, s)| *s);
+    match skeleton.bones[i].parent {
+        None => (pose, pose.translation, 1. * own),
+        Some(p) => {
+            let (parent, parent_scaled, inherited) = chain_pose(skeleton, local, p, roots);
+            let world = Transform {
+                rotation: (parent.rotation * pose.rotation).normalize(),
+                translation: parent.point(pose.translation),
+            };
+            (world, parent_scaled + (world.translation - parent.translation) * inherited, inherited * own)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -272,6 +392,14 @@ impl Animation {
     /// rotation inside `TAG_NORM_BAND`; it is renormalised and its index is
     /// returned so the caller can report or allow-list the model explicitly.
     pub fn parse_tags(data: &[u8], tags: &[bool]) -> Result<(Self, BTreeSet<usize>)> {
+        #[cfg(feature = "vita_renderer")]
+        let stack_unpack = crate::render::vita_renderer::config().load_fast_r2;
+        #[cfg(not(feature = "vita_renderer"))]
+        let stack_unpack = false;
+        Self::parse_tags_with(data, tags, stack_unpack)
+    }
+
+    fn parse_tags_with(data: &[u8], tags: &[bool], stack_unpack: bool) -> Result<(Self, BTreeSet<usize>)> {
         let bones = tags.len();
         let mut renormalised = BTreeSet::new();
         let b = Bytes(data);
@@ -330,13 +458,19 @@ impl Animation {
                     )
                 } else {
                     let bytes = b.span(offset, 16)?;
-                    let v = (0..8)
-                        .map(|j| i16::from_le_bytes([bytes[j * 2], bytes[j * 2 + 1]]) as f32)
-                        .collect::<Vec<_>>();
-                    (
+                    let word = |j: usize| i16::from_le_bytes([bytes[j * 2], bytes[j * 2 + 1]]) as f32;
+                    let transform = |v: &[f32]| (
                         Quat::from_xyzw(-v[0], -v[1], -v[2], v[3]) / 32767.,
                         vec3(v[4], v[5], v[6]) / 64.,
-                    )
+                    );
+                    if stack_unpack {
+                        // The eighth word is padding. Keep the same float conversion,
+                        // conjugation, divisors and downstream validation.
+                        let v: [f32; 7] = std::array::from_fn(word);
+                        transform(&v)
+                    } else {
+                        transform(&(0..8).map(word).collect::<Vec<_>>())
+                    }
                 };
                 // Both versions store the conjugate of glam's rotation.
                 let unit = (q.length_squared() - 1.).abs() < 0.02;
@@ -411,6 +545,23 @@ impl Animation {
         time + ((cycles * self.frames.len() as f32 + end_frame) - frame).max(0.) * self.frame_time
     }
     pub fn sample(&self, time: f32, looping: bool) -> Vec<Transform> {
+        #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+        crate::viewer::sim_audit::sample_stack("skeletal_sample");
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Animation);
+        crate::character::skinning::prepared::sample(self as *const Self as usize, time, looping,
+            || self.sample_uncached(time, looping))
+    }
+    fn sample_uncached(&self, time: f32, looping: bool) -> Vec<Transform> {
+        let (a, b, t) = self.frame_pair(time, looping);
+        self.frames[a]
+            .pose
+            .iter()
+            .zip(&self.frames[b].pose)
+            .map(|(&x, &y)| x.blend(y, t))
+            .collect()
+    }
+    /// The two frames `sample` blends at `time`, and the blend weight.
+    fn frame_pair(&self, time: f32, looping: bool) -> (usize, usize, f32) {
         let frame = if looping {
             time.max(0.).rem_euclid(self.duration()) / self.frame_time
         } else {
@@ -424,12 +575,7 @@ impl Animation {
         } else {
             (a + 1).min(self.frames.len() - 1)
         };
-        self.frames[a]
-            .pose
-            .iter()
-            .zip(&self.frames[b].pose)
-            .map(|(&x, &y)| x.blend(y, frame.fract()))
-            .collect()
+        (a, b, frame.fract())
     }
 }
 
@@ -563,7 +709,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn put(b: &mut [u8], p: usize, n: i32) {
         b[p..p + 4].copy_from_slice(&n.to_le_bytes());
@@ -614,6 +760,49 @@ mod tests {
             }
         }
         b
+    }
+    #[test]
+    fn stack_unpack_preserves_pose_bits_and_validation() {
+        let mut bytes = anim_fixture();
+        // Nonzero components, signed translations, padding and a repaired tag.
+        for (i, words) in [
+            [8192i16, -8192, 0, 30651, i16::MIN, 130, -17, i16::MAX],
+            [0, 0, 0, 28000, 1, -257, i16::MAX, -1234],
+        ].into_iter().enumerate() {
+            for (j, word) in words.into_iter().enumerate() {
+                let p = 108 + 40 + i * 16 + j * 2;
+                bytes[p..p + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let (old, old_tags) = Animation::parse_tags_with(&bytes, &[false, true], false).unwrap();
+        let (new, new_tags) = Animation::parse_tags_with(&bytes, &[false, true], true).unwrap();
+        assert_eq!(old_tags, BTreeSet::from([1]));
+        assert_eq!(old_tags, new_tags);
+        for (a, b) in old.frames.iter().zip(&new.frames) {
+            for (a, b) in a.pose.iter().zip(&b.pose) {
+                assert_eq!(a.rotation.to_array().map(f32::to_bits), b.rotation.to_array().map(f32::to_bits));
+                assert_eq!(a.translation.to_array().map(f32::to_bits), b.translation.to_array().map(f32::to_bits));
+            }
+        }
+        for malformed in [bytes.as_slice(), &bytes[..bytes.len() - 1]] {
+            let error = |stack| Animation::parse_tags_with(malformed, &[false, false], stack).err().unwrap().to_string();
+            assert_eq!(error(false), error(true));
+        }
+    }
+
+    #[test]
+    fn parsed_bone_bounds_include_positive_weights_and_ignore_zero_weight_tags() {
+        let mut bytes = mesh_fixture();
+        bytes.splice(388..388, [0_u8; 20]);
+        put(&mut bytes, 88, 412);
+        put(&mut bytes, 236 + 88, 172);
+        put(&mut bytes, 236 + 92, 176);
+        put(&mut bytes, 236 + 128, 2);
+        float(&mut bytes, 388 + 8, 9999.); // zero-weight root does not enlarge the box
+        let skeleton = Skeleton::parse(&bytes).unwrap();
+        assert_eq!(skeleton.skin_bounds[0], (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)));
+        assert_eq!(skeleton.skin_bounds[1], (Vec3::ZERO, Vec3::ZERO));
+        assert_eq!(skeleton.surfaces[0].vertices[0].weights.iter().map(|w|w.amount).sum::<f32>(),1.);
     }
     #[test]
     fn version_two_float_poses_match_packed_poses_and_remain_checked() {
@@ -752,6 +941,9 @@ mod tests {
             offset: Vec3::ZERO,
         };
         let skeleton = Skeleton {
+            skin_bounds: vec![],
+            #[cfg(feature = "vita_renderer")]
+            cull_boxes: None,
             bones: vec![
                 bone("Bone01", None),
                 bone("tag_hand", Some(0)),
@@ -759,14 +951,10 @@ mod tests {
                 bone("tag_zero_weight", Some(0)),
                 bone("hand", Some(0)),
             ],
-            surfaces: vec![Surface {
-                name: "m".into(),
-                vertices: vec![SkinVertex {
+            surfaces: vec![Surface::new("m".into(), vec![SkinVertex {
                     uv: Vec2::ZERO,
                     weights: vec![weight(0, 0.5), weight(2, 0.5), weight(3, 0.)],
-                }],
-                indices: Vec::new(),
-            }],
+                }], Vec::new())],
         };
         assert_eq!(skeleton.unskinned_tags(), [false, true, false, true, false]);
     }
@@ -802,5 +990,49 @@ mod tests {
         assert_eq!(edge / anim.frame_time, 18.);
         assert_eq!(anim.sample(edge, true)[0].translation, Vec3::ZERO);
         assert_eq!(anim.sample(edge, false)[0].translation, Vec3::X * 17.);
+    }
+    pub(crate) fn transform_bits(t: Transform) -> [u32; 7] {
+        let (r, p) = (t.rotation.to_array(), t.translation.to_array());
+        [r[0], r[1], r[2], r[3], p[0], p[1], p[2]].map(f32::to_bits)
+    }
+    /// `scaled_bone_pose` against the full sample, global pose and subtree scale it replaces.
+    pub(crate) fn assert_scaled_bone_pose_matches(
+        skeleton: &Skeleton, animation: &Animation, time: f32, looping: bool, roots: &[(usize, f32)], bones: &[usize],
+    ) {
+        let mut full = skeleton.global_pose(&animation.sample(time, looping));
+        scale_pose(skeleton, &mut full, roots);
+        for &bone in bones {
+            assert_eq!(transform_bits(scaled_bone_pose(skeleton, animation, time, looping, bone, roots)),
+                       transform_bits(full[bone]), "bone={bone} time={time} looping={looping} roots={roots:?}");
+        }
+    }
+    #[test]
+    fn scaled_bone_pose_matches_the_full_skeleton_bit_for_bit() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1 << 24) as f32 * 2. - 1. };
+        let parents: Vec<Option<usize>> = (0..40).map(|i| match i { 0 | 17 => None, i => Some((i * 7 + 3) % i) }).collect();
+        let skeleton = Skeleton {
+            bones: parents.iter().enumerate().map(|(i, &parent)| Bone { parent, name: format!("b{i}") }).collect(),
+            surfaces: Vec::new(),
+            skin_bounds: Vec::new(),
+            #[cfg(feature = "vita_renderer")] cull_boxes: None,
+        };
+        let frames = (0..7).map(|_| Frame {
+            pose: (0..40).map(|_| Transform {
+                rotation: Quat::from_xyzw(next(), next(), next(), next()).normalize(),
+                translation: Vec3::new(next(), next(), next()) * 30.,
+            }).collect(),
+            delta: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ZERO,
+        }).collect();
+        let animation = Animation { frames, frame_time: 0.05, distance: 0. };
+        let bones: Vec<usize> = (0..40).collect();
+        let roots: [&[(usize, f32)]; 4] = [&[], &[(3, 1.25)], &[(0, 0.8), (10, 1.5), (10, 3.)], &[(17, 0.6), (5, 1.1), (24, 2.)]];
+        for looping in [true, false] {
+            for time in [0., 0.01, 0.05, 0.0999, 0.17, 0.35, 0.3499999, 1.234, 86.7, -2.] {
+                for roots in roots {
+                    assert_scaled_bone_pose_matches(&skeleton, &animation, time, looping, roots, &bones);
+                }
+            }
+        }
     }
 }

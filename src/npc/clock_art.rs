@@ -68,7 +68,7 @@ impl Art {
         }
         gl_use_default_material();
         for impact in &p.impacts {
-            draw_sphere(
+            crate::render_fx::legacy_sphere(
                 impact.position,
                 8. * (1. - impact.age / 0.25),
                 None,
@@ -77,7 +77,7 @@ impl Art {
         }
         material.bind();
     }
-    pub fn steam(&mut self, p: &Automaton, data: &Data, camera: Vec3, atmosphere: &Atmosphere) {
+    pub fn steam(&mut self, p: &Automaton, data: &ModelData, camera: Vec3, atmosphere: &Atmosphere) {
         let Some(effect) = &mut self.steam else {
             return;
         };

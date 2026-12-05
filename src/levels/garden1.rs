@@ -261,6 +261,9 @@ impl Garden {
     }
 }
 impl LevelController for Garden {
+    fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
+        visit(&mut self.data.world);
+    }
     fn id(&self) -> &'static str {
         "garden1"
     }
@@ -494,7 +497,7 @@ impl LevelController for Garden {
             )
             .collect()
     }
-    fn particles(&self, steam: &mut crate::particles::Steam) {
+    fn particles(&self, steam: &mut crate::particles::SteamSim) {
         // This emitter belongs to the shell cue, not the map's always-on ambience.
         steam.gate(&[(crate::entity::Id(15), false)]);
     }

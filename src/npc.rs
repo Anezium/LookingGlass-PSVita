@@ -1,5 +1,12 @@
 //! Placed, animated characters with bounded local reactions. No original AI/scripts run.
+use crate::mesh::Mesh;
+use std::sync::Arc;
 mod ambient;
+#[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+pub(crate) mod snapshot_check;
+pub(crate) mod profile;
+mod visual_lod;
+mod owner_thread;
 pub(crate) mod attack_fx;
 mod garden;
 pub(crate) fn garden_check(a:&mut Assets)->Result<()> { garden::check(a) }
@@ -9,6 +16,8 @@ pub mod opening_check;
 mod burrow_art;
 pub mod burrow_check;
 mod card_art;
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+pub(crate) mod skin_exact_check;
 mod card_check;
 pub mod chess_check;
 pub(crate) mod chess_spawns;
@@ -346,15 +355,28 @@ fn metadata(text: &str) -> Result<Metadata> {
     }
     Ok(result)
 }
-struct Data {
+enum ModelClip {
+    Owned(Animation),
+    Shared(Arc<(Animation, BTreeSet<usize>)>),
+}
+impl std::ops::Deref for ModelClip {
+    type Target = Animation;
+    fn deref(&self) -> &Animation {
+        match self { Self::Owned(clip) => clip, Self::Shared(clip) => &clip.0 }
+    }
+}
+struct ModelData {
+    visual_radius: f32,
+    mouth_rig: crate::facial::Rig,
+    ambient_art_free: bool,
     card_cut: Option<crate::dismember::Recipe>,
     card_muzzle: Option<(usize, Vec3)>,
     ladybug_timing: Option<crate::ladybug::Timing>,
     events: crate::animation_events::Model,
-    def: Definition,
+    def: crate::assets::Parsed<Definition>,
     meta: Metadata,
-    skeleton: Skeleton,
-    clips: BTreeMap<String, Animation>,
+    skeleton: crate::assets::Parsed<Skeleton>,
+    clips: BTreeMap<String, ModelClip>,
     idle: String,
     greeting: String,
     idle_variants: Vec<String>,
@@ -376,13 +398,16 @@ const OFF_NORM_TAGS: &[(&str, &[&str], &str)] = &[(
     &["tag_left_hand", "tag_right_hand"],
     "authored hand tags are stored at a reduced length (squared length about 0.60 to 0.75); they skin nothing and are renormalised on load",
 )];
-impl Data {
+impl ModelData {
     fn load(assets: &mut Assets, name: &str, extra: &[String]) -> Result<Self> {
         let path = format!("models/{name}.tik");
-        let def = Definition::load(assets, &path)?;
+        let def = assets.parsed_definition(&path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
         let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
-        let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
+        let gpu_ant = cfg!(feature = "vita_renderer") &&
+            ((def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
+            || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")));
+        let skeleton = assets.parsed_skeleton(&format!("{}/{}", def.path, def.model), gpu_ant)?;
         let idle = [
             "idle",
             "idle1",
@@ -536,9 +561,17 @@ impl Data {
                 .get(&n)
                 .with_context(|| format!("Missing {name} animation {n}"))?;
             if file.ends_with(".ska") {
-                let (clip, repaired) =
-                    Animation::parse_tags(&assets.read(&format!("{}/{file}", def.path))?, &tags)?;
-                off_norm_tags.extend(repaired.into_iter().map(|b| skeleton.bones[b].name.clone()));
+                let repaired_tag = |b: usize| skeleton.bones[b].name.clone();
+                let clip = match assets.parsed_animation(&format!("{}/{file}", def.path), &tags)? {
+                    crate::assets::Parsed::Owned((clip, repaired)) => {
+                        off_norm_tags.extend(repaired.into_iter().map(repaired_tag));
+                        ModelClip::Owned(clip)
+                    }
+                    crate::assets::Parsed::Shared(clip) => {
+                        off_norm_tags.extend(clip.1.iter().copied().map(repaired_tag));
+                        ModelClip::Shared(clip)
+                    }
+                };
                 clips.insert(n, clip);
             }
         }
@@ -592,7 +625,15 @@ impl Data {
                 "Heart muzzle missing"
             );
         }
+        let visual_radius = clips.values().flat_map(|a| &a.frames)
+            .map(|f| f.min.abs().max(f.max.abs()).length())
+            .fold(0., f32::max) + 128.;
         Ok(Self {
+            visual_radius,
+            // CPU-only checks do not animate a face. The paired model loader
+            // installs the authored rig before sharing this value.
+            mouth_rig: crate::facial::Rig::new(&skeleton, &Default::default()),
+            ambient_art_free: false,
             card_muzzle,
             card_cut: if name == "cardguard_spade" {
                 Some(crate::dismember::card::recipe(assets)?)
@@ -703,8 +744,15 @@ fn family(def: &Definition, base: &str) -> Vec<String> {
         .map(|(name, _)| name.clone())
         .collect()
 }
-struct Model {
-    bone_scales: Vec<(usize, f32)>,
+struct ModelArt {
+    glow_subset: bool,
+    skin_identity: crate::character::skinning::identity::ActorId,
+    // Keep the inherited Puppet visibility/lighting policy. The optional lever
+    // replaces only its mutable-mesh capability guard with actual consumers.
+    late_skin_overlays: bool,
+    afterimage_normals: bool,
+    live_skin_current: bool,
+    current_skin: Option<crate::character::skinning::overlap::OwnedSkin>,
     frozen: Option<std::rc::Rc<crate::frozen::Art>>,
     electric: Option<std::rc::Rc<crate::electric::Art>>,
     burst: Option<crate::dismember::burst::Art>,
@@ -714,35 +762,224 @@ struct Model {
     magma_skins: Option<magma_art::Skins>,
     own_effect: Option<crate::particles::Attached>,
     _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
-    face: crate::facial::Face,
-    data: Data,
+    blink: crate::facial::BlinkArt,
+    data: Arc<ModelData>,
     meshes: Vec<Option<Mesh>>,
     attachments: Vec<(usize, f32, Prop)>,
+    attachment_aliases: Option<Vec<String>>,
+    attachment_tags: Option<BTreeMap<String, usize>>,
     electric_attachments: Vec<usize>,
     electric_props: Vec<String>,
+    /// `emitter_fast`: own-effect emitter timelines by (clip, looping), built on first use.
+    emitter_timelines: Vec<(String, bool, crate::animation_events::EmitterTimeline)>,
 }
+#[derive(Clone, Default)]
+struct PoseOverrides {
+    hidden: BTreeMap<String, bool>,
+    bone_scales: Vec<(usize, f32)>,
+    mouth_angle: Option<f32>,
+}
+impl PoseOverrides {
+    fn set_mouth_angle(&mut self, degrees: f32) {
+        if degrees.is_finite() && (0. ..=90.).contains(&degrees) {
+            self.mouth_angle = Some(degrees.to_radians());
+        }
+    }
+}
+/// Everything a script Puppet's pose is computed from. `Puppet` and `PuppetRig` both sample
+/// through this view, so the simulation and the art share one arithmetic path.
+struct PoseSource<'a> {
+    data: &'a ModelData,
+    attachments: bool,
+    mouth: f32,
+    handoff: bool,
+    watch: &'a crate::facial::Watch,
+    overrides: &'a PoseOverrides,
+}
+impl PoseSource<'_> {
+    fn extract_draw(&self, clip: &str, time: f32, looping: bool,
+        transform: Transform, scale: f32) -> PuppetInput {
+        let d = self.data;
+        let animation = d.clips.get(clip).unwrap_or(&d.clips[&d.idle]);
+        let mut local = animation.sample(time, looping);
+        self.watch.apply(&d.skeleton, &mut local);
+        let handoff = self.handoff.then(|| crate::cinematic::ActorPose {
+            rendered: None, local: local.clone(), transform, scale });
+        let mut pose = d.mouth_rig.pose(&d.skeleton, &local, self.mouth, self.overrides.mouth_angle);
+        let scales = if self.overrides.bone_scales.is_empty() { Vec::new() } else {
+            crate::skeletal::scale_pose(&d.skeleton, &mut pose, &self.overrides.bone_scales)
+        };
+        PuppetInput { pose, scales, handoff,
+            visual: d.events.visual(clip, time, animation.duration(), animation.frame_time, looping),
+            time, alive: !clip.starts_with("death"), transform, scale,
+            attachments: self.attachments, frozen: clip == "death_frozen", hidden: self.overrides.hidden.clone() }
+    }
+    fn sample_tag(
+        &self,
+        name: &str,
+        clip: &str,
+        time: f32,
+        transform: Transform,
+        scale: f32,
+        looping: bool,
+    ) -> Option<Transform> {
+        let d = self.data;
+        let tag = d.skeleton.bones.iter().position(|b| b.name == name)?;
+        let mut local = d.clips.get(clip)?.sample(time, looping);
+        self.watch.apply(&d.skeleton, &mut local);
+        let mut pose = d.skeleton.global_pose(&local);
+        crate::skeletal::scale_pose(&d.skeleton, &mut pose, &self.overrides.bone_scales);
+        Some(Transform {
+            translation: transform.point(pose[tag].translation * d.def.scale * scale),
+            rotation: transform.rotation * pose[tag].rotation,
+        })
+    }
+}
+/// The CPU side of a script Puppet: the shared model data and the per-instance pose state.
+/// The simulation samples poses and tags from it without the Puppet's art.
+#[derive(Clone)]
+pub(crate) struct PuppetRig {
+    data: Arc<ModelData>,
+    attachments: bool,
+    mouth: f32,
+    handoff: bool,
+    watch: crate::facial::Watch,
+    overrides: PoseOverrides,
+}
+impl PuppetRig {
+    fn source(&self) -> PoseSource<'_> {
+        PoseSource { data: &self.data, attachments: self.attachments, mouth: self.mouth,
+            handoff: self.handoff, watch: &self.watch, overrides: &self.overrides }
+    }
+    pub(crate) fn snapshot_bones(&self) -> usize { self.data.skeleton.bones.len() }
+    pub(crate) fn extract_draw(&self, clip: &str, time: f32, looping: bool,
+        transform: Transform, scale: f32) -> PuppetInput {
+        self.source().extract_draw(clip, time, looping, transform, scale)
+    }
+    pub(crate) fn tag(&self, name: &str, clip: &str, time: f32, transform: Transform, scale: f32)
+        -> Option<Transform> {
+        self.source().sample_tag(name, clip, time, transform, scale, false)
+    }
+    pub(crate) fn looping_tag(&self, name: &str, clip: &str, time: f32, transform: Transform, scale: f32)
+        -> Option<Transform> {
+        self.source().sample_tag(name, clip, time, transform, scale, true)
+    }
+    pub(crate) fn mouth(&mut self, amount: f32) { self.mouth = amount; }
+    pub(crate) fn mouth_angle(&mut self, degrees: f32) { self.overrides.set_mouth_angle(degrees); }
+}
+
 /// A script-owned actor using the same mesh, attachment and animation path as placed NPCs.
-pub struct Puppet(
-    Model,
-    bool,
-    f32,
-    crate::character::SkinMaterial,
-    Option<crate::cinematic::ActorPose>,
-    crate::facial::Watch,
-);
+pub struct Puppet {
+    model: ModelArt,
+    attachments: bool,
+    mouth: f32,
+    material: crate::character::SkinMaterial,
+    handoff: Option<crate::cinematic::ActorPose>,
+    watch: crate::facial::Watch,
+    overrides: PoseOverrides,
+}
+/// Complete input for the ordinary cinematic Puppet path. Resource identity is
+/// supplied by the enclosing visit registry, never by a pointer in this record.
+pub(crate) struct PuppetInput {
+    pose: Vec<Transform>,
+    scales: Vec<f32>,
+    handoff: Option<crate::cinematic::ActorPose>,
+    visual: crate::animation_events::VisualState,
+    time: f32,
+    alive: bool,
+    transform: Transform,
+    scale: f32,
+    attachments: bool,
+    frozen: bool,
+    hidden: BTreeMap<String, bool>,
+}
+impl PuppetInput {
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.pose.len()*std::mem::size_of::<Transform>()
+            + self.scales.len()*std::mem::size_of::<f32>() + self.visual.payload_bytes()
+            + self.hidden.keys().map(|p| std::mem::size_of::<(String, bool)>() + p.len()).sum::<usize>()
+            + self.handoff.as_ref().map_or(0, |p| p.local.len()*std::mem::size_of::<Transform>())
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn assert_same(&self, other: &Self) {
+        let serial = |pose: &[Transform]| serde_json::to_value(pose).unwrap();
+        assert_eq!(serial(&self.pose), serial(&other.pose));
+        assert_eq!(self.scales, other.scales);
+        assert!(self.handoff.is_none() && other.handoff.is_none());
+        assert_eq!(self.visual, other.visual);
+        assert_eq!(self.time, other.time);
+        assert_eq!(self.alive, other.alive);
+        assert_eq!(serial(&[self.transform]), serial(&[other.transform]));
+        assert_eq!(self.scale, other.scale);
+        assert_eq!(self.attachments, other.attachments);
+        assert_eq!(self.frozen, other.frozen);
+        assert_eq!(self.hidden, other.hidden);
+    }
+    pub(crate) fn bones(&self) -> usize { self.pose.len() }
+    pub(crate) fn with_attachments(mut self, value: bool) -> Self {
+        self.attachments = value;
+        self
+    }
+}
 impl Puppet {
-    pub fn draw_electric(&self, remaining: f32) {
-        self.0.draw_electric(remaining);
-        self.3.bind();
+    fn source(&self) -> PoseSource<'_> {
+        PoseSource { data: &self.model.data, attachments: self.attachments, mouth: self.mouth,
+            handoff: self.handoff.is_some(), watch: &self.watch, overrides: &self.overrides }
+    }
+    /// A copy of the CPU side as it stands now, for a simulation-side capture.
+    pub(crate) fn rig(&self) -> PuppetRig {
+        PuppetRig { data: self.model.data.clone(), attachments: self.attachments, mouth: self.mouth,
+            handoff: self.handoff.is_some(), watch: self.watch.clone(), overrides: self.overrides.clone() }
+    }
+    pub(crate) fn snapshot_bones(&self) -> usize { self.model.data.skeleton.bones.len() }
+    pub(crate) fn extract_draw(&self, clip: &str, time: f32, looping: bool,
+        transform: Transform, scale: f32) -> PuppetInput {
+        self.source().extract_draw(clip, time, looping, transform, scale)
+    }
+    pub(crate) fn valid_input(&self, input: &PuppetInput) -> bool {
+        input.pose.len() == self.model.data.skeleton.bones.len()
+            && (input.scales.is_empty() || input.scales.len() == input.pose.len())
+            && input.handoff.as_ref().is_none_or(|p| p.local.len() == input.pose.len())
+    }
+    pub(crate) fn draw_input(&mut self, input: &PuppetInput, fullbright: bool) {
+        self.draw_input_dissolving(input, fullbright, 0.);
+    }
+    pub(crate) fn draw_input_dissolving(&mut self, input: &PuppetInput, fullbright: bool, dissolve: f32) {
+        if let (Some(dst), Some(src)) = (&mut self.handoff, &input.handoff) {
+            dst.clone_from(src); dst.rendered = crate::render_snapshot::handoff_render_stamp();
+        }
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(
+            input.frozen, crate::phase_census::FROZEN);
+        let material = self.material.clone();
+        material.draw_dissolving(dissolve, || self.model.draw_resolved_pose(
+            &input.pose, &input.scales, 0., input.time, input.alive, input.transform,
+            input.scale, fullbright, input.attachments, &input.visual, None, &input.hidden));
+        if input.frozen { self.model.draw_frozen(); }
+    }
+    /// Afterimages inherit the last normal draw's normals, including across frames.
+    /// Declare this at construction, before any normal draw can enter a worker bank.
+    pub(crate) fn with_afterimages(mut self) -> Self {
+        self.model.afterimage_normals = true;
+        self
+    }
+    /// Declare a later electric draw before preparing its body. The guard also
+    /// covers attachments; no mesh references or shared-model state are retained.
+    pub(crate) fn electric_consumer(&self, remaining:f32)->crate::character::skinning::CullGuard {
+        crate::character::skinning::CullGuard::publication_reason(
+            remaining>0. && self.model.electric.is_some(),crate::phase_census::ELECTRIC)
+    }
+    pub fn draw_electric(&mut self, remaining: f32) {
+        self.model.draw_electric(remaining);
+        self.material.bind();
     }
     pub fn atmosphere(&self, atmosphere: &Atmosphere, camera: Vec3) {
-        self.3.atmosphere(atmosphere, camera);
+        self.material.atmosphere(atmosphere, camera);
     }
     pub fn handoff_pose(&self) -> Option<&crate::cinematic::ActorPose> {
-        self.4.as_ref().filter(|p| !p.local.is_empty())
+        self.handoff.as_ref().filter(|p| !p.local.is_empty())
     }
     pub fn idle_clip(&self) -> &str {
-        &self.0.data.idle
+        &self.model.data.idle
     }
     pub fn load(
         assets: &mut Assets,
@@ -750,17 +987,20 @@ impl Puppet {
         clips: &[&str],
         specs: &BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        Ok(Self(
-            Model::load(
-                assets,
-                name,
-                &clips.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                specs,
-            )?,
-            true,
-            0.,
-            crate::character::skin_material()?,
-            (name == "alice").then(|| crate::cinematic::ActorPose {
+        let mut model = ModelArt::load(
+            assets,
+            name,
+            &clips.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            specs,
+        )?;
+        model.late_skin_overlays = true;
+        Ok(Self {
+            model,
+            attachments: true,
+            mouth: 0.,
+            material: crate::character::skin_material()?,
+            handoff: (name == "alice").then(|| crate::cinematic::ActorPose {
+                rendered: None,
                 local: Vec::new(),
                 transform: Transform {
                     translation: Vec3::ZERO,
@@ -768,8 +1008,9 @@ impl Puppet {
                 },
                 scale: 1.,
             }),
-            Default::default(),
-        ))
+            watch: Default::default(),
+            overrides: PoseOverrides::default(),
+        })
     }
     pub fn tag(
         &self,
@@ -800,16 +1041,7 @@ impl Puppet {
         scale: f32,
         looping: bool,
     ) -> Option<Transform> {
-        let d = &self.0.data;
-        let tag = d.skeleton.bones.iter().position(|b| b.name == name)?;
-        let mut local = d.clips.get(clip)?.sample(time, looping);
-        self.5.apply(&d.skeleton, &mut local);
-        let mut pose = d.skeleton.global_pose(&local);
-        crate::skeletal::scale_pose(&d.skeleton, &mut pose, &self.0.bone_scales);
-        Some(Transform {
-            translation: transform.point(pose[tag].translation * d.def.scale * scale),
-            rotation: transform.rotation * pose[tag].rotation,
-        })
+        self.source().sample_tag(name, clip, time, transform, scale, looping)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn draw_filtered(
@@ -823,29 +1055,29 @@ impl Puppet {
         hidden: &[&str],
     ) {
         let mut removed = Vec::new();
-        for (i, surface) in self.0.data.skeleton.surfaces.iter().enumerate() {
+        for (i, surface) in self.model.data.skeleton.surfaces.iter().enumerate() {
             if hidden.contains(&surface.name.as_str()) {
-                removed.push((i, self.0.meshes[i].take()));
+                removed.push((i, self.model.meshes[i].take()));
             }
         }
         self.draw(clip, time, looping, transform, scale, fullbright);
         for (i, mesh) in removed {
-            self.0.meshes[i] = mesh;
+            self.model.meshes[i] = mesh;
         }
     }
     pub fn mouth(&mut self, amount: f32) {
-        self.2 = amount;
+        self.mouth = amount;
     }
     /// Scene-local authored jaw range; caller resets it between scenes.
     pub fn mouth_angle(&mut self, degrees: f32) {
-        self.0.face.mouth_angle(degrees);
+        self.overrides.set_mouth_angle(degrees);
     }
     pub fn watch(&mut self, watch: crate::facial::Watch) {
-        self.5 = watch;
+        self.watch = watch;
     }
     pub(crate) fn bone_scales(&mut self, scales: &[(&str, f32)]) {
-        self.0.bone_scales = scales.iter().filter_map(|(name, scale)| {
-            self.0.data.skeleton.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name)).map(|i| (i, scale.clamp(0., 4.)))
+        self.overrides.bone_scales = scales.iter().filter_map(|(name, scale)| {
+            self.model.data.skeleton.bones.iter().position(|b| b.name.eq_ignore_ascii_case(name)).map(|i| (i, scale.clamp(0., 4.)))
         }).collect();
     }
     /// A translucent skeletal silhouette, used by the Duchess's phase trail.
@@ -856,18 +1088,37 @@ impl Puppet {
         transform: Transform,
         alpha: f32,
     ) {
-        let d = &self.0.data;
-        let Some(animation) = d.clips.get(clip) else {
-            return;
+        if crate::character::skinning::overlap::gather_only() { return; }
+        #[cfg(any(debug_assertions, test))]
+        assert_afterimage_declared(self.model.afterimage_normals);
+        #[cfg(not(any(debug_assertions, test)))]
+        if !self.model.afterimage_normals {
+            eprintln!("[lg/skin] afterimage consumer must be declared at construction; serial fallback supplies the live mesh");
+        }
+        let (pose, scale) = {
+            let model = &self.model;
+            let Some(animation) = model.data.clips.get(clip) else { return; };
+            (model.data.skeleton.global_pose(&animation.sample(time, true)), model.data.def.scale)
         };
-        let pose = d.skeleton.global_pose(&animation.sample(time, true));
-        for (surface, mesh) in d.skeleton.surfaces.iter().zip(&mut self.0.meshes) {
+        if !self.model.live_skin_current {
+            self.model.current_skin = Some(crate::character::skinning::overlap::OwnedSkin {
+                pose: pose.clone(),
+                scales: Vec::new(),
+                transform,
+                scale,
+                fullbright: false,
+                alpha: 1.,
+            });
+        }
+        self.model.require_live_skin();
+        let d = &self.model.data;
+        for (surface, mesh) in d.skeleton.surfaces.iter().zip(&mut self.model.meshes) {
             if surface.name.starts_with("cap_") {
                 continue;
             }
             let Some(mesh) = mesh else { continue };
             for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
-                dst.position = transform.point(src.position(&pose) * d.def.scale);
+                dst.position = transform.point(src.position(&pose) * scale);
                 dst.color = [255, 255, 255, (alpha.clamp(0., 1.) * 255.) as u8];
             }
             crate::render_fx::effect(mesh, crate::materials::Blend::Alpha);
@@ -875,28 +1126,67 @@ impl Puppet {
         gl_use_default_material();
     }
     pub fn show_attachments(&mut self, visible: bool) {
-        self.1 = visible;
+        self.attachments = visible;
     }
     /// Persist script-owned surface state across animation changes.
     pub(crate) fn surface_visible(&mut self, name: &str, visible: bool) {
-        let name = name.to_lowercase();
-        if visible { self.0.data.meta.hidden.remove(&name); }
-        else { self.0.data.meta.hidden.insert(name); }
+        self.overrides.hidden.insert(name.to_lowercase(), !visible);
+    }
+    /// Return a Dice summon puppet to its load-time state before Alice reuses it.
+    /// The emitter timelines are immutable tables derived from the retained clips.
+    pub(crate) fn reset_summon_render_cache(&mut self) {
+        let Self { model, attachments, mouth, material: _, handoff, watch, overrides } = self;
+        *attachments = true;
+        *mouth = 0.;
+        *handoff = None; // Only the cinematic Alice starts with a handoff slot.
+        *watch = Default::default();
+        *overrides = Default::default();
+        // The shared material is configured by AliceArt before the next draw.
+
+        let ModelArt {
+            glow_subset: _, skin_identity, late_skin_overlays: _, afterimage_normals: _,
+            live_skin_current, current_skin, frozen, electric, burst, visible,
+            props, effects, magma_skins, own_effect, _material_layers, blink,
+            data: _, meshes, attachments, attachment_aliases: _, attachment_tags: _, electric_attachments, electric_props, emitter_timelines: _,
+        } = model;
+        debug_assert!(burst.is_none() && magma_skins.is_none(), "Dice uses neither burst nor magma art");
+        for effect in own_effect.iter_mut().chain(effects.values_mut()) {
+            *effect = effect.fork();
+        }
+        *skin_identity = Default::default();
+        *current_skin = None;
+        *live_skin_current = true;
+        visible.fill(false);
+        for layer in _material_layers {
+            layer.reset_actor_cache();
+        }
+        if let Some(frozen) = frozen {
+            frozen.reset_render_cache();
+        }
+        if let Some(electric) = electric {
+            electric.reset_render_cache();
+        }
+        *electric_attachments = Vec::new();
+        *electric_props = Vec::new();
+        blink.apply(meshes, 0., false);
+        for prop in props.values_mut().chain(attachments.iter_mut().map(|(_, _, prop)| prop)) {
+            prop.reset_render_cache();
+        }
     }
     pub(crate) fn reset_effects(&mut self) {
-        if let Some(effect) = &self.0.own_effect {
-            self.0.own_effect = Some(effect.fork());
+        if let Some(effect) = &self.model.own_effect {
+            self.model.own_effect = Some(effect.fork());
         }
-        for effect in self.0.effects.values_mut() {
+        for effect in self.model.effects.values_mut() {
             *effect = effect.fork();
         }
     }
     pub(crate) fn tune_effects(&mut self, size: f32, opacity: f32) {
         for effect in self
-            .0
+            .model
             .own_effect
             .iter_mut()
-            .chain(self.0.effects.values_mut())
+            .chain(self.model.effects.values_mut())
         {
             effect.resize(size);
             effect.attenuate(opacity);
@@ -924,14 +1214,15 @@ impl Puppet {
         fullbright: bool,
         dissolve: f32,
     ) {
-        let d = &self.0.data;
+        let d = &self.model.data;
         let animation = d.clips.get(clip).unwrap_or(&d.clips[&d.idle]);
         let mut local = animation.sample(time, looping);
-        self.5.apply(&d.skeleton, &mut local);
-        if let Some(pose) = &mut self.4 {
+        self.watch.apply(&d.skeleton, &mut local);
+        if let Some(pose) = &mut self.handoff {
             pose.local.clone_from(&local);
             pose.transform = transform;
             pose.scale = scale;
+            pose.rendered = crate::render_snapshot::handoff_render_stamp();
         }
         let visual = d.events.visual(
             clip,
@@ -940,23 +1231,25 @@ impl Puppet {
             animation.frame_time,
             looping,
         );
-        let material = self.3.clone();
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(clip == "death_frozen",crate::phase_census::FROZEN);
+        let material = self.material.clone();
         material.draw_dissolving(dissolve, || {
-            self.0.draw_pose(
+            self.model.draw_pose_with_overrides(
                 &local,
-                self.2,
+                self.mouth,
                 time,
                 !clip.starts_with("death"),
                 transform,
                 scale,
                 fullbright,
-                self.1,
+                self.attachments,
                 &visual,
                 None,
+                &self.overrides,
             )
         });
         if clip == "death_frozen" {
-            self.0.draw_frozen();
+            self.model.draw_frozen();
         }
     }
     pub fn draw_performance(
@@ -967,12 +1260,13 @@ impl Puppet {
         scale: f32,
         fullbright: bool,
     ) {
-        let d = &self.0.data;
+        let d = &self.model.data;
         let (local, clip, at, looping) = d.performance(&d.idle, speaking, false, time);
-        if let Some(pose) = &mut self.4 {
+        if let Some(pose) = &mut self.handoff {
             pose.local.clone_from(&local);
             pose.transform = transform;
             pose.scale = scale;
+            pose.rendered = crate::render_snapshot::handoff_render_stamp();
         }
         let animation = &d.clips[&clip];
         let visual = d.events.visual(
@@ -982,9 +1276,9 @@ impl Puppet {
             animation.frame_time,
             looping,
         );
-        self.3.bind();
-        self.0.draw_pose(
-            &local, self.2, time, true, transform, scale, fullbright, self.1, &visual, None,
+        self.material.bind();
+        self.model.draw_pose_with_overrides(
+            &local, self.mouth, time, true, transform, scale, fullbright, self.attachments, &visual, None, &self.overrides,
         );
     }
     pub fn draw_guard(
@@ -994,9 +1288,9 @@ impl Puppet {
         camera: Vec3,
         atmosphere: &Atmosphere,
     ) {
-        self.3.atmosphere(atmosphere, camera);
-        self.0
-            .draw_guard(guard, fullbright, camera, atmosphere, &self.3);
+        self.material.atmosphere(atmosphere, camera);
+        self.model
+            .draw_guard(guard, fullbright, camera, atmosphere, &self.material, &self.overrides);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn draw_effects(
@@ -1009,9 +1303,9 @@ impl Puppet {
         camera: Vec3,
         atmosphere: &Atmosphere,
     ) {
-        self.0
-            .draw_effects(clip, time, looping, transform, scale, camera, atmosphere);
-        self.3.bind();
+        self.model
+            .draw_effects_with_scales(clip, time, looping, transform, scale, camera, atmosphere, &self.overrides.bone_scales);
+        self.material.bind();
     }
 }
 pub fn placed_guards(map: &Bsp, name: &str) -> Vec<Guard> {
@@ -1022,33 +1316,38 @@ pub fn placed_guards(map: &Bsp, name: &str) -> Vec<Guard> {
         .collect()
 }
 /// Headless rig access for scene-owned Heart/Spade encounter pools.
-pub struct CardRig(Data);
+pub struct CardRig(ModelData);
 impl CardRig {
-    pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(Data::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
+    pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(ModelData::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
     pub fn step(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback) { guard.step(world, eye, &self.0, out); }
 }
 impl Puppet {
     /// Draw a supplied death animation with only one side of its authored surface split.
     pub fn draw_split(&mut self, clip: &str, time: f32, looping: bool, at: Transform, pattern: &str, detached: bool, bright: bool) {
-        let data=&self.0.data;let animation=&data.clips[clip];
+        let data=&self.model.data;let animation=&data.clips[clip];
         let local=animation.sample(time,looping);
         let visual=data.events.visual(clip,time,animation.duration(),animation.frame_time,looping);
-        self.3.bind();self.0.draw_pose(&local,0.,time,looping,at,1.,bright,false,&visual,Some((pattern,"",detached)));
+        self.material.bind();self.model.draw_pose_with_overrides(&local,0.,time,looping,at,1.,bright,false,&visual,Some((pattern,"",detached)),&self.overrides);
     }
     pub fn draw_card(&mut self, guard: &crate::cards::Guard, bright: bool, camera: Vec3, atmosphere: &Atmosphere) {
-        self.3.atmosphere(atmosphere, camera); self.0.draw_card(guard, bright, &self.3);
+        self.material.atmosphere(atmosphere, camera); self.model.draw_card(guard, bright, &self.material, &self.overrides);
     }
 }
 pub fn guard_timing(assets: &mut Assets) -> Result<Timing> {
-    Data::load(assets, "cardguard_club", &[])?
+    ModelData::load(assets, "cardguard_club", &[])?
         .combat
         .context("Missing club guard clips")
 }
-impl Model {
-    fn draw_electric(&self, remaining: f32) {
+impl ModelArt {
+    fn draw_electric(&mut self, remaining: f32) {
+        let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
+        let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
+        crate::phase_census::overlay_call();
+        if crate::character::skinning::overlap::gather_only() { return; }
         if remaining <= 0. {
             return;
         }
+        if self.electric.is_some() && self.visible.iter().any(|v|*v) { self.require_live_skin(); }
         if let Some(art) = &self.electric {
             for (mesh, visible) in self.meshes.iter().zip(&self.visible) {
                 if *visible {
@@ -1065,7 +1364,46 @@ impl Model {
             }
         }
     }
-    fn draw_frozen(&self) {
+    fn remember_skin(&mut self, pose: &[crate::skeletal::Transform], scales: &[f32], transform: crate::skeletal::Transform, scale: f32, fullbright: bool, alpha: f32) {
+        if self.live_skin_current { return; }
+        self.current_skin = Some(crate::character::skinning::overlap::OwnedSkin {
+            pose: pose.to_vec(), scales: scales.to_vec(), transform, scale, fullbright, alpha,
+        });
+    }
+    #[cfg_attr(test, allow(dead_code))]
+    fn current_or_rest_skin(&self) -> crate::character::skinning::overlap::OwnedSkin {
+        if let Some(skin) = &self.current_skin { return skin.clone(); }
+        let locals = vec![crate::skeletal::Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY }; self.data.skeleton.bones.len()];
+        crate::character::skinning::overlap::OwnedSkin {
+            pose: self.data.skeleton.global_pose(&locals),
+            scales: Vec::new(),
+            transform: crate::skeletal::Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY },
+            scale: self.data.def.scale,
+            fullbright: false,
+            alpha: 1.,
+        }
+    }
+    fn require_live_skin(&mut self) {
+        if self.live_skin_current { return; }
+        #[cfg(any(debug_assertions, test))]
+        assert_live_declared(self.live_skin_current);
+        #[cfg(not(any(debug_assertions, test)))]
+        self.release_live_fallback();
+    }
+    #[cfg_attr(test, allow(dead_code))]
+    fn release_live_fallback(&mut self) {
+        let skin = self.current_or_rest_skin();
+        let restored = crate::character::skinning::overlap::release_serial_fallback(
+            &self.data.skeleton, &mut self.meshes, &skin);
+        self.live_skin_current = true;
+        let _ = restored;
+    }
+    fn draw_frozen(&mut self) {
+        let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
+        let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
+        crate::phase_census::overlay_call();
+        if crate::character::skinning::overlap::gather_only() { return; }
+        if self.frozen.is_some() && self.visible.iter().any(|v|*v) { self.require_live_skin(); }
         if let Some(art) = &self.frozen {
             for (mesh, visible) in self.meshes.iter().zip(&self.visible) {
                 if *visible {
@@ -1090,23 +1428,95 @@ impl Model {
         visual: &crate::animation_events::VisualState,
         piece: Option<(&str, &str, bool)>,
     ) {
+        self.draw_pose_with_overrides(local, mouth, time, alive, transform, scale,
+            fullbright, attachments, visual, piece, &PoseOverrides::default());
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pose_with_overrides(
+        &mut self,
+        local: &[Transform],
+        mouth: f32,
+        time: f32,
+        alive: bool,
+        transform: Transform,
+        scale: f32,
+        fullbright: bool,
+        attachments: bool,
+        visual: &crate::animation_events::VisualState,
+        piece: Option<(&str, &str, bool)>,
+        overrides: &PoseOverrides,
+    ) {
+        let _identity = self.skin_identity.scope_unless_set();
+        let _skin_kind = crate::character::skinning::timing::kind(&self.data.def.model);
+        #[cfg(feature="vita_renderer")]
+        let _gpu_skin_family = crate::render_fx::retained::gpu_skin::census::family(&self.data.def.path);
         self.visible.fill(false);
         self.electric_attachments.clear();
         self.electric_props.clear();
         if scale <= 0. {
             return;
         }
-        let d = &self.data;
-        let mut pose = self.face.pose(&d.skeleton, local, mouth);
-        let scales = if self.bone_scales.is_empty() { Vec::new() } else { crate::skeletal::scale_pose(&d.skeleton, &mut pose, &self.bone_scales) };
-        self.face.blink(&mut self.meshes, time, alive);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let _actor_timing=crate::character::skinning::census::actor(
+            self.skin_identity, &self.data.def.path, &self.data.def.model,
+            self.data.skeleton.bones.len(), &self.data.meta.attachments, transform, scale,
+            self.late_skin_overlays, self.afterimage_normals);
+        let d = self.data.as_ref();
+        let prepared = crate::character::skinning::prepared::pose(
+            // The rig can share its immutable skeleton, but this pose also uses
+            // model-local facial data. Keep the existing per-model cache identity.
+            (std::ptr::from_ref(&d.skeleton) as usize, &self.blink as *const _ as usize),
+            local, mouth, &overrides.bone_scales, || {
+                let mut pose = d.mouth_rig.pose(&d.skeleton, local, mouth, overrides.mouth_angle);
+                let scales = if overrides.bone_scales.is_empty() { Vec::new() }
+                    else { let _census=crate::phase_census::span(crate::phase_census::Region::ActorScalesPalette);
+                        crate::skeletal::scale_pose(&d.skeleton, &mut pose, &overrides.bone_scales) };
+                (pose, scales)
+            },
+        );
+        self.publish_resolved_pose(&prepared.pose, &prepared.scales, time, alive,
+            transform, scale, fullbright, attachments, visual, piece, &overrides.hidden);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_resolved_pose(
+        &mut self, pose: &[Transform], scales: &[f32], _mouth: f32,
+        time: f32, alive: bool, transform: Transform, scale: f32,
+        fullbright: bool, attachments: bool, visual: &crate::animation_events::VisualState,
+        piece: Option<(&str, &str, bool)>, hidden_overrides: &BTreeMap<String, bool>,
+    ) {
+        let _identity = self.skin_identity.scope_unless_set();
+        self.visible.fill(false);
+        self.electric_attachments.clear();
+        self.electric_props.clear();
+        if scale <= 0. {
+            return;
+        }
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let _actor_timing=crate::character::skinning::census::actor(
+            self.skin_identity, &self.data.def.path, &self.data.def.model,
+            self.data.skeleton.bones.len(), &self.data.meta.attachments, transform, scale,
+            self.late_skin_overlays, self.afterimage_normals);
+        self.publish_resolved_pose(pose, scales, time, alive, transform, scale,
+            fullbright, attachments, visual, piece, hidden_overrides);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn publish_resolved_pose(
+        &mut self, pose: &[Transform], scales: &[f32], time: f32, alive: bool,
+        transform: Transform, scale: f32, fullbright: bool, attachments: bool,
+        visual: &crate::animation_events::VisualState, piece: Option<(&str, &str, bool)>, hidden_overrides: &BTreeMap<String, bool>,
+    ) {
+        let d = self.data.as_ref();
+        self.blink.apply(&mut self.meshes, time, alive);
         let mut removed = Vec::new();
         for (i, surface) in d.skeleton.surfaces.iter().enumerate() {
             let mut hidden = d
                 .meta
                 .hidden
                 .iter()
-                .any(|p| crate::animation_events::matches(p, &surface.name));
+                .any(|p| hidden_overrides.get(p) != Some(&false)
+                    && crate::animation_events::matches(p, &surface.name))
+                || hidden_overrides.iter().any(|(p, hidden)| *hidden
+                    && crate::animation_events::matches(p, &surface.name));
             for (pattern, value) in &visual.surfaces {
                 if crate::animation_events::matches(pattern, &surface.name) {
                     hidden = *value;
@@ -1125,25 +1535,48 @@ impl Model {
                 removed.push((i, self.meshes[i].take()));
             }
         }
-        crate::character::draw_skin_scaled(
+        // Visibility/lighting remains identical even when owned worker publications
+        // replace the blanket mutable Puppet skin. Actual consumers guard callers.
+        // The consumer key releases the availability guard only when nothing reads the live
+        // mesh; a body it removes still charges the frame vertex budget OFF reserved.
+        let guarded = self.frozen.is_some() || self.late_skin_overlays;
+        let released = crate::character::skinning::consumer_body_culling(self.afterimage_normals);
+        let _visibility = crate::character::skinning::CullGuard::visual_preserve(guarded && !released);
+        let _cull_budget = crate::character::skinning::CullBudget::released_by_key(guarded && released);
+        let _skin_guard = crate::character::skinning::CullGuard::reason(
+            self.late_skin_overlays && !crate::character::skinning::actual_consumers(),crate::phase_census::PUPPET);
+        let _afterimage = crate::character::skinning::CullGuard::publication_reason(
+            self.afterimage_normals, crate::phase_census::MUTABLE);
+        self.live_skin_current = !crate::character::skinning::overlap::single_preparing()
+            || crate::character::skinning::mutable_required();
+        let skin_scale = d.def.scale * scale;
+        self.remember_skin(pose, scales, transform, skin_scale, fullbright, 1.);
+        let d = self.data.as_ref();
+        let skin_visible = crate::character::draw_skin_scaled(
             &d.skeleton,
             &mut self.meshes,
             &pose,
             transform,
-            d.def.scale * scale,
+            skin_scale,
             fullbright,
             &scales,
+            self.glow_subset,
         );
+        let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
+        let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
+        crate::phase_census::overlay_call();
         for (visible, mesh) in self.visible.iter_mut().zip(&self.meshes) {
-            *visible = mesh.is_some();
+            *visible = skin_visible && mesh.is_some();
         }
-        // Model instances are shared by many actors. Always restore every mesh.
+        // ModelArt instances are shared by many actors. Always restore every mesh.
         for (i, mesh) in removed {
             self.meshes[i] = mesh;
         }
-        if !attachments {
+        if !attachments || crate::character::skinning::overlap::gather_only() {
             return;
         }
+        drop(_leaf);
+        let _attachments=crate::phase_census::span(crate::phase_census::Region::ActorAttachments);
         let tag_pose = |bone: usize| Transform {
             translation: transform.point(pose[bone].translation * d.def.scale * scale),
             rotation: transform.rotation * pose[bone].rotation,
@@ -1152,7 +1585,9 @@ impl Model {
             let (model, name, _) = &d.meta.attachments[i];
             if visual.removed.contains(name)
                 || visual.removed.contains(model)
-                || visual.removed.contains(&format!("{model}.tik"))
+                || if let Some(aliases) = &self.attachment_aliases {
+                    !visual.removed.is_empty() && visual.removed.contains(&aliases[i])
+                } else { visual.removed.contains(&format!("{model}.tik")) }
                 || (visual.hide_weapon && name == "tag_weapon")
                 || visual.attachments.contains_key(name)
             {
@@ -1164,7 +1599,8 @@ impl Model {
         for (name, attachment) in &visual.attachments {
             if let (Some(prop), Some(tag)) = (
                 self.props.get_mut(&attachment.model),
-                d.skeleton.bones.iter().position(|b| b.name == *name),
+                if let Some(tags) = &self.attachment_tags { tags.get(name).copied() }
+                else { d.skeleton.bones.iter().position(|b| b.name == *name) },
             ) {
                 prop.draw_frame(
                     tag_pose(tag),
@@ -1184,7 +1620,10 @@ impl Model {
         camera: Vec3,
         atmosphere: &Atmosphere,
         material: &crate::character::SkinMaterial,
+        overrides: &PoseOverrides,
     ) {
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(g.frozen,crate::phase_census::FROZEN);
+        let _skin_guard = crate::character::skinning::CullGuard::reason(g.electric > 0.,crate::phase_census::ELECTRIC);
         if let Some(state) = &g.burst {
             material.bind();
             if let Some(art) = &mut self.burst {
@@ -1193,7 +1632,7 @@ impl Model {
             material.bind();
             return;
         }
-        let d = &self.data;
+        let d = self.data.as_ref();
         let clip = &d.clips[g.clip()];
         let visual = d.events.visual(
             g.clip(),
@@ -1238,7 +1677,7 @@ impl Model {
             g.scale
         };
         material.bind();
-        self.draw_pose(
+        self.draw_pose_with_overrides(
             &local,
             0.,
             g.time,
@@ -1252,9 +1691,13 @@ impl Model {
             true,
             &visual,
             piece,
+            overrides,
         );
         if g.frozen {
             self.draw_frozen();
+        }
+        if self.electric.is_some() && g.electric > 0. && self.visible.iter().any(|v|*v) {
+            self.require_live_skin();
         }
         if let Some(art) = &self.electric {
             if g.electric > 0. {
@@ -1271,7 +1714,7 @@ impl Model {
         {
             let local = self.data.clips[animation].sample(g.dismember.age, false);
             material.draw_dissolving(g.dismember.fade(), || {
-                self.draw_pose(
+                self.draw_pose_with_overrides(
                     &local,
                     0.,
                     g.dismember.age,
@@ -1282,11 +1725,12 @@ impl Model {
                     false,
                     &Default::default(),
                     Some((pattern, cap, true)),
+                    overrides,
                 )
             });
         }
         if g.cut && g.dismember.age < crate::dismember::LIFE {
-            self.draw_effects(
+            self.draw_effects_with_scales(
                 g.clip(),
                 g.time,
                 false,
@@ -1297,6 +1741,7 @@ impl Model {
                 scale,
                 camera,
                 atmosphere,
+                &overrides.bone_scales,
             );
         }
         material.bind();
@@ -1312,7 +1757,22 @@ impl Model {
         camera: Vec3,
         atmosphere: &Atmosphere,
     ) {
-        let d = &self.data;
+        self.draw_effects_with_scales(clip, time, looping, transform, scale, camera, atmosphere, &[]);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_effects_with_scales(
+        &mut self,
+        clip: &str,
+        time: f32,
+        looping: bool,
+        transform: Transform,
+        scale: f32,
+        camera: Vec3,
+        atmosphere: &Atmosphere,
+        bone_scales: &[(usize, f32)],
+    ) {
+        if crate::character::skinning::overlap::gather_only() { return; }
+        let d = self.data.as_ref();
         let Some(animation) = d.clips.get(clip) else {
             return;
         };
@@ -1323,17 +1783,23 @@ impl Model {
             animation.frame_time,
             looping,
         );
+        let fast = crate::sim_maps::emitter_fast();
         let tag_pose = |tag: Option<&str>, at: f32| {
             let Some(bone) =
                 tag.and_then(|name| d.skeleton.bones.iter().position(|b| b.name == name))
             else {
                 return transform;
             };
-            let mut pose = d.skeleton.global_pose(&animation.sample(at, looping));
-            crate::skeletal::scale_pose(&d.skeleton, &mut pose, &self.bone_scales);
+            let pose = if fast {
+                crate::skeletal::scaled_bone_pose(&d.skeleton, animation, at, looping, bone, bone_scales)
+            } else {
+                let mut pose = d.skeleton.global_pose(&animation.sample(at, looping));
+                crate::skeletal::scale_pose(&d.skeleton, &mut pose, bone_scales);
+                pose[bone]
+            };
             Transform {
-                translation: transform.point(pose[bone].translation * d.def.scale * scale),
-                rotation: transform.rotation * pose[bone].rotation,
+                translation: transform.point(pose.translation * d.def.scale * scale),
+                rotation: transform.rotation * pose.rotation,
             }
         };
         for (tag, a) in &visual.attachments {
@@ -1357,11 +1823,23 @@ impl Model {
             }
         }
         if let Some(effect) = &mut self.own_effect {
+            let timeline = if fast {
+                let timelines = &mut self.emitter_timelines;
+                let at = timelines.iter().position(|(c, l, _)| c == clip && *l == looping).unwrap_or_else(|| {
+                    timelines.push((clip.to_owned(), looping,
+                        d.events.emitter_timeline(clip, animation.duration(), animation.frame_time, looping)));
+                    timelines.len() - 1
+                });
+                Some(&timelines[at].2)
+            } else {
+                None
+            };
             effect.draw(
                 time,
                 scale,
                 |at, tag| tag_pose(tag, at),
                 |name, at, default| {
+                    if let Some(timeline) = timeline { return timeline.enabled(name, at, default); }
                     d.events
                         .visual(
                             clip,
@@ -1386,10 +1864,14 @@ impl Model {
         extra: &[String],
         specs: &BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
-        let data = Data::load(assets, name, extra)?;
+        let mut data = ModelData::load(assets, name, extra)?;
+        #[cfg(feature="vita_renderer")]
+        let mut glow_subset = false;
+        #[cfg(not(feature="vita_renderer"))]
+        let glow_subset = false;
         let mut meshes = Vec::new();
         let mut material_layers = Vec::new();
-        let mut textures: BTreeMap<String, Texture2D> = BTreeMap::new();
+        let mut textures: BTreeMap<String, texture::SharedTexture> = BTreeMap::new();
         for s in &data.skeleton.surfaces {
             let used_by_event = data
                 .events
@@ -1421,34 +1903,43 @@ impl Model {
             let tex = if let Some(t) = textures.get(&path) {
                 t.clone()
             } else {
-                let image = texture::decode(assets, &path)?;
-                let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
-                t.set_filter(FilterMode::Linear);
+                let t = texture::decode_upload_shared_full(assets, &path)?;
                 textures.insert(path, t.clone());
                 t
             };
-            material_layers.push(crate::render_fx::register(
+            let surface = crate::render_fx::register_identified(
                 assets,
-                &tex,
+                &tex.texture, Some(tex.upload_identity),
                 &[format!("{}/{skin}", data.def.path), skin.clone()],
                 specs,
-            )?);
-            meshes.push(Some(Mesh {
-                vertices: s
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: Vec3::ZERO,
-                        uv: v.uv,
-                        color: [255; 4],
-                        normal: Vec4::ZERO,
-                    })
-                    .collect(),
-                indices: s.indices.clone(),
-                texture: Some(tex),
-            }));
+            )?;
+            #[cfg(feature="vita_renderer")]
+            let surface = {
+                let mut surface = surface;
+                if crate::render::vita_renderer::config().actor_glow_subset {
+                    glow_subset |= crate::render_fx::certify_actor_glow_subset(&mut surface, s);
+                }
+                surface
+            };
+            material_layers.push(surface);
+            meshes.push(Some(Mesh::from_skin(s, Some(tex.texture), Some(tex.upload_identity), material_layers.last().cloned())));
         }
         let mut attachments = Vec::new();
+        let fast = cfg!(feature = "vita_renderer") && {
+            #[cfg(feature = "vita_renderer")]
+            { crate::render::vita_renderer::config().actor_cpu_fast }
+            #[cfg(not(feature = "vita_renderer"))]
+            { false }
+        };
+        let attachment_aliases = fast.then(|| data.meta.attachments.iter()
+            .map(|(model, _, _)| format!("{model}.tik")).collect());
+        let attachment_tags = fast.then(|| {
+            let mut tags = BTreeMap::new();
+            for (i, b) in data.skeleton.bones.iter().enumerate() {
+                tags.entry(b.name.clone()).or_insert(i); // Preserve position()'s first match.
+            }
+            tags
+        });
         for (name, tag, scale) in &data.meta.attachments {
             let bone = data
                 .skeleton
@@ -1458,14 +1949,15 @@ impl Model {
                 .with_context(|| format!("NPC attachment tag {tag}"))?;
             attachments.push((bone, *scale, Prop::load(assets, name, specs)?));
         }
-        let face = crate::facial::Face::load(
+        let (mouth_rig, blink) = crate::facial::Face::load(
             assets,
             &format!("models/{name}.tik"),
             &data.def,
             &data.skeleton,
             &meshes,
             specs,
-        )?;
+        )?.into_parts();
+        data.mouth_rig = mouth_rig;
         let mut props = BTreeMap::new();
         let mut effects = BTreeMap::new();
         for (clip, events) in &data.events.clips {
@@ -1515,9 +2007,17 @@ impl Model {
                 effect.orient_velocity("sparkle");
             }
         }
+        // These resource capabilities are fixed when the model slot is loaded.
+        data.ambient_art_free = attachments.is_empty()
+            && props.is_empty() && effects.is_empty() && own_effect.is_none();
         Ok(Self {
+            glow_subset,
+            skin_identity: Default::default(),
+            late_skin_overlays: false,
+            afterimage_normals: false,
+            live_skin_current: true,
+            current_skin: None,
             visible: vec![false; meshes.len()],
-            bone_scales: Vec::new(),
             electric: Some(crate::electric::Art::load(assets, specs)?),
             burst: matches!(name, "cardguard_club" | "cardguard_diamond")
                 .then(|| {
@@ -1535,18 +2035,23 @@ impl Model {
                 None
             },
             own_effect,
-            face,
+            blink,
             _material_layers: material_layers,
-            data,
+            data: Arc::new(data),
             meshes,
             attachments,
+            attachment_aliases,
+            attachment_tags,
             electric_attachments: Vec::new(),
             electric_props: Vec::new(),
+            emitter_timelines: Vec::new(),
         })
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Actor {
+    #[serde(skip)]
+    skin_identity: crate::character::skinning::identity::ActorId,
     #[serde(default, skip_serializing_if = "crate::electric::inactive")]
     electric: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1681,6 +2186,13 @@ impl Actor {
     fn target(&self) -> Vec3 {
         self.position() + Vec3::Z * (32. * self.spawn.scale).clamp(12., 100.)
     }
+    /// Distance from `camera` to the actor's body centre (`target`), for `actor_near_cull`.
+    fn near_distance(&self, camera: Vec3) -> f32 { self.target().distance(camera) }
+    /// `actor_near_cull`: a dead Ant whose body centre is closer to the camera than `limit` is not
+    /// drawn. Drawing only: the simulation and its state are unchanged. 0 is off.
+    fn near_culled(&self, camera: Vec3, limit: f32) -> bool {
+        near_cull(limit, self.ant.as_ref().is_some_and(|a| a.health <= 0.), || self.near_distance(camera))
+    }
     fn visible(&self, world: &World, eye: Vec3) -> bool {
         let trace = world.sweep(eye, self.target(), Vec3::splat(0.5));
         !trace.start_solid && trace.fraction >= 1.
@@ -1724,6 +2236,7 @@ impl Actor {
         self.yaw += difference.clamp(-dt * 1.8, dt * 1.8);
     }
     fn ground(&mut self, dt: f32, world: &World, meta: &Metadata) {
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         if let Some(p) = &mut self.resident {
             p.place(world);
             return;
@@ -1820,32 +2333,209 @@ pub fn talk_reachable(world: &World, eye: Vec3, aim: Vec3, target: Vec3) -> bool
         }
 }
 
+/// `actor_near_cull`: off at 0; otherwise only a dead body closer than `limit` is skipped.
+fn near_cull(limit: f32, dead: bool, distance: impl FnOnce() -> f32) -> bool {
+    limit > 0. && dead && distance() < limit
+}
+#[cfg(test)]
+#[test]
+fn near_cull_skips_only_close_dead_bodies_and_is_off_at_zero() {
+    assert!(!near_cull(0., true, || 1.));
+    assert!(near_cull(80., true, || 79.9));
+    assert!(!near_cull(80., true, || 80.));
+    assert!(!near_cull(80., false, || 1.));
+}
+/// Renderer-owned slots. Recreated on every visit/restore, never saved or sent.
+#[derive(Default)]
+struct SnapshotRegistry {
+    generation: u64,
+    slots: Vec<(crate::character::skinning::identity::ActorId, usize)>,
+    // Required owned commands; omissions may never silently read live actors.
+    owned_slots: Vec<usize>,
+}
+/// Owned command slots for one registry generation, in actor order.
+pub(crate) struct OwnedSlots {
+    pub(crate) generation: u64,
+    pub(crate) slots: Vec<usize>,
+}
+
+fn owned_slots(actors: &[Actor]) -> impl Iterator<Item = usize> + '_ {
+    actors.iter().enumerate()
+        .filter(|(_, actor)| actor.ant.is_some() || actor.snapshot_ambient() || actor.snapshot_resident())
+        .map(|(slot, _)| slot)
+}
+
+impl SnapshotRegistry {
+    fn publish_membership(
+        &mut self,
+        keys: Vec<(crate::character::skinning::identity::ActorId, usize)>,
+        membership: OwnedSlots,
+    ) -> bool {
+        if membership.generation != self.generation {
+            return false;
+        }
+        if self.generation == 0 || self.slots != keys {
+            self.retire();
+            self.slots.extend(keys);
+            self.owned_slots.extend(membership.slots);
+            return true;
+        }
+        self.owned_slots == membership.slots
+    }
+
+    fn retire(&mut self) {
+        self.generation = crate::character::skinning::identity::next_art_instance();
+        self.slots.clear(); self.owned_slots.clear();
+    }
+}
+struct AntBodyInput {
+    pose: Vec<Transform>,
+    scales: Vec<f32>,
+    visual: crate::animation_events::VisualState,
+    transform: Transform,
+    scale: f32,
+    time: f32,
+    alive: bool,
+    frozen: bool,
+    electric: f32,
+}
+struct AntInput {
+    slot: usize,
+    visible: bool,
+    preserve: bool,
+    corpse: bool,
+    body: Option<AntBodyInput>,
+    shots: Vec<crate::ant::Bullet>,
+    blasts: Vec<crate::ant::Blast>,
+}
+struct AmbientInput {
+    slot: usize,
+    visible: bool,
+    preserve: bool,
+    body: Option<AntBodyInput>,
+    clip: usize,
+    sample_time: f32,
+    looping: bool,
+    lod_safe: bool,
+    distance_squared: f32,
+    radius: f32,
+}
+impl Actor {
+    fn snapshot_ambient(&self) -> bool {
+        self.ant.is_none() && self.resident.is_none() && self.clock.is_none()
+            && self.imp.is_none() && self.chess.is_none() && self.guard.is_none() && self.guide.is_none()
+    }
+}
+// Only resolved numeric/owned visual input crosses the simulation boundary.
+struct ResidentInput {
+    slot: usize,
+    visible: bool,
+    preserve: bool,
+    attached: bool,
+    body: Option<AntBodyInput>,
+    effects: ResidentEffects,
+}
+enum ResidentEffects {
+    BiteOnly,
+    Flora { resident: Option<Box<resident::Resident>>, body_visible: bool },
+    Wildlife { active: bool, input: wildlife_art::Input },
+    Ladybug { active: bool, acorns: Vec<(Vec3, f32)>, bursts: Vec<(Vec3, f32)> },
+    Plant { kind: crate::plants::Kind, shots: Vec<crate::plants::Shot> },
+}
+impl ResidentEffects {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::BiteOnly => 0,
+            Self::Flora { resident, .. } => resident.as_ref().map_or(0, |p| {
+                std::mem::size_of::<resident::Resident>() + match &p.body {
+                    resident::Body::Snark(s) => std::mem::size_of_val(s.shots.as_slice()),
+                    _ => 0,
+                }
+            }),
+            Self::Wildlife { .. } => std::mem::size_of::<wildlife_art::Input>(),
+            Self::Ladybug { acorns, bursts, .. } => (acorns.len()+bursts.len())*std::mem::size_of::<(Vec3,f32)>(),
+            Self::Plant { shots, .. } => shots.len()*std::mem::size_of::<crate::plants::Shot>(),
+        }
+    }
+}
+impl Actor {
+    fn snapshot_resident(&self) -> bool {
+        self.resident.as_ref().is_some_and(|p| matches!(&p.body, resident::Body::Ladybug(_) | resident::Body::Plant(_))
+            || matches!(&p.body, resident::Body::Snark(b) if matches!(b.kind, crate::snark::Kind::BiteOnly | crate::snark::Kind::Water))
+            || matches!(&p.body, resident::Body::Insect(_))
+            || matches!(&p.body, resident::Body::Wildlife(b) if b.kind.rock()))
+    }
+}
+#[derive(Default)]
+struct ActorInputs {
+    generation: u64,
+    ants: Vec<AntInput>,
+    ambient: Vec<AmbientInput>,
+    residents: Vec<ResidentInput>,
+    overflow: bool,
+}
+impl ActorInputs {
+    fn valid_for(&self, registry: &SnapshotRegistry) -> bool {
+        !self.overflow && self.generation != 0 && self.generation == registry.generation
+            && self.ants.len()+self.ambient.len()+self.residents.len() == registry.owned_slots.len()
+            && registry.owned_slots.iter().all(|slot|
+                self.ants.iter().any(|a| a.slot == *slot) || self.ambient.iter().any(|a| a.slot == *slot)
+                    || self.residents.iter().any(|a| a.slot == *slot))
+            && self.ants.iter().all(|a| a.slot < registry.slots.len())
+            && self.ants.windows(2).all(|a| a[0].slot < a[1].slot)
+            && self.ambient.iter().all(|a| a.slot < registry.slots.len()
+                && !self.ants.iter().any(|b| b.slot == a.slot))
+            && self.ambient.windows(2).all(|a| a[0].slot < a[1].slot)
+            && self.residents.windows(2).all(|a| a[0].slot < a[1].slot)
+            && self.residents.iter().all(|a| a.slot < registry.slots.len()
+                && !self.ants.iter().any(|b| a.slot == b.slot)
+                && !self.ambient.iter().any(|b| a.slot == b.slot))
+    }
+    fn valid_resources(&self, registry: &SnapshotRegistry, models: &[ModelArt]) -> bool {
+        self.valid_for(registry) && registry.slots.iter().all(|(_, slot)| *slot < models.len())
+            && self.residents.iter().all(|a| {
+                let d = &models[registry.slots[a.slot].1].data;
+                a.body.as_ref().is_none_or(|b| b.pose.len() == d.skeleton.bones.len()
+                    && (b.scales.is_empty() || b.scales.len() == b.pose.len()))
+            })
+            && self.ambient.iter().all(|a| {
+                let d = &models[registry.slots[a.slot].1].data;
+                a.clip < d.clips.len() && a.visible == a.body.is_some()
+                    && a.body.as_ref().is_none_or(|b| b.pose.len() == d.skeleton.bones.len()
+                        && (b.scales.is_empty() || b.scales.len() == b.pose.len()))
+            })
+    }
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.residents.len()*std::mem::size_of::<ResidentInput>()
+            + self.residents.iter().map(|r| r.effects.bytes() + r.body.as_ref().map_or(0, |b|
+                b.pose.len()*std::mem::size_of::<Transform>() + b.scales.len()*std::mem::size_of::<f32>()
+                    + b.visual.payload_bytes())).sum::<usize>()
+            + self.ambient.len()*std::mem::size_of::<AmbientInput>()
+            + self.ambient.iter().filter_map(|a| a.body.as_ref()).map(|b|
+                b.pose.len()*std::mem::size_of::<Transform>() + b.scales.len()*std::mem::size_of::<f32>()
+                + b.visual.payload_bytes()).sum::<usize>()
+            + self.ants.len()*std::mem::size_of::<AntInput>()
+            + self.ants.iter().map(|a| a.shots.len()*std::mem::size_of::<crate::ant::Bullet>()
+                + a.blasts.len()*std::mem::size_of::<crate::ant::Blast>()
+                + a.body.as_ref().map_or(0, |b| b.pose.len()*std::mem::size_of::<Transform>()
+                    + b.scales.len()*std::mem::size_of::<f32>()
+                    // Owned visual strings/trees are counted separately below.
+                    + b.visual.payload_bytes())).sum::<usize>()
+    }
+}
 pub struct Npcs {
-    attack_fx: std::rc::Rc<attack_fx::Art>,
+    art: NpcArt,
+    sim: NpcSim,
+}
+pub(crate) struct NpcSim {
     /// Battle Royale places enemies above a player-only ceiling.
     actor_world: Option<World>,
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
-    acorn: Option<Prop>,
-    resident_diamond: Option<Prop>,
-    thorn: Option<Prop>,
-    spore: Option<crate::particles::Attached>,
-    spores: BTreeMap<(usize, u32), crate::particles::Attached>,
     clock_ambushes: Vec<clock_spawns::Ambush>,
-    clock_prop: Option<Prop>,
-    clock_trail: Option<crate::particles::Attached>,
-    clock_art: BTreeMap<usize, clock_art::Art>,
-    card_art: BTreeMap<usize, card_art::Art>,
-    snark_art: BTreeMap<usize, snark_art::Art>,
-    magma_art: BTreeMap<usize, magma_art::Art>,
-    wildlife_art: BTreeMap<usize, wildlife_art::Art>,
-    magma_fire: Option<crate::particles::Attached>,
-    burrow_art: BTreeMap<usize, burrow_art::Art>,
-    snark_props: BTreeMap<crate::snark::Kind, snark_art::Projectiles>,
-    card_props: BTreeMap<crate::cards::Kind, card_art::Projectiles>,
     imp_ambushes: Vec<imp_spawns::Ambush>,
-    imp_debris: Vec<Prop>,
     chess_ambushes: Vec<chess_spawns::Ambush>,
     pupil_path: Vec<Vec3>,
     companion_routes: companions::Routes,
@@ -1859,85 +2549,175 @@ pub struct Npcs {
     owns_school2: bool,
     /// Registered controllers serving this visit; they own the actors `owns_npc` names.
     levels: Vec<&'static crate::levels::Registration>,
-    ant_shots: Option<[crate::weapons::Prop; 2]>,
-    models: Vec<Model>,
     actors: Vec<Actor>,
-    material: crate::character::SkinMaterial,
     pub greetings: u64,
+    models: Vec<Arc<ModelData>>,
 }
+
+pub(crate) type NpcArt = owner_thread::NpcArt<NpcArtResources>;
+
+struct ResidentEffectsArt {
+    snark_art: BTreeMap<usize, snark_art::Art>,
+    burrow_art: BTreeMap<usize, burrow_art::Art>,
+    snark_props: BTreeMap<crate::snark::Kind, snark_art::Projectiles>,
+}
+
+pub(crate) struct NpcArtResources {
+    resident_effects: ResidentEffectsArt,
+    snapshot_registry: SnapshotRegistry,
+    actor_inputs: Option<ActorInputs>,
+    // GPU-only state, discarded on restore/level change and never serialized.
+    visual_lod: BTreeMap<usize, visual_lod::Cache>,
+    attack_fx: std::rc::Rc<attack_fx::Art>,
+    acorn: Option<Prop>,
+    resident_diamond: Option<Prop>,
+    thorn: Option<Prop>,
+    spore: Option<crate::particles::Attached>,
+    spores: BTreeMap<(usize, u32), crate::particles::Attached>,
+    clock_prop: Option<Prop>,
+    clock_trail: Option<crate::particles::Attached>,
+    clock_art: BTreeMap<usize, clock_art::Art>,
+    card_art: BTreeMap<usize, card_art::Art>,
+    magma_art: BTreeMap<usize, magma_art::Art>,
+    wildlife_art: BTreeMap<usize, wildlife_art::Art>,
+    magma_fire: Option<crate::particles::Attached>,
+    card_props: BTreeMap<crate::cards::Kind, card_art::Projectiles>,
+    imp_debris: Vec<Prop>,
+    ant_shots: Option<[crate::weapons::Prop; 2]>,
+    models: Vec<ModelArt>,
+    material: crate::character::SkinMaterial,
+}
+
+const _: fn() = || {
+    fn send<T: Send>() {}
+    fn send_sync<T: Send + Sync>() {}
+    send::<NpcSim>();
+    send_sync::<ModelData>();
+    send_sync::<PuppetRig>();
+    send::<PuppetInput>();
+};
+
+// `NpcArt` owns GL-affine resources and must stay on the owner thread. This fails to
+// compile (ambiguous impl) the day it becomes `Send`, in every build, Vita included.
+const _: fn() = || {
+    trait AmbiguousIfSend<A> { fn some_item() {} }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    struct Invalid;
+    impl<T: ?Sized + Send> AmbiguousIfSend<Invalid> for T {}
+    let _ = <NpcArt as AmbiguousIfSend<_>>::some_item;
+};
+
+/// Release builds keep drawing without the debug assertion; say once that NPCs were skipped.
+fn report_world_free_npc_skip(site: &str) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[lg/overlap] world-free NPC draw skipped actors ({site}); serial fallback unavailable");
+    }
+}
+
+impl NpcArt {
+    pub(crate) fn draw_captured(
+        &mut self, camera: Vec3, direction: Vec3, atmosphere: &Atmosphere, fullbright: bool,
+    ) {
+        self.resources.draw(camera, direction, atmosphere, fullbright, None);
+    }
+}
+
 impl Npcs {
-    pub(crate) fn check_school2_ownership(&self) -> Result<()> {
-        let diamonds = self
-            .actors
-            .iter()
-            .filter(|a| a.spawn.model == "cardguard_diamond")
-            .collect::<Vec<_>>();
-        ensure!(
-            self.owns_school2
-                && diamonds.len() == 6
-                && diamonds.iter().all(|a| self.registry_owns(a)),
-            "School2 decorative Diamonds overlap combat ownership"
-        );
-        Ok(())
-    }
-    /// Whether a registered controller owns this placed actor.
-    fn registry_owns(&self, actor: &Actor) -> bool {
-        (self.owns_village
-            && matches!(
-                actor.spawn.name.as_str(),
-                "rabbit_actor1"
-                    | "cat_hole1"
-                    | "knife_cat"
-                    | "cat_shrink1"
-                    | "essence_cat"
-                    | "bridge_cat"
-            ))
-            || (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
-            || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
-            || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
-            || self
-                .levels
-                .iter()
-                .any(|r| (r.owns_npc)(&actor.spawn.name, &actor.spawn.model))
-    }
-    pub fn scene_hidden(&mut self, names: &[&str]) {
-        self.scene_hidden = names.iter().map(|n| n.to_string()).collect();
-    }
-    pub fn scene_place(&mut self, name: &str, pose: Transform) {
-        if let Some(a) = self.actors.iter_mut().find(|a| a.spawn.name == name) {
-            // Rebuild the location after old saves without resetting the actor's
-            // later turns toward Alice every frame at an unchanged marker.
-            if a.footing
-                .is_none_or(|p| p.distance_squared(pose.translation) > 1.)
-            {
-                a.yaw = pose.rotation.to_euler(EulerRot::ZYX).0;
-            }
-            a.footing = Some(pose.translation);
-            a.falling = 0.;
-        }
+    pub(crate) fn art_mut(&mut self) -> &mut NpcArt { &mut self.art }
+
+    pub(crate) fn sim_mut(&mut self) -> &mut NpcSim { &mut self.sim }
+
+    pub(crate) fn into_parts(self) -> (NpcSim, NpcArt) {
+        (self.sim, self.art)
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            actors: self.actors.clone(),
-            greetings: self.greetings,
-            garden: self.garden.as_ref().map(|g|g.saved.clone()),
+    pub(crate) fn from_parts(sim: NpcSim, art: NpcArt) -> Self {
+        Self { sim, art }
+    }
+
+    pub fn greetings(&self) -> u64 { self.sim.greetings }
+    /// Host-only census of incomplete schemas, including dispatch visibility reads.
+    /// Presence is intentional: a hidden actor still consults live state before returning.
+    pub(crate) fn snapshot_fence_census(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for actor in &self.sim.actors {
+            if (actor.ant.is_some() || actor.snapshot_ambient() || actor.snapshot_resident()) && self.art.resources.actor_inputs.as_ref()
+                .is_some_and(|i| i.valid_resources(&self.art.resources.snapshot_registry, &self.art.resources.models)) { continue; }
+            let family = if actor.ant.is_some() { "ant" } else if let Some(p) = &actor.resident {
+                match &p.body {
+                    resident::Body::Boojum(_) => "boojum",
+                    resident::Body::Ladybug(_) => "ladybug",
+                    resident::Body::Diamond(_) => "diamond",
+                    resident::Body::Plant(_) => "plant",
+                    resident::Body::Card(_) => "card",
+                    resident::Body::Snark(_) => "snark",
+                    resident::Body::Insect(_) => "insect",
+                    resident::Body::Magma(_) => "magma",
+                    resident::Body::Wildlife(_) => "wildlife",
+                }
+            } else if actor.clock.is_some() { "clockwork" }
+            else if actor.imp.is_some() { "fire_imp" }
+            else if actor.chess.is_some() { "chess" }
+            else if actor.guard.is_some() { "guard" }
+            else if actor.guide.is_some() { "companion" }
+            else { "ambient" };
+            *counts.entry(format!("npc.{family}.{}", actor.spawn.model)).or_insert(0) += 1;
         }
+        counts
+    }
+    /// Extract bounded owned NPC inputs. Unconverted families retain their
+    /// explicit serial fence and legacy consumer.
+    pub(crate) fn extract_ants(&mut self, camera: Vec3, direction: Vec3) -> (usize, usize, bool) {
+        // Reject before walking a malformed/unbounded cast or allocating poses.
+        if self.sim.actors.len() > MAX_SNAPSHOT_ACTORS || self.sim.actors.iter().any(|a| a.model >= self.sim.models.len()) {
+            self.art.resources.actor_inputs = Some(ActorInputs { overflow: true, ..Default::default() });
+            return (std::mem::size_of::<ActorInputs>(), 0, true);
+        }
+        let generation = self.art.resources.snapshot_registry.generation;
+        let membership = self.sim.capture_owned_slots(generation);
+        let keys: Vec<_> = self.sim.actors.iter().map(|a| (a.skin_identity, a.model)).collect();
+        let view = ActorCaptureView {
+            camera,
+            direction,
+            skip_live: crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors),
+            skip_ant_corpses: crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::AntCorpses),
+            #[cfg(feature = "vita_renderer")]
+            near_cull: crate::render::vita_renderer::config().actor_near_cull,
+        };
+        let inputs = self.sim.extract_actors(view);
+        self.art.resources.publish_actors(keys, membership, inputs)
+    }
+    pub(crate) fn clear_actor_inputs(&mut self) { self.art.resources.actor_inputs = None; }
+    pub(crate) fn check_school2_ownership(&self) -> Result<()> {
+        self.sim.check_school2_ownership()
+    }
+    pub fn scene_hidden(&mut self, names: &[&str]) {
+        self.sim.scene_hidden(names)
+    }
+    pub fn scene_place(&mut self, name: &str, pose: Transform) {
+        self.sim.scene_place(name, pose)
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.sim.snapshot()
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if let Some(g) = &self.garden { g.validate(s.garden.as_ref())?; }
-        self.card_art.clear();
-        self.snark_art.clear();
-        self.burrow_art.clear();
-        self.magma_art.clear();
-        self.wildlife_art.clear();
-        self.clock_art.clear();
-        self.spores.clear();
+        self.art.resources.snapshot_registry.retire();
+        self.art.resources.actor_inputs = None;
+        self.art.resources.visual_lod.clear();
+        if let Some(g) = &self.sim.garden { g.validate(s.garden.as_ref())?; }
+        self.art.resources.card_art.clear();
+        self.art.resources.resident_effects.snark_art.clear();
+        self.art.resources.resident_effects.burrow_art.clear();
+        self.art.resources.magma_art.clear();
+        self.art.resources.wildlife_art.clear();
+        self.art.resources.clock_art.clear();
+        self.art.resources.spores.clear();
         let mut matched = std::collections::BTreeSet::new();
-        let maze = self.levels.iter().any(|r| matches!(r.id, "hedge1" | "tower1"));
+        let maze = self.sim.levels.iter().any(|r| matches!(r.id, "hedge1" | "tower1"));
         for b in &s.actors {
             let (index, a) = self
-                .actors
+                .sim.actors
                 .iter_mut()
                 .enumerate()
                 .find(|(i, a)| !matched.contains(i) && a.spawn.saved_identity(&b.spawn, maze))
@@ -1995,13 +2775,13 @@ impl Npcs {
             );
             let resident = if let Some(b) = &b.resident {
                 b.matches(
-                    self.resident_initial[index]
+                    self.sim.resident_initial[index]
                         .as_ref()
                         .context("Missing resident seed")?,
                 )?;
                 Some(b.clone())
             } else {
-                self.resident_initial[index].clone().map(|mut p| {
+                self.sim.resident_initial[index].clone().map(|mut p| {
                     match &mut p.body {
                         resident::Body::Boojum(c) => c.feet = b.position(),
                         resident::Body::Ladybug(c) => c.feet = b.position(),
@@ -2064,9 +2844,9 @@ impl Npcs {
             a.model = model;
             matched.insert(index);
         }
-        for (index, actor) in self.actors.iter_mut().enumerate() {
+        for (index, actor) in self.sim.actors.iter_mut().enumerate() {
             if !matched.contains(&index) && actor.spawn.resident_spawn.is_some() {
-                actor.resident = self.resident_initial[index].clone();
+                actor.resident = self.sim.resident_initial[index].clone();
             }
             if !matched.contains(&index)
                 && actor.spawn.clock_spawn.is_some()
@@ -2112,7 +2892,7 @@ impl Npcs {
             }
         }
         ensure!(
-            self.actors
+            self.sim.actors
                 .iter()
                 .enumerate()
                 .all(|(i, a)| matched.contains(&i)
@@ -2123,115 +2903,18 @@ impl Npcs {
                     || a.spawn.resident_spawn.is_some()),
             "Saved NPC cast does not match map"
         );
-        if let Some(g)=&mut self.garden {g.restore(s.garden.as_ref(), &mut self.actors)?;}
-        self.greetings = s.greetings;
+        if let Some(g)=&mut self.sim.garden {g.restore(s.garden.as_ref(), &mut self.sim.actors)?;}
+        self.sim.greetings = s.greetings;
         Ok(())
     }
     pub fn notarget(&mut self, value: bool) {
-        for p in self.actors.iter_mut().filter_map(|a| a.resident.as_mut()) {
-            p.notarget(value);
-        }
-        for p in self.actors.iter_mut().filter_map(|a| a.clock.as_mut()) {
-            p.notarget = value;
-        }
-        for p in self.actors.iter_mut().filter_map(|a| a.imp.as_mut()) {
-            p.notarget = value;
-        }
-        for p in self.actors.iter_mut().filter_map(|a| a.chess.as_mut()) {
-            p.notarget = value;
-        }
-        for ant in self.actors.iter_mut().filter_map(|a| a.ant.as_mut()) {
-            ant.notarget = value;
-        }
-        for guard in self.actors.iter_mut().filter_map(|a| a.guard.as_mut()) {
-            guard.notarget = value;
-        }
+        self.sim.notarget(value)
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.actors
-            .iter()
-            .filter_map(|a| a.clock.as_ref())
-            .flat_map(|p| p.fists.iter())
-            .map(|f| crate::lighting::Light {
-                position: f.position,
-                color: vec3(1., 0.7, 0.2),
-                radius: 170.,
-                only_models: false,
-                flare: false,
-            })
-            .chain(
-                self.actors
-                    .iter()
-                    .filter_map(|a| a.resident.as_ref())
-                    .filter(|p| p.active)
-                    .flat_map(|p| match &p.body {
-                        resident::Body::Insect(g)
-                            if g.kind == crate::burrow::Kind::Larva && g.health > 0. =>
-                        {
-                            vec![crate::lighting::Light {
-                                position: g.feet + Vec3::Z * 10.,
-                                color: vec3(0.25, 0., 0.),
-                                radius: 50.,
-                                only_models: false,
-                                flare: false,
-                            }]
-                        }
-                        resident::Body::Card(g) => g
-                            .shots
-                            .iter()
-                            .map(|s| crate::lighting::Light {
-                                position: s.position,
-                                color: vec3(1., 0.2, 0.2),
-                                radius: 150.,
-                                only_models: false,
-                                flare: false,
-                            })
-                            .collect::<Vec<_>>(),
-                        resident::Body::Snark(g) if g.kind == crate::snark::Kind::Fire => g
-                            .shots
-                            .iter()
-                            .map(|s| crate::lighting::Light {
-                                position: s.position,
-                                color: vec3(1., 0.45, 0.1),
-                                radius: 120.,
-                                only_models: false,
-                                flare: false,
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    }),
-            )
-            .chain(self.actors.iter().filter_map(|a| {
-                let p = a.resident.as_ref()?;
-                let resident::Body::Card(g) = &p.body else {
-                    return None;
-                };
-                let data = &self.models[a.model].data;
-                if !p.active
-                    || g.kind != crate::cards::Kind::Heart
-                    || !(g.phase == crate::cards::Phase::Charge
-                        || (g.phase == crate::cards::Phase::Slam
-                            && g.time < 44. * data.clips[g.clip()].frame_time))
-                {
-                    return None;
-                }
-                let tag = crate::clockwork::Rig::tag(data, g.clip(), g.time, "tag_barrel");
-                Some(crate::lighting::Light {
-                    position: g.feet + Quat::from_rotation_z(g.yaw) * tag.translation * g.scale,
-                    color: vec3(1., 0.2, 0.2),
-                    radius: 100.,
-                    only_models: false,
-                    flare: false,
-                })
-            }))
-            .collect()
+        self.sim.lights()
     }
     pub fn chess_threats(&mut self, threatens: impl Fn(&combat::Target) -> bool) {
-        for (id, actor) in self.actors.iter_mut().enumerate() {
-            if let Some(p) = &mut actor.chess {
-                p.threatened(threatens(&p.target(id)));
-            }
-        }
+        self.sim.chess_threats(threatens)
     }
     pub fn load(
         assets: &mut Assets,
@@ -2241,6 +2924,14 @@ impl Npcs {
         preview: bool,
         combat_preview: bool,
     ) -> Result<Self> {
+        assets.with_parsed_load(|assets| Self::load_inner(assets, map, name, entry, preview, combat_preview))
+    }
+
+    fn load_inner(
+        assets: &mut Assets, map: &Bsp, name: &str, entry: Option<&str>,
+        preview: bool, combat_preview: bool,
+    ) -> Result<Self> {
+        let _r13_memory = crate::allocation_census::Scope::new(4);
         let spawns = if combat_preview && name == "skool1" && entry.is_none() {
             vec![Spawn {
                 resident_spawn: None,
@@ -2282,7 +2973,7 @@ impl Npcs {
             if model == "c_insanechild_muzzle" && name == "skool1" {
                 extra.push("walk".into());
             }
-            match Model::load(assets, model, &extra, &specs) {
+            match ModelArt::load(assets, model, &extra, &specs) {
                 Ok(data) => {
                     indices.insert(model.clone(), models.len());
                     models.push(data);
@@ -2309,6 +3000,7 @@ impl Npcs {
             .enumerate()
             .filter_map(|(i, s)| {
                 indices.get(&s.model).map(|&model| Actor {
+                    skin_identity: Default::default(),
                     resident: residents.remove(&i),
                     walk: None,
                     guide: if preview {
@@ -2398,104 +3090,1402 @@ impl Npcs {
             models.len()
         );
         let garden = garden::Logic::load(map,name,&mut actors)?;
+        let snapshot_registry = SnapshotRegistry::default();
+        let actor_inputs = None;
+        let visual_lod = BTreeMap::new();
+        let attack_fx = attack_fx::Art::load(assets, &specs)?;
+        let resident_diamond = if actors.iter().any(|a| {
+            a.resident
+                .as_ref()
+                .is_some_and(|p| p.model() == "cardguard_diamond")
+        }) {
+            Some(Prop::load_animation(assets, "prj_diamond", "idle", &specs)?)
+        } else {
+            None
+        };
+        let thorn = if actors.iter().any(|a| a.spawn.model == "c_bloodrose") {
+            Some(Prop::load_animation(assets, "prj_thorn", "idle", &specs)?)
+        } else {
+            None
+        };
+        let spore = if actors.iter().any(|a| a.spawn.model == "c_evilmushroom") {
+            crate::particles::Attached::load(assets, "prj_spore2", &specs)?
+        } else {
+            None
+        };
+        let spores = BTreeMap::new();
+        let resident_ambushes = resident_spawns::ambushes(map, name)?;
+        let actor_world = (name == "grounds2").then(|| World::actor_world(map)).transpose()?;
+        let resident_initial = actors.iter().map(|a| a.resident.clone()).collect();
+        let acorn = if actors.iter().any(|a| {
+            a.resident
+                .as_ref()
+                .is_some_and(|p| p.model() == "c_ladybug")
+        }) {
+            Some(Prop::load_animation(assets, "prj_acorn", "acorn", &specs)?)
+        } else {
+            None
+        };
+        let chess_ambushes = chess_spawns::ambushes(map, name)?;
+        let imp_ambushes = imp_spawns::ambushes(map, name)?;
+        let clock_ambushes = clock_spawns::ambushes(map, name)?;
+        let card_art = BTreeMap::new();
+        let snark_art = BTreeMap::new();
+        let burrow_art = BTreeMap::new();
+        let magma_art = BTreeMap::new();
+        let wildlife_art = BTreeMap::new();
+        let magma_fire = if actors.iter().any(|a| a.spawn.model == crate::magma::MODEL) {
+            crate::particles::Attached::load(assets, "prj_fireball", &specs)?
+        } else {
+            None
+        };
+        let snark_props = snark_art::Projectiles::load(assets, &actors, &specs)?;
+        let card_props = card_art::Projectiles::load(assets, &actors, &specs)?;
+        let clock_art = BTreeMap::new();
+        let clock_prop = if actors.iter().any(|a| a.clock.is_some()) {
+            Some(Prop::load(assets, "prj_hand", &specs)?)
+        } else {
+            None
+        };
+        let clock_trail = if actors.iter().any(|a| a.clock.is_some()) {
+            crate::particles::Attached::load(assets, "prj_hand", &specs)?
+        } else {
+            None
+        };
+        let imp_debris = if actors.iter().any(|a| a.imp.is_some()) {
+            [
+                "gb_meatbone1",
+                "gb_meatbone2",
+                "gb_meatbone3",
+                "gb_ribs",
+                "w_fork",
+            ]
+            .iter()
+            .map(|n| Prop::load(assets, n, &specs))
+            .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let pupil_path = ambient::path(map, name, entry)?;
+        let companion_routes = companions::Routes::load(map, name)?;
+        let scene_hidden = BTreeSet::new();
+        let owns_village = name == "gvillage";
+        let owns_duchess = name == "potears3";
+        let owns_ladybugs = name == "potears1";
+        let owns_pandemonium = name == "pandemonium";
+        let owns_school_first = name == "skool1" && entry != Some("skool1_start2");
+        let owns_school2 = name == "skool2";
+        let levels = crate::levels::serving(name, entry).collect();
+        let ant_shots = if actors.iter().any(|a| a.ant.is_some()) {
+            Some([
+                crate::weapons::Prop::load_animation(assets, "prj_bullet", "idle", &specs)?,
+                crate::weapons::Prop::load_animation(assets, "prj_grenade", "idle", &specs)?,
+            ])
+        } else {
+            None
+        };
+        let material = crate::character::skin_material()?;
+        let greetings = 0;
+        let sim_models = models.iter().map(|model| Arc::clone(&model.data)).collect();
         Ok(Self {
-            attack_fx: attack_fx::Art::load(assets, &specs)?,
-            garden,
-            resident_diamond: if actors.iter().any(|a| {
-                a.resident
-                    .as_ref()
-                    .is_some_and(|p| p.model() == "cardguard_diamond")
-            }) {
-                Some(Prop::load_animation(assets, "prj_diamond", "idle", &specs)?)
-            } else {
-                None
+            art: NpcArt::new(NpcArtResources {
+                snapshot_registry,
+                actor_inputs,
+                visual_lod,
+                attack_fx,
+                resident_diamond,
+                thorn,
+                spore,
+                spores,
+                acorn,
+                card_art,
+                resident_effects: ResidentEffectsArt { snark_art, burrow_art, snark_props },
+                magma_art,
+                wildlife_art,
+                magma_fire,
+                card_props,
+                clock_art,
+                clock_prop,
+                clock_trail,
+                imp_debris,
+                ant_shots,
+                models,
+                material,
+            }),
+            sim: NpcSim {
+                garden,
+                actors,
+                resident_ambushes,
+                actor_world,
+                resident_initial,
+                chess_ambushes,
+                imp_ambushes,
+                clock_ambushes,
+                pupil_path,
+                companion_routes,
+                scene_hidden,
+                owns_village,
+                owns_duchess,
+                owns_ladybugs,
+                owns_pandemonium,
+                owns_school_first,
+                owns_school2,
+                levels,
+                greetings,
+                models: sim_models,
             },
-            thorn: if actors.iter().any(|a| a.spawn.model == "c_bloodrose") {
-                Some(Prop::load_animation(assets, "prj_thorn", "idle", &specs)?)
-            } else {
-                None
-            },
-            spore: if actors.iter().any(|a| a.spawn.model == "c_evilmushroom") {
-                crate::particles::Attached::load(assets, "prj_spore2", &specs)?
-            } else {
-                None
-            },
-            spores: BTreeMap::new(),
-            resident_ambushes: resident_spawns::ambushes(map, name)?,
-            actor_world: (name == "grounds2").then(|| World::actor_world(map)).transpose()?,
-            resident_initial: actors.iter().map(|a| a.resident.clone()).collect(),
-            acorn: if actors.iter().any(|a| {
-                a.resident
-                    .as_ref()
-                    .is_some_and(|p| p.model() == "c_ladybug")
-            }) {
-                Some(Prop::load_animation(assets, "prj_acorn", "acorn", &specs)?)
-            } else {
-                None
-            },
-            chess_ambushes: chess_spawns::ambushes(map, name)?,
-            imp_ambushes: imp_spawns::ambushes(map, name)?,
-            clock_ambushes: clock_spawns::ambushes(map, name)?,
-            card_art: BTreeMap::new(),
-            snark_art: BTreeMap::new(),
-            burrow_art: BTreeMap::new(),
-            magma_art: BTreeMap::new(),
-            wildlife_art: BTreeMap::new(),
-            magma_fire: if actors.iter().any(|a| a.spawn.model == crate::magma::MODEL) {
-                crate::particles::Attached::load(assets, "prj_fireball", &specs)?
-            } else {
-                None
-            },
-            snark_props: snark_art::Projectiles::load(assets, &actors, &specs)?,
-            card_props: card_art::Projectiles::load(assets, &actors, &specs)?,
-            clock_art: BTreeMap::new(),
-            clock_prop: if actors.iter().any(|a| a.clock.is_some()) {
-                Some(Prop::load(assets, "prj_hand", &specs)?)
-            } else {
-                None
-            },
-            clock_trail: if actors.iter().any(|a| a.clock.is_some()) {
-                crate::particles::Attached::load(assets, "prj_hand", &specs)?
-            } else {
-                None
-            },
-            imp_debris: if actors.iter().any(|a| a.imp.is_some()) {
-                [
-                    "gb_meatbone1",
-                    "gb_meatbone2",
-                    "gb_meatbone3",
-                    "gb_ribs",
-                    "w_fork",
-                ]
-                .iter()
-                .map(|n| Prop::load(assets, n, &specs))
-                .collect::<Result<_>>()?
-            } else {
-                Vec::new()
-            },
-            pupil_path: ambient::path(map, name, entry)?,
-            companion_routes: companions::Routes::load(map, name)?,
-            scene_hidden: BTreeSet::new(),
-            owns_village: name == "gvillage",
-            owns_duchess: name == "potears3",
-            owns_ladybugs: name == "potears1",
-            owns_pandemonium: name == "pandemonium",
-            owns_school_first: name == "skool1" && entry != Some("skool1_start2"),
-            owns_school2: name == "skool2",
-            levels: crate::levels::serving(name, entry).collect(),
-            ant_shots: if actors.iter().any(|a| a.ant.is_some()) {
-                Some([
-                    crate::weapons::Prop::load_animation(assets, "prj_bullet", "idle", &specs)?,
-                    crate::weapons::Prop::load_animation(assets, "prj_grenade", "idle", &specs)?,
-                ])
-            } else {
-                None
-            },
-            models,
-            actors,
-            material: crate::character::skin_material()?,
-            greetings: 0,
         })
+    }
+    pub fn summon(&mut self, target: Option<combat::Target>) {
+        self.sim.summon(target)
+    }
+    pub fn provoke_summon(&mut self, id: usize) {
+        self.sim.provoke_summon(id)
+    }
+    pub fn companions(&self) -> Vec<crate::level::CompanionContact> {
+        self.sim.companions()
+    }
+    pub fn level_patrols(&mut self, levels: &[crate::level::Slot]) {
+        self.sim.level_patrols(levels)
+    }
+    pub fn activate_levels(&mut self, levels: &[crate::level::Slot]) {
+        self.sim.activate_levels(levels)
+    }
+    pub fn update(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
+        self.sim.update(dt, world, eye)
+    }
+    pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
+        self.sim.loot_sources()
+    }
+    pub fn targets(&self) -> Vec<combat::Target> {
+        self.sim.targets()
+    }
+    pub fn mallet_contacts(&self) -> Vec<combat::Target> {
+        self.sim.mallet_contacts()
+    }
+    pub fn hit(&mut self, hit: combat::Hit) -> Option<(String, &'static str)> {
+        self.sim.hit(hit)
+    }
+    pub fn reset_combat(&mut self) {
+        self.sim.reset_combat()
+    }
+    pub fn talk_target(&self, name: &str, world: &World, eye: Vec3, aim: Vec3) -> Option<Vec3> {
+        self.sim.talk_target(name, world, eye, aim)
+    }
+    pub fn begin_talk(&mut self, name: &str) {
+        self.sim.begin_talk(name)
+    }
+    pub fn story_pose(&mut self, story: &crate::story::Story, dt: f32, world: &World, eye: Vec3) {
+        self.sim.story_pose(story, dt, world, eye)
+    }
+    pub fn draw(
+        &mut self,
+        camera: Vec3,
+        direction: Vec3,
+        atmosphere: &Atmosphere,
+        fullbright: bool,
+        world_free: bool,
+    ) {
+        self.art.resources.draw(camera, direction, atmosphere, fullbright,
+            if world_free { None } else { Some(&self.sim) });
+    }
+}
+impl ResidentEffectsArt {
+    fn draw(
+        &mut self, id: usize, model: &ModelArt, p: &resident::Resident, camera: Vec3,
+        atmosphere: &Atmosphere, fullbright: bool, material: &crate::character::SkinMaterial,
+    ) {
+        if !p.active {
+            return;
+        }
+        match &p.body {
+            resident::Body::Insect(g) => self.burrow_art.entry(id)
+                .or_insert_with(|| burrow_art::Art::new(model.own_effect.as_ref()))
+                .draw(g, &model.data, camera, atmosphere),
+            resident::Body::Snark(g) => {
+                let art = self.snark_art.entry(id)
+                    .or_insert_with(|| snark_art::Art::new(model.own_effect.as_ref()));
+                if let Some(props) = self.snark_props.get_mut(&g.kind) {
+                    art.shots(g, props, camera, atmosphere, fullbright, material);
+                }
+                art.tongue(g, &model.data);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl NpcArtResources {
+    fn publish_actors(
+        &mut self,
+        keys: Vec<(crate::character::skinning::identity::ActorId, usize)>,
+        membership: OwnedSlots,
+        mut inputs: ActorInputs,
+    ) -> (usize, usize, bool) {
+        let registry = &mut self.snapshot_registry;
+        if !registry.publish_membership(keys, membership) {
+            self.actor_inputs = None;
+            return (0, 0, true);
+        }
+        inputs.generation = registry.generation;
+        let result = (inputs.bytes(), inputs.ants.len(), inputs.overflow);
+        self.actor_inputs = Some(inputs);
+        result
+    }
+
+
+    fn draw(
+        &mut self,
+        camera: Vec3,
+        direction: Vec3,
+        atmosphere: &Atmosphere,
+        fullbright: bool,
+        live: Option<&NpcSim>,
+    ) {
+        #[cfg(feature="vita_renderer")]
+        let render_config={let mut c=crate::vita_sim::effective().clone();c.anim_cull|=crate::render_fx::retained_active()&&crate::render::vita_renderer::config().actor_frustum_cull;c};
+        #[cfg(feature="vita_renderer")]
+        let config=&render_config;
+        #[cfg(not(feature="vita_renderer"))]
+        let config = crate::vita_sim::effective();
+        let lod_enabled = config.anim_cull || config.anim_far_every > 1;
+        #[cfg(target_os = "vita")]
+        let mut lod_counts = [0u64; 5];
+        self.material.atmosphere(atmosphere, camera);
+        self.material.bind();
+        let inputs = self.actor_inputs.as_ref().filter(|i| i.valid_resources(&self.snapshot_registry, &self.models));
+        #[cfg(any(debug_assertions, not(target_os = "vita")))]
+        assert!(live.is_some() || inputs.is_some(), "world-free NPC draw lost its accepted inputs");
+        if live.is_none() && inputs.is_none() { report_world_free_npc_skip("inputs"); }
+        let draw_count = inputs.map_or_else(
+            || live.map_or(0, |sim| sim.actors.len()),
+            |_| self.snapshot_registry.slots.len(),
+        );
+        for id in 0..draw_count {
+            if let Some(input) = inputs.and_then(|i| i.ants.iter().find(|a| a.slot == id)) {
+                if !input.visible { continue; }
+                let (identity, model_slot) = self.snapshot_registry.slots[input.slot];
+                let _identity = identity.scope();
+                let _preserve = crate::character::skinning::CullGuard::preserve(input.preserve);
+                if !crate::character::skinning::overlap::gather_only() {
+                    if let Some(props) = &mut self.ant_shots {
+                        for shot in &input.shots { crate::ant::draw_shot(props, shot, fullbright); }
+                        crate::ant::draw_blast_inputs(&input.blasts);
+                        self.material.bind();
+                    }
+                }
+                if let Some(body) = &input.body {
+                    #[cfg(feature="vita_renderer")]
+                    let _corpse = crate::render_fx::corpse_triangles::scope(input.corpse);
+                    let _consumer = crate::character::skinning::CullGuard::publication_reason(body.frozen,crate::phase_census::FROZEN);
+                    let _electric = crate::character::skinning::CullGuard::reason(body.electric>0.,crate::phase_census::ELECTRIC);
+                    self.material.bind();
+                    let model = &mut self.models[model_slot];
+                    model.draw_resolved_pose(&body.pose, &body.scales, 0.,body.time,body.alive,
+                        body.transform,body.scale,fullbright,true,&body.visual,None,&BTreeMap::new());
+                    if body.frozen { model.draw_frozen(); }
+                    model.draw_electric(body.electric);
+                }
+                continue;
+            }
+            if let Some(input) = inputs.and_then(|i| i.ambient.iter().find(|a| a.slot == id)) {
+                if !input.visible { continue; }
+                let Some(body) = &input.body else { continue; };
+                let (identity, model_slot) = self.snapshot_registry.slots[input.slot];
+                let _identity = identity.scope();
+                let _preserve = crate::character::skinning::CullGuard::preserve(input.preserve);
+                let decision = if crate::character::skinning::overlap::ready() {
+                    self.visual_lod.get(&id).map_or(visual_lod::Decision::Exact, |lod| lod.prepared)
+                } else if lod_enabled {
+                    let outside = config.anim_cull && input.lod_safe && crate::render::outside_bounds(
+                        body.transform.translation-Vec3::splat(input.radius), body.transform.translation+Vec3::splat(input.radius));
+                    #[cfg(target_os="vita")] { lod_counts[4] += u64::from(!input.lod_safe); }
+                    self.visual_lod.entry(id).or_default().decide(config,input.lod_safe,outside,
+                        input.distance_squared,body.transform,body.scale,fullbright)
+                } else { visual_lod::Decision::Exact };
+                if crate::character::skinning::overlap::gather_only() {
+                    self.visual_lod.entry(id).or_default().prepared=decision;
+                }
+                #[cfg(target_os="vita")] { lod_counts[match decision {
+                    visual_lod::Decision::Exact=>0,visual_lod::Decision::Hidden=>1,
+                    visual_lod::Decision::Refresh=>2,visual_lod::Decision::Reuse=>3 }] += 1; }
+                match decision {
+                    visual_lod::Decision::Hidden => continue,
+                    visual_lod::Decision::Reuse => {
+                        for mesh in &self.visual_lod[&id].meshes { crate::render_fx::skin(mesh); } continue;
+                    }
+                    _ => {}
+                }
+                let model = &mut self.models[model_slot];
+                let _consumer = crate::character::skinning::CullGuard::reason(
+                    crate::character::skinning::overlap::single_preparing() && decision==visual_lod::Decision::Refresh,
+                    crate::phase_census::AMBIENT);
+                model.draw_resolved_pose(&body.pose,&body.scales,0.,body.time,true,body.transform,
+                    body.scale,fullbright,true,&body.visual,None,&BTreeMap::new());
+                if decision==visual_lod::Decision::Refresh && !crate::character::skinning::overlap::gather_only() {
+                    self.visual_lod.get_mut(&id).expect("ambient cache").capture(model);
+                }
+                let clip = model.data.clips.keys().nth(input.clip).expect("validated ambient clip").clone();
+                model.draw_effects(&clip,input.sample_time,input.looping,body.transform,body.scale,camera,atmosphere);
+                model.draw_electric(body.electric); self.material.bind();
+                continue;
+            }
+            if let Some(input) = inputs.and_then(|i| i.residents.iter().find(|a| a.slot == id)) {
+                if !input.visible { continue; }
+                let (identity, model_slot) = self.snapshot_registry.slots[input.slot];
+                let _identity = identity.scope();
+                let _preserve = crate::character::skinning::CullGuard::preserve(input.preserve);
+                if let ResidentEffects::Flora { resident, body_visible } = &input.effects {
+                    let draw_effects = !crate::character::skinning::overlap::gather_only();
+                    if let Some(p) = resident {
+                        if draw_effects {
+                            self.resident_effects.draw(
+                                id, &self.models[model_slot], p, camera, atmosphere, fullbright, &self.material,
+                            );
+                        }
+                        if *body_visible {
+                            let model = &mut self.models[model_slot];
+                            p.draw(model, fullbright, &self.material);
+                            if draw_effects {
+                                if let resident::Body::Snark(g) = &p.body {
+                                    if let Some(art) = self.resident_effects.snark_art.get_mut(&id) {
+                                        art.smoke(g, &model.data, camera, atmosphere);
+                                    }
+                                }
+                            }
+                            self.material.bind();
+                        }
+                    } else if *body_visible {
+                        self.material.bind();
+                    }
+                    continue;
+                }
+                if !crate::character::skinning::overlap::gather_only() {
+                    match &input.effects {
+                        ResidentEffects::BiteOnly => {},
+                        ResidentEffects::Flora { .. } => unreachable!("handled resident draw"),
+                        ResidentEffects::Wildlife { active, input } => {
+                            if !*active { self.material.bind(); continue; }
+                            let model=&self.models[model_slot];
+                            self.wildlife_art.entry(id).or_insert_with(||wildlife_art::Art::new(model))
+                                .draw_input(input,model,camera,atmosphere,&self.attack_fx);
+                        },
+                        ResidentEffects::Ladybug { active, acorns, bursts } => {
+                            if !*active { self.material.bind(); continue; }
+                            if let Some(prop) = &mut self.acorn {
+                                for (position,age) in acorns {
+                                    prop.draw_frame(Transform { translation:*position, rotation:Quat::from_euler(
+                                        EulerRot::XYZ,*age*1.75,*age*3.5,*age*5.25) },1.,fullbright,*age,true);
+                                }
+                            }
+                            gl_use_default_material();
+                            for (position,age) in bursts { crate::render_snapshot::WaveInput::Ladybug(*position,*age).draw(); }
+                        }
+                        ResidentEffects::Plant { kind, shots } => {
+                            self.spores.retain(|(owner,serial),_| *owner!=id || shots.iter().any(|s|s.serial==*serial));
+                            for shot in shots {
+                                let transform = Transform { translation:shot.position,
+                                    rotation:Quat::from_rotation_arc(Vec3::X,shot.direction) };
+                                if *kind==crate::plants::Kind::Rose {
+                                    if let Some(prop)=&mut self.thorn { self.material.bind(); prop.draw_frame(transform,1.,fullbright,shot.age,true); }
+                                } else if let Some(template)=&self.spore {
+                                    let effect=self.spores.entry((id,shot.serial)).or_insert_with(||template.fork());
+                                    effect.draw(shot.age,1.,|at,_|Transform {
+                                        translation:shot.position-shot.direction*600.*(shot.age-at),..transform },
+                                        |_,_,default|default,camera,atmosphere);
+                                }
+                            }
+                        }
+                    }
+                    self.material.bind();
+                }
+                if let Some(body)=&input.body {
+                    let _frozen=crate::character::skinning::CullGuard::publication_reason(body.frozen,crate::phase_census::FROZEN);
+                    let _electric=crate::character::skinning::CullGuard::preserve(body.electric>0.);
+                    self.material.bind();
+                    let model=&mut self.models[model_slot];
+                    crate::render_fx::with_skin_opacity(1., || model.draw_resolved_pose(
+                        &body.pose,&body.scales,0.,body.time,body.alive,
+                        body.transform,body.scale,fullbright,input.attached,&body.visual,None,&BTreeMap::new()));
+                    if body.frozen { model.draw_frozen(); }
+                    model.draw_electric(body.electric); self.material.bind();
+                }
+                continue;
+            }
+            #[cfg(any(debug_assertions, not(target_os = "vita")))]
+            assert!(live.is_some(), "world-free NPC draw reached live fallback at slot {id}");
+            let Some(live) = live else { report_world_free_npc_skip("fallback"); continue };
+            let actor = &live.actors[id];
+            let corpse = actor.ant.as_ref().is_some_and(|a| a.health <= 0.);
+            let dead = corpse || actor.resident.as_ref().is_some_and(|p|p.health()<=0.)
+                || actor.clock.as_ref().is_some_and(|p|p.health<=0.) || actor.imp.as_ref().is_some_and(|p|p.health<=0.)
+                || actor.chess.as_ref().is_some_and(|p|p.health<=0.) || actor.guard.as_ref().is_some_and(|p|p.health<=0.);
+            if (corpse && crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::AntCorpses))
+                || (!dead && crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors)) { continue; }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if std::env::var_os("LOOKING_GLASS_ACTOR_CENSUS").is_some() && crate::sim_maps::probe::frame()==300 {
+                let d=&self.models[actor.model].data;
+                println!("[lg/actor-census] actor={id} identity={} model={} name={} dead={dead} bones={} surfaces={} triangles={} attachments={:?} position={:?} gathering={}",
+                    actor.skin_identity.census_id(),actor.spawn.model,actor.spawn.name,d.skeleton.bones.len(),d.skeleton.surfaces.len(),
+                    d.skeleton.surfaces.iter().map(|s|s.indices.len()/3).sum::<usize>(),d.meta.attachments,actor.position(),crate::character::skinning::overlap::gather_only());
+            }
+            let _identity = actor.skin_identity.scope();
+            let _skin_guard = crate::character::skinning::CullGuard::preserve(actor.electric > 0.);
+            if actor.ant.as_ref().is_some_and(|a| !a.enabled) { continue; }
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if std::env::var_os("LOOKING_GLASS_NEAR_TRACE").is_some() && !crate::character::skinning::overlap::gather_only() {
+                println!("[lg/near-trace] frame={} actor={id} model={} dead={} distance={:.1}", crate::sim_maps::probe::frame(),
+                    actor.spawn.model, actor.ant.as_ref().is_some_and(|a| a.health <= 0.), actor.near_distance(camera));
+            }
+            if actor.guide.as_ref().is_some_and(|g| !g.visible()) {
+                continue;
+            }
+            #[cfg(feature="vita_renderer")]
+            if actor.near_culled(camera, crate::render::vita_renderer::config().actor_near_cull) { continue; }
+            if live.scene_hidden.contains(&actor.spawn.name) {
+                continue;
+            }
+            if live.registry_owns(actor) {
+                continue;
+            }
+            if live.legacy_owns(actor) { continue; }
+            if (actor.spawn.hidden
+                || (live.owns_pandemonium
+                    && matches!(actor.spawn.name.as_str(), "rope_cat" | "cards_cat")))
+                && !actor.story_visible
+            {
+                continue;
+            }
+            if !crate::character::skinning::overlap::gather_only() {
+            if let Some(p) = &actor.resident {
+                if let resident::Body::Card(g) = &p.body {
+                    if p.active {
+                        let art = self.card_art.entry(id).or_insert_with(|| {
+                            card_art::Art::new(self.models[actor.model].own_effect.as_ref())
+                        });
+                        if let Some(props) = self.card_props.get_mut(&g.kind) {
+                            art.shots(g, props, camera, atmosphere, fullbright, &self.material);
+                        }
+                    }
+                }
+                if let resident::Body::Wildlife(g) = &p.body {
+                    if p.active {
+                        self.wildlife_art
+                            .entry(id)
+                            .or_insert_with(|| wildlife_art::Art::new(&self.models[actor.model]))
+                            .draw(g, &self.models[actor.model], camera, atmosphere, &self.attack_fx);
+                    }
+                }
+                if let resident::Body::Magma(g) = &p.body {
+                    if p.active {
+                        self.magma_art
+                            .entry(id)
+                            .or_insert_with(|| {
+                                magma_art::Art::new(self.models[actor.model].own_effect.as_ref())
+                            })
+                            .draw(
+                                g,
+                                &self.models[actor.model].data,
+                                self.magma_fire.as_ref(),
+                                camera,
+                                atmosphere,
+                            );
+                    }
+                }
+                self.resident_effects.draw(
+                    id, &self.models[actor.model], p, camera, atmosphere, fullbright, &self.material,
+                );
+                if let resident::Body::Plant(plant) = &p.body {
+                    self.spores.retain(|(owner, serial), _| {
+                        *owner != id || plant.shots.iter().any(|s| s.serial == *serial)
+                    });
+                    for shot in &plant.shots {
+                        let transform = Transform {
+                            translation: shot.position,
+                            rotation: Quat::from_rotation_arc(Vec3::X, shot.direction),
+                        };
+                        if plant.kind == crate::plants::Kind::Rose {
+                            if let Some(prop) = &mut self.thorn {
+                                self.material.bind();
+                                prop.draw_frame(transform, 1., fullbright, shot.age, true);
+                            }
+                        } else if let Some(template) = &self.spore {
+                            let effect = self.spores
+                                .entry((id, shot.serial))
+                                .or_insert_with(|| template.fork());
+                            effect.draw(
+                                shot.age,
+                                1.,
+                                |at, _| Transform {
+                                    translation: shot.position
+                                        - shot.direction * 600. * (shot.age - at),
+                                    ..transform
+                                },
+                                |_, _, default| default,
+                                camera,
+                                atmosphere,
+                            );
+                        }
+                    }
+                }
+                p.effects(&mut self.acorn, &mut self.resident_diamond, fullbright);
+                self.material.bind();
+            }
+            if let (Some(p), Some(prop)) = (&actor.clock, &mut self.clock_prop) {
+                let art = self.clock_art.entry(id).or_insert_with(|| {
+                    clock_art::Art::new(
+                        self.models[actor.model].own_effect.as_ref(),
+                        self.clock_trail.as_ref(),
+                    )
+                });
+                art.shots(p, prop, camera, atmosphere, fullbright, &self.material);
+            }
+            if let (Some(ant), Some(props)) = (&actor.ant, &mut self.ant_shots) {
+                for shot in &ant.shots {
+                    crate::ant::draw_shot(props, shot, fullbright);
+                }
+                crate::ant::draw_blasts(ant);
+                self.material.bind();
+            }
+            if let Some(p) = &actor.imp {
+                if let Some(parts) = &p.fragments {
+                    self.material.bind();
+                    for (prop, part) in self.imp_debris.iter_mut().zip(parts) {
+                        prop.draw(
+                            Transform {
+                                translation: part.position,
+                                rotation: part.rotation,
+                            },
+                            p.scale * (5. - p.time).clamp(0., 1.),
+                            fullbright,
+                        );
+                    }
+                }
+            }
+            if let Some(beam) = actor.chess.as_ref().and_then(|p| p.beam.as_ref()) {
+                self.attack_fx.lightning(beam.from, beam.to, camera, beam.age, 500., true, atmosphere);
+                self.material.bind();
+            }
+            } // effects are submitted once, after collect
+            let offset = actor.target() - camera;
+            if offset.length_squared() > 3500. * 3500.
+                || (offset.length_squared() > 200. * 200.
+                    && offset.normalize().dot(direction) < -0.3)
+            {
+                continue;
+            }
+            let model = &mut self.models[actor.model];
+            if let Some(p) = &actor.resident {
+                p.draw(model, fullbright, &self.material);
+                if p.active && !crate::character::skinning::overlap::gather_only() {
+                    if let resident::Body::Snark(g) = &p.body {
+                        if let Some(art) = self.resident_effects.snark_art.get_mut(&id) {
+                            art.smoke(g, &model.data, camera, atmosphere);
+                        }
+                    }
+                }
+                if p.active && !crate::character::skinning::overlap::gather_only() {
+                    if let resident::Body::Card(g) = &p.body {
+                        if let Some(art) = self.card_art.get_mut(&id) {
+                            art.charge(g, &model.data, camera, atmosphere);
+                        }
+                    }
+                }
+                self.material.bind();
+                continue;
+            }
+            if let Some(p) = &actor.clock {
+                model.draw_clock(p, fullbright, &self.material);
+                if !crate::character::skinning::overlap::gather_only() {
+                if let Some(art) = self.clock_art.get_mut(&id) {
+                    art.steam(p, &model.data, camera, atmosphere);
+                }
+                }
+                self.material.bind();
+                continue;
+            }
+            if let Some(p) = &actor.imp {
+                model.draw_imp(p, fullbright, &self.material);
+                continue;
+            }
+            if let Some(piece) = &actor.chess {
+                model.draw_chess(piece, fullbright, &self.material);
+                continue;
+            }
+            if let Some(ant) = &actor.ant {
+                model.draw_ant(ant, fullbright, &self.material);
+                continue;
+            }
+            if let Some(guard) = &actor.guard {
+                model.draw_guard(guard, fullbright, camera, atmosphere, &self.material, &PoseOverrides::default());
+                continue;
+            }
+            // This branch is exclusively ambient rendering: all gameplay rigs
+            // returned above, and safe() excludes every attachment/effect consumer.
+            let transform = Transform {
+                translation: actor.position(),
+                rotation: Quat::from_rotation_z(actor.yaw),
+            };
+            let decision = if crate::character::skinning::overlap::ready() {
+                self.visual_lod.get(&id).map_or(visual_lod::Decision::Exact, |lod| lod.prepared)
+            } else if lod_enabled {
+                let safe = visual_lod::safe(actor, &model.data);
+                let radius = model.data.visual_radius * model.data.def.scale * actor.spawn.scale;
+                let outside = config.anim_cull && safe && crate::render::outside_bounds(
+                    transform.translation - Vec3::splat(radius),
+                    transform.translation + Vec3::splat(radius));
+                #[cfg(target_os = "vita")]
+                { lod_counts[4] += u64::from(!safe); }
+                self.visual_lod.entry(id).or_default().decide(config, safe, outside,
+                    offset.length_squared(), transform, actor.spawn.scale, fullbright)
+            } else { visual_lod::Decision::Exact };
+            if crate::character::skinning::overlap::gather_only() {
+                self.visual_lod.entry(id).or_default().prepared = decision;
+            }
+            #[cfg(target_os = "vita")]
+            { lod_counts[match decision {
+                visual_lod::Decision::Exact => 0, visual_lod::Decision::Hidden => 1,
+                visual_lod::Decision::Refresh => 2, visual_lod::Decision::Reuse => 3,
+            }] += 1; }
+            match decision {
+                visual_lod::Decision::Hidden => continue,
+                visual_lod::Decision::Reuse => {
+                    for mesh in &self.visual_lod[&id].meshes { crate::render_fx::skin(mesh); }
+                    continue;
+                }
+                _ => {}
+            }
+            let d = &model.data;
+            let idle = actor
+                .spawn
+                .animation
+                .as_ref()
+                .filter(|n| d.clips.contains_key(*n))
+                .unwrap_or(&d.idle);
+            let idle = if let Some(g) = &actor.guide {
+                g.clip()
+            } else if actor.walk.is_some() {
+                "walk"
+            } else {
+                idle
+            };
+            let (mut local, clip, at, looping) = d.performance(
+                idle,
+                actor.greeting > 0. || actor.speaking,
+                actor.ending_talk,
+                actor.time,
+            );
+            actor.watch.apply(&d.skeleton, &mut local);
+            let animation = &d.clips[&clip];
+            let visual = d.events.visual(
+                &clip,
+                at,
+                animation.duration(),
+                animation.frame_time,
+                looping,
+            );
+            let transform = Transform {
+                translation: actor.position(),
+                rotation: Quat::from_rotation_z(actor.yaw),
+            };
+            let _consumer = crate::character::skinning::CullGuard::reason(
+                crate::character::skinning::overlap::single_preparing() && decision == visual_lod::Decision::Refresh,crate::phase_census::AMBIENT);
+            model.draw_pose(
+                &local,
+                actor.mouth,
+                actor.time,
+                true,
+                transform,
+                actor.spawn.scale,
+                fullbright,
+                true,
+                &visual,
+                None,
+            );
+            if decision == visual_lod::Decision::Refresh && !crate::character::skinning::overlap::gather_only() {
+                self.visual_lod.get_mut(&id).expect("ambient cache").capture(model);
+            }
+            model.draw_effects(
+                &clip,
+                at,
+                looping,
+                transform,
+                actor.spawn.scale,
+                camera,
+                atmosphere,
+            );
+            model.draw_electric(actor.electric);
+            self.material.bind();
+        }
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[
+            ("characters_lod_exact",lod_counts[0]),("characters_lod_culled",lod_counts[1]),
+            ("characters_lod_refreshed",lod_counts[2]),("characters_lod_reused",lod_counts[3]),
+            // Whole ambient actor passes, not surface layers or GPU draw calls.
+            ("characters_lod_layer_passes_skipped",lod_counts[1]),
+            ("characters_lod_submit_passes_skipped",lod_counts[1]),
+            ("vita_actor_frustum_skipped",lod_counts[1]),
+            ("characters_lod_protected",lod_counts[4]),
+        ]);
+        if !crate::character::skinning::overlap::gather_only() { gl_use_default_material(); }
+    }
+}
+struct ActorCaptureView {
+    camera: Vec3,
+    direction: Vec3,
+    skip_live: bool,
+    skip_ant_corpses: bool,
+    #[cfg(feature = "vita_renderer")]
+    near_cull: f32,
+}
+
+const MAX_SNAPSHOT_ACTORS: usize = 1024;
+
+impl NpcSim {
+    /// The owner supplies the generation of the registry this capture targets.
+    pub(crate) fn capture_owned_slots(&self, generation: u64) -> OwnedSlots {
+        OwnedSlots { generation, slots: owned_slots(&self.actors).collect() }
+    }
+
+    fn extract_actors(&self, view: ActorCaptureView) -> ActorInputs {
+        let ActorCaptureView { camera, direction, skip_live, skip_ant_corpses, .. } = view;
+        const MAX_BONES: usize = 65536;
+        const MAX_EFFECTS: usize = 16384;
+        let mut inputs = ActorInputs::default();
+        let mut bones = 0;
+        let mut effects = 0;
+        for (slot, actor) in self.actors.iter().enumerate() {
+            let Some(ant) = &actor.ant else { continue };
+            let corpse = ant.health <= 0.;
+            let mut visible = ant.enabled && !self.scene_hidden.contains(&actor.spawn.name)
+                && !self.registry_owns(actor) && !self.legacy_owns(actor)
+                && (!(actor.spawn.hidden || (self.owns_pandemonium
+                    && matches!(actor.spawn.name.as_str(), "rope_cat" | "cards_cat")))
+                    || actor.story_visible)
+                && !((corpse && skip_ant_corpses)
+                    || (!corpse && skip_live));
+            #[cfg(feature="vita_renderer")]
+            { visible &= !actor.near_culled(camera, view.near_cull); }
+            visible &= !actor.guide.as_ref().is_some_and(|g| !g.visible());
+            let offset = actor.target()-camera;
+            let body_visible = visible && !(offset.length_squared()>3500.*3500.
+                || (offset.length_squared()>200.*200. && offset.normalize().dot(direction)< -0.3));
+            let d = self.models[actor.model].as_ref();
+            let scale = ant.visual_scale(d);
+            let body = if body_visible && scale>0. {
+                let clip = &d.clips[ant.clip()];
+                let time = if ant.frozen { ant.time.min(clip.frame_time*5.) } else { ant.time };
+                bones += d.skeleton.bones.len();
+                if bones > MAX_BONES { inputs.overflow = true; break; }
+                let local = clip.sample(time, ant.loops());
+                let pose = d.mouth_rig.pose(&d.skeleton, &local, 0., None);
+                let scales = Vec::new();
+                Some(AntBodyInput { pose, scales,
+                    visual: d.events.visual(ant.clip(),time,clip.duration(),clip.frame_time,ant.loops()),
+                    transform: Transform { translation: ant.feet, rotation: Quat::from_rotation_z(ant.yaw) },
+                    scale, time: ant.time, alive: !corpse, frozen: ant.frozen, electric: ant.electric })
+            } else { None };
+            effects += ant.shots.len()+ant.blasts.len();
+            if effects>MAX_EFFECTS || inputs.ants.len()>=MAX_SNAPSHOT_ACTORS { inputs.overflow=true; break; }
+            inputs.ants.push(AntInput { slot, visible, corpse, preserve: actor.electric>0., body,
+                shots: if visible { ant.shots.clone() } else { Vec::new() },
+                blasts: if visible { ant.blasts.clone() } else { Vec::new() } });
+        }
+        for (slot, actor) in self.actors.iter().enumerate().filter(|(_,a)| a.snapshot_ambient()) {
+            if inputs.overflow { break; }
+            let mut visible = !skip_live
+                && !self.scene_hidden.contains(&actor.spawn.name) && !self.registry_owns(actor)
+                && !self.legacy_owns(actor) && (!(actor.spawn.hidden || (self.owns_pandemonium
+                    && matches!(actor.spawn.name.as_str(), "rope_cat"|"cards_cat"))) || actor.story_visible);
+            #[cfg(feature="vita_renderer")]
+            { visible &= !actor.near_culled(camera, view.near_cull); }
+            let offset = actor.target()-camera;
+            visible &= !(offset.length_squared()>3500.*3500.
+                || (offset.length_squared()>200.*200. && offset.normalize().dot(direction)< -0.3));
+            let d = self.models[actor.model].as_ref();
+            let mut clip_slot = 0; let mut sample_time = 0.; let mut looping = false;
+            let body = if visible {
+                if d.skeleton.bones.len() > MAX_BONES.saturating_sub(bones) {
+                    inputs.overflow = true; break;
+                }
+                let idle = actor.spawn.animation.as_ref().filter(|n| d.clips.contains_key(*n)).unwrap_or(&d.idle);
+                let idle = if actor.walk.is_some() { "walk" } else { idle };
+                let (mut local, clip, at, loops) = d.performance(idle, actor.greeting>0. || actor.speaking,
+                    actor.ending_talk, actor.time);
+                actor.watch.apply(&d.skeleton, &mut local);
+                let animation = &d.clips[&clip];
+                clip_slot = d.clips.keys().position(|k| *k == clip).expect("resident ambient clip");
+                sample_time = at; looping = loops;
+                bones += d.skeleton.bones.len();
+                if bones>MAX_BONES { inputs.overflow=true; break; }
+                let pose = d.mouth_rig.pose(&d.skeleton, &local, actor.mouth, None);
+                let scales = Vec::new();
+                Some(AntBodyInput { pose, scales,
+                    visual: d.events.visual(&clip, at, animation.duration(), animation.frame_time, loops),
+                    transform: Transform { translation: actor.position(), rotation: Quat::from_rotation_z(actor.yaw) },
+                    scale: actor.spawn.scale, time: actor.time, alive: true, frozen: false, electric: actor.electric })
+            } else { None };
+            if inputs.ambient.len()+inputs.ants.len()>=MAX_SNAPSHOT_ACTORS { inputs.overflow=true; break; }
+            inputs.ambient.push(AmbientInput { slot, visible, preserve: actor.electric>0., body,
+                clip: clip_slot, sample_time, looping, lod_safe: visual_lod::safe(actor,d),
+                distance_squared: offset.length_squared(), radius: d.visual_radius*d.def.scale*actor.spawn.scale });
+        }
+        for (slot, actor) in self.actors.iter().enumerate().filter(|(_,a)| a.snapshot_resident()) {
+            if inputs.overflow { break; }
+            let p = actor.resident.as_ref().expect("selected resident");
+            // Check the model and bounded resident state before animation lookup or copying.
+            if let resident::Body::Snark(b) = &p.body {
+                if b.validate().is_err() || b.kind.model()!=actor.spawn.model || !self.models[actor.model].clips.contains_key(b.clip()) { inputs.overflow=true; break; }
+            }
+            if let resident::Body::Wildlife(b) = &p.body {
+                if b.validate().is_err() || b.kind.model()!=actor.spawn.model || !self.models[actor.model].clips.contains_key(b.clip()) { inputs.overflow=true; break; }
+            }
+            let dead = p.health() <= 0.;
+            let mut visible = (dead || !skip_live)
+                && !self.scene_hidden.contains(&actor.spawn.name) && !self.registry_owns(actor)
+                && !self.legacy_owns(actor) && (!(actor.spawn.hidden || (self.owns_pandemonium
+                    && matches!(actor.spawn.name.as_str(), "rope_cat" | "cards_cat"))) || actor.story_visible);
+            #[cfg(feature="vita_renderer")]
+            { visible &= !actor.near_culled(camera, view.near_cull); }
+            let d = self.models[actor.model].as_ref();
+            let offset = actor.target() - camera;
+            let body_in_view = !(offset.length_squared() > 3500.*3500.
+                || (offset.length_squared() > 200.*200. && offset.normalize().dot(direction) < -0.3));
+            if matches!(&p.body, resident::Body::Insect(_))
+                || matches!(&p.body, resident::Body::Snark(s) if s.kind == crate::snark::Kind::Water)
+            {
+                if let resident::Body::Insect(insect) = &p.body {
+                    if insect.kind.model() != actor.spawn.model || !d.clips.contains_key(insect.clip()) {
+                        inputs.overflow = true;
+                        break;
+                    }
+                }
+                inputs.residents.push(ResidentInput {
+                    slot, visible, preserve: actor.electric > 0., attached: true, body: None,
+                    effects: ResidentEffects::Flora {
+                        resident: (visible && p.active).then(|| Box::new(p.clone())),
+                        body_visible: body_in_view,
+                    },
+                });
+                continue;
+            }
+            let body_visible = visible && p.active && body_in_view;
+            let (clip, time, looping, scale, attached, frozen, electric) = match &p.body {
+                resident::Body::Ladybug(b) => {
+                    let (clip,time,loops) = b.clip(d.ladybug_timing.expect("resident Ladybug timing"));
+                    (clip,time,loops,b.visual_scale(),b.carrying,b.frozen,b.electric)
+                }
+                resident::Body::Plant(b) => (b.clip(),b.sample_time(d),b.loops(),b.visual_scale(d),true,b.frozen,0.),
+                resident::Body::Snark(b) => (b.clip(),b.sample_time(),b.loops(),b.visual_scale(d),true,b.frozen,0.),
+                resident::Body::Wildlife(b) => (b.clip(),b.sample_time(d),b.loops(),b.visual_scale(d),true,b.frozen,0.),
+                _ => unreachable!("selected resolved resident"),
+            };
+            let body = if body_visible && scale > 0. {
+                if d.skeleton.bones.len() > MAX_BONES.saturating_sub(bones) { inputs.overflow=true; break; }
+                bones += d.skeleton.bones.len();
+                let Some(animation)=d.clips.get(clip) else {inputs.overflow=true;break;}; let local = animation.sample(time, looping);
+                let pose = d.mouth_rig.pose(&d.skeleton, &local, 0., None);
+                let scales = Vec::new();
+                Some(AntBodyInput { pose, scales, visual: d.events.visual(clip,time,animation.duration(),animation.frame_time,looping),
+                    transform: Transform { translation:p.position(), rotation:Quat::from_rotation_z(p.yaw()) },
+                    scale, time, alive: p.health() > 0., frozen, electric })
+            } else { None };
+            // Bound every effect vector before copying. Ladybug effects require
+            // active residency; Plant projectiles precede that gate in the legacy path.
+            let effect_input = match &p.body {
+                // BiteOnly has no projectiles, tongue, or smoke. Validation above
+                // excludes ranged states.
+                resident::Body::Snark(_) => ResidentEffects::BiteOnly,
+                resident::Body::Wildlife(b) => ResidentEffects::Wildlife { active:p.active, input:wildlife_art::Input::capture(b,d) },
+                resident::Body::Ladybug(b) => {
+                    let count = if visible && p.active { b.acorns.len().saturating_add(b.bursts.len()) } else { 0 };
+                    if count > MAX_EFFECTS.saturating_sub(effects) { inputs.overflow=true; break; }
+                    effects += count;
+                    ResidentEffects::Ladybug { active: p.active,
+                        acorns: if visible && p.active { b.acorns.iter().map(|a|(a.position,a.age)).collect() } else { Vec::new() },
+                        bursts: if visible && p.active { b.bursts.iter().map(|b|(b.position,b.age)).collect() } else { Vec::new() },
+                    }
+                }
+                resident::Body::Plant(b) => {
+                    let count = if visible { b.shots.len() } else { 0 };
+                    if count > MAX_EFFECTS.saturating_sub(effects) { inputs.overflow=true; break; }
+                    effects += count;
+                    ResidentEffects::Plant { kind:b.kind, shots:if visible { b.shots.clone() } else { Vec::new() } }
+                }
+                _ => unreachable!("selected resolved resident"),
+            };
+            inputs.residents.push(ResidentInput { slot, visible, preserve:actor.electric>0., attached, body, effects:effect_input });
+        }
+        inputs
+    }
+    pub fn update(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Npc);
+        let _census = crate::phase_census::span(crate::phase_census::Region::Npc);
+        let _path=crate::phase_census::span(crate::phase_census::Region::NpcGeneric);
+        let _controller=crate::phase_census::npc_controller(false);
+        let mut _profile = crate::frame_profile::span("npcs");
+        if dt <= 0. { _profile.cancel(); }
+        let _detail = profile::frame(dt);
+        if let Some(mut actors) = self.actor_world.take() {
+            {
+                let _prepare = profile::controller(profile::Kind::Prepare, &world.npc_profile, false);
+                actors.copy_dynamic_from(world);
+            }
+            let result = {
+                let _sweep_memo = actors.sweep_memo_scope();
+                actors.with_npc_queries(|| self.update_cast(dt, &actors, eye))
+            };
+            self.actor_world = Some(actors);
+            result
+        } else {
+            let _sweep_memo = world.sweep_memo_scope();
+            world.with_npc_queries(|| self.update_cast(dt, world, eye))
+        }
+    }
+    fn update_cast(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
+        let mut feedback = combat::Feedback::default();
+        {
+            let _garden = profile::controller(profile::Kind::Garden, &world.npc_profile, false);
+            if let Some(g)=&mut self.garden {g.update(dt,world,eye,&mut self.actors,&self.models);}
+        }
+        self.companion_routes
+            .update(&mut self.actors, dt, world, eye, |index, clip| {
+                let d = self.models[index].as_ref();
+                d.clips[clip].distance * d.def.scale / d.clips[clip].duration()
+            });
+        {
+            let _ambush = profile::controller(profile::Kind::Ambush, &world.npc_profile, false);
+            if dt.is_finite() && dt > 0. {
+                for ambush in &self.resident_ambushes {
+                    if !ambush.touches(eye) {
+                        continue;
+                    }
+                    for actor in &mut self.actors {
+                        if let Some(p) = &mut actor.resident {
+                            if ambush.wake.contains(&actor.spawn.name) {
+                                p.awake = true;
+                            }
+                            if ambush.patrols.contains(&actor.spawn.name) {
+                                if let resident::Body::Ladybug(b) = &mut p.body {
+                                    b.patrol_started = true;
+                                }
+                            }
+                        }
+
+                        if let (Some(id), Some(p)) =
+                            (actor.spawn.resident_spawn, actor.resident.as_mut())
+                        {
+                            if !p.active && p.delay.is_none() {
+                                if let Some((_, delay)) =
+                                    ambush.receivers.iter().find(|(e, _)| *e == id)
+                                {
+                                    p.delay = Some(*delay);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ambush in &self.clock_ambushes {
+                    if !ambush.touches(eye) {
+                        continue;
+                    }
+                    for actor in &mut self.actors {
+                        if let (Some(id), Some(imp)) = (actor.spawn.clock_spawn, actor.clock.as_mut()) {
+                            if !imp.active && imp.spawn_delay.is_none() {
+                                if let Some((_, delay)) =
+                                    ambush.receivers.iter().find(|(entity, _)| *entity == id)
+                                {
+                                    imp.spawn_delay = Some(*delay);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ambush in &self.imp_ambushes {
+                    if !ambush.touches(eye) {
+                        continue;
+                    }
+                    for actor in &mut self.actors {
+                        if let (Some(id), Some(imp)) = (actor.spawn.imp_spawn, actor.imp.as_mut()) {
+                            if !imp.active && imp.spawn_delay.is_none() {
+                                if let Some((_, delay)) =
+                                    ambush.receivers.iter().find(|(entity, _)| *entity == id)
+                                {
+                                    imp.spawn_delay = Some(*delay);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ambush in &self.chess_ambushes {
+                    if ambush.touches(eye) {
+                        for actor in &mut self.actors {
+                            if actor
+                                .spawn
+                                .chess_spawn
+                                .is_some_and(|id| ambush.suppress.contains(&id))
+                            {
+                                if let Some(p) = &mut actor.chess {
+                                    if !p.active && p.spawn_delay.is_none() {
+                                        p.suppressed = true;
+                                    }
+                                }
+                            }
+                            if actor
+                                .spawn
+                                .chess_spawn
+                                .is_some_and(|id| ambush.entities.contains(&id))
+                            {
+                                if let Some(p) = &mut actor.chess {
+                                    if !p.active && !p.suppressed && p.spawn_delay.is_none() {
+                                        p.spawn_delay = Some(ambush.delay);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (_actor_index, actor) in self.actors.iter_mut().enumerate() {
+            actor.electric = (actor.electric - dt.max(0.)).max(0.);
+            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+            crate::sim_maps::probe::npc_actor(_actor_index, &actor.spawn.name, &actor.spawn.model);
+            if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
+                || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
+                || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
+                || self
+                    .levels
+                    .iter()
+                    .any(|r| (r.owns_npc)(&actor.spawn.name, &actor.spawn.model))
+                || (self.owns_duchess
+                    && matches!(
+                        actor.spawn.name.as_str(),
+                        "billthelizard" | "mockturtle" | "walkyrocks"
+                    ))
+                || (self.owns_ladybugs && actor.spawn.model == "c_ladybug")
+                || (self.owns_pandemonium
+                    && (actor.spawn.model.starts_with("cardguard_")
+                        || matches!(
+                            actor.spawn.name.as_str(),
+                            "airship_gnome"
+                                | "elder_gnome1"
+                                | "leave_gnome"
+                                | "minecart_torchgnome1"
+                                | "minecart_torchgnome2"
+                                | "minecart_torchgnome3"
+                        )))
+            {
+                continue;
+            }
+            if actor.guide.is_some() {
+                continue;
+            }
+            let kind = if let Some(p) = &actor.resident {
+                match &p.body {
+                    resident::Body::Wildlife(_) => profile::Kind::Wildlife,
+                    resident::Body::Plant(_) => profile::Kind::Plant,
+                    resident::Body::Card(_) => profile::Kind::Card,
+                    resident::Body::Snark(_) => profile::Kind::Snark,
+                    resident::Body::Insect(_) => profile::Kind::Insect,
+                    resident::Body::Magma(_) => profile::Kind::Magma,
+                    resident::Body::Diamond(_) => profile::Kind::Diamond,
+                    resident::Body::Boojum(_) => profile::Kind::Boojum,
+                    resident::Body::Ladybug(_) => profile::Kind::Ladybug,
+                }
+            } else if actor.clock.is_some() { profile::Kind::Clockwork }
+            else if actor.imp.is_some() { profile::Kind::FireImp }
+            else if let Some(p) = &actor.chess {
+                match p.kind {
+                    crate::chess::Kind::Pawn => profile::Kind::Pawn,
+                    crate::chess::Kind::Knight => profile::Kind::Knight,
+                    crate::chess::Kind::Bishop => profile::Kind::Bishop,
+                    crate::chess::Kind::Rook => profile::Kind::Rook,
+                }
+            } else if actor.ant.is_some() { profile::Kind::Ant }
+            else if actor.guard.is_some() { profile::Kind::Guard }
+            else { profile::Kind::Ambient };
+            let _controller = profile::controller(kind, &world.npc_profile, true);
+            actor.ground(dt, world, &self.models[actor.model].meta);
+            if let Some(p) = &mut actor.resident {
+                p.update(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].as_ref(),
+                    &mut feedback,
+                );
+                actor.yaw = p.yaw();
+                continue;
+            }
+            if let Some(p) = &mut actor.clock {
+                p.update(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].as_ref(),
+                    &mut feedback,
+                );
+                actor.yaw = p.yaw;
+                continue;
+            }
+            if let Some(p) = &mut actor.imp {
+                p.update(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].as_ref(),
+                    &mut feedback,
+                );
+                actor.yaw = p.yaw;
+                continue;
+            }
+            if let Some(piece) = &mut actor.chess {
+                piece.update(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].as_ref(),
+                    &mut feedback,
+                );
+                actor.yaw = piece.yaw;
+                continue;
+            }
+            if let Some(ant) = &mut actor.ant {
+                ant.update(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].as_ref(),
+                    &mut feedback,
+                );
+                actor.yaw = ant.yaw;
+                continue;
+            }
+            if let Some(guard) = &mut actor.guard {
+                let events = guard.advance(
+                    dt,
+                    world,
+                    eye,
+                    self.models[actor.model].combat.unwrap(),
+                );
+                actor.yaw = guard.yaw;
+                feedback.summon_hits.extend(events.summon_hits);
+                feedback.damage += events.damage;
+                feedback.impulse += events.impulse;
+                feedback.spatial_sounds.extend(
+                    events
+                        .sounds
+                        .into_iter()
+                        .map(|s| (s, guard.target(0).center)),
+                );
+                feedback.spatial_sounds.extend(events.spatial_sounds);
+            } else if actor.spawn.name == "return_insane2"
+                && !self.pupil_path.is_empty()
+                && actor.greeting <= 0.
+                && !actor.speaking
+            {
+                let clip = &self.models[actor.model].clips["walk"];
+                ambient::advance(
+                    actor,
+                    dt,
+                    world,
+                    &self.pupil_path,
+                    clip.distance / clip.duration(),
+                );
+            } else {
+                actor.tick(dt, world, eye);
+            }
+        }
+        #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+        for (actor_index, actor) in self.actors.iter().enumerate() {
+            crate::sim_maps::probe::npc_actor(actor_index, &actor.spawn.name, &actor.spawn.model);
+            crate::sim_maps::probe::npc_decision("actor_frame", actor);
+        }
+        feedback
+    }
+    pub(crate) fn check_school2_ownership(&self) -> Result<()> {
+        let diamonds = self
+            .actors
+            .iter()
+            .filter(|a| a.spawn.model == "cardguard_diamond")
+            .collect::<Vec<_>>();
+        ensure!(
+            self.owns_school2
+                && diamonds.len() == 6
+                && diamonds.iter().all(|a| self.registry_owns(a)),
+            "School2 decorative Diamonds overlap combat ownership"
+        );
+        Ok(())
+    }
+    /// Whether a registered controller owns this placed actor.
+    fn registry_owns(&self, actor: &Actor) -> bool {
+        (self.owns_village
+            && matches!(
+                actor.spawn.name.as_str(),
+                "rabbit_actor1"
+                    | "cat_hole1"
+                    | "knife_cat"
+                    | "cat_shrink1"
+                    | "essence_cat"
+                    | "bridge_cat"
+            ))
+            || (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
+            || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
+            || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
+            || self
+                .levels
+                .iter()
+                .any(|r| (r.owns_npc)(&actor.spawn.name, &actor.spawn.model))
+    }
+    fn legacy_owns(&self, actor: &Actor) -> bool {
+        (self.owns_duchess
+                && matches!(
+                    actor.spawn.name.as_str(),
+                    "billthelizard" | "mockturtle" | "walkyrocks"
+                ))
+                || (self.owns_ladybugs && actor.spawn.model == "c_ladybug")
+                || (self.owns_pandemonium
+                    && (actor.spawn.model.starts_with("cardguard_")
+                        || matches!(
+                            actor.spawn.name.as_str(),
+                            "airship_gnome"
+                                | "elder_gnome1"
+                                | "leave_gnome"
+                                | "minecart_torchgnome1"
+                                | "minecart_torchgnome2"
+                                | "minecart_torchgnome3"
+                        )))
+    }
+    pub fn scene_hidden(&mut self, names: &[&str]) {
+        self.scene_hidden = names.iter().map(|n| n.to_string()).collect();
+    }
+    pub fn scene_place(&mut self, name: &str, pose: Transform) {
+        if let Some(a) = self.actors.iter_mut().find(|a| a.spawn.name == name) {
+            // Rebuild the location after old saves without resetting the actor's
+            // later turns toward Alice every frame at an unchanged marker.
+            if a.footing
+                .is_none_or(|p| p.distance_squared(pose.translation) > 1.)
+            {
+                a.yaw = pose.rotation.to_euler(EulerRot::ZYX).0;
+            }
+            a.footing = Some(pose.translation);
+            a.falling = 0.;
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            actors: self.actors.clone(),
+            greetings: self.greetings,
+            garden: self.garden.as_ref().map(|g|g.saved.clone()),
+        }
+    }
+    pub fn notarget(&mut self, value: bool) {
+        for p in self.actors.iter_mut().filter_map(|a| a.resident.as_mut()) {
+            p.notarget(value);
+        }
+        for p in self.actors.iter_mut().filter_map(|a| a.clock.as_mut()) {
+            p.notarget = value;
+        }
+        for p in self.actors.iter_mut().filter_map(|a| a.imp.as_mut()) {
+            p.notarget = value;
+        }
+        for p in self.actors.iter_mut().filter_map(|a| a.chess.as_mut()) {
+            p.notarget = value;
+        }
+        for ant in self.actors.iter_mut().filter_map(|a| a.ant.as_mut()) {
+            ant.notarget = value;
+        }
+        for guard in self.actors.iter_mut().filter_map(|a| a.guard.as_mut()) {
+            guard.notarget = value;
+        }
+    }
+    pub fn lights(&self) -> Vec<crate::lighting::Light> {
+        self.actors
+            .iter()
+            .filter_map(|a| a.clock.as_ref())
+            .flat_map(|p| p.fists.iter())
+            .map(|f| crate::lighting::Light {
+                position: f.position,
+                color: vec3(1., 0.7, 0.2),
+                radius: 170.,
+                only_models: false,
+                flare: false,
+            })
+            .chain(
+                self.actors
+                    .iter()
+                    .filter_map(|a| a.resident.as_ref())
+                    .filter(|p| p.active)
+                    .flat_map(|p| match &p.body {
+                        resident::Body::Insect(g)
+                            if g.kind == crate::burrow::Kind::Larva && g.health > 0. =>
+                        {
+                            vec![crate::lighting::Light {
+                                position: g.feet + Vec3::Z * 10.,
+                                color: vec3(0.25, 0., 0.),
+                                radius: 50.,
+                                only_models: false,
+                                flare: false,
+                            }]
+                        }
+                        resident::Body::Card(g) => g
+                            .shots
+                            .iter()
+                            .map(|s| crate::lighting::Light {
+                                position: s.position,
+                                color: vec3(1., 0.2, 0.2),
+                                radius: 150.,
+                                only_models: false,
+                                flare: false,
+                            })
+                            .collect::<Vec<_>>(),
+                        resident::Body::Snark(g) if g.kind == crate::snark::Kind::Fire => g
+                            .shots
+                            .iter()
+                            .map(|s| crate::lighting::Light {
+                                position: s.position,
+                                color: vec3(1., 0.45, 0.1),
+                                radius: 120.,
+                                only_models: false,
+                                flare: false,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    }),
+            )
+            .chain(self.actors.iter().filter_map(|a| {
+                let p = a.resident.as_ref()?;
+                let resident::Body::Card(g) = &p.body else {
+                    return None;
+                };
+                let data = self.models[a.model].as_ref();
+                if !p.active
+                    || g.kind != crate::cards::Kind::Heart
+                    || !(g.phase == crate::cards::Phase::Charge
+                        || (g.phase == crate::cards::Phase::Slam
+                            && g.time < 44. * data.clips[g.clip()].frame_time))
+                {
+                    return None;
+                }
+                let tag = crate::clockwork::Rig::tag(data, g.clip(), g.time, "tag_barrel");
+                Some(crate::lighting::Light {
+                    position: g.feet + Quat::from_rotation_z(g.yaw) * tag.translation * g.scale,
+                    color: vec3(1., 0.2, 0.2),
+                    radius: 100.,
+                    only_models: false,
+                    flare: false,
+                })
+            }))
+            .collect()
+    }
+    pub fn chess_threats(&mut self, threatens: impl Fn(&combat::Target) -> bool) {
+        for (id, actor) in self.actors.iter_mut().enumerate() {
+            if let Some(p) = &mut actor.chess {
+                p.threatened(threatens(&p.target(id)));
+            }
+        }
     }
     pub fn summon(&mut self, target: Option<combat::Target>) {
         for a in &mut self.actors {
@@ -2568,242 +4558,6 @@ impl Npcs {
                 if let Some(c) = &mut a.clock { c.active = true; c.spawn_delay = None; }
             }
         }
-    }
-    pub fn update(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
-        let mut _profile = crate::frame_profile::span("npcs");
-        if dt <= 0. { _profile.cancel(); }
-        if let Some(mut actors) = self.actor_world.take() {
-            actors.copy_dynamic_from(world);
-            let result = self.update_cast(dt, &actors, eye);
-            self.actor_world = Some(actors);
-            result
-        } else {
-            self.update_cast(dt, world, eye)
-        }
-    }
-    fn update_cast(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
-        let mut feedback = combat::Feedback::default();
-        if let Some(g)=&mut self.garden {g.update(dt,world,eye,&mut self.actors,&self.models);}
-        self.companion_routes
-            .update(&mut self.actors, dt, world, eye, |index, clip| {
-                let d = &self.models[index].data;
-                d.clips[clip].distance * d.def.scale / d.clips[clip].duration()
-            });
-        if dt.is_finite() && dt > 0. {
-            for ambush in &self.resident_ambushes {
-                if !ambush.touches(eye) {
-                    continue;
-                }
-                for actor in &mut self.actors {
-                    if let Some(p) = &mut actor.resident {
-                        if ambush.wake.contains(&actor.spawn.name) {
-                            p.awake = true;
-                        }
-                        if ambush.patrols.contains(&actor.spawn.name) {
-                            if let resident::Body::Ladybug(b) = &mut p.body {
-                                b.patrol_started = true;
-                            }
-                        }
-                    }
-
-                    if let (Some(id), Some(p)) =
-                        (actor.spawn.resident_spawn, actor.resident.as_mut())
-                    {
-                        if !p.active && p.delay.is_none() {
-                            if let Some((_, delay)) =
-                                ambush.receivers.iter().find(|(e, _)| *e == id)
-                            {
-                                p.delay = Some(*delay);
-                            }
-                        }
-                    }
-                }
-            }
-            for ambush in &self.clock_ambushes {
-                if !ambush.touches(eye) {
-                    continue;
-                }
-                for actor in &mut self.actors {
-                    if let (Some(id), Some(imp)) = (actor.spawn.clock_spawn, actor.clock.as_mut()) {
-                        if !imp.active && imp.spawn_delay.is_none() {
-                            if let Some((_, delay)) =
-                                ambush.receivers.iter().find(|(entity, _)| *entity == id)
-                            {
-                                imp.spawn_delay = Some(*delay);
-                            }
-                        }
-                    }
-                }
-            }
-            for ambush in &self.imp_ambushes {
-                if !ambush.touches(eye) {
-                    continue;
-                }
-                for actor in &mut self.actors {
-                    if let (Some(id), Some(imp)) = (actor.spawn.imp_spawn, actor.imp.as_mut()) {
-                        if !imp.active && imp.spawn_delay.is_none() {
-                            if let Some((_, delay)) =
-                                ambush.receivers.iter().find(|(entity, _)| *entity == id)
-                            {
-                                imp.spawn_delay = Some(*delay);
-                            }
-                        }
-                    }
-                }
-            }
-            for ambush in &self.chess_ambushes {
-                if ambush.touches(eye) {
-                    for actor in &mut self.actors {
-                        if actor
-                            .spawn
-                            .chess_spawn
-                            .is_some_and(|id| ambush.suppress.contains(&id))
-                        {
-                            if let Some(p) = &mut actor.chess {
-                                if !p.active && p.spawn_delay.is_none() {
-                                    p.suppressed = true;
-                                }
-                            }
-                        }
-                        if actor
-                            .spawn
-                            .chess_spawn
-                            .is_some_and(|id| ambush.entities.contains(&id))
-                        {
-                            if let Some(p) = &mut actor.chess {
-                                if !p.active && !p.suppressed && p.spawn_delay.is_none() {
-                                    p.spawn_delay = Some(ambush.delay);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for actor in &mut self.actors {
-            actor.electric = (actor.electric - dt.max(0.)).max(0.);
-            if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
-                || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
-                || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
-                || self
-                    .levels
-                    .iter()
-                    .any(|r| (r.owns_npc)(&actor.spawn.name, &actor.spawn.model))
-                || (self.owns_duchess
-                    && matches!(
-                        actor.spawn.name.as_str(),
-                        "billthelizard" | "mockturtle" | "walkyrocks"
-                    ))
-                || (self.owns_ladybugs && actor.spawn.model == "c_ladybug")
-                || (self.owns_pandemonium
-                    && (actor.spawn.model.starts_with("cardguard_")
-                        || matches!(
-                            actor.spawn.name.as_str(),
-                            "airship_gnome"
-                                | "elder_gnome1"
-                                | "leave_gnome"
-                                | "minecart_torchgnome1"
-                                | "minecart_torchgnome2"
-                                | "minecart_torchgnome3"
-                        )))
-            {
-                continue;
-            }
-            if actor.guide.is_some() {
-                continue;
-            }
-            actor.ground(dt, world, &self.models[actor.model].data.meta);
-            if let Some(p) = &mut actor.resident {
-                p.update(
-                    dt,
-                    world,
-                    eye,
-                    &self.models[actor.model].data,
-                    &mut feedback,
-                );
-                actor.yaw = p.yaw();
-                continue;
-            }
-            if let Some(p) = &mut actor.clock {
-                p.update(
-                    dt,
-                    world,
-                    eye,
-                    &self.models[actor.model].data,
-                    &mut feedback,
-                );
-                actor.yaw = p.yaw;
-                continue;
-            }
-            if let Some(p) = &mut actor.imp {
-                p.update(
-                    dt,
-                    world,
-                    eye,
-                    &self.models[actor.model].data,
-                    &mut feedback,
-                );
-                actor.yaw = p.yaw;
-                continue;
-            }
-            if let Some(piece) = &mut actor.chess {
-                piece.update(
-                    dt,
-                    world,
-                    eye,
-                    &self.models[actor.model].data,
-                    &mut feedback,
-                );
-                actor.yaw = piece.yaw;
-                continue;
-            }
-            if let Some(ant) = &mut actor.ant {
-                ant.update(
-                    dt,
-                    world,
-                    eye,
-                    &self.models[actor.model].data,
-                    &mut feedback,
-                );
-                actor.yaw = ant.yaw;
-                continue;
-            }
-            if let Some(guard) = &mut actor.guard {
-                let events = guard.advance(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].data.combat.unwrap(),
-                );
-                actor.yaw = guard.yaw;
-                feedback.summon_hits.extend(events.summon_hits);
-                feedback.damage += events.damage;
-                feedback.impulse += events.impulse;
-                feedback.spatial_sounds.extend(
-                    events
-                        .sounds
-                        .into_iter()
-                        .map(|s| (s, guard.target(0).center)),
-                );
-                feedback.spatial_sounds.extend(events.spatial_sounds);
-            } else if actor.spawn.name == "return_insane2"
-                && !self.pupil_path.is_empty()
-                && actor.greeting <= 0.
-                && !actor.speaking
-            {
-                let clip = &self.models[actor.model].data.clips["walk"];
-                ambient::advance(
-                    actor,
-                    dt,
-                    world,
-                    &self.pupil_path,
-                    clip.distance / clip.duration(),
-                );
-            } else {
-                actor.tick(dt, world, eye);
-            }
-        }
-        feedback
     }
     pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
         if self.owns_pandemonium {
@@ -2911,7 +4665,7 @@ impl Npcs {
                 {
                     return None;
                 }
-                let (min, max) = self.models[a.model].data.meta.bounds?;
+                let (min, max) = self.models[a.model].meta.bounds?;
                 Some(combat::Target {
                     id,
                     center: a.position() + (min + max) * (0.5 * a.spawn.scale),
@@ -3030,7 +4784,7 @@ impl Npcs {
                     && !self.registry_owns(a)
                     && !self.scene_hidden.contains(name)
                     && (!a.spawn.hidden || a.story_visible)
-                    && self.models[a.model].data.friendly
+                    && self.models[a.model].friendly
                     && a.can_greet(world, eye, aim)
             })
             .map(Actor::target)
@@ -3071,7 +4825,7 @@ impl Npcs {
             // Advancing the last line must not immediately reopen the whole
             // conversation. Keep this existing saved cooldown armed throughout
             // automatic conversations too; gameplay time releases it afterward.
-            if self.owns_village && actor.story_visible && self.models[actor.model].data.friendly {
+            if self.owns_village && actor.story_visible && self.models[actor.model].friendly {
                 actor.cooldown = actor.cooldown.max(1.);
             }
             let speaking = speaker == Some(actor.spawn.name.as_str());
@@ -3090,291 +4844,7 @@ impl Npcs {
             }
         }
     }
-    pub fn draw(
-        &mut self,
-        camera: Vec3,
-        direction: Vec3,
-        atmosphere: &Atmosphere,
-        fullbright: bool,
-    ) {
-        self.material.atmosphere(atmosphere, camera);
-        self.material.bind();
-        for (id, actor) in self.actors.iter().enumerate() {
-            if actor.ant.as_ref().is_some_and(|a| !a.enabled) { continue; }
-            if actor.guide.as_ref().is_some_and(|g| !g.visible()) {
-                continue;
-            }
-            if self.scene_hidden.contains(&actor.spawn.name) {
-                continue;
-            }
-            if self.registry_owns(actor) {
-                continue;
-            }
-            if (self.owns_duchess
-                && matches!(
-                    actor.spawn.name.as_str(),
-                    "billthelizard" | "mockturtle" | "walkyrocks"
-                ))
-                || (self.owns_ladybugs && actor.spawn.model == "c_ladybug")
-                || (self.owns_pandemonium
-                    && (actor.spawn.model.starts_with("cardguard_")
-                        || matches!(
-                            actor.spawn.name.as_str(),
-                            "airship_gnome"
-                                | "elder_gnome1"
-                                | "leave_gnome"
-                                | "minecart_torchgnome1"
-                                | "minecart_torchgnome2"
-                                | "minecart_torchgnome3"
-                        )))
-            {
-                continue;
-            }
-            if (actor.spawn.hidden
-                || (self.owns_pandemonium
-                    && matches!(actor.spawn.name.as_str(), "rope_cat" | "cards_cat")))
-                && !actor.story_visible
-            {
-                continue;
-            }
-            if let Some(p) = &actor.resident {
-                if let resident::Body::Card(g) = &p.body {
-                    if p.active {
-                        let art = self.card_art.entry(id).or_insert_with(|| {
-                            card_art::Art::new(self.models[actor.model].own_effect.as_ref())
-                        });
-                        if let Some(props) = self.card_props.get_mut(&g.kind) {
-                            art.shots(g, props, camera, atmosphere, fullbright, &self.material);
-                        }
-                    }
-                }
-                if let resident::Body::Wildlife(g) = &p.body {
-                    if p.active {
-                        self.wildlife_art
-                            .entry(id)
-                            .or_insert_with(|| wildlife_art::Art::new(&self.models[actor.model]))
-                            .draw(g, &self.models[actor.model], camera, atmosphere, &self.attack_fx);
-                    }
-                }
-                if let resident::Body::Magma(g) = &p.body {
-                    if p.active {
-                        self.magma_art
-                            .entry(id)
-                            .or_insert_with(|| {
-                                magma_art::Art::new(self.models[actor.model].own_effect.as_ref())
-                            })
-                            .draw(
-                                g,
-                                &self.models[actor.model].data,
-                                self.magma_fire.as_ref(),
-                                camera,
-                                atmosphere,
-                            );
-                    }
-                }
-                if let resident::Body::Insect(g) = &p.body {
-                    if p.active {
-                        self.burrow_art
-                            .entry(id)
-                            .or_insert_with(|| {
-                                burrow_art::Art::new(self.models[actor.model].own_effect.as_ref())
-                            })
-                            .draw(g, &self.models[actor.model].data, camera, atmosphere);
-                    }
-                }
-                if let resident::Body::Snark(g) = &p.body {
-                    if p.active {
-                        let art = self.snark_art.entry(id).or_insert_with(|| {
-                            snark_art::Art::new(self.models[actor.model].own_effect.as_ref())
-                        });
-                        if let Some(props) = self.snark_props.get_mut(&g.kind) {
-                            art.shots(g, props, camera, atmosphere, fullbright, &self.material);
-                        }
-                        art.tongue(g, &self.models[actor.model].data);
-                    }
-                }
-                if let resident::Body::Plant(plant) = &p.body {
-                    self.spores.retain(|(owner, serial), _| {
-                        *owner != id || plant.shots.iter().any(|s| s.serial == *serial)
-                    });
-                    for shot in &plant.shots {
-                        let transform = Transform {
-                            translation: shot.position,
-                            rotation: Quat::from_rotation_arc(Vec3::X, shot.direction),
-                        };
-                        if plant.kind == crate::plants::Kind::Rose {
-                            if let Some(prop) = &mut self.thorn {
-                                self.material.bind();
-                                prop.draw_frame(transform, 1., fullbright, shot.age, true);
-                            }
-                        } else if let Some(template) = &self.spore {
-                            let effect = self
-                                .spores
-                                .entry((id, shot.serial))
-                                .or_insert_with(|| template.fork());
-                            effect.draw(
-                                shot.age,
-                                1.,
-                                |at, _| Transform {
-                                    translation: shot.position
-                                        - shot.direction * 600. * (shot.age - at),
-                                    ..transform
-                                },
-                                |_, _, default| default,
-                                camera,
-                                atmosphere,
-                            );
-                        }
-                    }
-                }
-                p.effects(&mut self.acorn, &mut self.resident_diamond, fullbright);
-                self.material.bind();
-            }
-            if let (Some(p), Some(prop)) = (&actor.clock, &mut self.clock_prop) {
-                let art = self.clock_art.entry(id).or_insert_with(|| {
-                    clock_art::Art::new(
-                        self.models[actor.model].own_effect.as_ref(),
-                        self.clock_trail.as_ref(),
-                    )
-                });
-                art.shots(p, prop, camera, atmosphere, fullbright, &self.material);
-            }
-            if let (Some(ant), Some(props)) = (&actor.ant, &mut self.ant_shots) {
-                for shot in &ant.shots {
-                    crate::ant::draw_shot(props, shot, fullbright);
-                }
-                crate::ant::draw_blasts(ant);
-                self.material.bind();
-            }
-            if let Some(p) = &actor.imp {
-                if let Some(parts) = &p.fragments {
-                    self.material.bind();
-                    for (prop, part) in self.imp_debris.iter_mut().zip(parts) {
-                        prop.draw(
-                            Transform {
-                                translation: part.position,
-                                rotation: part.rotation,
-                            },
-                            p.scale * (5. - p.time).clamp(0., 1.),
-                            fullbright,
-                        );
-                    }
-                }
-            }
-            if let Some(beam) = actor.chess.as_ref().and_then(|p| p.beam.as_ref()) {
-                self.attack_fx.lightning(beam.from, beam.to, camera, beam.age, 500., true, atmosphere);
-                self.material.bind();
-            }
-            let offset = actor.target() - camera;
-            if offset.length_squared() > 3500. * 3500.
-                || (offset.length_squared() > 200. * 200.
-                    && offset.normalize().dot(direction) < -0.3)
-            {
-                continue;
-            }
-            let model = &mut self.models[actor.model];
-            if let Some(p) = &actor.resident {
-                p.draw(model, fullbright, &self.material);
-                if p.active {
-                    if let resident::Body::Snark(g) = &p.body {
-                        if let Some(art) = self.snark_art.get_mut(&id) {
-                            art.smoke(g, &model.data, camera, atmosphere);
-                        }
-                    }
-                }
-                if p.active {
-                    if let resident::Body::Card(g) = &p.body {
-                        if let Some(art) = self.card_art.get_mut(&id) {
-                            art.charge(g, &model.data, camera, atmosphere);
-                        }
-                    }
-                }
-                self.material.bind();
-                continue;
-            }
-            if let Some(p) = &actor.clock {
-                model.draw_clock(p, fullbright, &self.material);
-                if let Some(art) = self.clock_art.get_mut(&id) {
-                    art.steam(p, &model.data, camera, atmosphere);
-                }
-                self.material.bind();
-                continue;
-            }
-            if let Some(p) = &actor.imp {
-                model.draw_imp(p, fullbright, &self.material);
-                continue;
-            }
-            if let Some(piece) = &actor.chess {
-                model.draw_chess(piece, fullbright, &self.material);
-                continue;
-            }
-            if let Some(ant) = &actor.ant {
-                model.draw_ant(ant, fullbright, &self.material);
-                continue;
-            }
-            if let Some(guard) = &actor.guard {
-                model.draw_guard(guard, fullbright, camera, atmosphere, &self.material);
-                continue;
-            }
-            let d = &model.data;
-            let idle = actor
-                .spawn
-                .animation
-                .as_ref()
-                .filter(|n| d.clips.contains_key(*n))
-                .unwrap_or(&d.idle);
-            let idle = if let Some(g) = &actor.guide {
-                g.clip()
-            } else if actor.walk.is_some() {
-                "walk"
-            } else {
-                idle
-            };
-            let (mut local, clip, at, looping) = d.performance(
-                idle,
-                actor.greeting > 0. || actor.speaking,
-                actor.ending_talk,
-                actor.time,
-            );
-            actor.watch.apply(&d.skeleton, &mut local);
-            let animation = &d.clips[&clip];
-            let visual = d.events.visual(
-                &clip,
-                at,
-                animation.duration(),
-                animation.frame_time,
-                looping,
-            );
-            let transform = Transform {
-                translation: actor.position(),
-                rotation: Quat::from_rotation_z(actor.yaw),
-            };
-            model.draw_pose(
-                &local,
-                actor.mouth,
-                actor.time,
-                true,
-                transform,
-                actor.spawn.scale,
-                fullbright,
-                true,
-                &visual,
-                None,
-            );
-            model.draw_effects(
-                &clip,
-                at,
-                looping,
-                transform,
-                actor.spawn.scale,
-                camera,
-                atmosphere,
-            );
-            model.draw_electric(actor.electric);
-            self.material.bind();
-        }
-        gl_use_default_material();
-    }
+
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -3484,7 +4954,7 @@ pub fn check_combat(assets: &mut Assets) -> Result<()> {
     let mut world = World::from_bsp(&map)?;
     let interactions = crate::interaction::Interactions::load(&map)?;
     interactions.sync(&mut world);
-    let data = Data::load(assets, "cardguard_club", &[])?;
+    let data = ModelData::load(assets, "cardguard_club", &[])?;
     let timing = data.combat.context("Missing club guard combat clips")?;
     ensure!(
         timing.hit < timing.attack,
@@ -3557,7 +5027,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
     let mut clips = 0;
     for (name, extra) in &models {
         let checked = (|| -> Result<usize> {
-            let data = Data::load(assets, name, &extra.iter().cloned().collect::<Vec<_>>())?;
+            let data = ModelData::load(assets, name, &extra.iter().cloned().collect::<Vec<_>>())?;
             for s in &data.skeleton.surfaces {
                 if data.meta.hidden.contains(&s.name) || data.meta.hidden.contains("all") {
                     continue;
@@ -3720,34 +5190,34 @@ pub async fn render_placement(assets: &mut Assets) -> Result<()> {
         ("centipede2", "ant_guard2"),
         ("skool1", "return_insane2"),
     ] {
-        let mut scene = crate::render::Scene::load(assets, map)?;
+        let crate::render::Loaded { mut scene, mut world } = crate::render::Scene::load(assets, map)?;
         let mut interactions = crate::interaction::Interactions::load(&scene.map)?;
         interactions.set_entry(assets, &scene.map, map, None)?;
-        interactions.sync(&mut scene.world);
+        interactions.sync(&mut world);
         let mut npcs = Npcs::load(assets, &scene.map, map, None, false, false)?;
-        npcs.update(0., &scene.world, Vec3::splat(100000.));
+        npcs.update(0., &world, Vec3::splat(100000.));
         ensure!(
-            npcs.actors.iter().any(|a| a.spawn.name == name),
+            npcs.sim.actors.iter().any(|a| a.spawn.name == name),
             "Missing placement fixture actor"
         );
         // Isolate the inspected actor so a neighbouring ant cannot obscure the
         // feet or face. The authored world and this actor's placement are intact.
-        npcs.actors.retain(|a| a.spawn.name == name);
+        npcs.sim.actors.retain(|a| a.spawn.name == name);
         let index = 0;
-        let target = npcs.actors[index].target();
+        let target = npcs.sim.actors[index].target();
         let mut candidates = (0..16).filter_map(|i| {
             let angle = i as f32 * std::f32::consts::TAU / 16.;
             let eye = target + vec3(angle.cos() * 155., angle.sin() * 155., 24.);
-            let t = scene.world.sweep(target, eye, Vec3::splat(2.));
+            let t = world.sweep(target, eye, Vec3::splat(2.));
             (!t.start_solid && t.fraction >= 1.).then_some(eye)
         });
         let eye = candidates.next().context("No clear actor fixture camera")?;
         let target_yaw = (eye.y - target.y).atan2(eye.x - target.x);
-        npcs.actors[index].yaw = target_yaw + std::f32::consts::PI;
+        npcs.sim.actors[index].yaw = target_yaw + std::f32::consts::PI;
         for _ in 0..240 {
-            npcs.update(1. / 60., &scene.world, eye);
+            npcs.update(1. / 60., &world, eye);
         }
-        let a = &npcs.actors[index];
+        let a = &npcs.sim.actors[index];
         ensure!(
             a.walk.is_some()
                 || vec2(a.yaw.cos(), a.yaw.sin()).dot((eye - a.target()).truncate().normalize())
@@ -3758,7 +5228,7 @@ pub async fn render_placement(assets: &mut Assets) -> Result<()> {
         let saved = npcs.snapshot();
         npcs.restore(&saved)?;
         ensure!(
-            npcs.actors[index].spawn == identity,
+            npcs.sim.actors[index].spawn == identity,
             "Grounding changed saved identity"
         );
         for frame in 0..3 {
@@ -3774,7 +5244,7 @@ pub async fn render_placement(assets: &mut Assets) -> Result<()> {
             });
             let transforms = interactions.transforms();
             scene.draw(eye, 0., false, false, &transforms);
-            npcs.draw(eye, (target - eye).normalize(), &scene.atmosphere, false);
+            npcs.draw(eye, (target - eye).normalize(), &scene.atmosphere, false, false);
             crate::render::depth_read_only(|| scene.draw(eye, 0., false, true, &transforms));
             set_default_camera();
             if frame == 2 {
@@ -3787,13 +5257,13 @@ pub async fn render_placement(assets: &mut Assets) -> Result<()> {
         println!(
             "PASS staged actor {map}/{name}: {:?} -> {:?}, facing and saved identity retained",
             identity.origin,
-            npcs.actors[index].position()
+            npcs.sim.actors[index].position()
         );
     }
     Ok(())
 }
 
-impl crate::ant::Timing for Data {
+impl crate::ant::Timing for ModelData {
     fn duration(&self, _: &str, clip: &str) -> f32 {
         self.clips[clip].duration()
     }
@@ -3805,8 +5275,9 @@ impl crate::ant::Timing for Data {
         (c.distance * self.def.scale / c.duration()).max(1.)
     }
 }
-impl crate::clockwork::Rig for Data {
+impl crate::clockwork::Rig for ModelData {
     fn tag(&self, clip: &str, time: f32, tag: &str) -> Transform {
+        let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Animation);
         let bone = self
             .skeleton
             .bones
@@ -3835,31 +5306,32 @@ impl crate::clockwork::Rig for Data {
         }
     }
 }
-impl Model {
+impl ModelData {
     fn imp_fork(&self, p: &crate::fire_imp::Imp) -> Option<Transform> {
         let bone = self
-            .data
             .skeleton
             .bones
             .iter()
             .position(|b| b.name == "tag_fork")?;
         let pose = self
-            .data
             .skeleton
-            .global_pose(&self.data.clips[p.clip()].sample(p.time, p.loops()));
+            .global_pose(&self.clips[p.clip()].sample(p.time, p.loops()));
         let rotation = Quat::from_rotation_z(p.yaw);
         Some(Transform {
-            translation: p.feet + rotation * pose[bone].translation * self.data.def.scale * p.scale,
+            translation: p.feet + rotation * pose[bone].translation * self.def.scale * p.scale,
             rotation: rotation * pose[bone].rotation,
         })
     }
+}
+impl ModelArt {
     fn draw_clock(
         &mut self,
         piece: &crate::clockwork::Automaton,
         fullbright: bool,
         material: &crate::character::SkinMaterial,
     ) {
-        let Some(transform) = piece.visual(&self.data) else {
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(piece.frozen,crate::phase_census::FROZEN);
+        let Some(transform) = piece.visual(self.data.as_ref()) else {
             return;
         };
         let scale = piece.scale;
@@ -3900,7 +5372,8 @@ impl Model {
         fullbright: bool,
         material: &crate::character::SkinMaterial,
     ) {
-        let scale = piece.visual_scale(&self.data);
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(piece.frozen,crate::phase_census::FROZEN);
+        let scale = piece.visual_scale(self.data.as_ref());
         if scale <= 0. {
             return;
         }
@@ -3944,7 +5417,8 @@ impl Model {
         fullbright: bool,
         material: &crate::character::SkinMaterial,
     ) {
-        let scale = piece.visual_scale(&self.data);
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(piece.frozen,crate::phase_census::FROZEN);
+        let scale = piece.visual_scale(self.data.as_ref());
         if scale <= 0. {
             return;
         }
@@ -3988,11 +5462,22 @@ impl Model {
         fullbright: bool,
         material: &crate::character::SkinMaterial,
     ) {
-        let scale = ant.visual_scale(&self.data);
+        #[cfg(feature="vita_renderer")]
+        let _corpse = crate::render_fx::corpse_triangles::scope(ant.health <= 0.);
+        let _consumer = crate::character::skinning::CullGuard::publication_reason(ant.frozen,crate::phase_census::FROZEN);
+        let scale = ant.visual_scale(self.data.as_ref());
         if scale <= 0. {
             return;
         }
         let clip = &self.data.clips[ant.clip()];
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if std::env::var_os("LOOKING_GLASS_CORPSE_PROBE").is_some()
+            && matches!(crate::sim_maps::probe::frame(), 1400 | 1980 | 2030 | 2100..=2120)
+            && !crate::character::skinning::overlap::gather_only() {
+            println!("[lg/corpse-pose] frame={} dead={} clip={} time={} duration={} scale={} frozen={} electric={}",
+                crate::sim_maps::probe::frame(),ant.health<=0.,ant.clip(),ant.time,clip.duration(),scale,ant.frozen,ant.electric);
+        }
+
         let time = if ant.frozen {
             ant.time.min(clip.frame_time * 5.)
         } else {
@@ -4006,6 +5491,7 @@ impl Model {
             clip.frame_time,
             ant.loops(),
         );
+        let _skin_guard = crate::character::skinning::CullGuard::reason(ant.electric > 0.,crate::phase_census::ELECTRIC);
         material.bind();
         self.draw_pose(
             &local,
@@ -4029,15 +5515,188 @@ impl Model {
     }
 }
 
-impl crate::cards::Rig for Data {
+impl crate::cards::Rig for ModelData {
     fn sever(&self) -> Option<&crate::dismember::Recipe> {
         self.card_cut.as_ref()
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_split_and_owned_slots(assets: &mut Assets) {
+    let visit = "potears2";
+    let map = Bsp::parse(&assets.read(&format!("maps/{visit}.bsp")).unwrap()).unwrap();
+    let mut npcs = Npcs::load(assets, &map, visit, None, false, false).unwrap();
+    let extracted = npcs.extract_ants(Vec3::ZERO, Vec3::X);
+    let registry = &npcs.art.resources.snapshot_registry;
+    assert!(!registry.owned_slots.is_empty());
+    let owned = npcs.sim.capture_owned_slots(registry.generation);
+    assert_eq!(owned.slots, registry.owned_slots);
+    assert_eq!(owned.generation, registry.generation);
+    assert_ne!(owned.generation, 0);
+
+    let snapshot = serde_json::to_value(npcs.snapshot()).unwrap();
+    let slots = registry.slots.clone();
+    let actors = npcs.sim.actors.as_ptr();
+    let inputs = npcs.art.resources.actor_inputs.as_ref().unwrap().bytes();
+    let art = std::rc::Rc::clone(&npcs.art.resources.attack_fx);
+    let greetings = npcs.greetings();
+    let (sim, owner) = npcs.into_parts();
+    let mut npcs = Npcs::from_parts(sim, owner);
+    assert_eq!(serde_json::to_value(npcs.snapshot()).unwrap(), snapshot);
+    assert!(std::rc::Rc::ptr_eq(&npcs.art.resources.attack_fx, &art));
+    assert_eq!(npcs.sim.actors.as_ptr(), actors);
+    assert_eq!(npcs.greetings(), greetings);
+    assert_eq!(npcs.art.resources.actor_inputs.as_ref().unwrap().bytes(), inputs);
+    assert_eq!(npcs.art.resources.snapshot_registry.generation, owned.generation);
+    assert!(npcs.art.resources.snapshot_registry.slots == slots);
+    assert_eq!(npcs.extract_ants(Vec3::ZERO, Vec3::X), extracted);
+
+    npcs.art.resources.snapshot_registry.retire();
+    npcs.extract_ants(Vec3::ZERO, Vec3::X);
+    let rebuilt = &npcs.art.resources.snapshot_registry;
+    assert_ne!(rebuilt.generation, owned.generation);
+    assert_eq!(npcs.sim.capture_owned_slots(rebuilt.generation).slots, owned.slots);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `emitter_fast` exactness on the shipped models: every clip's emitter timeline answers as
+    /// visual() does, and every tag's one-chain pose has the full skeleton's bits.
+    #[test]
+    fn emitter_fast_matches_visual_and_full_pose_on_shipped_models() {
+        let dir = std::env::var_os("LOOKING_GLASS_TEST_DATA").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/Users/anezium/vita-work/alice-data/Alice1/bin/base".into());
+        if !dir.is_dir() {
+            println!("skipping shipped model case: {} absent", dir.display());
+            return;
+        }
+        let mut assets = Assets::open(&dir).unwrap();
+        let models: Vec<String> = assets.names()
+            .filter_map(|n| n.strip_prefix("models/")?.strip_suffix(".tik"))
+            .filter(|n| !n.contains('/')).map(str::to_owned).collect();
+        let (mut loaded, mut queries, mut poses) = (0, 0u64, 0u64);
+        for name in &models {
+            let Ok(def) = Definition::load(&mut assets, &format!("models/{name}.tik")) else { continue };
+            if def.model.is_empty() { continue; }
+            let clips: Vec<String> = def.animations.keys().cloned().collect();
+            let Ok(d) = ModelData::load(&mut assets, name, &clips) else { continue };
+            loaded += 1;
+            let tags: Vec<usize> = (0..d.skeleton.bones.len())
+                .filter(|&i| d.skeleton.bones[i].name.starts_with("tag_")).collect();
+            let mid = d.skeleton.bones.len() / 2;
+            for (clip, animation) in &d.clips {
+                let (duration, step) = (animation.duration(), animation.frame_time);
+                let mut emitters: Vec<&str> = d.events.clips.get(clip).into_iter().flatten()
+                    .filter_map(|e| match &e.command {
+                        crate::animation_events::Command::Emitter { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    }).collect();
+                emitters.push("missing");
+                for looping in [true, false] {
+                    let timeline = d.events.emitter_timeline(clip, duration, step, looping);
+                    let frames = animation.frames.len() as u32;
+                    let mut times: Vec<f32> = (0..=frames + 1).flat_map(|k| {
+                        let t = k as f32 * step;
+                        [t, f32::from_bits(t.to_bits().wrapping_sub(1)), f32::from_bits(t.to_bits() + 1), t + 0.5 * step]
+                    }).collect();
+                    times.extend((0..1200).map(|n| n as f32 / 200.));
+                    times.extend([duration * 3.5, duration * 17. + step, 37.3, f32::NAN, -1.]);
+                    if !emitters.is_empty() {
+                        for &at in &times {
+                            let visual = d.events.visual(clip, at, duration, step, looping);
+                            for &emitter in &emitters { for initial in [true, false] {
+                                assert_eq!(timeline.enabled(emitter, at, initial),
+                                    visual.emitters.get(emitter).copied().unwrap_or(initial),
+                                    "{name} {clip} {emitter} at={at} looping={looping}");
+                                queries += 1;
+                            } }
+                        }
+                    }
+                    if !tags.is_empty() {
+                        let roots: [&[(usize, f32)]; 2] = [&[], &[(mid, 1.4), (tags[0], 0.75)]];
+                        for &at in times.iter().step_by(37) {
+                            for roots in roots {
+                                crate::skeletal::tests::assert_scaled_bone_pose_matches(
+                                    &d.skeleton, animation, at, looping, roots, &tags);
+                                poses += tags.len() as u64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The swim bubbles' `bubble_on` gate, with the duration and frame time water_art reads.
+        let breath = Definition::load(&mut assets, "models/fx_alicebreath.tik").unwrap();
+        let bytes = assets.read(&format!("{}/{}", breath.path, breath.animations["bubble_on"])).unwrap();
+        let header = crate::skeletal::Bytes(&bytes);
+        let duration = header.float(84).unwrap();
+        let step = duration / header.count(72, 10000).unwrap().max(1) as f32;
+        let events = crate::animation_events::Model::load(&mut assets, "models/fx_alicebreath.tik").unwrap();
+        let timeline = events.emitter_timeline("bubble_on", duration, step, true);
+        let names: Vec<&str> = events.clips["bubble_on"].iter().filter_map(|e| match &e.command {
+            crate::animation_events::Command::Emitter { name, .. } => Some(name.as_str()),
+            _ => None,
+        }).collect();
+        assert!(!names.is_empty());
+        for n in 0..4000 {
+            let at = n as f32 * duration / 997.;
+            let visual = events.visual("bubble_on", at, duration, step, true);
+            for &name in &names { for initial in [true, false] {
+                assert_eq!(timeline.enabled(name, at, initial),
+                    visual.emitters.get(name).copied().unwrap_or(initial), "bubble_on {name} at={at}");
+                queries += 1;
+            } }
+        }
+        println!("emitter_fast shipped models: {loaded} models, {queries} emitter queries, {poses} tag poses");
+        assert!(loaded > 20 && queries > 0 && poses > 0, "{loaded} {queries} {poses}");
+    }
+    #[test]
+    fn actor_publication_rejects_membership_for_retired_generation() {
+        let mut registry = SnapshotRegistry::default();
+        let keys = vec![(Default::default(), 0)];
+        assert!(registry.publish_membership(keys.clone(), OwnedSlots { generation: 0, slots: vec![0] }));
+        let stale = OwnedSlots { generation: registry.generation, slots: vec![0] };
+        registry.retire();
+        assert!(!registry.publish_membership(keys.clone(), stale));
+        assert!(registry.slots.is_empty());
+        let current = OwnedSlots { generation: registry.generation, slots: vec![0] };
+        assert!(registry.publish_membership(keys, current));
+        assert_eq!(registry.owned_slots, vec![0]);
+    }
+
+    #[test]
+    fn actor_snapshot_rejects_stale_overflow_and_malformed_batches() {
+        fn assert_send<T: Send>() {} assert_send::<ActorInputs>();
+        let mut registry = SnapshotRegistry::default();
+        registry.retire();
+        registry.slots.push((Default::default(), 0)); registry.owned_slots.push(0);
+        let ant = || AntInput { slot: 0, visible: true, preserve: false, corpse: false,
+            body: None, shots: Vec::new(), blasts: Vec::new() };
+        let mut input = ActorInputs { generation: registry.generation, ants: vec![ant()], ambient: Vec::new(), residents: Vec::new(), overflow: false };
+        assert!(input.valid_for(&registry));
+        let required = registry.owned_slots.pop().unwrap(); assert!(!input.valid_for(&registry));
+        registry.owned_slots.push(required);
+        let missing = input.ants.pop().unwrap(); assert!(!input.valid_for(&registry)); input.ants.push(missing);
+        input.overflow = true;
+        assert!(!input.valid_for(&registry));
+        input.overflow = false;
+        input.ants[0].slot = 1;
+        assert!(!input.valid_for(&registry));
+        input.ants[0].slot = 0;
+        input.ants.push(ant());
+        assert!(!input.valid_for(&registry));
+        input.ants.pop();
+        let previous = registry.generation;
+        registry.retire();
+        registry.slots.push((Default::default(),0));
+        assert_ne!(previous, registry.generation);
+        assert!(!input.valid_for(&registry));
+        // A failed restore retires first too: stale inputs cannot become valid
+        // merely because the replacement visit has the same slot count/model.
+        registry.retire();
+        assert!(!input.valid_for(&registry));
+    }
     #[test]
     fn maze_precache_upgrade_accepts_only_the_reviewed_hidden_flag() {
         let mut current = actor().spawn;
@@ -4091,6 +5750,7 @@ mod tests {
     }
     pub(super) fn actor() -> Actor {
         Actor {
+            skin_identity: Default::default(),
             electric: 0.,
             walk: None,
             guide: None,
@@ -4447,5 +6107,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1., 2., 0.]
         );
+    }
+}
+
+/// Headless real NPC SKB/SKA snapshots use the same overlap buffers as Alice.
+pub(crate) fn check_overlap_snapshots(assets: &mut Assets) -> Result<()> {
+    let mut total=0;
+    for name in ["c_insanechildnew", "c_cheshire", "cardguard_club"] {
+        let d=ModelData::load(assets,name,&[])?;
+        let clip=&d.clips[&d.idle];
+        let poses:Vec<_> = clip.frames.iter().take(8).map(|f|d.skeleton.global_pose(&f.pose)).collect();
+        let n=crate::character::skinning::overlap::check_skeleton(&d.skeleton,&poses)?;
+        total+=n;
+        println!("PASS real NPC overlap snapshots model={name} exact_comparisons={n} surfaces={} bones={}",d.skeleton.surfaces.len(),d.skeleton.bones.len());
+    }
+    println!("PASS real NPC overlap total={total} workers=1/2");
+    Ok(())
+}
+#[cfg(any(debug_assertions, test))]
+fn assert_live_declared(current: bool) {
+    assert!(current, "live skin read without a consumer declaration before body preparation");
+}
+#[cfg(any(debug_assertions, test))]
+fn assert_afterimage_declared(declared: bool) {
+    assert!(declared, "afterimage consumer must be declared at construction");
+}
+#[cfg(test)]
+mod freshness {
+    #[test]
+    #[should_panic(expected = "live skin read without a consumer declaration before body preparation")]
+    fn undeclared_live_reader_panics() { super::assert_live_declared(false); }
+    #[test]
+    #[should_panic(expected = "afterimage consumer must be declared at construction")]
+    fn undeclared_afterimage_panics() { super::assert_afterimage_declared(false); }
+    #[test]
+    fn declared_readers_do_not_panic() {
+        super::assert_live_declared(true);
+        super::assert_afterimage_declared(true);
     }
 }

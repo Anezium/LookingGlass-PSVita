@@ -136,6 +136,20 @@ fn pose(at: Vec3, yaw: f32) -> Transform {
     }
 }
 impl Cinema {
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            knife_id: 0,
+            state: State::default(),
+            tracks: BTreeMap::new(),
+            points: BTreeMap::new(),
+            durations: BTreeMap::new(),
+            speeds: BTreeMap::new(),
+            fall_start: Vec3::ZERO,
+            cat_start: Vec3::ZERO,
+            gnome3_lines: [0.; 6],
+        }
+    }
     pub fn load(assets: &mut Assets, map: &Bsp) -> Result<Self> {
         let mut tracks = BTreeMap::new();
         for name in [
@@ -760,6 +774,10 @@ impl Cinema {
         }
     }
     pub fn apply_npcs(&self, npcs: &mut crate::npc::Npcs) {
+        self.apply_npc_sim(npcs.sim_mut());
+    }
+
+    pub(crate) fn apply_npc_sim(&self, npcs: &mut crate::npc::NpcSim) {
         let mut hidden = vec!["rabbit_actor1", "cat_hole1", "knife_cat"];
         match self.state.beat {
             Some(Beat::Gnome(i) | Beat::End(i)) => {
@@ -1083,7 +1101,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
 
 pub async fn render_check(assets: &mut Assets) -> Result<()> {
     crate::character::check_shared_material().await?;
-    let mut scene = crate::render::Scene::load(assets, "gvillage")?;
+    let crate::render::Loaded { mut scene, world: _world } = crate::render::Scene::load(assets, "gvillage")?;
     let village = super::Village::load(assets, &scene.map)?;
     let mut c = Cinema::load(assets, &scene.map)?;
     let mut art = Art::load(assets)?;

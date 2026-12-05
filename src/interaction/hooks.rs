@@ -51,6 +51,12 @@ pub(super) fn event(levels: &mut [Slot], thread: &str) -> Option<Events> {
 }
 
 impl Interactions {
+    /// Host proof only (`scene=<thread>` in `LOOKING_GLASS_SIM_LAG_SAVE_ACTIONS`): offer a level
+    /// script thread as if its trigger had fired, so a live arm can start a registered scene.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub fn host_level_event(&mut self, thread: &str) -> bool {
+        event(&mut self.levels, thread).is_some()
+    }
     pub fn companions_for_movers(&mut self, actors: &[crate::level::CompanionContact]) {
         for slot in &mut self.levels { slot.ctl.companion_contacts(actors); }
     }
@@ -58,6 +64,8 @@ impl Interactions {
         for slot in &mut self.levels { slot.ctl.actor_contacts(actors); }
     }
     pub fn prepare_player(&mut self, stats: &mut crate::inventory::Stats, player: &mut Player) {
+        let _hook=crate::phase_census::span(crate::phase_census::Region::PlayerHooks);
+        crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerHooks,1);
         stats.minimum_sanity = 0.;
         for s in &mut self.levels {
             s.ctl.prepare_player(stats, player);
@@ -70,11 +78,13 @@ impl Interactions {
         }
     }
     pub fn filter_level_controls(&self, controls: &mut crate::movement::Controls) {
+        let _hook=crate::phase_census::span(crate::phase_census::Region::PlayerHooks);
+        crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerHooks,1);
         for s in &self.levels { s.ctl.filter_controls(controls); }
     }
     pub fn level_hides_player(&self) -> bool { self.levels.iter().any(|s| s.ctl.hides_player()) }
     pub fn level_blocks_weapons(&self) -> bool { self.levels.iter().any(|s| s.ctl.blocks_weapons()) }
-    pub fn place_level_particles(&self, steam: &mut crate::particles::Steam) {
+    pub fn place_level_particles(&self, steam: &mut crate::particles::SteamSim) {
         for s in &self.levels {
             s.ctl.particles(steam);
         }
@@ -250,12 +260,15 @@ impl Interactions {
         if self.levels.is_empty() {
             return Ok(());
         }
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _probe_fixed = crate::sim_maps::timer("movers_level_fixed_ns");
         let fixed = self
             .doors
             .iter()
             .filter(|d| d.enabled && self.event_world.enabled(d.id))
             .map(|d| d.collider.clone())
             .collect::<Vec<Collider>>();
+        crate::sim_maps::count("mover_level_fixed_doors", fixed.len() as u64);
         for s in &mut self.levels {
             s.ctl.advance(dt, map, world, player, &fixed)?;
         }
@@ -272,6 +285,7 @@ impl Interactions {
                 .iter()
                 .find_map(|s| s.ctl.trigger_pose(&t.name, base))
             {
+                crate::sim_maps::count("mover_trigger_volume_builds", 1);
                 t.volume = Collider::model(map, index, p, r, false)?;
             }
         }
@@ -332,6 +346,11 @@ impl Interactions {
             .iter()
             .map(|s| (s.reg.id.to_owned(), s.ctl.snapshot()))
             .collect()
+    }
+    pub fn checkpoint_written(&mut self) {
+        for slot in &mut self.levels {
+            slot.ctl.checkpoint_written();
+        }
     }
     pub(super) fn restore_levels(
         &mut self,
@@ -415,6 +434,12 @@ impl Interactions {
     }
     /// One combat step for Pool and every registered controller.
     pub fn levels_step(&mut self, combat: &mut Combat<'_>) -> Feedback {
+        let _census = crate::phase_census::span(crate::phase_census::Region::Npc);
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Npc);
+        let _path=crate::phase_census::span(crate::phase_census::Region::NpcLevels);
+        let _controller=crate::phase_census::npc_controller(true);
+        let world = combat.world;
+        let _sweep_memo = world.sweep_memo_scope();
         let mut out = level::step_controllers(&mut self.levels, combat);
         if let Some(p) = &mut self.pool {
             let f = p.combat(combat);
@@ -459,9 +484,9 @@ mod tests {
         levels::{Entity, Registration},
     };
     use anyhow::Context;
-    use std::{any::Any, cell::RefCell, rc::Rc};
+    use std::{any::Any, sync::{Arc, Mutex}};
 
-    type Log = Rc<RefCell<Vec<String>>>;
+    type Log = Arc<Mutex<Vec<String>>>;
 
     /// A registered controller that records every hook it is asked about.
     struct Probe {
@@ -490,7 +515,7 @@ mod tests {
     }
     impl Probe {
         fn note(&self, what: impl Into<String>) {
-            self.log.borrow_mut().push(what.into());
+            self.log.lock().unwrap().push(what.into());
         }
     }
     impl LevelController for Probe {
@@ -843,13 +868,13 @@ mod tests {
         // No legacy controller: the registry decides.
         assert!(!i.legacy_owned());
         assert!(matches!(i.gate(&t), Condition::Flag(k) if k == "garden2.derived"));
-        assert_eq!(log.borrow().as_slice(), ["gate"]);
+        assert_eq!(log.lock().unwrap().as_slice(), ["gate"]);
         // A legacy controller (the gym) owns the visit: the registry is not even asked.
-        log.borrow_mut().clear();
+        log.lock().unwrap().clear();
         i.gym = Some(crate::gym::Gym::load(&map).unwrap());
         assert!(i.legacy_owned());
         assert!(matches!(i.gate(&t), Condition::Always));
-        assert!(log.borrow().is_empty());
+        assert!(log.lock().unwrap().is_empty());
     }
     #[test]
     fn a_registration_must_serve_exactly_one_controller_on_a_visit_without_a_legacy_owner() {
@@ -911,22 +936,22 @@ mod tests {
         let e = i.dispatch(Event::Signal("garden2.out".into()));
         assert_eq!(e.message.as_deref(), Some("out"));
         assert!(log
-            .borrow()
+            .lock().unwrap()
             .iter()
             .any(|l| l.starts_with("output Activate")));
         // Scene skipping: a legacy skip wins and the controller is never asked ...
-        log.borrow_mut().clear();
+        log.lock().unwrap().clear();
         let mut world = World::fixture(&[]);
         let mut player = Player::new(Vec3::ZERO);
         assert!(i
             .skip_after(true, &map, &mut world, &mut player, &mut story)
             .unwrap());
-        assert!(log.borrow().is_empty());
+        assert!(log.lock().unwrap().is_empty());
         // ... and with no legacy scene the controller's own skip runs.
         assert!(i
             .skip_after(false, &map, &mut world, &mut player, &mut story)
             .unwrap());
-        assert_eq!(log.borrow().as_slice(), ["skip"]);
+        assert_eq!(log.lock().unwrap().as_slice(), ["skip"]);
         // Nothing serves the visit any more: every hook reverts to the legacy answer.
         i.levels.clear();
         assert!(!i.scripted() && i.prepare_story(&mut story));
@@ -949,12 +974,12 @@ mod tests {
         assert_eq!(i.fade_after(Some((RED, 0.25))).unwrap().1, 0.25);
         assert_eq!(i.scene_id_after(Some("legacy_scene")), Some("legacy_scene"));
         // A legacy answer means the controller is not even asked.
-        assert!(log.borrow().is_empty());
+        assert!(log.lock().unwrap().is_empty());
         // With no legacy answer the registered scene supplies the camera, fade and skip id.
         assert_eq!(i.camera_after(None, &world).unwrap().eye, vec3(1., 2., 3.));
         assert_eq!(i.fade_after(None).unwrap().1, 0.5);
         assert_eq!(i.scene_id_after(None), Some("probe_scene"));
-        assert_eq!(log.borrow().as_slice(), ["camera", "fade", "scene_id"]);
+        assert_eq!(log.lock().unwrap().as_slice(), ["camera", "fade", "scene_id"]);
         // Help, ownership, transport and the recovery entrance come from the controller too.
         assert_eq!(i.levels_objective().as_deref(), Some("probe help"));
         assert!(!i.levels_controlled() && !i.levels_transport());
@@ -982,8 +1007,8 @@ mod tests {
             knockback: Vec3::ZERO,
         };
         assert_eq!(i.hit_level(hit(7_300_005)), Some(Some("sound/probe.wav")));
-        assert_eq!(log.borrow().as_slice(), ["hit 7300005"]);
-        log.borrow_mut().clear();
+        assert_eq!(log.lock().unwrap().as_slice(), ["hit 7300005"]);
+        log.lock().unwrap().clear();
         for id in [
             crate::school2::ENEMY_BASE + 1,
             crate::interaction::SHOT_BASE + 1,
@@ -996,7 +1021,7 @@ mod tests {
         ] {
             assert!(i.hit_level(hit(id)).is_none(), "id {id}");
         }
-        assert!(log.borrow().is_empty());
+        assert!(log.lock().unwrap().is_empty());
         // Only targets inside the registration's own range are published.
         assert_eq!(
             i.levels_targets().iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -1004,7 +1029,7 @@ mod tests {
         );
         i.levels_provoke_summon(7_300_002);
         i.levels_provoke_summon(crate::encounters::BASE);
-        assert_eq!(log.borrow().as_slice(), ["provoke 7300002"]);
+        assert_eq!(log.lock().unwrap().as_slice(), ["provoke 7300002"]);
     }
     #[test]
     fn world_shape_from_controllers_reaches_the_collision_world() {
@@ -1049,6 +1074,293 @@ mod tests {
         let handled = served.triggers(0.1, outside, inside);
         assert_eq!(handled.message.as_deref(), Some("hit"));
         assert_eq!(served.touched, 1);
-        assert!(log.borrow().iter().any(|l| l == "event probe_thread"));
+        assert!(log.lock().unwrap().iter().any(|l| l == "event probe_thread"));
+    }
+
+    /// A controller whose script threads flip the derived fact that gates other triggers, so
+    /// a fire changes the facts the rest of the same trigger pass must see.
+    struct Latch {
+        log: Log,
+        opened: bool,
+        fires: u32,
+        scene: bool,
+    }
+    impl LevelController for Latch {
+        fn id(&self) -> &'static str {
+            "garden2"
+        }
+        fn facts(&self) -> Facts {
+            let mut f = Facts::default();
+            f.flag("garden2.opened", self.opened);
+            f.flag("garden2.many", self.fires >= 3);
+            f
+        }
+        fn gate(&self, t: &crate::level::TriggerInfo<'_>) -> Option<Condition> {
+            match t.thread {
+                "gated_thread" => Some(Condition::flag("garden2.opened")),
+                "shut_thread" => Some(Condition::flag("garden2.opened").not()),
+                "many_thread" => Some(Condition::flag("garden2.many")),
+                _ => None,
+            }
+        }
+        fn event(&mut self, thread: &str) -> Option<Events> {
+            self.log.lock().unwrap().push(thread.to_owned());
+            match thread {
+                "open_thread" => self.opened = true,
+                "close_thread" => self.opened = false,
+                "scene_thread" => self.scene = true,
+                "gated_thread" | "shut_thread" | "many_thread" => {}
+                _ => return None,
+            }
+            self.fires += 1;
+            Some(Events {
+                message: Some(format!("{thread} {}", self.fires)),
+                ..Default::default()
+            })
+        }
+        fn scripted(&self) -> bool {
+            self.scene
+        }
+        // Saved so `observe` compares the controller state through `Interactions::snapshot`.
+        fn snapshot(&self) -> serde_json::Value {
+            serde_json::json!({"opened": self.opened, "fires": self.fires, "scene": self.scene})
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    fn latch_map(threads: &[(&str, &str)]) -> Bsp {
+        let mut map = fixture();
+        map.entities.clear();
+        for (class, thread) in threads {
+            let mut e = Entity::from([
+                ("classname".into(), class.to_string()),
+                ("model".into(), "*1".into()),
+                ("origin".into(), "0 100 0".into()),
+            ]);
+            if class.starts_with("trigger_once") || class.starts_with("trigger_multiple") {
+                e.insert("thread".into(), thread.to_string());
+            } else if *class == "trigger_hurt" {
+                e.insert("damage".into(), "5".into());
+            }
+            map.entities.push(e);
+        }
+        map
+    }
+    fn latch(map: &Bsp) -> (Interactions, Log) {
+        let log = Log::default();
+        let mut i = Interactions::load(map).unwrap();
+        i.levels.push(Slot {
+            reg: &REG,
+            ctl: Box::new(Latch {
+                log: log.clone(),
+                opened: false,
+                fires: 0,
+                scene: false,
+            }),
+        });
+        i.configure_events(map).unwrap();
+        (i, log)
+    }
+    type Observed = (
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<(String, Option<String>)>,
+        Option<(Vec3, f32)>,
+        u32,
+        Vec<(bool, u32, bool, bool)>,
+    );
+    /// Everything a trigger pass can change: its events, the per-trigger state and (as JSON)
+    /// the saved event world, controller and trigger flags.
+    fn observe(i: &Interactions, e: Events) -> (Observed, serde_json::Value) {
+        let latch = i.levels[0].ctl.downcast_ref::<Latch>().unwrap();
+        let snapshot = serde_json::to_value(i.snapshot()).unwrap();
+        assert_eq!(
+            snapshot["levels"][REG.id],
+            serde_json::json!({"opened": latch.opened, "fires": latch.fires, "scene": latch.scene})
+        );
+        let triggers = i
+            .triggers
+            .iter()
+            .map(|t| (t.inside, t.cooldown.to_bits(), t.fired, t.reported))
+            .collect();
+        (
+            (e.story, e.message, e.sound, e.transition, e.teleport, e.damage.to_bits(), triggers),
+            snapshot,
+        )
+    }
+    /// A deterministic pass sequence over outside, inside and far positions with zero,
+    /// short and long steps, so contacts, re-entries and cooldowns all occur.
+    fn passes(n: usize) -> Vec<(f32, Vec3, Vec3)> {
+        let spots = [vec3(32., 40., 0.), vec3(32., 100., 0.), vec3(32., 160., 0.), vec3(32., -200., 0.)];
+        let steps = [0.1, 0.05, 0., 2., 0.1, 0.5];
+        let mut x = 0x9e37_79b9_u32;
+        let mut at = 0;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let next = (x as usize >> 3) % spots.len();
+                let step = (spots[at], spots[next], steps[(x as usize >> 8) % steps.len()]);
+                at = next;
+                (step.2, step.0, step.1)
+            })
+            .collect()
+    }
+    fn run_arm(map: &Bsp, reuse: bool, steps: &[(f32, Vec3, Vec3)], clear_scene: bool) -> (Vec<(Observed, serde_json::Value)>, Vec<String>) {
+        let (mut i, log) = latch(map);
+        let mut seen = Vec::new();
+        for (k, &(dt, before, after)) in steps.iter().enumerate() {
+            if k % 37 == 36 {
+                i.reset_contacts();
+            }
+            let e = i.triggers_with(dt, before, after, reuse);
+            seen.push(observe(&i, e));
+            if clear_scene {
+                i.levels[0].ctl.downcast_mut::<Latch>().unwrap().scene = false;
+            }
+        }
+        let fired = log.lock().unwrap().clone();
+        (seen, fired)
+    }
+    #[test]
+    fn trigger_fact_reuse_sees_a_fire_that_flips_a_later_gate_in_the_same_pass() {
+        // 0 gated, 1 opens, 2 gated, 3 closes, 4 gated, 5 shut, 6 gated once.
+        let map = latch_map(&[
+            ("trigger_multiple", "gated_thread"),
+            ("trigger_multiple", "open_thread"),
+            ("trigger_multiple", "gated_thread"),
+            ("trigger_multiple", "close_thread"),
+            ("trigger_multiple", "gated_thread"),
+            ("trigger_multiple", "shut_thread"),
+            ("trigger_once", "open_thread"),
+            ("trigger_multiple", "gated_thread"),
+        ]);
+        let enter = [(0.1, vec3(32., 40., 0.), vec3(32., 100., 0.))];
+        let mut want = None;
+        for reuse in [false, true] {
+            let (seen, fired) = run_arm(&map, reuse, &enter, false);
+            // Index 2 is allowed only because index 1 fired earlier in this pass, index 4 is
+            // shut again by index 3, and index 7 is opened by the once trigger at index 6.
+            assert_eq!(
+                fired,
+                ["open_thread", "gated_thread", "close_thread", "shut_thread", "open_thread", "gated_thread"],
+                "reuse {reuse}"
+            );
+            let inside: Vec<bool> = seen[0].0 .6.iter().map(|t| t.0).collect();
+            assert_eq!(inside, [false, true, true, true, false, true, true, true], "reuse {reuse}");
+            match &want {
+                None => want = Some((seen, fired)),
+                Some(w) => assert_eq!(w, &(seen, fired)),
+            }
+        }
+    }
+    #[test]
+    fn trigger_fact_reuse_matches_fresh_facts_over_synthetic_pass_sequences() {
+        let maps = [
+            latch_map(&[
+                ("trigger_multiple", "gated_thread"),
+                ("trigger_multiple", "open_thread"),
+                ("trigger_multiple", "gated_thread"),
+                ("trigger_hurt", ""),
+                ("trigger_multiple", "many_thread"),
+                ("trigger_multiple", "close_thread"),
+                ("trigger_multiple", "shut_thread"),
+                ("trigger_once", "gated_thread"),
+                ("trigger_multiple", "many_thread"),
+            ]),
+            latch_map(&[
+                ("trigger_multiple", "shut_thread"),
+                ("trigger_once", "open_thread"),
+                ("trigger_multiple", "gated_thread"),
+                ("trigger_multiple", "scene_thread"),
+                ("trigger_multiple", "gated_thread"),
+                ("trigger_multiple", "close_thread"),
+            ]),
+        ];
+        let steps = passes(300);
+        for (m, map) in maps.iter().enumerate() {
+            for clear_scene in [false, true] {
+                let off = run_arm(map, false, &steps, clear_scene);
+                let on = run_arm(map, true, &steps, clear_scene);
+                assert!(off.1.len() > 20 || m == 1 && !clear_scene, "map {m}: only {} fires", off.1.len());
+                assert_eq!(off.0.len(), on.0.len());
+                for (k, (a, b)) in off.0.iter().zip(&on.0).enumerate() {
+                    assert_eq!(a, b, "map {m} scene {clear_scene} pass {k}");
+                }
+                assert_eq!(off.1, on.1, "map {m} scene {clear_scene} fired sequence");
+            }
+        }
+    }
+    #[test]
+    fn trigger_fact_reuse_follows_the_scene_break_and_the_config_switch() {
+        let map = latch_map(&[
+            ("trigger_multiple", "open_thread"),
+            ("trigger_multiple", "scene_thread"),
+            ("trigger_multiple", "gated_thread"),
+        ]);
+        let enter = [(0.1, vec3(32., 40., 0.), vec3(32., 100., 0.)), (0.1, vec3(32., 100., 0.), vec3(32., 40., 0.)), (0.1, vec3(32., 40., 0.), vec3(32., 100., 0.))];
+        for reuse in [false, true] {
+            let (seen, fired) = run_arm(&map, reuse, &enter, false);
+            // The scene starts at index 1 and stops the pass before index 2 and every later pass.
+            assert_eq!(fired, ["open_thread", "scene_thread"], "reuse {reuse}");
+            assert!(seen[1..].iter().all(|s| s.0 .6.iter().map(|t| t.0).eq([true, true, false])));
+        }
+        // `triggers` reads the runtime switch.
+        for on in [false, true] {
+            assert_eq!(crate::sim_maps::with_trigger_facts_reuse(on, crate::sim_maps::trigger_facts_reuse), on);
+            let (mut i, log) = latch(&map);
+            crate::sim_maps::with_trigger_facts_reuse(on, || i.triggers(0.1, enter[0].1, enter[0].2));
+            assert_eq!(*log.lock().unwrap(), ["open_thread", "scene_thread"]);
+        }
+    }
+    /// Run in release too (`cargo test --release`), where the debug cross-check in the
+    /// trigger loop is compiled out and only the shipped cache path runs.
+    #[test]
+    fn trigger_fact_cache_never_survives_into_the_next_pass() {
+        use crate::interaction::FACT_BUILDS;
+        let builds = || FACT_BUILDS.with(|n| n.get());
+        // Two gated triggers and one shut trigger, none of which fires on the first pass.
+        let map = latch_map(&[
+            ("trigger_multiple", "gated_thread"),
+            ("trigger_multiple", "gated_thread"),
+            ("trigger_multiple", "shut_thread"),
+        ]);
+        let (out, inside) = (vec3(32., 40., 0.), vec3(32., 100., 0.));
+        let (mut i, log) = latch(&map);
+        i.levels[0].ctl.downcast_mut::<Latch>().unwrap().opened = true;
+        // Pass 1: facts say opened, so both gated triggers fire and the shut one is refused.
+        let start = builds();
+        i.triggers_with(0.1, out, inside, true);
+        assert_eq!(*log.lock().unwrap(), ["gated_thread", "gated_thread"]);
+        // Close the gate outside any dispatch, as a restore or a pre-loop output would.
+        let ctl = i.levels[0].ctl.downcast_mut::<Latch>().unwrap();
+        ctl.opened = false;
+        log.lock().unwrap().clear();
+        i.reset_contacts();
+        // Pass 2 must rebuild: a cache kept from pass 1 would still say opened.
+        let before = builds();
+        i.triggers_with(0.1, out, inside, true);
+        assert_eq!(*log.lock().unwrap(), ["shut_thread"]);
+        assert_eq!(i.levels[0].ctl.downcast_ref::<Latch>().unwrap().fires, 3);
+        // Per pass: one build for `advance`, one cached build per span between fires, one per
+        // `dispatch`. The debug cross-check adds one per eligible trigger.
+        let check = |eligible: u64| if cfg!(debug_assertions) { eligible } else { 0 };
+        let pass1 = before - start;
+        let pass2 = builds() - before;
+        // Pass 1: advance, cache, fire, cache, fire, cache.
+        assert_eq!(pass1, 1 + 3 + 2 + check(3), "pass 1 builds");
+        // Pass 2: advance, cache (two refusals), fire, then nothing left to check.
+        assert_eq!(pass2, 1 + 1 + 1 + check(3), "pass 2 builds");
+        // A pass with no eligible trigger builds nothing beyond `advance`.
+        i.levels[0].ctl.downcast_mut::<Latch>().unwrap().scene = true;
+        let idle = builds();
+        i.triggers_with(0.1, inside, out, true);
+        assert_eq!(builds() - idle, 1, "scene pass builds");
     }
 }

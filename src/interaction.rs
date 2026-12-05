@@ -12,6 +12,9 @@ use anyhow::Result;
 use macroquad::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 type Entity = BTreeMap<String, String>;
+// Counts `event_facts` builds so tests can see where the trigger pass rebuilds them.
+#[cfg(test)]
+thread_local! { pub(crate) static FACT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 mod exits;
 pub mod friendly;
 mod hooks;
@@ -75,6 +78,13 @@ pub fn destination(s: &str) -> Option<(String, Option<String>)> {
     Some((map.into(), spawn.map(str::to_owned)))
 }
 pub fn spawn(map: &Bsp, name: Option<&str>) -> (Vec3, f32) {
+    spawn_with_static(map, name, None)
+}
+pub fn spawn_with_static(
+    map: &Bsp,
+    name: Option<&str>,
+    shared: Option<std::sync::Arc<crate::collision::StaticGeometry>>,
+) -> (Vec3, f32) {
     // This visit has no arrival performance. Settle its elevated editor start
     // before drawing Alice, including when entering through the chapter chooser.
     if name.is_none() || name == Some("hedge3_start1") {
@@ -83,9 +93,10 @@ pub fn spawn(map: &Bsp, name: Option<&str>) -> (Vec3, f32) {
                 && e.get("targetname").is_some_and(|s| s == "hedge3_start1")
         }) {
             if let Some(at) = e.get("origin").and_then(|s| vector(s)) {
-                if let Some(feet) = World::from_bsp(map).ok().and_then(|w| {
-                    w.actor_footing(at, PLAYER_CENTER, PLAYER_HALF, 64.)
-                }) {
+                if let Some(feet) = World::footing(map, shared)
+                    .ok()
+                    .and_then(|w| w.actor_footing(at, PLAYER_CENTER, PLAYER_HALF, 64.))
+                {
                     return (feet + Vec3::Z * 48., value(e, "angle", 0.).to_radians());
                 }
             }
@@ -252,6 +263,23 @@ impl Events {
     }
 }
 impl Interactions {
+    /// Every controller collision world built over this visit's map (`LevelController::static_worlds`).
+    pub(crate) fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut World)) {
+        if let Some(pool) = &mut self.pool { pool.static_worlds(visit); }
+        if let Some(fortress) = &mut self.fortress { fortress.cinema.static_worlds(visit); }
+        if let Some(school) = &mut self.school { school.static_worlds(visit); }
+        for slot in &mut self.levels { slot.ctl.static_worlds(visit); }
+    }
+    /// A transition keeps these controllers alive for its rollback, but not their static
+    /// geometry: it goes with the outgoing level and `restore_static_worlds` rebuilds it.
+    pub fn release_static_worlds(&mut self) {
+        self.static_worlds(&mut World::release_static);
+    }
+    pub fn restore_static_worlds(&mut self, map: &Bsp) -> Result<()> {
+        let mut result = Ok(());
+        self.static_worlds(&mut |world| if result.is_ok() { result = world.restore_static(map); });
+        result
+    }
     pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
         let mut out = self
             .encounters
@@ -441,6 +469,17 @@ impl Interactions {
         name: &str,
         entry: Option<&str>,
     ) -> Result<()> {
+        self.set_entry_with_player(assets, map, name, entry, None)
+    }
+    /// `player`, if present, was built from `map` for this visit.
+    pub(crate) fn set_entry_with_player(
+        &mut self,
+        assets: &mut crate::assets::Assets,
+        map: &Bsp,
+        name: &str,
+        entry: Option<&str>,
+        player: Option<&World>,
+    ) -> Result<()> {
         self.map_name = name.into();
         self.presentation = crate::sky_sequence::Controller::load(assets, map, name)?;
         self.duchess = if name == "potears3" {
@@ -476,7 +515,7 @@ impl Interactions {
         }
         self.pool = if name == "potears1" {
             {
-                let mut pool = crate::pool::Pool::load(assets, map)?;
+                let mut pool = crate::pool::Pool::load_with_player(assets, map, player)?;
                 pool.select_arrival(map, entry);
                 Some(pool)
             }
@@ -566,6 +605,9 @@ impl Interactions {
         Ok(())
     }
     pub fn event_facts(&self) -> Facts {
+        crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::FactBuilds,1);
+        #[cfg(test)]
+        FACT_BUILDS.with(|n| n.set(n.get() + 1));
         let mut facts = Facts::default();
         if let Some(p) = &self.pool {
             facts.extend(p.facts());
@@ -982,8 +1024,18 @@ impl Interactions {
         }
     }
     pub fn sync(&self, world: &mut World) {
-        world.set_camera_obstacles(self.levels.iter().flat_map(|s| s.ctl.camera_colliders()).collect());
-        world.set_settled_supports(self.levels.iter().flat_map(|s| s.ctl.settled_supports()).collect());
+        world.set_camera_obstacles(
+            self.levels
+                .iter()
+                .flat_map(|s| s.ctl.camera_colliders())
+                .collect(),
+        );
+        world.set_settled_supports(
+            self.levels
+                .iter()
+                .flat_map(|s| s.ctl.settled_supports())
+                .collect(),
+        );
         world
             .traversal
             .sync(&self.event_world, self.pandemonium.is_some());
@@ -1044,10 +1096,21 @@ impl Interactions {
         player: &mut Player,
     ) -> Result<()> {
         let _profile = crate::frame_profile::span("movers");
+        #[cfg(target_os = "vita")]
+        let _counter_owner =
+            crate::frame_profile::counter_owner(crate::frame_profile::Owner::Movers);
         if let Some(d) = &mut self.duchess {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_duchess");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_duchess_ns");
             d.advance(dt, map, world, player)?;
         }
         if let Some(p) = &mut self.pandemonium {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_pandemonium");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_pandemonium_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1057,6 +1120,10 @@ impl Interactions {
             p.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(p) = &mut self.pool {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_pool");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_pool_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1066,6 +1133,10 @@ impl Interactions {
             p.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(f) = &mut self.beyond {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_beyond");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_beyond_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1083,6 +1154,10 @@ impl Interactions {
             }
         }
         if let Some(f) = &mut self.fortress {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_fortress");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_fortress_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1106,15 +1181,32 @@ impl Interactions {
             }
         }
         if let Some(village) = &mut self.village {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_village");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_village_ns");
+            #[cfg(target_os = "vita")]
+            let _fixed_profile = crate::frame_profile::span("village_fixed");
             let fixed = self
                 .doors
                 .iter()
                 .filter(|d| d.enabled && self.event_world.enabled(d.id))
                 .map(|d| d.collider.clone())
                 .collect::<Vec<_>>();
+            #[cfg(target_os = "vita")]
+            drop(_fixed_profile);
+            #[cfg(target_os = "vita")]
+            crate::frame_profile::counts(&[
+                ("village_fixed_doors", fixed.len() as u64),
+                ("village_doors_total", self.doors.len() as u64),
+            ]);
             village.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(school) = &mut self.school {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_school");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_school_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1125,6 +1217,10 @@ impl Interactions {
             school.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(gym) = &mut self.gym {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_gym");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_gym_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1136,6 +1232,10 @@ impl Interactions {
             gym.advance(clock, map, world, player, &fixed)?;
         }
         if let Some(s) = &mut self.school2 {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_school2");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_school2_ns");
             let fixed = self
                 .doors
                 .iter()
@@ -1145,8 +1245,17 @@ impl Interactions {
                 .collect::<Vec<_>>();
             s.advance(dt, map, world, player, &fixed)?;
         }
-        self.level_advance(dt, map, world, player)?;
+        {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_levels");
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            let _probe_stage = crate::sim_maps::timer("movers_levels_ns");
+            self.level_advance(dt, map, world, player)?;
+        }
         if dt > 0. {
+            #[cfg(target_os = "vita")]
+            let _hotspot = crate::frame_profile::span("movers_presentation");
+
             for slot in &mut self.levels {
                 if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
             }
@@ -1367,6 +1476,8 @@ impl Interactions {
                 }
             }
         }
+        #[cfg(target_os = "vita")]
+        let _doors_profile = crate::frame_profile::span("interaction_doors");
         for d in &mut self.doors {
             if !d.enabled || !self.event_world.enabled(d.id) {
                 continue;
@@ -1399,10 +1510,16 @@ impl Interactions {
                 d.collider = collider;
             }
         }
+        #[cfg(target_os = "vita")]
+        drop(_doors_profile);
         self.sync(world);
         Ok(events)
     }
     pub fn triggers(&mut self, dt: f32, before: Vec3, after: Vec3) -> Events {
+        self.triggers_with(dt, before, after, crate::sim_maps::trigger_facts_reuse())
+    }
+    fn triggers_with(&mut self, dt: f32, before: Vec3, after: Vec3, reuse_facts: bool) -> Events {
+        let _checks=crate::phase_census::span(crate::phase_census::Region::PlayerChecks);
         let mut events = Events::default();
         if dt <= 0. || !dt.is_finite() {
             return events;
@@ -1432,7 +1549,12 @@ impl Interactions {
         if self.scripted() {
             return events;
         }
+        // Derived facts read only controller state. Inside this loop only
+        // `dispatch` changes that state, so one build serves every trigger up
+        // to the next fire. Nothing survives the pass.
+        let mut facts: Option<Facts> = None;
         for index in 0..self.triggers.len() {
+            crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::TriggerVisits,1);
             let t = &self.triggers[index];
             // Pool's final jump owns its exit. Keep the legacy rule identity and
             // signature for existing saves, but don't let physical contact with
@@ -1450,8 +1572,18 @@ impl Interactions {
             if t.health > 0. || (t.once && t.fired) {
                 continue;
             }
+            crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::TriggerEligible,1);
             let event = Event::Entity(t.id, Input::Activate);
-            if !self.event_world.allowed(&event, &self.event_facts()) {
+            let allowed = if reuse_facts {
+                let facts = facts.get_or_insert_with(|| self.event_facts());
+                // Debug tests cross-check every reuse; release tests run the shipped path.
+                #[cfg(all(test, debug_assertions))]
+                assert_eq!(*facts, self.event_facts(), "stale trigger facts at trigger {index}");
+                self.event_world.allowed(&event, facts)
+            } else {
+                self.event_world.allowed(&event, &self.event_facts())
+            };
+            if !allowed {
                 self.triggers[index].inside = false;
                 continue;
             }
@@ -1468,7 +1600,9 @@ impl Interactions {
                 && t.cooldown == 0.;
             t.inside = inside;
             if fire {
+                crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::TriggerFires,1);
                 events.merge(self.dispatch(event));
+                facts = None;
                 if self.scripted() {
                     break;
                 }

@@ -422,7 +422,7 @@ impl Resident {
         dt: f32,
         world: &World,
         eye: Vec3,
-        data: &Data,
+        data: &ModelData,
         out: &mut combat::Feedback,
     ) {
         if !dt.is_finite() || dt <= 0. {
@@ -432,10 +432,23 @@ impl Resident {
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
             self.step(world, eye, data, out);
+            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
+            crate::sim_maps::probe::npc_decision("resident_substep", &(self as &Self, &*out));
         }
     }
-    fn step(&mut self, world: &World, eye: Vec3, data: &Data, out: &mut combat::Feedback) {
+    fn step(&mut self, world: &World, eye: Vec3, data: &ModelData, out: &mut combat::Feedback) {
         const DT: f32 = 1. / 120.;
+        match &self.body {
+            Body::Card(_) => {
+                crate::sim_maps::count("card_resident_substeps", 1);
+                crate::sim_maps::count("card_inactive_substeps", u64::from(!self.active || self.delay.is_some()));
+            }
+            Body::Wildlife(_) => {
+                crate::sim_maps::count("wildlife_resident_substeps", 1);
+                crate::sim_maps::count("wildlife_inactive_substeps", u64::from(!self.active || !self.awake || self.delay.is_some()));
+            }
+            _ => {}
+        }
         if let Some(delay) = &mut self.delay {
             *delay = (*delay - DT).max(0.);
             if *delay == 0. {
@@ -475,6 +488,7 @@ impl Resident {
             return;
         }
         if let Body::Wildlife(g) = &self.body {
+            crate::sim_maps::count("wildlife_cue_evaluations", 1);
             for cue in data.events.between(
                 g.clip(),
                 crate::animation_events::Span {
@@ -543,7 +557,7 @@ impl Resident {
     }
     pub fn draw(
         &self,
-        model: &mut Model,
+        model: &mut ModelArt,
         fullbright: bool,
         material: &crate::character::SkinMaterial,
     ) {
@@ -555,24 +569,24 @@ impl Resident {
             return;
         }
         if let Body::Card(g) = &self.body {
-            model.draw_card(g, fullbright, material);
+            model.draw_card(g, fullbright, material, &PoseOverrides::default());
             return;
         }
         let (clip, time, looping, scale, attached, frozen) = match &self.body {
             Body::Card(_) | Body::Magma(_) => unreachable!(),
             Body::Wildlife(b) => (
                 b.clip(),
-                b.sample_time(&model.data),
+                b.sample_time(model.data.as_ref()),
                 b.loops(),
-                b.visual_scale(&model.data),
+                b.visual_scale(model.data.as_ref()),
                 true,
                 b.frozen,
             ),
             Body::Insect(b) => (
                 b.clip(),
-                b.sample_time(&model.data),
+                b.sample_time(model.data.as_ref()),
                 b.loops(),
-                b.visual_scale(&model.data),
+                b.visual_scale(model.data.as_ref()),
                 true,
                 b.frozen,
             ),
@@ -580,15 +594,15 @@ impl Resident {
                 b.clip(),
                 b.sample_time(),
                 b.loops(),
-                b.visual_scale(&model.data),
+                b.visual_scale(model.data.as_ref()),
                 true,
                 b.frozen,
             ),
             Body::Plant(b) => (
                 b.clip(),
-                b.sample_time(&model.data),
+                b.sample_time(model.data.as_ref()),
                 b.loops(),
-                b.visual_scale(&model.data),
+                b.visual_scale(model.data.as_ref()),
                 true,
                 b.frozen,
             ),
@@ -611,7 +625,7 @@ impl Resident {
             }
 
             Body::Boojum(b) => {
-                let timing = boo_timing(&model.data);
+                let timing = boo_timing(model.data.as_ref());
                 let (clip, time, looping) = b.clip(timing);
                 let scale = if b.frozen {
                     (2.5 - b.time).clamp(0., 1.)
@@ -651,10 +665,16 @@ impl Resident {
                     .surfaces
                     .extend([("material3".into(), !shown), ("material4".into(), !shown)]);
             }
-            g.alpha(&model.data)
+            g.alpha(model.data.as_ref())
         } else {
             1.
         };
+        let _frozen_consumer = crate::character::skinning::CullGuard::publication_reason(
+            frozen, crate::phase_census::FROZEN);
+        let _skin_guard = crate::character::skinning::CullGuard::preserve(match &self.body {
+            Body::Diamond(b) => b.electric > 0., Body::Boojum(b) => b.electric > 0.,
+            Body::Ladybug(b) => b.electric > 0., _ => false,
+        });
         material.bind();
         crate::render_fx::with_skin_opacity(alpha, || {
             model.draw_pose(
@@ -742,7 +762,7 @@ impl Resident {
         }
     }
 }
-fn boo_timing(data: &Data) -> boojum::Timing {
+fn boo_timing(data: &ModelData) -> boojum::Timing {
     boojum::Timing {
         frame: data.clips["attack_scream"].frame_time,
         attack: data.clips["attack_scream"].duration(),
@@ -751,7 +771,7 @@ fn boo_timing(data: &Data) -> boojum::Timing {
     }
 }
 
-fn diamond_timing(data: &Data) -> combat::Timing {
+fn diamond_timing(data: &ModelData) -> combat::Timing {
     combat::Timing {
         sever: None,
         alert: data.clips["alert1"].duration(),

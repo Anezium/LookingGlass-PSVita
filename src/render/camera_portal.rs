@@ -1,5 +1,6 @@
 //! Linked camera apertures, with an independent PVS and a clipped remote view.
 //! Original brush transforms own visibility; no gameplay or saved cast is added.
+use crate::mesh::{Mesh, draw_mesh};
 use super::*;
 use crate::{
     interaction::vector,
@@ -8,6 +9,9 @@ use crate::{
 };
 use anyhow::ensure;
 use macroquad::camera::Camera;
+
+#[cfg(test)]
+mod presentation_tests;
 
 pub(super) struct Portal {
     pub surface: usize,
@@ -19,7 +23,10 @@ pub(super) struct Portal {
     mesh: Mesh,
     local: Vec<Vec3>,
     target: Option<RenderTarget>,
+    #[cfg(not(test))]
     material: Material,
+    #[cfg(test)]
+    material: Option<Material>,
     ready: bool,
     pupil: Option<Pupil>,
     mirror: bool,
@@ -241,7 +248,7 @@ pub(super) fn load(
             if normal.length_squared() < 0.9 || forward.length_squared() < 0.9 {
                 continue;
             }
-            let material = load_material(
+            let material = crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: VERTEX,
                     fragment: FRAGMENT,
@@ -274,7 +281,7 @@ pub(super) fn load(
                 destination,
                 forward,
                 local: vertices.iter().map(|v| v.position).collect(),
-                mesh: Mesh {
+                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                     vertices: vertices
                         .iter()
                         .map(|v| {
@@ -283,9 +290,12 @@ pub(super) fn load(
                         .collect(),
                     indices,
                     texture: None,
-                },
+                }),
                 target: None,
+                #[cfg(not(test))]
                 material,
+                #[cfg(test)]
+                material: Some(material),
                 ready: false,
                 pupil, mirror, extra: vec![], hide: vec![],
             });
@@ -334,13 +344,49 @@ impl Portal {
             v.position = origin + rotation * *p;
         }
         self.mesh.texture = self.target.as_ref().map(|t| t.texture.clone());
-        gl_use_material(&self.material);
+        let material = &self.material;
+        #[cfg(test)]
+        let material = material.as_ref().expect("portal fixture cannot draw");
+        gl_use_material(material);
+        crate::sim_maps::count("imm_camera_portal", 1);
         draw_mesh(&self.mesh);
         gl_use_default_material();
     }
 }
 
 impl Scene {
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) async fn show_transition_portal(&mut self, world: &World, capture: &std::path::Path) -> Result<()> {
+        let portal = self.camera_portals.iter().find(|p| p.model == 0)
+            .or_else(|| self.camera_portals.first()).context("Host transition fixture needs a portal")?;
+        let transforms: Vec<_> = self.map.models.iter().enumerate().skip(1).map(|(model,_)| {
+            let origin = self.map.entities.iter().find(|e| e.get("model").is_some_and(|s| s==&format!("*{model}")))
+                .and_then(|e|e.get("origin")).and_then(|s|vector(s)).unwrap_or(Vec3::ZERO);
+            (model,origin,Quat::IDENTITY)
+        }).collect();
+        let (origin,rotation)=portal.transform(&transforms).context("Portal brush transform")?;
+        let center = origin + rotation * portal.center;
+        let normal = portal.normal;
+        let camera = Camera3D {
+            position: center + normal * 200., target: center,
+            up: if normal.dot(Vec3::Z).abs() > 0.95 { Vec3::Y } else { Vec3::Z },
+            fovy: 60_f32.to_radians(), z_near: 0.1, z_far: 30000., ..Default::default()
+        };
+        set_camera(&camera);
+        clear_background(BLACK);
+        self.prepare_camera_portals(world, &camera, 0., true, &transforms);
+        let ready = self.camera_portals.iter().filter(|p| p.ready && p.target.is_some()).count();
+        ensure!(ready > 0, "Host portal was not rendered");
+        crate::render_fx::begin_view(&camera, 0., &self.atmosphere, true);
+        self.draw(camera.position, 0., true, false, &transforms);
+        self.draw(camera.position, 0., true, true, &transforms);
+        crate::render_fx::finish();
+        set_default_camera();
+        crate::viewer::save_capture(capture)?;
+        next_frame().await;
+        println!("TRANSITION_PORTAL_ON_SCREEN ready={ready}");
+        Ok(())
+    }
     pub(crate) fn check_reflection_culled(&self) -> Result<()> {
         ensure!(self.camera_portals.iter().all(|p| !p.mirror || !p.ready),
             "Hidden mirror still prepared a reflection");
@@ -348,7 +394,11 @@ impl Scene {
         Ok(())
     }
     pub(crate) fn check_reflection_pixels(&self) -> Result<()> {
-        unsafe { get_internal_gl().flush(); }
+        unsafe { {
+                #[cfg(target_os = "vita")]
+                let _flush_profile = crate::frame_profile::span("gl_flush");
+                get_internal_gl().flush();
+            } }
         let mirrors: Vec<_> = self.camera_portals.iter().filter(|p| p.mirror && p.ready).collect();
         ensure!(!mirrors.is_empty(), "Visible mirror was not prepared");
         for p in mirrors {
@@ -363,12 +413,22 @@ impl Scene {
         for p in &mut self.camera_portals { p.actor = actor; }
     }
     pub fn set_reflection(&mut self, extra: Vec<(usize, Vec3, Quat)>, hide: Vec<usize>) {
-        for portal in self.camera_portals.iter_mut().filter(|p| p.mirror) { portal.extra=extra.clone(); portal.hide=hide.clone(); }
+        self.set_reflection_lists(&extra, &hide);
+    }
+    pub(super) fn set_reflection_lists(&mut self, extra: &[(usize, Vec3, Quat)], hide: &[usize]) {
+        for portal in self.camera_portals.iter_mut().filter(|p| p.mirror) {
+            portal.extra = extra.to_vec();
+            portal.hide = hide.to_vec();
+        }
     }
     /// Prepare visible, one-level portal views before beginning the main frame's
     /// transparency queue. No main-view sky, lights or camera state is inherited.
+    /// Portal lighting still queries collision World during its offscreen view.
+    /// Until those selections are captured, even an invisible portal is fenced.
+    pub(crate) fn snapshot_portals_fenced(&self) -> bool { !self.camera_portals.is_empty() }
     pub fn prepare_camera_portals(
         &mut self,
+        world: &World,
         camera: &Camera3D,
         time: f32,
         fullbright: bool,
@@ -378,7 +438,7 @@ impl Scene {
             return;
         }
         let cluster = self.map.visibility.cluster(camera.position, &self.map.planes);
-        let faces = self.map.visibility.faces(cluster);
+        let faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
         let mut portals = std::mem::take(&mut self.camera_portals);
         for portal in &mut portals {
             portal.ready = false;
@@ -421,7 +481,7 @@ impl Scene {
                 (portal.destination+mapping*(camera.position-source),mapping*(camera.target-camera.position),mapping*camera.up,portal.forward.extend(-portal.forward.dot(portal.destination)),portal.destination+portal.forward)
             };
             let view=Mat4::look_at_rh(eye,eye+direction,up);
-            let mut projection=Mat4::perspective_rh_gl(camera.fovy,aspect,0.1,camera.z_far);
+            let mut projection=Mat4::perspective_rh_gl(camera.fovy,aspect,0.1,super::draw_distance_far(camera.z_far));
             if portal.mirror { projection.x_axis.x = -projection.x_axis.x; }
             let view = View {
                 matrix: clipped_projection(projection, view, plane) * view,
@@ -430,7 +490,7 @@ impl Scene {
             set_camera(&view);
             clear_background(BLACK);
             let atmosphere = Atmosphere::default();
-            crate::lighting::select(Vec::new(), eye, &self.world);
+            crate::lighting::select(Vec::new(), eye, world);
             crate::render_fx::begin(eye, direction, time, &atmosphere, fullbright);
             crate::render_fx::set_projection(view.matrix);
             self.bind_atlas();
@@ -446,7 +506,7 @@ impl Scene {
             let mut context = DrawContext {
                 enabled: self.optimize,
                 required_pvs: true,
-                faces: self.map.visibility.faces(cluster),
+                faces: self.face_mask_cache.faces(&self.map.visibility, cluster),
                 cluster,
                 visibility: &self.map.visibility,
                 stats: DrawStats::default(),
@@ -501,7 +561,7 @@ void main() { gl_FragColor=vec4(texture2D(Texture,screenPosition.xy/screenPositi
 "#;
 
 pub async fn check(assets: &mut Assets) -> Result<()> {
-    let mut scene = Scene::load(assets, "fortress1")?;
+    let Loaded { mut scene, mut world } = Scene::load(assets, "fortress1")?;
     ensure!(
         scene
             .camera_portals
@@ -549,7 +609,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
         for mode in 0..5 {
             if mode == 4 {
                 let state = serde_json::to_vec(&fortress.snapshot())?;
-                scene = Scene::load(assets, "fortress1")?;
+                Loaded { scene, world } = Scene::load(assets, "fortress1")?;
                 fortress.restore(&serde_json::from_slice(&state)?, &scene.map)?;
             }
             let pupils: Vec<_> = if mode == 1 {
@@ -564,7 +624,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
             set_camera(&camera);
             clear_background(BLACK);
             if mode > 0 {
-                scene.prepare_camera_portals(&camera, time, false, &transforms);
+                scene.prepare_camera_portals(&world, &camera, time, false, &transforms);
             } else {
                 for p in &mut scene.camera_portals {
                     p.ready = false;
@@ -640,7 +700,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
             set_camera(&camera);
             clear_background(BLACK);
             // Keep the separate lower-route portal identical in both images.
-            scene.prepare_camera_portals(&camera, 0., false, &transforms);
+            scene.prepare_camera_portals(&world, &camera, 0., false, &transforms);
             for p in &mut scene.camera_portals {
                 if p.model == 10 {
                     ensure!(returning || !p.ready, "School portal active on first visit");

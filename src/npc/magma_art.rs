@@ -5,18 +5,18 @@ use crate::{
     magma::{Magma, Phase},
 };
 pub(super) struct Skins {
-    textures: Vec<[Option<Texture2D>; 3]>,
+    textures: Vec<[Option<(Texture2D, std::rc::Rc<crate::render_fx::Surface>)>; 3]>,
     _layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
 }
 impl Skins {
     pub fn load(
         assets: &mut Assets,
-        data: &Data,
+        data: &ModelData,
         specs: &BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
         let mut textures = vec![];
         let mut layers = vec![];
-        let mut cache = BTreeMap::<String, Texture2D>::new();
+        let mut cache = BTreeMap::<String, (Texture2D, std::rc::Rc<crate::render_fx::Surface>)>::new();
         for s in &data.skeleton.surfaces {
             let names = match s.name.as_str() {
                 "top_torso" | "bot_body" | "cap_body" => {
@@ -37,7 +37,7 @@ impl Skins {
                     let path = texture::resolve(assets, &shader, specs)
                         .with_context(|| format!("Magma skin {shader}"))?;
                     let image = texture::decode(assets, &path)?;
-                    let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+                    let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
                     t.set_filter(FilterMode::Linear);
                     layers.push(crate::render_fx::register(
                         assets,
@@ -45,6 +45,7 @@ impl Skins {
                         std::slice::from_ref(&shader),
                         specs,
                     )?);
+                    let t = (t, layers.last().unwrap().clone());
                     cache.insert(shader, t.clone());
                     t
                 };
@@ -58,7 +59,7 @@ impl Skins {
         })
     }
 }
-impl Model {
+impl ModelArt {
     pub(super) fn draw_magma(
         &mut self,
         g: &Magma,
@@ -66,11 +67,12 @@ impl Model {
         material: &crate::character::SkinMaterial,
     ) {
         self.visible.fill(false);
-        let scale = g.visual_scale(&self.data);
+        let scale = g.visual_scale(self.data.as_ref());
         if scale <= 0. {
             return;
         }
-        let time = g.sample_time(&self.data);
+        let _identity = self.skin_identity.scope_unless_set();
+        let time = g.sample_time(self.data.as_ref());
         let pose = self.data.clips[g.clip()].sample(time, g.loops());
         let skins = self.magma_skins.as_ref().unwrap();
         let mut original = Vec::new();
@@ -87,15 +89,24 @@ impl Model {
                 continue;
             }
             if let Some(mesh) = &mut self.meshes[i] {
-                original.push((i, mesh.texture.clone()));
-                if let Some(tex) = &skins.textures[i][g.form as usize] {
+                original.push((i, mesh.texture.clone(), mesh.surface.clone()));
+                if let Some((tex, surface)) = &skins.textures[i][g.form as usize] {
                     mesh.texture = Some(tex.clone());
+                    mesh.surface = Some(surface.clone());
                 }
                 self.visible[i] = true;
             }
         }
         material.bind();
-        crate::character::draw_skin_alpha(
+        let _skin_guard = crate::character::skinning::CullGuard::preserve(g.frozen);
+        self.live_skin_current = !crate::character::skinning::overlap::single_preparing()
+            || crate::character::skinning::mutable_required();
+        self.remember_skin(&pose, &[], crate::skeletal::Transform {
+            translation: g.feet, rotation: Quat::from_rotation_z(g.yaw),
+        }, self.data.def.scale * scale, fullbright, if g.form < 2 {
+            (g.cooling / 6. - g.form as f32).clamp(0., 1.)
+        } else { 1. });
+        let skin_visible = crate::character::draw_skin_alpha(
             &self.data.skeleton,
             &mut self.meshes,
             &pose,
@@ -111,7 +122,9 @@ impl Model {
                 1.
             },
         );
-        for (i, tex) in original {
+        if !skin_visible { self.visible.fill(false); }
+        for (i, tex, surface) in original {
+            self.meshes[i].as_mut().unwrap().surface = surface;
             self.meshes[i].as_mut().unwrap().texture = tex;
         }
         for (i, mesh) in removed {
@@ -140,7 +153,7 @@ impl Art {
     pub fn draw(
         &mut self,
         g: &Magma,
-        data: &Data,
+        data: &ModelData,
         fire: Option<&crate::particles::Attached>,
         camera: Vec3,
         atmosphere: &Atmosphere,

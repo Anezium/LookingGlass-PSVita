@@ -1,7 +1,17 @@
 //! Independent continuous box sweeps against static convex brush and patch hulls.
 //! No original executable or gameplay code is called by this module.
 pub mod model_shape;
+#[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+pub(crate) use model_shape::lazy_profile;
+mod sah;
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+pub(crate) mod sah_probe;
+mod flight_grid;
+mod nav_sweep;
+pub(crate) use nav_sweep::NavSweepCache;
 use crate::bsp::{Bsp, Plane};
+#[cfg(target_os = "vita")]
+use crate::frame_profile::{add_counter, Counter};
 use anyhow::{ensure, Result};
 #[cfg(test)]
 use macroquad::prelude::vec3;
@@ -46,7 +56,15 @@ impl SweepBounds {
             if delta[axis] != 0. { inverse[axis] = 1. / delta[axis]; }
         }
         let padding = half + Vec3::splat(SKIN);
-        Self { bounds: Bounds { min: start.min(end) - padding, max: start.max(end) + padding }, start, inverse, padding }
+        Self {
+            bounds: Bounds {
+                min: start.min(end) - padding,
+                max: start.max(end) + padding,
+            },
+            start,
+            inverse,
+            padding,
+        }
     }
     fn overlaps(&self, bounds: Bounds) -> bool {
         if !bounds.overlaps(self.bounds) { return false; }
@@ -85,55 +103,35 @@ impl Hull {
     /// the BSP's precomputed bevels alone leaves phantom solid corners outside
     /// the model bounds, so a downward trace can report start-solid at clear feet.
     fn transformed(source: &[Plane], origin: Vec3, rotation: Quat) -> Result<Self> {
-        let mut vertices = Vec::<Vec3>::new();
-        for (i, a) in source.iter().enumerate() {
-            for (j, b) in source.iter().enumerate().skip(i + 1) {
-                for c in &source[j + 1..] {
-                    let determinant = a.normal.dot(b.normal.cross(c.normal));
-                    if determinant.abs() < 0.00001 {
-                        continue;
-                    }
-                    let v = (a.distance * b.normal.cross(c.normal)
-                        + b.distance * c.normal.cross(a.normal)
-                        + c.distance * a.normal.cross(b.normal))
-                        / determinant;
-                    if v.is_finite()
-                        && source.iter().all(|p| p.normal.dot(v) - p.distance <= 0.01)
-                        && !vertices.iter().any(|p| p.distance_squared(v) < 0.0001)
-                    {
-                        vertices.push(v);
-                    }
-                }
-            }
-        }
-        ensure!(
-            vertices.len() >= 4,
-            "Inline collision brush has no closed volume"
-        );
-        let mut edges = Vec::<Vec3>::new();
-        for (i, a) in vertices.iter().enumerate() {
-            for b in &vertices[i + 1..] {
-                // Two shared supporting planes identify a hull edge. Do not add
-                // diagonals joining vertices across a face or the brush interior.
-                if source
-                    .iter()
-                    .filter(|p| {
-                        (p.normal.dot(*a) - p.distance).abs() <= 0.01
-                            && (p.normal.dot(*b) - p.distance).abs() <= 0.01
-                    })
-                    .count()
-                    >= 2
-                {
-                    let edge = (rotation * (*b - *a)).normalize();
-                    if !edges
-                        .iter()
-                        .any(|e| e.distance_squared(edge).min(e.distance_squared(-edge)) < 1e-10)
-                    {
-                        edges.push(edge);
-                    }
-                }
-            }
-        }
+        crate::sim_maps::count("brush_hulls_built", 1);
+        #[cfg(target_os = "vita")]
+        let _vertices_profile = crate::frame_profile::span("collider_vertices");
+        let vertices = local_vertices(source)?;
+        #[cfg(target_os = "vita")]
+        drop(_vertices_profile);
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[
+            ("collider_source_planes", source.len() as u64),
+            (
+                "collider_plane_triplets",
+                (source.len() as u64).saturating_sub(2)
+                    * (source.len() as u64).saturating_sub(1)
+                    * source.len() as u64
+                    / 6,
+            ),
+            ("collider_local_vertices", vertices.len() as u64),
+            (
+                "collider_vertex_pairs",
+                vertices.len() as u64 * (vertices.len() as u64).saturating_sub(1) / 2,
+            ),
+        ]);
+        #[cfg(target_os = "vita")]
+        let _edges_profile = crate::frame_profile::span("collider_edges");
+        let edges = hull_edges(source, &vertices, rotation);
+        #[cfg(target_os = "vita")]
+        drop(_edges_profile);
+        #[cfg(target_os = "vita")]
+        let _transform_profile = crate::frame_profile::span("collider_transform");
         let points = vertices
             .iter()
             .map(|v| origin + rotation * *v)
@@ -148,20 +146,7 @@ impl Hull {
                 }
             })
             .collect::<Vec<_>>();
-        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        for axis in axes {
-            add_support(&mut planes, &points, axis);
-            add_support(&mut planes, &points, -axis);
-        }
-        for edge in edges {
-            for axis in axes {
-                let bevel = edge.cross(axis);
-                if bevel.length_squared() > 0.000001 {
-                    add_support(&mut planes, &points, bevel.normalize());
-                    add_support(&mut planes, &points, -bevel.normalize());
-                }
-            }
-        }
+        support_candidates(&edges, |normal| add_support(&mut planes, &points, normal));
         Ok(Self {
             planes,
             bounds: Bounds {
@@ -169,6 +154,212 @@ impl Hull {
                 max: points.iter().copied().reduce(Vec3::max).unwrap(),
             },
         })
+    }
+}
+/// The corners of a convex brush in its own frame: every plane triple's meeting point that
+/// lies inside all planes, without near duplicates.
+fn local_vertices(source: &[Plane]) -> Result<Vec<Vec3>> {
+    let mut vertices = Vec::<Vec3>::new();
+    for (i, a) in source.iter().enumerate() {
+        for (j, b) in source.iter().enumerate().skip(i + 1) {
+            for c in &source[j + 1..] {
+                let determinant = a.normal.dot(b.normal.cross(c.normal));
+                if determinant.abs() < 0.00001 {
+                    continue;
+                }
+                let v = (a.distance * b.normal.cross(c.normal)
+                    + b.distance * c.normal.cross(a.normal)
+                    + c.distance * a.normal.cross(b.normal))
+                    / determinant;
+                if v.is_finite()
+                    && source.iter().all(|p| p.normal.dot(v) - p.distance <= 0.01)
+                    && !vertices.iter().any(|p| p.distance_squared(v) < 0.0001)
+                {
+                    vertices.push(v);
+                }
+            }
+        }
+    }
+    ensure!(
+        vertices.len() >= 4,
+        "Inline collision brush has no closed volume"
+    );
+    Ok(vertices)
+}
+/// The brush's distinct edge directions after `rotation`, unit length, up to sign.
+fn hull_edges(source: &[Plane], vertices: &[Vec3], rotation: Quat) -> Vec<Vec3> {
+    let mut edges = Vec::<Vec3>::new();
+    edge_deltas(source, vertices, |delta| push_edge(&mut edges, (rotation * delta).normalize()));
+    edges
+}
+/// `b - a` for each vertex pair that spans a hull edge, in pair order.
+fn edge_deltas(source: &[Plane], vertices: &[Vec3], mut visit: impl FnMut(Vec3)) {
+    for (i, a) in vertices.iter().enumerate() {
+        for b in &vertices[i + 1..] {
+            // Two shared supporting planes identify a hull edge. Do not add
+            // diagonals joining vertices across a face or the brush interior.
+            if source
+                .iter()
+                .filter(|p| {
+                    (p.normal.dot(*a) - p.distance).abs() <= 0.01
+                        && (p.normal.dot(*b) - p.distance).abs() <= 0.01
+                })
+                .count()
+                >= 2
+            {
+                visit(*b - *a);
+            }
+        }
+    }
+}
+fn push_edge(edges: &mut Vec<Vec3>, edge: Vec3) {
+    if !edges
+        .iter()
+        .any(|e| e.distance_squared(edge).min(e.distance_squared(-edge)) < 1e-10)
+    {
+        edges.push(edge);
+    }
+}
+/// The support plane normals `Hull::transformed` offers `add_support`, in order: the world
+/// axes, then each edge crossed with each axis.
+fn support_candidates(edges: &[Vec3], mut offer: impl FnMut(Vec3)) {
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    for axis in axes {
+        offer(axis);
+        offer(-axis);
+    }
+    for edge in edges {
+        for axis in axes {
+            let bevel = edge.cross(axis);
+            if bevel.length_squared() > 0.000001 {
+                offer(bevel.normalize());
+                offer(-bevel.normalize());
+            }
+        }
+    }
+}
+/// `mover_hull_cache`: what `Hull::transformed` computes from one brush's local planes alone,
+/// kept across poses. The corners and edge vectors never change. The rotated corners, the
+/// rotated source normals and the support normals `add_support` keeps depend on the rotation
+/// only (its duplicate test reads normals, never distances), so they are redone only when the
+/// rotation bits change. `place` then runs the origin arithmetic with the same operations in the
+/// same order, so the hull is bit-identical to `Hull::transformed(source, origin, rotation)`.
+#[derive(Debug)]
+struct HullShape {
+    source: Vec<Plane>,
+    vertices: Vec<Vec3>,
+    deltas: Vec<Vec3>,
+    /// At the last rotation: the rotated vertices, and the plane normals in output order
+    /// (rotated source normals, then the support normals).
+    corners: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    edges: Vec<Vec3>,
+}
+impl HullShape {
+    fn new(source: Vec<Plane>) -> Result<Self> {
+        let vertices = local_vertices(&source)?;
+        let mut deltas = Vec::new();
+        edge_deltas(&source, &vertices, |delta| deltas.push(delta));
+        Ok(Self { source, vertices, deltas, corners: Vec::new(), normals: Vec::new(), edges: Vec::new() })
+    }
+    fn orient(&mut self, rotation: Quat) {
+        self.edges.clear();
+        for delta in &self.deltas {
+            push_edge(&mut self.edges, (rotation * *delta).normalize());
+        }
+        self.corners.clear();
+        self.corners.extend(self.vertices.iter().map(|v| rotation * *v));
+        self.normals.clear();
+        self.normals.extend(self.source.iter().map(|p| rotation * p.normal));
+        let normals = &mut self.normals;
+        support_candidates(&self.edges, |normal| {
+            if !normals.iter().any(|n| n.distance_squared(normal) < 1e-10) {
+                normals.push(normal);
+            }
+        });
+    }
+    /// Writes the hull at `origin` into `out`, reusing its plane storage.
+    fn place(&self, origin: Vec3, points: &mut Vec<Vec3>, out: &mut Hull) {
+        crate::sim_maps::count("brush_hulls_built", 1);
+        points.clear();
+        points.extend(self.corners.iter().map(|v| origin + *v));
+        let (rotated, supports) = self.normals.split_at(self.source.len());
+        out.planes.clear();
+        out.planes.extend(rotated.iter().zip(&self.source).map(|(&normal, p)| Plane {
+            normal,
+            distance: p.distance + normal.dot(origin),
+        }));
+        out.planes.extend(supports.iter().map(|&normal| Plane {
+            normal,
+            distance: points.iter().map(|p| normal.dot(*p)).fold(f32::NEG_INFINITY, f32::max),
+        }));
+        out.bounds = Bounds {
+            min: points.iter().copied().reduce(Vec3::min).unwrap(),
+            max: points.iter().copied().reduce(Vec3::max).unwrap(),
+        };
+    }
+}
+/// One inline model's `HullShape`s for one solids mask, owned by the mover that places it
+/// (`Collider::model_from`). It keeps its last two placements: once nothing else holds the
+/// older one, the next placement is written into it, so a steady mover allocates nothing.
+#[derive(Debug)]
+pub struct ModelShape {
+    model: usize,
+    solids_only: bool,
+    rotation: Option<[u32; 4]>,
+    hulls: Vec<HullShape>,
+    points: Vec<Vec3>,
+    recent: [Option<std::sync::Arc<Vec<Hull>>>; 2],
+}
+impl ModelShape {
+    fn new(map: &Bsp, index: usize, solids_only: bool) -> Result<Self> {
+        let model = map
+            .models
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("Invalid inline model {index}"))?;
+        let mut hulls = Vec::new();
+        for i in model.brushes.clone() {
+            let brush = &map.brushes[i];
+            if solids_only && map.shaders[brush.shader].contents & PLAYER_MASK == 0 {
+                continue;
+            }
+            let planes = map.side_planes[brush.sides.clone()]
+                .iter()
+                .map(|&p| map.planes[p])
+                .collect::<Vec<_>>();
+            hulls.push(HullShape::new(planes)?);
+        }
+        let points = Vec::with_capacity(hulls.iter().map(|h| h.vertices.len()).max().unwrap_or(0));
+        Ok(Self { model: index, solids_only, rotation: None, hulls, points, recent: [None, None] })
+    }
+    /// Whether `Collider::model_from` places this model and mask from these shapes.
+    pub fn fits(&self, index: usize, solids_only: bool) -> bool {
+        self.model == index && self.solids_only == solids_only
+    }
+    fn place(&mut self, origin: Vec3, rotation: Quat) -> std::sync::Arc<Vec<Hull>> {
+        let key = Some(rotation.to_array().map(f32::to_bits));
+        if self.rotation != key {
+            for hull in &mut self.hulls {
+                hull.orient(rotation);
+            }
+            self.rotation = key;
+        }
+        let mut out = self.recent[0]
+            .take()
+            .filter(|a| std::sync::Arc::strong_count(a) == 1 && std::sync::Arc::weak_count(a) == 0)
+            .unwrap_or_else(|| {
+                let empty = Bounds { min: Vec3::ZERO, max: Vec3::ZERO };
+                std::sync::Arc::new(self.hulls.iter().map(|h| Hull {
+                    planes: Vec::with_capacity(h.normals.len()),
+                    bounds: empty,
+                }).collect())
+            });
+        let hulls = std::sync::Arc::get_mut(&mut out).expect("unshared placement");
+        for (shape, hull) in self.hulls.iter().zip(hulls.iter_mut()) {
+            shape.place(origin, &mut self.points, hull);
+        }
+        self.recent = [self.recent[1].take(), Some(out.clone())];
+        out
     }
 }
 fn add_support(planes: &mut Vec<Plane>, points: &[Vec3], normal: Vec3) {
@@ -201,6 +392,86 @@ pub struct Liquid {
     pub volume: Collider,
 }
 impl Collider {
+    /// Distance between a collider AABB and Alice's upright body AABB. Missing
+    /// bounds or non-finite inputs cannot certify a safe deferred placement.
+    pub(crate) fn far_from_player(&self, feet: Vec3, margin: f32) -> bool {
+        self.bounds.is_some_and(|b| {
+            let center = feet + PLAYER_CENTER;
+            let half = PLAYER_HALF + Vec3::splat(SKIN);
+            let gap = (b.min - (center + half)).max((center - half) - b.max).max(Vec3::ZERO);
+            gap.is_finite() && gap.length_squared() > margin * margin
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn placement_pending(&self) -> bool {
+        self.lazy.as_ref().is_some_and(|p| p.pending())
+    }
+    #[cfg(test)]
+    pub(crate) fn probe_test_bounds(&self) -> (Vec3, Vec3) { self.bounds.map(|b| (b.min, b.max)).unwrap() }
+    #[cfg(test)]
+    pub(crate) fn from_test_hulls() -> Self { Self::from_hulls(Vec::new()) }
+    #[cfg(test)]
+    pub(crate) fn bounds_for_review(&self) -> Option<(Vec3, Vec3)> { self.bounds.map(|b| (b.min, b.max)) }
+    /// Probe builds only: whether two colliders hold identical bounds, hulls and
+    /// lazy placement. Arc-equal hulls or placements skip the deep comparison.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn probe_contents_same(&self, other: &Self) -> bool {
+        fn vec3_same(a: Vec3, b: Vec3) -> bool {
+            a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+        }
+        let bounds_same = match (self.bounds, other.bounds) {
+            (Some(a), Some(b)) => vec3_same(a.min, b.min) && vec3_same(a.max, b.max),
+            (None, None) => true,
+            _ => false,
+        };
+        let hulls_same = std::sync::Arc::ptr_eq(&self.hulls, &other.hulls) || (
+            self.hulls.len() == other.hulls.len()
+            && self.hulls.iter().zip(other.hulls.iter()).all(|(a, b)| {
+                vec3_same(a.bounds.min, b.bounds.min) && vec3_same(a.bounds.max, b.bounds.max)
+                    && a.planes.len() == b.planes.len()
+                    && a.planes.iter().zip(b.planes.iter()).all(|(p, q)| {
+                        vec3_same(p.normal, q.normal) && p.distance.to_bits() == q.distance.to_bits()
+                    })
+            }));
+        let lazy_same = match (&self.lazy, &other.lazy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        bounds_same && hulls_same && lazy_same
+    }
+    /// The bounds' furthest corner from `point`. Nothing for a collider with no bounds.
+    pub(crate) fn far_reach_from(&self, point: Vec3) -> Option<f32> {
+        self.bounds.map(|b| (b.min - point).abs().max((b.max - point).abs()).length())
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn probe_bounds(&self) -> Option<(Vec3, Vec3)> { self.bounds.map(|b| (b.min, b.max)) }
+    #[cfg(any(test, all(feature="sim_maps_probe",not(target_os="vita"))))]
+    pub(crate) fn geometry_bits(&self) -> Vec<u32> {
+        let mut bits = Vec::new();
+        bits.push(u32::from(self.bounds.is_some()));
+        if let Some(b) = self.bounds {
+            bits.extend(b.min.to_array().map(f32::to_bits));
+            bits.extend(b.max.to_array().map(f32::to_bits));
+        }
+        bits.push(self.hulls().len() as u32);
+        for h in self.hulls() {
+            bits.extend(h.bounds.min.to_array().map(f32::to_bits));
+            bits.extend(h.bounds.max.to_array().map(f32::to_bits));
+            bits.push(h.planes.len() as u32);
+            for p in &h.planes {
+                bits.extend(p.normal.to_array().map(f32::to_bits));
+                bits.push(p.distance.to_bits());
+            }
+        }
+        bits
+    }
+    /// The hulls allocation's address. Two colliders with one address share one build, so a
+    /// test can prove a shape was reused rather than rebuilt. Never read in production.
+    #[cfg(any(test, all(feature="sim_maps_probe",not(target_os="vita"))))]
+    pub(crate) fn hulls_location(&self) -> usize {
+        std::ptr::from_ref(self.hulls.as_ref()) as usize
+    }
     fn hulls(&self) -> &[Hull] {
         self.lazy.as_ref().map_or(self.hulls.as_slice(), |p|p.hulls())
     }
@@ -253,7 +524,7 @@ impl Collider {
     }
     /// An axis-aligned entity hull (model rotation does not rotate its bounds).
     pub fn box_bounds(min: Vec3, max: Vec3) -> Self {
-        Self::from_hulls(World::fixture(&[(min, max)]).hulls)
+        Self::from_hulls(World::box_hulls(&[(min, max)]))
     }
     fn from_hulls(hulls: Vec<Hull>) -> Self {
         let bounds = hulls.iter().map(|h| h.bounds).reduce(Bounds::union);
@@ -284,33 +555,103 @@ impl Collider {
         rotation: Quat,
         solids_only: bool,
     ) -> Result<Self> {
+        crate::sim_maps::count("collider_model_calls", 1);
         let model = map
             .models
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("Invalid inline model {index}"))?;
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[("collider_model_calls", 1)]);
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::record_model(index);
+        #[cfg(target_os = "vita")]
+        let mut brushes_rebuilt = 0u64;
         let mut hulls = Vec::new();
         for i in model.brushes.clone() {
             let brush = &map.brushes[i];
             if solids_only && map.shaders[brush.shader].contents & PLAYER_MASK == 0 {
                 continue;
             }
+            #[cfg(target_os = "vita")]
+            let _extract_profile = crate::frame_profile::span("collider_extract");
             let planes = map.side_planes[brush.sides.clone()]
                 .iter()
                 .map(|&p| map.planes[p])
                 .collect::<Vec<_>>();
+            #[cfg(target_os = "vita")]
+            {
+                brushes_rebuilt += 1;
+            }
+            #[cfg(target_os = "vita")]
+            drop(_extract_profile);
             hulls.push(Hull::transformed(&planes, origin, rotation)?);
         }
+        #[cfg(target_os = "vita")]
+        crate::frame_profile::counts(&[("collider_brushes_rebuilt", brushes_rebuilt)]);
         Ok(Self::from_hulls(hulls))
     }
+    /// `Collider::model` bit for bit, placed from `shape` (`mover_hull_cache`). An empty slot is
+    /// filled with this model's shapes for this mask. A slot built for another model or mask,
+    /// or a model that fails to build, takes `Collider::model`, which gives the same error.
+    /// Counts as `Collider::model` does.
+    pub fn model_from(
+        map: &Bsp,
+        index: usize,
+        origin: Vec3,
+        rotation: Quat,
+        solids_only: bool,
+        shape: &mut Option<ModelShape>,
+    ) -> Result<Self> {
+        if shape.is_none() {
+            *shape = ModelShape::new(map, index, solids_only).ok();
+        }
+        let Some(shape) = shape.as_mut().filter(|s| s.fits(index, solids_only)) else {
+            return Self::model(map, index, origin, rotation, solids_only);
+        };
+        crate::sim_maps::count("collider_model_calls", 1);
+        #[cfg(target_os = "vita")]
+        {
+            crate::frame_profile::counts(&[("collider_model_calls", 1)]);
+            crate::frame_profile::record_model(index);
+            crate::frame_profile::counts(&[("collider_brushes_rebuilt", shape.hulls.len() as u64)]);
+        }
+        let hulls = shape.place(origin, rotation);
+        let bounds = hulls.iter().map(|h| h.bounds).reduce(Bounds::union);
+        Ok(Self { hulls, bounds, lazy: None })
+    }
     pub fn trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.trace_query(start, end, half, &SweepBounds::new(start, end, half))
+    }
+    fn visit_query(&self, query: &SweepBounds, mut visit: impl FnMut(&Hull)) {
+        if crate::sim_maps::triangle_candidates() {
+            if let Some(p) = &self.lazy { p.visit_query(query, visit); return; }
+        }
+        for h in self.hulls() { visit(h); }
+    }
+    fn trace_query(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> Trace {
+        #[cfg(target_os = "vita")]
+        let (mut tested, mut clipped) = (0u32, 0u32);
         let mut out = Trace::default();
-        let query = SweepBounds::new(start, end, half);
         if self.bounds.is_some_and(|b| query.overlaps(b)) {
-            for h in self.hulls().iter() {
+            self.visit_query(query, |h| {
+                #[cfg(target_os = "vita")]
+                {
+                    tested += 1;
+                }
                 if query.overlaps(h.bounds) {
+                    #[cfg(target_os = "vita")]
+                    {
+                        clipped += 1;
+                    }
                     clip_hull(h, start, end, half, &mut out);
                 }
-            }
+            });
+        }
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::ColliderTraceCalls, 1);
+            add_counter(Counter::ColliderHullsTested, tested);
+            add_counter(Counter::ColliderHullsClipped, clipped);
         }
         out
     }
@@ -358,7 +699,7 @@ impl Collider {
         .then_some((feet, t.normal))
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Node {
     Leaf {
         bounds: Bounds,
@@ -369,8 +710,126 @@ enum Node {
         left: Box<Node>,
         right: Box<Node>,
     },
+    Flat(FlatMedian),
 }
+
+/// Preorder nodes and their final partition of the input ranks. A leaf reuses
+/// its interval in that partition instead of owning another heap allocation.
+#[derive(Clone, Debug)]
+struct FlatMedian {
+    nodes: Vec<MedianEntry>,
+    ranks: Vec<usize>,
+}
+#[derive(Clone, Copy, Debug)]
+struct MedianEntry {
+    bounds: Bounds,
+    first: u32,
+    second: u32,
+}
+impl FlatMedian {
+    const LEAF: u32 = 1 << 31;
+
+    fn build(hulls: &[Hull], cached: bool) -> Self {
+        assert!(hulls.len() < Self::LEAF as usize);
+        // Median splits have only two adjacent possible sizes at each depth.
+        // Count their multiplicity without traversing all the eventual nodes.
+        fn count(n: usize) -> usize {
+            let mut width = 1;
+            while n.div_ceil(width) > 9 { width *= 2; }
+            let large_leaves = if n / width >= 8 { n % width } else { 0 };
+            // A whole row of nine also splits when there is no remainder.
+            (width + if n / width == 9 { width } else { large_leaves }) * 2 - 1
+        }
+        let bounds: Vec<_> = hulls.iter().map(|h| h.bounds).collect();
+        let keys = cached.then(|| [0usize, 1, 2].map(|axis| {
+            bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect::<Vec<_>>()
+        }));
+        let mut nodes = Vec::with_capacity(count(hulls.len()));
+        let mut ranks: Vec<_> = (0..hulls.len()).collect();
+        Self::split(&bounds, keys.as_ref(), &mut ranks, 0, &mut nodes);
+        debug_assert_eq!(nodes.len(), count(hulls.len()));
+        Self { nodes, ranks }
+    }
+
+    fn split(hull_bounds: &[Bounds], keys: Option<&[Vec<f32>; 3]>,
+             ranks: &mut [usize], offset: usize, nodes: &mut Vec<MedianEntry>) -> u32 {
+        let bounds = ranks.iter().map(|&i| hull_bounds[i]).reduce(Bounds::union).unwrap();
+        let id = nodes.len();
+        nodes.push(MedianEntry { bounds, first: offset as u32, second: Self::LEAF | ranks.len() as u32 });
+        if ranks.len() > 8 {
+            let extent = bounds.max - bounds.min;
+            let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 }
+                else if extent.y >= extent.z { 1 } else { 2 };
+            // Same complete sort, type, comparator and tie order as the legacy build.
+            if let Some(keys) = keys {
+                let key = &keys[axis];
+                ranks.sort_unstable_by(|&a, &b| key[a].total_cmp(&key[b]));
+            } else {
+                let key = |i: usize| hull_bounds[i].min[axis] + hull_bounds[i].max[axis];
+                ranks.sort_unstable_by(|&a, &b| key(a).total_cmp(&key(b)));
+            }
+            let middle = ranks.len() / 2;
+            let (left, right) = ranks.split_at_mut(middle);
+            let first = Self::split(hull_bounds, keys, left, offset, nodes);
+            let second = Self::split(hull_bounds, keys, right, offset + middle, nodes);
+            nodes[id].first = first;
+            nodes[id].second = second;
+        }
+        id as u32
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MedianRef<'a> {
+    Nested(&'a Node),
+    Flat(&'a FlatMedian, u32),
+}
+enum MedianView<'a> {
+    Leaf(Bounds, &'a [usize]),
+    Branch(Bounds, MedianRef<'a>, MedianRef<'a>),
+}
+impl<'a> MedianRef<'a> {
+    fn view(self) -> MedianView<'a> {
+        match self {
+            Self::Nested(Node::Leaf { bounds, hulls }) => MedianView::Leaf(*bounds, hulls),
+            Self::Nested(Node::Branch { bounds, left, right }) =>
+                MedianView::Branch(*bounds, Self::Nested(left), Self::Nested(right)),
+            Self::Nested(Node::Flat(tree)) => Self::Flat(tree, 0).view(),
+            Self::Flat(tree, id) => {
+                let MedianEntry { bounds, first, second } = tree.nodes[id as usize];
+                if second & FlatMedian::LEAF != 0 {
+                    let start = first as usize;
+                    MedianView::Leaf(bounds, &tree.ranks[start..start + (second & !FlatMedian::LEAF) as usize])
+                } else {
+                    MedianView::Branch(bounds, Self::Flat(tree, first), Self::Flat(tree, second))
+                }
+            }
+        }
+    }
+
+    fn visit_counted(self, query: &SweepBounds, c: &mut sah::Counts, callback: &mut impl FnMut(usize, &mut sah::Counts)) {
+        c.nodes += 1;
+        match self.view() {
+            MedianView::Leaf(bounds, hulls) => if query.overlaps(bounds) {
+                for &h in hulls { callback(h, c); }
+            },
+            MedianView::Branch(bounds, left, right) => if query.overlaps(bounds) {
+                left.visit_counted(query, c, callback);
+                right.visit_counted(query, c, callback);
+            },
+        }
+    }
+}
+
 impl Node {
+    fn visit_counted(&self,query:&SweepBounds,c:&mut sah::Counts,callback:&mut impl FnMut(usize,&mut sah::Counts)) {
+        c.nodes+=1;
+        match self {
+            Self::Flat(tree) => { c.nodes -= 1; MedianRef::Flat(tree, 0).visit_counted(query, c, callback); }
+            Self::Leaf{bounds,hulls}=>if query.overlaps(*bounds) {for &h in hulls {callback(h,c);}},
+            Self::Branch{bounds,left,right}=>if query.overlaps(*bounds) {left.visit_counted(query,c,callback);right.visit_counted(query,c,callback);}
+        }
+    }
     fn build(hulls: &[Hull], indices: &mut [usize]) -> Self {
         let bounds = indices
             .iter()
@@ -403,8 +862,48 @@ impl Node {
             right: Box::new(Self::build(hulls, b)),
         }
     }
+
+    fn build_fast(hulls: &[Hull], indices: &mut [usize]) -> Self {
+        let bounds: Vec<_> = hulls.iter().map(|h| h.bounds).collect();
+        let keys = [0usize, 1, 2].map(|axis| {
+            bounds.iter().map(|b| b.min[axis] + b.max[axis]).collect::<Vec<_>>()
+        });
+        Self::build_cached(&bounds, &keys, indices)
+    }
+
+    fn build_cached(hull_bounds: &[Bounds], keys: &[Vec<f32>; 3], indices: &mut [usize]) -> Self {
+        let bounds = indices
+            .iter()
+            .map(|&i| hull_bounds[i])
+            .reduce(Bounds::union)
+            .unwrap();
+        if indices.len() <= 8 {
+            return Self::Leaf {
+                bounds,
+                hulls: indices.to_vec(),
+            };
+        }
+        let extent = bounds.max - bounds.min;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let key = &keys[axis];
+        indices.sort_unstable_by(|&a, &b| key[a].total_cmp(&key[b]));
+        let middle = indices.len() / 2;
+        let (a, b) = indices.split_at_mut(middle);
+        Self::Branch {
+            bounds,
+            left: Box::new(Self::build_cached(hull_bounds, keys, a)),
+            right: Box::new(Self::build_cached(hull_bounds, keys, b)),
+        }
+    }
     fn visit(&self, query: &SweepBounds, callback: &mut impl FnMut(usize)) {
         match self {
+            Self::Flat(tree) => MedianRef::Flat(tree, 0).visit_counted(query, &mut sah::Counts::default(), &mut |h, _| callback(h)),
             Self::Leaf { bounds, hulls } => {
                 if query.overlaps(*bounds) {
                     for &h in hulls {
@@ -443,32 +942,793 @@ impl Default for Trace {
         }
     }
 }
+/// Spatially sorted groups of four AABBs. Query results are sorted back into
+/// publication order before narrow phase, including equal-fraction contacts.
+#[derive(Debug)]
+struct DynamicBucket { bounds: Bounds, indices: Vec<usize> }
+impl DynamicBucket {
+    fn build(colliders: &[Collider]) -> Vec<Self> {
+        let mut indices: Vec<_> = (0..colliders.len()).filter(|&i| colliders[i].bounds.is_some()).collect();
+        indices.sort_by(|&a, &b| {
+            let a = colliders[a].bounds.unwrap();
+            let b = colliders[b].bounds.unwrap();
+            (a.min.x + a.max.x).total_cmp(&(b.min.x + b.max.x))
+        });
+        indices.chunks(4).map(|chunk| Self {
+            bounds: chunk.iter().map(|&i| colliders[i].bounds.unwrap()).reduce(Bounds::union).unwrap(),
+            indices: chunk.to_vec(),
+        }).collect()
+    }
+}
+/// End-of-step collision data used by audio rays. Cloned colliders retain the
+/// same immutable shape placements, including their lazy caches.
+pub(crate) struct AcousticView {
+    static_geometry: std::sync::Arc<StaticGeometry>,
+    settled_supports: Vec<Collider>,
+    dynamic: Vec<Collider>,
+    dynamic_bounds: Option<Bounds>,
+    dynamic_buckets: std::sync::Arc<Vec<DynamicBucket>>,
+    weapon_obstacles: Vec<(usize, Collider)>,
+}
+
+impl AcousticView {
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn owned_backing_bytes(&self) -> usize {
+        (self.dynamic.capacity() + self.settled_supports.capacity()) * std::mem::size_of::<Collider>()
+            + self.weapon_obstacles.capacity() * std::mem::size_of::<(usize, Collider)>()
+    }
+
+    pub(crate) fn acoustic_scene_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.static_geometry) as usize
+    }
+
+    pub(crate) fn audio_geometry(&self) -> std::sync::Arc<StaticGeometry> {
+        self.static_geometry.clone()
+    }
+
+    pub(crate) fn audio_complete(&self, result: Trace, start: Vec3, end: Vec3) -> Trace {
+        let dynamic = DynamicSweep {
+            colliders: &self.dynamic,
+            bounds: self.dynamic_bounds,
+            buckets: &self.dynamic_buckets,
+        };
+        complete_audio(result, start, end, &self.settled_supports, &self.weapon_obstacles,
+            |result| dynamic.sweep(result, start, end, Vec3::ZERO))
+    }
+
+    pub(crate) fn sweep(&self, start: Vec3, end: Vec3) -> Trace {
+        self.audio_complete(self.static_geometry.sweep(start, end), start, end)
+    }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    pub(crate) fn collider_counts(&self) -> (usize, usize, usize) {
+        (self.settled_supports.len(), self.dynamic.len(), self.weapon_obstacles.len())
+    }
+}
+
+struct DynamicSweep<'a> {
+    colliders: &'a [Collider],
+    bounds: Option<Bounds>,
+    buckets: &'a [DynamicBucket],
+}
+
+impl DynamicSweep<'_> {
+    fn sweep(&self, mut result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        if self.colliders.is_empty() {
+            return result;
+        }
+        let query = SweepBounds::new(start, end, half);
+        // This is the exact first predicate of Collider::trace, applied to a
+        // conservative union. Include SKIN through the unchanged SweepBounds.
+        if self.bounds.is_none_or(|b| !b.overlaps(query.bounds)) {
+            #[cfg(target_os = "vita")]
+            add_counter(Counter::DynamicBoundsRejected, 1);
+            return result;
+        }
+        let candidates = crate::sim_maps::dynamic_buckets().then(|| {
+            let mut indices = Vec::new();
+            for bucket in self.buckets.iter() {
+                crate::sim_maps::count("dynamic_buckets_tested", 1);
+                // Use precisely the old AABB predicate, rather than a tighter
+                // slab predicate whose rounding could prune an old candidate.
+                if bucket.bounds.overlaps(query.bounds) { indices.extend_from_slice(&bucket.indices); }
+            }
+            indices.sort_unstable();
+            indices
+        });
+        let count = candidates.as_ref().map_or(self.colliders.len(), Vec::len);
+        crate::sim_maps::count("dynamic_colliders_tested", count as u64);
+        #[cfg(target_os = "vita")]
+        add_counter(Counter::DynamicCollidersTested, count as u32);
+        let mut rejected = 0;
+        for n in 0..count {
+            let collider = &self.colliders[candidates.as_ref().map_or(n, |v| v[n])];
+            if collider.bounds.is_none_or(|b| !b.overlaps(query.bounds)) {
+                rejected += 1;
+                continue;
+            }
+            // Reuse reciprocal directions/padding rather than rebuilding them
+            // for every dynamic collider. Slab rejection and clip remain exact.
+            let t = collider.trace_query(start, end, half, &query);
+            result.start_solid |= t.start_solid;
+            result.all_solid |= t.all_solid;
+            if t.fraction < result.fraction {
+                result.fraction = t.fraction;
+                result.normal = t.normal;
+            }
+        }
+        #[cfg(target_os = "vita")]
+        add_counter(Counter::DynamicCollidersRejected, rejected);
+        crate::sim_maps::count("dynamic_colliders_rejected", rejected as u64);
+        result
+    }
+}
+
+// Start with the static result and preserve the live world's clipping order.
+fn complete_audio(
+    mut result: Trace, start: Vec3, end: Vec3,
+    settled_supports: &[Collider], weapon_obstacles: &[(usize, Collider)],
+    sweep_dynamic: impl FnOnce(Trace) -> Trace,
+) -> Trace {
+    let query = SweepBounds::new(start, end, Vec3::ZERO);
+    for c in settled_supports {
+        if crate::sim_maps::npc_queries() && c.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
+        for h in c.hulls().iter() {
+            if crate::sim_maps::npc_queries() && !query.overlaps(h.bounds) { continue; }
+            clip_hull(h, start, end, Vec3::ZERO, &mut result);
+        }
+    }
+    let mut result = sweep_dynamic(result);
+    for (_, c) in weapon_obstacles {
+        for h in c.hulls().iter() { clip_hull(h, start, end, Vec3::ZERO, &mut result); }
+    }
+    result
+}
+
+#[derive(Debug, Default)]
+struct LightCertificates { entries: Vec<([u32; 9], bool)>, next: usize }
+
 #[derive(Debug)]
 pub struct World {
+    // All mutable solid geometry is private and invalidates this bounded cache
+    // on publication. Static hulls/tree are immutable for this World's lifetime.
+    npc_sight_cache: std::cell::RefCell<std::collections::HashMap<[u32; 9], Trace>>,
+    query_cache: std::cell::RefCell<std::collections::HashMap<[u32; 9], Trace>>,
+    query_cache_active: std::cell::Cell<bool>,
+    sight_memo: std::cell::RefCell<SightMemo>,
+    sweep_memo: std::cell::RefCell<SweepMemo>,
     pub traversal: crate::traversal::Traversal,
     dynamic: Vec<Collider>,
+    dynamic_bounds: Option<Bounds>,
+    dynamic_buckets: std::sync::Arc<Vec<DynamicBucket>>,
+    flight_hint: std::cell::RefCell<Option<sah::BlockHint>>,
+    flight_counts: std::cell::Cell<[u32;4]>,
+    /// Host-only class split of the flight clearance work (`LOOKING_GLASS_FLIGHT_SPLIT`).
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    flight_probe: std::cell::Cell<FlightProbe>,
+    light_certificates: std::cell::RefCell<LightCertificates>,
+    pub(crate) npc_profile: crate::npc::profile::CollisionCounts,
+    #[cfg(test)]
+    pub(crate) legacy_dynamic_sweeps: bool,
+    #[cfg(test)]
+    pub(crate) dynamic_publications: Option<Vec<Vec<Collider>>>,
     settled_supports: Vec<Collider>,
     weapon_obstacles: Vec<(usize, Collider)>,
     camera_obstacles: Vec<Collider>,
     liquids: Vec<(i32, Hull)>,
     dynamic_liquids: Vec<Liquid>,
-    hulls: Vec<Hull>,
-    tree: Option<Node>,
+    static_geometry: std::sync::Arc<StaticGeometry>,
+    /// How a map world built its static geometry, so a released one can rebuild it.
+    static_source: Option<StaticSource>,
     pub brush_count: usize,
     pub patch_count: usize,
     pub min: Vec3,
     pub max: Vec3,
 }
+#[derive(Clone, Copy, Debug)]
+struct StaticSource { mask: i32, accelerate: bool, released: bool }
+
+/// Only map-derived data crosses a restore. Traversal has live enable flags,
+/// and none of the dynamic geometry, counters or caches is carried over.
+pub(crate) struct RetryCollision {
+    geometry: std::sync::Arc<StaticGeometry>,
+    liquids: Vec<(i32, Hull)>,
+    brush_count: usize,
+    patch_count: usize,
+}
+
+/// Sight traces reused inside one `with_sight_reuse` scope. The scope holds a
+/// shared borrow of its World, so no geometry can be published while entries
+/// exist; they are cleared on exit and by every solid mutation. The capacity is
+/// reserved once and kept, so steady-state frames do not allocate.
+/// A power of two. Direct mapped: a collision replaces the older entry and only costs a miss.
+const SWEEP_MEMO_SLOTS: usize = 128;
+#[derive(Clone, Copy, Debug)]
+struct SweepMemoEntry { generation: u32, key: [u32; 9], trace: Trace }
+/// `sweep` answers inside one scope. Starting a scope bumps `generation`, which forgets every entry
+/// without touching the table, so a scope with few queries pays for few entries.
+#[derive(Debug, Default)]
+struct SweepMemo { active: bool, generation: u32, slots: Vec<SweepMemoEntry>, #[cfg(test)] hits: u64, #[cfg(test)] misses: u64 }
+fn sweep_memo_slot(key: &[u32; 9]) -> usize {
+    let mut hash = 0u32;
+    for &word in key { hash = (hash ^ word).wrapping_mul(0x9E37_79B1).rotate_left(5); }
+    hash.wrapping_mul(0x9E37_79B1) as usize >> (32 - SWEEP_MEMO_SLOTS.trailing_zeros())
+}
+/// Holds the world borrowed while its entries live. Dropping it closes the scope.
+pub(crate) struct SweepMemoScope<'a>(Option<&'a World>);
+impl Drop for SweepMemoScope<'_> {
+    fn drop(&mut self) { if let Some(world) = self.0 { world.sweep_memo.borrow_mut().active = false; } }
+}
+const SIGHT_MEMO_ENTRIES: usize = 32;
+#[derive(Debug, Default)]
+struct SightMemo {
+    active: bool,
+    entries: Vec<([u32; 9], Trace)>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+/// Immutable backing shared by main-thread collision and acoustic packets.
+/// No caches, lazy colliders or traversal state cross the producer boundary.
+#[derive(Debug)]
+pub(crate) struct StaticGeometry { hulls: Vec<Hull>, tree: Option<Node>, sah: Option<sah::Hierarchy>, flight_grid: Option<flight_grid::FlightGrid> }
+/// Host-only per-class totals for one flight route search. `ns` buckets: grid
+/// certificate, short static traversal, witness recheck, long fallback traversal,
+/// mutable geometry, liquid probes, whole clear call. `count` buckets: calls, blocked answers, grid,
+/// short traversals, blocked short traversals, witness hits, long fallbacks, liquid
+/// probes, liquid blocks.
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+#[derive(Clone,Copy,Default,Debug)]
+pub(crate) struct FlightProbe { pub ns: [u64;7], pub count: [u64;16] }
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+pub(crate) fn flight_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_FLIGHT_SPLIT").is_some())
+}
+/// Host-only, expensive ceiling probe for a rebuilt grid; runs only with its own flag.
+#[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+pub(crate) fn flight_grid_probe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_FLIGHT_GRID_PROBE").is_some())
+}
+#[cfg(test)]
+thread_local! {
+    static SAH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_sah_enabled_for_test(enabled: Option<bool>) {
+    SAH_OVERRIDE.with(|cell| cell.set(enabled));
+}
+fn sah_switch() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = SAH_OVERRIDE.with(|cell| cell.get()) { return enabled; }
+    #[cfg(feature="vita_renderer")]
+    { crate::render::vita_renderer::config().collision_sah }
+    #[cfg(not(feature="vita_renderer"))]
+    { false }
+}
+fn load_fast_r3() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().load_fast_r3 }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+fn collision_build_fast() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().collision_build_fast }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+#[cfg(test)]
+thread_local! {
+    static SHARE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_geometry_share_for_test(enabled: Option<bool>) {
+    SHARE_OVERRIDE.with(|cell| cell.set(enabled));
+}
+fn share_switch() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = SHARE_OVERRIDE.with(|cell| cell.get()) { return enabled; }
+    #[cfg(feature="vita_renderer")]
+    { crate::render::vita_renderer::config().collision_geometry_share }
+    #[cfg(not(feature="vita_renderer"))]
+    { false }
+}
+thread_local! {
+    /// Static geometries still owned by some world on this thread. Weak, so a geometry is never
+    /// kept alive by this list: a world dropped before the next build cannot be shared.
+    static LIVE_GEOMETRY: std::cell::RefCell<Vec<std::sync::Weak<StaticGeometry>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn same_bits(a: &[Hull], b: &[Hull]) -> bool {
+    let v = |x: Vec3| x.to_array().map(f32::to_bits);
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        v(a.bounds.min) == v(b.bounds.min) && v(a.bounds.max) == v(b.bounds.max)
+            && a.planes.len() == b.planes.len()
+            && a.planes.iter().zip(&b.planes).all(|(p, q)| v(p.normal) == v(q.normal) && p.distance.to_bits() == q.distance.to_bits())
+    })
+}
+static R13_GEOMETRIES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+static R13_GEOMETRY_BYTES:[std::sync::atomic::AtomicUsize;3]=[const{std::sync::atomic::AtomicUsize::new(0)};3];
+impl StaticGeometry {
+    fn census_capacities(&self)->[usize;3] {
+        fn tree(n:&Node)->usize {match n {
+            Node::Leaf{hulls,..}=>hulls.capacity()*std::mem::size_of::<usize>(),
+            Node::Flat(tree)=>tree.nodes.capacity()*std::mem::size_of::<MedianEntry>()
+                +tree.ranks.capacity()*std::mem::size_of::<usize>(),
+            Node::Branch{left,right,..}=>2*std::mem::size_of::<Node>()+tree(left)+tree(right),
+        }}
+        [self.flight_grid.as_ref().map_or(0,|g|g.bytes())+self.hulls.capacity()*std::mem::size_of::<Hull>()
+            +self.hulls.iter().map(|h|h.planes.capacity()*std::mem::size_of::<crate::bsp::Plane>()).sum::<usize>(),
+            self.tree.as_ref().map_or(0,tree),self.sah.as_ref().map_or(0,|h|h.storage_bytes())]
+    }
+    /// The tree and the SAH are pure functions of the hull list and the acceleration switches,
+    /// and nothing mutates a built geometry, so a live geometry over bit-identical hulls with
+    /// the same acceleration is the geometry this build would produce.
+    fn shared_or_built(hulls: Vec<Hull>, accelerate: bool) -> std::sync::Arc<Self> {
+        let share = share_switch();
+        if share {
+            let accelerated = accelerate && sah_switch() && !hulls.is_empty();
+            let found = LIVE_GEOMETRY.with(|live| {
+                let mut live = live.borrow_mut();
+                live.retain(|g| g.strong_count() > 0);
+                live.iter().filter_map(std::sync::Weak::upgrade)
+                    .find(|g| g.sah.is_some() == accelerated && same_bits(&g.hulls, &hulls))
+            });
+            if let Some(found) = found {
+                eprintln!("[lg/collision] geometry_share hit hulls={} sah={accelerated}", hulls.len());
+                return found;
+            }
+        }
+        let tree = if hulls.is_empty() {
+            None
+        } else if load_fast_r3() && hulls.len() < FlatMedian::LEAF as usize {
+            Some(Node::Flat(FlatMedian::build(&hulls, collision_build_fast())))
+        } else {
+            let mut indices: Vec<_> = (0..hulls.len()).collect();
+            Some(if collision_build_fast() {
+                Node::build_fast(&hulls, &mut indices)
+            } else {
+                Node::build(&hulls, &mut indices)
+            })
+        };
+        let built = std::sync::Arc::new(Self::with_acceleration(hulls, tree, accelerate));
+        if share { LIVE_GEOMETRY.with(|live| live.borrow_mut().push(std::sync::Arc::downgrade(&built))); }
+        built
+    }
+    fn new(hulls: Vec<Hull>, tree: Option<Node>) -> Self {
+        Self::with_acceleration(hulls, tree, true)
+    }
+    fn with_acceleration(hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool) -> Self {
+        let sah = if accelerate && sah_switch() {
+            tree.as_ref().map(|tree| sah::Hierarchy::build_with(&hulls, tree, collision_build_fast()))
+        } else {
+            None
+        };
+        #[cfg(feature="vita_renderer")]
+        let flight_grid=crate::render::vita_renderer::config().sim_flight_memo.then(||flight_grid::FlightGrid::build(&hulls)).flatten();
+        #[cfg(not(feature="vita_renderer"))]
+        let flight_grid=None;
+        let out=Self {hulls,tree,sah,flight_grid};
+        if crate::allocation_census::enabled(){
+            use std::sync::atomic::Ordering::Relaxed;
+            for (counter,n) in R13_GEOMETRY_BYTES.iter().zip(out.census_capacities()){counter.fetch_add(n,Relaxed);}
+            R13_GEOMETRIES.fetch_add(1,Relaxed);
+        }
+        out
+    }
+    fn trace(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> (Trace,u32,u32) {
+        let mut counts = sah::Counts::default();
+        let timer = crate::phase_census::static_traversal();
+        let result = self.trace_inner(start,end,half,query,&mut counts);
+        timer.finish(counts.nodes,counts.tested,counts.clipped,counts.planes,counts.certificates,counts.fallbacks);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        sah_probe::record(self,start,end,half,result,counts);
+        (result,counts.tested as u32,counts.clipped as u32)
+    }
+    /// `trace` reduced to start-in-solid or fraction below 1, stopping at the first hull that changes it.
+    fn blocked(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> bool {
+        let mut counts = sah::Counts::default();
+        if let Some(sah) = &self.sah {
+            if let Some(blocked) = sah.blocked(self,start,end,half,query,&mut counts) { return blocked; }
+        }
+        let t = self.legacy_trace(start,end,half,query,&mut counts);
+        t.start_solid || t.fraction < 1.
+    }
+    fn trace_inner(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, counts: &mut sah::Counts) -> Trace {
+        if let Some(sah) = &self.sah {
+            if let Some(result) = sah.trace(self,start,end,half,query,counts) {return result;}
+            counts.fallbacks += 1;
+        }
+        self.legacy_trace(start,end,half,query,counts)
+    }
+    fn legacy_trace(&self,start:Vec3,end:Vec3,half:Vec3,query:&SweepBounds,counts:&mut sah::Counts)->Trace {
+        let mut result=Trace::default();
+        if let Some(tree)=&self.tree {
+            tree.visit_counted(query,counts,&mut |i,counts| {
+                counts.tested+=1;
+                let hull=&self.hulls[i];
+                if query.overlaps(hull.bounds) {counts.clipped+=1;clip_hull_counted(hull,start,end,half,&mut result,counts);}
+            });
+        }
+        result
+    }
+    pub(crate) fn sweep(&self, start: Vec3, end: Vec3) -> Trace {
+        let query = SweepBounds::new(start, end, Vec3::ZERO);
+        self.trace(start,end,Vec3::ZERO,&query).0
+    }
+}
+impl Drop for StaticGeometry {fn drop(&mut self){
+    if crate::allocation_census::enabled(){
+        use std::sync::atomic::Ordering::Relaxed;
+        for (counter,n) in R13_GEOMETRY_BYTES.iter().zip(self.census_capacities()){counter.fetch_sub(n,Relaxed);}
+        R13_GEOMETRIES.fetch_sub(1,Relaxed);
+    }
+}}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<World>();
+    assert_send::<AcousticView>();
+    assert_sync::<Collider>();
+};
 
 impl World {
-    pub fn from_bsp(map: &Bsp) -> Result<Self> {
-        Self::from_bsp_mask(map, PLAYER_MASK)
+    pub(crate) fn census_payload(&self)->serde_json::Value {
+        fn tree(n:&Node)->usize {match n {
+            Node::Leaf{hulls,..}=>hulls.capacity()*std::mem::size_of::<usize>(),
+            Node::Flat(tree)=>tree.nodes.capacity()*std::mem::size_of::<MedianEntry>()
+                +tree.ranks.capacity()*std::mem::size_of::<usize>(),
+            Node::Branch{left,right,..}=>2*std::mem::size_of::<Node>()+tree(left)+tree(right),
+        }}
+        let g=&self.static_geometry;
+        serde_json::json!({"geometry_identity":std::sync::Arc::as_ptr(g) as usize,
+            "geometry_arc_owners":std::sync::Arc::strong_count(g),
+            "all_live_unique_static_geometries":R13_GEOMETRIES.load(std::sync::atomic::Ordering::Relaxed),
+            "all_live_hulls_tree_sah_capacity_bytes":R13_GEOMETRY_BYTES.each_ref().map(|v|v.load(std::sync::atomic::Ordering::Relaxed)),
+            "hulls_planes_capacity_bytes":g.hulls.capacity()*std::mem::size_of::<Hull>()
+                +g.hulls.iter().map(|h|h.planes.capacity()*std::mem::size_of::<crate::bsp::Plane>()).sum::<usize>(),
+            "legacy_tree_capacity_bytes":g.tree.as_ref().map_or(0,tree),
+            "sah_capacity_bytes":g.sah.as_ref().map_or(0,|h|h.storage_bytes()),
+            "scope":"one live static geometry; Arc aliases share it; excludes dynamic colliders and allocator metadata"})
     }
+
+    fn invalidate_npc_sight(&mut self) {
+        crate::phase_census::solid_publication();
+        self.npc_sight_cache.get_mut().clear();
+        // Unreachable while a reuse scope is open (it borrows self); kept so a
+        // mutation can never leave an entry behind, whatever the call order.
+        self.sight_memo.get_mut().entries.clear();
+    }
+    /// Inside the returned scope, `sweep` answers a bit-identical repeat from the first answer
+    /// when `sim_sweep_memo` is on. The scope borrows `self`, so what `sweep` reads (static, settled,
+    /// dynamic, weapon obstacles) cannot change while it lives: all of that is private and written
+    /// through `&mut self`. A nested scope shares the outer one. The trace depends on nothing else,
+    /// and sweeping leaves nothing behind but counters. A guard ticking at 120 Hz asks the same
+    /// gravity question up to six times in a 50 ms frame.
+    pub(crate) fn sweep_memo_scope(&self) -> SweepMemoScope<'_> {
+        if !crate::sim_maps::sweep_memo() { return SweepMemoScope(None); }
+        let mut memo = self.sweep_memo.borrow_mut();
+        if memo.active { return SweepMemoScope(None); }
+        memo.active = true;
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if crate::sim_maps::probe::negative_control() == Some("sweep-memo-keep") { return SweepMemoScope(Some(self)); }
+        memo.generation = memo.generation.wrapping_add(1);
+        // Entries of the last wrap would read as current, and generation zero is what a new slot holds.
+        if memo.generation == 0 { memo.slots.clear(); memo.generation = 1; }
+        SweepMemoScope(Some(self))
+    }
+    fn sweep_memoized(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        #[cfg_attr(not(all(feature="sim_maps_probe",not(target_os="vita"))), allow(unused_mut))]
+        let mut key = Self::query_key(start, end, half);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if crate::sim_maps::probe::negative_control() == Some("sweep-memo-start-only") { key[3..].fill(0); }
+        let slot = sweep_memo_slot(&key);
+        {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut memo = self.sweep_memo.borrow_mut();
+            if let Some(entry) = memo.slots.get(slot).copied() {
+                if entry.generation == memo.generation && entry.key == key {
+                    #[cfg(test)]
+                    { memo.hits += 1; }
+                    crate::sim_maps::count("sweep_memo_hits", 1);
+                    // Every answer a repeat gets, against the sweep it replaced. Bits, so -0.0 counts.
+                    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+                    if std::env::var_os("LOOKING_GLASS_SWEEP_MEMO_VERIFY").is_some() {
+                        drop(memo);
+                        let fresh = self.sweep_except(start, end, half, None);
+                        let bits = |t: Trace| (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid);
+                        assert_eq!(bits(entry.trace), bits(fresh), "a memo hit differs from a fresh sweep: {start} {end} {half}");
+                        crate::sim_maps::count("sweep_memo_verified", 1);
+                    }
+                    return entry.trace;
+                }
+            }
+        }
+        crate::sim_maps::count("sweep_memo_misses", 1);
+        let trace = self.sweep_except_with_navigation(start, end, half, None, nav);
+        let mut memo = self.sweep_memo.borrow_mut();
+        #[cfg(test)]
+        { memo.misses += 1; }
+        if memo.slots.is_empty() {
+            memo.slots.resize(SWEEP_MEMO_SLOTS, SweepMemoEntry { generation: 0, key: [0; 9], trace: Trace::default() });
+        }
+        let generation = memo.generation;
+        memo.slots[slot] = SweepMemoEntry { generation, key, trace };
+        trace
+    }
+    #[cfg(test)]
+    pub(crate) fn sweep_memo_counts(&self) -> (bool, u64, u64) {
+        let memo = self.sweep_memo.borrow();
+        (memo.active, memo.hits, memo.misses)
+    }
+    /// Run `run` with exact sight-trace reuse when `sim_sight_query_reuse` is on.
+    /// `&self` is borrowed for the whole call, so the solid geometry that
+    /// `sweep` reads (static, settled, dynamic, weapon obstacles) cannot change
+    /// until the entries are dropped. Nested scopes share the outer one.
+    pub fn with_sight_reuse<T>(&self, run: impl FnOnce() -> T) -> T {
+        if !crate::sim_maps::sight_query_reuse() { return run(); }
+        struct Reset<'a>(&'a World);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let mut memo = self.0.sight_memo.borrow_mut();
+                memo.entries.clear();
+                memo.active = false;
+            }
+        }
+        {
+            let mut memo = self.sight_memo.borrow_mut();
+            if memo.active { drop(memo); return run(); }
+            debug_assert!(memo.entries.is_empty());
+            memo.active = true;
+        }
+        let _reset = Reset(self);
+        run()
+    }
+    /// `sweep`, returning a stored trace for bit-identical endpoints and extents
+    /// inside a reuse scope. Outside one this is exactly `sweep`.
+    pub fn sight_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        let trace = self.sight_sweep_memo(start, end, half);
+        #[cfg(test)]
+        sight_log::record(Self::query_key(start, end, half), trace, || self.sweep(start, end, half));
+        trace
+    }
+    fn sight_sweep_memo(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        if !self.sight_memo.borrow().active {
+            return self.sweep(start, end, half);
+        }
+        let key = Self::query_key(start, end, half);
+        {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut memo = self.sight_memo.borrow_mut();
+            if let Some(trace) = memo.entries.iter().find(|(k, _)| *k == key).map(|(_, t)| *t) {
+                // Keep the census query/repeat counts identical to an uncached sweep.
+                crate::phase_census::query_key(self, start, end, half, 1, None);
+                #[cfg(test)]
+                { memo.hits += 1; }
+                crate::sim_maps::count("sight_reuse_hits", 1);
+                return trace;
+            }
+        }
+        crate::sim_maps::count("sight_reuse_misses", 1);
+        let trace = self.sweep(start, end, half);
+        let mut memo = self.sight_memo.borrow_mut();
+        #[cfg(test)]
+        { memo.misses += 1; }
+        if memo.entries.len() < SIGHT_MEMO_ENTRIES {
+            if memo.entries.capacity() == 0 { memo.entries.reserve_exact(SIGHT_MEMO_ENTRIES); }
+            memo.entries.push((key, trace));
+        }
+        trace
+    }
+    #[cfg(test)]
+    pub(crate) fn sight_memo_state(&self) -> (bool, usize, u64) {
+        let memo = self.sight_memo.borrow();
+        (memo.active, memo.entries.len(), memo.hits)
+    }
+    /// (hits, misses) inside reuse scopes; a miss runs a fresh `sweep`.
+    #[cfg(test)]
+    pub(crate) fn sight_memo_counts(&self) -> (u64, u64) {
+        let memo = self.sight_memo.borrow();
+        (memo.hits, memo.misses)
+    }
+    /// Full trace reuse, including dynamic/settled/weapon geometry. Keys use
+    /// float bits (no tolerance), and never escape the owning collision world.
+    pub(crate) fn npc_sight(&self, start: Vec3, end: Vec3) -> Trace {
+        let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
+        if !crate::sim_maps::npc_sight_cache() {
+            return self.sweep(start, end, Vec3::splat(0.5));
+        }
+        let key = Self::query_key(start, end, Vec3::splat(0.5));
+        if let Some(trace) = self.npc_sight_cache.borrow().get(&key).copied() {
+            crate::phase_census::query_key(self,start,end,Vec3::splat(0.5),1,None);
+            crate::sim_maps::count("npc_sight_cache_hits", 1);
+            return trace;
+        }
+        crate::sim_maps::count("npc_sight_cache_misses", 1);
+        let trace = self.sweep(start, end, Vec3::splat(0.5));
+        let mut cache = self.npc_sight_cache.borrow_mut();
+        if cache.len() < 256 { cache.insert(key, trace); }
+        trace
+    }
+    pub(crate) fn acoustic_scene_key(&self) -> usize { std::sync::Arc::as_ptr(&self.static_geometry) as usize }
+    pub(crate) fn audio_geometry(&self) -> std::sync::Arc<StaticGeometry> {
+        self.static_geometry.clone()
+    }
+    /// One actor_footing query, then this world is dropped. Share the main
+    /// world's immutable static geometry when the caller already built it.
+    /// Callers without a world get the legacy tree only, so a second SAH is
+    /// never constructed for a shell that does not survive the query.
+    pub(crate) fn footing_shared(shared: std::sync::Arc<StaticGeometry>, min: Vec3, max: Vec3) -> Self {
+        eprintln!("[lg/collision] footing source=shared_static");
+        Self::empty_shell(shared, 0, min, max)
+    }
+    pub(crate) fn footing(map: &Bsp, shared: Option<std::sync::Arc<StaticGeometry>>) -> Result<Self> {
+        if let Some(static_geometry) = shared {
+            return Ok(Self::footing_shared(static_geometry, map.world_min, map.world_max));
+        }
+        eprintln!("[lg/collision] footing source=legacy_tree");
+        Self::from_bsp_mask(map, PLAYER_MASK, false)
+    }
+    fn empty_shell(static_geometry: std::sync::Arc<StaticGeometry>, brush_count: usize, min: Vec3, max: Vec3) -> Self {
+        crate::phase_census::solid_publication();
+        Self {
+            npc_sight_cache: std::cell::RefCell::default(),
+            query_cache: std::cell::RefCell::default(),
+            query_cache_active: std::cell::Cell::new(false),
+            sight_memo: std::cell::RefCell::default(),
+            sweep_memo: std::cell::RefCell::default(),
+            dynamic: Vec::new(),
+            dynamic_bounds: None,
+            dynamic_buckets: std::sync::Arc::default(),
+            flight_hint: std::cell::RefCell::new(None),
+            flight_counts: std::cell::Cell::new([0;4]),
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            flight_probe: std::cell::Cell::default(),
+            light_certificates: std::cell::RefCell::default(),
+            npc_profile: Default::default(),
+            #[cfg(test)]
+            legacy_dynamic_sweeps: false,
+            #[cfg(test)]
+            dynamic_publications: None,
+            settled_supports: Vec::new(),
+            weapon_obstacles: Vec::new(),
+            camera_obstacles: Vec::new(),
+            liquids: Vec::new(),
+            dynamic_liquids: Vec::new(),
+            traversal: Default::default(),
+            brush_count,
+            patch_count: 0,
+            static_geometry,
+            static_source: None,
+            min,
+            max,
+        }
+    }
+    /// Take the view after the step's last solid publication.
+    #[cfg_attr(not(any(test, all(feature = "sim_maps_probe", not(target_os = "vita")))), allow(dead_code))]
+    pub(crate) fn acoustic_view(&self) -> AcousticView {
+        let mut slot = None;
+        self.capture_acoustic_view(&mut slot);
+        slot.unwrap()
+    }
+
+    pub(crate) fn capture_acoustic_view<'a>(
+        &self,
+        slot: &'a mut Option<AcousticView>,
+    ) -> &'a AcousticView {
+        let view = slot.get_or_insert_with(|| AcousticView {
+            static_geometry: self.static_geometry.clone(),
+            settled_supports: Vec::new(),
+            dynamic: Vec::new(),
+            dynamic_bounds: None,
+            dynamic_buckets: self.dynamic_buckets.clone(),
+            weapon_obstacles: Vec::new(),
+        });
+        view.static_geometry = self.static_geometry.clone();
+        view.dynamic_buckets = self.dynamic_buckets.clone();
+        view.dynamic_bounds = self.dynamic_bounds;
+        view.settled_supports.clone_from(&self.settled_supports);
+        view.dynamic.clone_from(&self.dynamic);
+        view.weapon_obstacles.clone_from(&self.weapon_obstacles);
+        view
+    }
+
+    pub(crate) fn audio_complete(&self, result: Trace, start: Vec3, end: Vec3) -> Trace {
+        complete_audio(result, start, end, &self.settled_supports, &self.weapon_obstacles,
+            |result| self.sweep_dynamic(result, start, end, Vec3::ZERO))
+    }
+
+    /// Scope exact static/settled query reuse to one immutable NPC update. Dynamic
+    /// colliders are still swept on every request. Entries never survive a publication; scratch capacity is reused.
+    pub fn with_npc_queries<T>(&self, run: impl FnOnce() -> T) -> T {
+        if !crate::sim_maps::npc_queries() { return run(); }
+        struct Reset<'a>(&'a World);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let _prepare = crate::npc::profile::controller(
+                    crate::npc::profile::Kind::Prepare, &self.0.npc_profile, false);
+                self.0.query_cache.borrow_mut().clear();
+                self.0.query_cache_active.set(false);
+            }
+        }
+        // Nested users share the outer scope rather than discarding its entries.
+        let prepare = crate::npc::profile::controller(
+            crate::npc::profile::Kind::Prepare, &self.npc_profile, false);
+        if self.query_cache_active.replace(true) { drop(prepare); return run(); }
+        debug_assert!(self.query_cache.borrow().is_empty());
+        drop(prepare);
+        let _reset = Reset(self);
+        run()
+    }
+    fn query_key(start: Vec3, end: Vec3, half: Vec3) -> [u32; 9] {
+        let mut key = [0; 9];
+        key[..3].copy_from_slice(&start.to_array().map(f32::to_bits));
+        key[3..6].copy_from_slice(&end.to_array().map(f32::to_bits));
+        key[6..].copy_from_slice(&half.to_array().map(f32::to_bits));
+        key
+    }
+    pub fn from_bsp(map: &Bsp) -> Result<Self> {
+        Self::from_bsp_mask(map, PLAYER_MASK, true)
+    }
+
+    /// The caller supplies the player world constructed from this very BSP.
+    /// Only the immutable geometry is shared. In particular, a camera query
+    /// must never inherit the player's moving colliders, traversal or caches.
+    pub(crate) fn player_camera(map: &Bsp, player: Option<&Self>) -> Result<Self> {
+        #[cfg(feature = "vita_renderer")]
+        let reuse = crate::render::vita_renderer::config().load_fast_r2;
+        #[cfg(not(feature = "vita_renderer"))]
+        let reuse = false;
+        if reuse {
+            if let Some(player) = player.filter(|world| world.static_source.is_some_and(|s|
+                s.mask == PLAYER_MASK && s.accelerate && !s.released))
+            {
+                crate::phase_census::solid_publication();
+                let _memory = crate::allocation_census::Scope::new(3);
+                let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                    geometry: player.static_geometry.clone(),
+                    liquids: player.liquids.clone(),
+                    brush_count: player.brush_count,
+                    patch_count: player.patch_count,
+                })?;
+                eprintln!("[lg/collision] pool_camera_static=reused hulls={}", world.static_geometry.hulls.len());
+                return Ok(world);
+            }
+        }
+        Self::from_bsp(map)
+    }
+
+    /// Taking the static liquids invalidates the outgoing world. The caller must
+    /// drop it before loading and must exclude `legacy_overlap()`, which keeps it
+    /// alive as a rollback resource.
+    pub(crate) fn take_retry_collision(&mut self) -> Option<RetryCollision> {
+        self.static_source.filter(|source|
+            source.mask == PLAYER_MASK && source.accelerate && !source.released)?;
+        Some(RetryCollision {
+            geometry: self.static_geometry.clone(),
+            liquids: std::mem::take(&mut self.liquids),
+            brush_count: self.brush_count,
+            patch_count: self.patch_count,
+        })
+    }
+
+    pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
+        let Some(collision) = collision else { return Self::from_bsp(map); };
+        crate::phase_census::solid_publication();
+        Self::with_static(map, PLAYER_MASK, true, collision)
+    }
+
     /// Scripted actors use solid and monster-clip, not Alice's player-only clips.
     pub fn actor_world(map: &Bsp) -> Result<Self> {
-        Self::from_bsp_mask(map, 1 | 0x20000)
+        Self::from_bsp_mask(map, 1 | 0x20000, true)
     }
-    fn from_bsp_mask(map: &Bsp, mask: i32) -> Result<Self> {
+    /// The static hulls of `map` under `mask`, its liquids, and how many hulls are brushes.
+    fn map_hulls(map: &Bsp, mask: i32) -> Result<(Vec<Hull>, Vec<(i32, Hull)>, usize)> {
         let mut hulls = Vec::new();
         let mut liquids = Vec::new();
         for index in map.world_brushes.clone() {
@@ -515,10 +1775,34 @@ impl World {
             }
         }
         let brush_count = hulls.len();
+        let fast = collision_build_fast();
+        let reuse_patch = fast && load_fast_r3();
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
         for index in map.world_surfaces.clone() {
             let surface = &map.surfaces[index];
             let shader = &map.shaders[surface.shader];
             if surface.kind != 2 || shader.contents & mask == 0 || shader.flags & 0x4000 != 0 {
+                continue;
+            }
+            if fast {
+                let owned;
+                let (vertices, indices) = if reuse_patch {
+                    map.patch_positions_into(surface, &mut positions, &mut triangles);
+                    (&positions, &triangles)
+                } else {
+                    owned = map.patch_positions(surface);
+                    (&owned.0, &owned.1)
+                };
+                for t in indices.chunks_exact(3) {
+                    if let Some(hull) = triangle_hull_fast(
+                        vertices[t[0] as usize],
+                        vertices[t[1] as usize],
+                        vertices[t[2] as usize],
+                    ) {
+                        hulls.push(hull);
+                    }
+                }
                 continue;
             }
             let (v, i) = map.triangulate(surface);
@@ -532,25 +1816,67 @@ impl World {
                 }
             }
         }
+        Ok((hulls, liquids, brush_count))
+    }
+    /// Drop this world's hold on its map's static geometry while the map is unloaded.
+    /// Until `restore_static` it answers static queries as an empty map. Every other
+    /// field (movers, supports, obstacles, liquids, traversal, caches) is kept.
+    pub(crate) fn release_static(&mut self) {
+        let Some(source) = self.static_source.as_mut().filter(|s| !s.released) else { return; };
+        source.released = true;
+        self.static_geometry = std::sync::Arc::new(StaticGeometry::with_acceleration(Vec::new(), None, false));
+    }
+    /// Rebuild a released static geometry from the same map. Hulls and acceleration are pure
+    /// functions of the map and mask, so the result (or the live geometry it shares) is
+    /// bit-identical to the one released.
+    pub(crate) fn restore_static(&mut self, map: &Bsp) -> Result<()> {
+        let Some(source) = self.static_source.filter(|s| s.released) else { return Ok(()); };
+        let _r13_memory = crate::allocation_census::Scope::new(3);
+        let (hulls, _, _) = Self::map_hulls(map, source.mask)?;
+        self.static_geometry = StaticGeometry::shared_or_built(hulls, source.accelerate);
+        self.static_source = Some(StaticSource { released: false, ..source });
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn static_released(&self) -> bool { self.static_source.is_some_and(|s| s.released) }
+    fn from_bsp_mask(map: &Bsp, mask: i32, accelerate: bool) -> Result<Self> {
+        crate::phase_census::solid_publication();
+        let _r13_memory = crate::allocation_census::Scope::new(3);
+        let (hulls, liquids, brush_count) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
-        let tree = if hulls.is_empty() {
-            None
-        } else {
-            Some(Node::build(
-                &hulls,
-                &mut (0..hulls.len()).collect::<Vec<_>>(),
-            ))
-        };
+        let geometry = StaticGeometry::shared_or_built(hulls, accelerate);
+        Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
+    }
+
+    fn with_static(map: &Bsp, mask: i32, accelerate: bool, data: RetryCollision) -> Result<Self> {
+        let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
+            npc_sight_cache: std::cell::RefCell::default(),
+            query_cache: std::cell::RefCell::default(),
+            query_cache_active: std::cell::Cell::new(false),
+            sight_memo: std::cell::RefCell::default(),
+            sweep_memo: std::cell::RefCell::default(),
             dynamic: Vec::new(),
+            dynamic_bounds: None,
+            dynamic_buckets: std::sync::Arc::default(),
+            flight_hint: std::cell::RefCell::new(None),
+            flight_counts: std::cell::Cell::new([0;4]),
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            flight_probe: std::cell::Cell::default(),
+            light_certificates: std::cell::RefCell::default(),
+            npc_profile: Default::default(),
+            #[cfg(test)]
+            legacy_dynamic_sweeps: false,
+            #[cfg(test)]
+            dynamic_publications: None,
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
             camera_obstacles: Vec::new(),
             liquids,
             dynamic_liquids: Vec::new(),
-            hulls,
-            tree,
+            static_geometry,
+            static_source: Some(StaticSource { mask, accelerate, released: false }),
             brush_count,
             patch_count,
             min: map.world_min,
@@ -558,14 +1884,223 @@ impl World {
         })
     }
 
+    /// A cached negative certificate is valid only at bit-identical endpoints
+    /// in this World. Static hulls/tree never change after construction. Settled,
+    /// dynamic and weapon geometry can only lower the final sweep fraction.
+    /// Return (visible, reused_negative_certificate).
+    pub(crate) fn light_visible_cached(&self, eye: Vec3, light: Vec3) -> (bool, bool) {
+        let key = Self::query_key(eye, light, Vec3::ZERO);
+        let cached = self.light_certificates.borrow().entries.iter().find(|(k, _)| *k == key).map(|(_, b)| *b);
+        if cached == Some(true) { return (false, true); }
+        if cached.is_none() {
+            let query = SweepBounds::new(eye, light, Vec3::ZERO);
+            let trace = self.static_geometry.trace(eye,light,Vec3::ZERO,&query).0;
+            let blocked = trace.fraction < 0.995;
+            crate::sim_maps::count("lights_certificate_builds", 1);
+            let mut cache = self.light_certificates.borrow_mut();
+            if cache.entries.len() < 64 { cache.entries.push((key, blocked)); }
+            else { let next = cache.next; cache.entries[next] = (key, blocked); cache.next = (next + 1) % 64; }
+            if blocked { return (false, false); }
+        }
+        (self.sweep(eye, light, Vec3::ZERO).fraction >= 0.995, false)
+    }
+
     /// Trace a box centre from start to end. Zero extents give a point trace.
     pub fn sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
-        self.sweep_except(start, end, half, None)
+        self.sweep_with_navigation(start, end, half, None)
+    }
+
+    pub(crate) fn sweep_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::SweepCalls, 1);
+        }
+        if self.sweep_memo.borrow().active { return self.sweep_memoized(start, end, half, nav); }
+        self.sweep_except_with_navigation(start, end, half, None, nav)
+    }
+    /// True exactly when `sweep(start, end, half)` would start in solid or stop short (fraction below 1).
+    /// With `sim_sweep_blocked` it stops at the first hull that blocks, where `sweep` keeps clipping to
+    /// find the nearest one. It visits the same geometry in the same order with the same broad phase, and
+    /// every change `clip_hull` makes to a trace is a block, so the first change answers. A trace's
+    /// `sim_sweep_any` also enables this path, using unordered static traversal with the same hull
+    /// and legacy admission tests. Only the boolean answer is used. A trace's
+    /// fraction is never NaN (`clip_hull` stores only finite values), so `fraction < 1` and
+    /// `!(fraction >= 1)` are the same test.
+    pub(crate) fn sweep_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        self.sweep_blocked_with(start, end, half, false, None)
+    }
+    pub(crate) fn sweep_blocked_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> bool {
+        self.sweep_blocked_with(start, end, half, false, nav)
+    }
+    /// The same predicate for a call site that reads only this boolean, selectable on
+    /// its own switch. Used by the Snark sight arm, so that arm does not widen any
+    /// other caller's path.
+    pub(crate) fn sight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        self.sweep_blocked_with(start, end, half, true, None)
+    }
+    fn sweep_blocked_with(
+        &self, start: Vec3, end: Vec3, half: Vec3, force: bool,
+        nav: Option<&mut NavSweepCache>,
+    ) -> bool {
+        let full = |t: Trace| t.start_solid || t.fraction < 1.;
+        if !force && !crate::sim_maps::sweep_blocked() && !crate::sim_maps::sweep_any() {
+            return full(self.sweep_with_navigation(start, end, half, nav));
+        }
+        let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
+        if self.sweep_memo.borrow().active {
+            let key = Self::query_key(start, end, half);
+            let memo = self.sweep_memo.borrow();
+            if let Some(entry) = memo.slots.get(sweep_memo_slot(&key)) {
+                if entry.generation == memo.generation && entry.key == key { return full(entry.trace); }
+            }
+        }
+        let blocked = self.blocked_geometry(start, end, half);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if std::env::var_os("LOOKING_GLASS_SWEEP_BLOCKED_VERIFY").is_some() {
+            assert_eq!(blocked, full(self.sweep_except(start, end, half, None)), "sweep_blocked differs: {start} {end} {half}");
+            crate::sim_maps::count("sweep_blocked_verified", 1);
+        }
+        blocked
+    }
+    /// Re-test a static positive witness on long sweeps, without caching mutable answers.
+    /// Counts are full static traversals, successful witnesses, direct short queries, empty-grid certificates.
+    pub(crate) fn flight_counts(&self) -> [u32;4] { self.flight_counts.get() }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn flight_probe(&self) -> FlightProbe { self.flight_probe.get() }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn reset_flight_probe(&self) { self.flight_probe.set(FlightProbe::default()); }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn add_flight_probe(&self, class: usize, ns: u64) {
+        let mut probe = self.flight_probe.get();
+        probe.ns[class] = probe.ns[class].wrapping_add(ns);
+        self.flight_probe.set(probe);
+    }
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn count_flight_probe(&self, index: usize, add: u64) {
+        let mut probe = self.flight_probe.get();
+        probe.count[index] = probe.count[index].wrapping_add(add);
+        self.flight_probe.set(probe);
+    }
+    pub(crate) fn flight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        // Host-only class split: each lap reads one clock; the shipped path has no timer.
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let split = flight_split_on();
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        let mut mark = split.then(std::time::Instant::now);
+        macro_rules! lap { ($class:expr) => {
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            if let Some(t) = mark {
+                self.add_flight_probe($class, t.elapsed().as_nanos() as u64);
+                mark = split.then(std::time::Instant::now);
+            }
+        }; }
+        let q=SweepBounds::new(start,end,half);
+        let free=self.static_geometry.flight_grid.as_ref().is_some_and(|grid|grid.proves_clear(start,end,half));
+        lap!(0);
+        let (blocked,hit)=if free {(false,false)} else {
+            self.static_geometry.sah.as_ref().and_then(|sah|
+                sah.blocked_hinted(&self.static_geometry,start,end,half,&q,&mut self.flight_hint.borrow_mut()))
+                .unwrap_or_else(||(self.static_geometry.blocked(start,end,half,&q),false))
+        };
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if split {
+            lap!(if free { 0 } else if hit { 2 } else if (end-start).length_squared()<=160.*160. { 1 } else { 3 });
+            let mut probe=self.flight_probe.get();
+            probe.count[0]+=1; probe.count[1]+=u64::from(blocked);
+            let short=(end-start).length_squared()<=160.*160.;
+            probe.count[if free {2} else if hit {5} else if short {3} else {6}]+=1;
+            if !free && !hit && short && blocked { probe.count[4]+=1; }
+            if !free && hit && short { probe.count[14]+=1; }
+            self.flight_probe.set(probe);
+        }
+        // Counts feed only the spike line; the release path skips the cell writes.
+        if crate::spike_log::on() {
+            let mut counts=self.flight_counts.get();
+            let index=if free {3} else {usize::from(hit)};
+            counts[index]=counts[index].wrapping_add(1);
+            if (end-start).length_squared()<=160.*160. {counts[2]=counts[2].wrapping_add(1);}
+            self.flight_counts.set(counts);
+        }
+        let answer=blocked || self.blocked_mutable(start,end,half,&q);
+        lap!(4);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if split {
+            self.count_flight_probe(7,1);
+            let short=(end-start).length_squared()<=160.*160.;
+            if !free && !hit && short && flight_grid_probe_on() {
+                // Ceiling for the same grid rebuilt with a finer cell or a tighter pad.
+                // Measured outside the class laps so its scan cost lands in no class.
+                let hulls=&self.static_geometry.hulls;
+                let fine=flight_grid::FlightGrid::would_certify(hulls,start,end,32.,33.);
+                let tight=flight_grid::FlightGrid::would_certify(hulls,start,end,64.,32.0625);
+                let mut probe=self.flight_probe.get();
+                probe.count[11]+=u64::from(fine);
+                probe.count[12]+=u64::from(tight);
+                self.flight_probe.set(probe);
+            }
+        }
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if std::env::var_os("LOOKING_GLASS_FLIGHT_VERIFY").is_some() {
+            let full=self.sweep_except(start,end,half,None);
+            let solid=full.start_solid || full.fraction<1.;
+            assert_eq!(answer,solid,"flight certificate differs {start} {end} {half}");
+            // The full clearance predicate also tests five liquid probes shifted down by
+            // half.z. Check the memoised certificate against the original probe loop.
+            let shift=Vec3::Z*half.z;
+            let probes=(0..=4).all(|i| self.liquid_at(start.lerp(end,i as f32/4.)-shift)==0);
+            let memo=crate::flight::liquid_clear(self,start,end,half);
+            assert_eq!(memo,probes,"flight liquid certificate differs {start} {end} {half}");
+            assert_eq!(answer||!memo,solid||!probes,
+                "flight full clearance differs {start} {end} {half}");
+        }
+        answer
+    }
+    /// Full boolean sweep: immutable static geometry, then every mutable geometry class.
+    fn blocked_geometry(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        self.npc_profile.sweep();
+        crate::sim_maps::count("world_sweeps_blocked", 1);
+        let query = SweepBounds::new(start, end, half);
+        if self.static_geometry.blocked(start, end, half, &query) { return true; }
+        self.blocked_mutable(start, end, half, &query)
+    }
+    fn blocked_mutable(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> bool {
+        let full = |t: Trace| t.start_solid || t.fraction < 1.;
+        let clips = |h: &Hull| { let mut t = Trace::default(); clip_hull(h, start, end, half, &mut t); full(t) };
+        for c in &self.settled_supports {
+            if crate::sim_maps::npc_queries() && c.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
+            for hull in c.hulls().iter() {
+                if crate::sim_maps::npc_queries() && !query.overlaps(hull.bounds) { continue; }
+                if clips(hull) { return true; }
+            }
+        }
+        if !self.dynamic.is_empty() && self.dynamic_bounds.is_some_and(|b| b.overlaps(query.bounds)) {
+            for collider in &self.dynamic {
+                if collider.bounds.is_none_or(|b| !b.overlaps(query.bounds)) { continue; }
+                if full(collider.trace_query(start, end, half, &query)) { return true; }
+            }
+        }
+        self.weapon_obstacles.iter().any(|(_, c)| c.hulls().iter().any(clips))
     }
     /// Damage traces may contact a destructible obstacle itself, but must still
     /// respect every other obstacle. Movement never supplies an exception.
     pub fn sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
-        let mut result = self.sweep_geometry(start, end, half);
+        self.sweep_except_with_navigation(start, end, half, ignore, None)
+    }
+    fn sweep_except_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
+        nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        let _census = crate::phase_census::query_sweep(self,start,end,half,1,ignore);
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::SweepExceptCalls, 1);
+        }
+        let mut result = self.sweep_geometry_with_navigation(start, end, half, nav);
         for (id, collider) in &self.weapon_obstacles {
             if Some(*id) == ignore {
                 continue;
@@ -578,9 +2113,16 @@ impl World {
     }
     /// Visible scenery can block the view without changing player or weapon collision.
     pub fn set_camera_obstacles(&mut self, obstacles: Vec<Collider>) {
+        crate::phase_census::solid_publication();
         self.camera_obstacles = obstacles;
     }
     pub fn camera_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        let _owner = crate::phase_census::owner(crate::phase_census::Owner::Camera);
+        let _census = crate::phase_census::query_sweep(self,start,end,half,3,None);
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::CameraSweepCalls, 1);
+        }
         let mut result = self.sweep(start, end, half);
         for collider in &self.camera_obstacles {
             let trace = collider.trace(start, end, half);
@@ -594,19 +2136,68 @@ impl World {
         result
     }
     pub fn set_weapon_obstacles(&mut self, obstacles: Vec<crate::combat::Target>) {
+        self.invalidate_npc_sight();
         self.weapon_obstacles = obstacles
             .into_iter()
             .map(|t| {
                 (
                     t.id,
                     Collider::from_hulls(
-                        Self::fixture(&[(t.center - t.half, t.center + t.half)]).hulls,
+                        Self::box_hulls(&[(t.center - t.half, t.center + t.half)]),
                     ),
                 )
             })
             .collect();
     }
     pub fn sweep_geometry(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.sweep_geometry_with_navigation(start, end, half, None)
+    }
+    fn sweep_geometry_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+        crate::viewer::sim_audit::sample_stack("sweep_geometry");
+        let _census = crate::phase_census::query_sweep(self,start,end,half,2,None);
+        self.npc_profile.sweep();
+        crate::sim_maps::count("world_sweeps", 1);
+        #[cfg(test)]
+        if self.legacy_dynamic_sweeps {
+            return self.sweep_geometry_legacy(start, end, half);
+        }
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::SweepGeometryCalls, 1);
+        }
+        self.sweep_dynamic(self.ledge_trace_with_navigation(start, end, half, nav), start, end, half)
+    }
+    fn sweep_dynamic(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        let dynamic = DynamicSweep {
+            colliders: &self.dynamic,
+            bounds: self.dynamic_bounds,
+            buckets: &self.dynamic_buckets,
+        };
+        let result = dynamic.sweep(result, start, end, half);
+        #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+        if !self.dynamic.is_empty()
+            && std::env::var_os("LOOKING_GLASS_HEDGE3_VERIFY").is_some()
+            && self.dynamic_bounds.is_some_and(|b| b.overlaps(SweepBounds::new(start, end, half).bounds))
+        {
+            let mut reference = self.ledge_trace(start, end, half);
+            for collider in &self.dynamic {
+                let t = collider.trace(start, end, half);
+                reference.start_solid |= t.start_solid;
+                reference.all_solid |= t.all_solid;
+                if t.fraction < reference.fraction { reference.fraction = t.fraction; reference.normal = t.normal; }
+            }
+            let bits = |t: Trace| (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid);
+            assert_eq!(bits(result), bits(reference), "dynamic per-query equality");
+            crate::sim_maps::count("dynamic_query_equal", 1);
+        }
+        result
+    }
+    #[cfg(test)]
+    pub(crate) fn sweep_geometry_legacy(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        // Independent 8de8940 dynamic loop, without the new broad phase/cache.
         let mut result = self.ledge_trace(start, end, half);
         for collider in &self.dynamic {
             let t = collider.trace(start, end, half);
@@ -621,44 +2212,136 @@ impl World {
     }
     /// Static support probes for hanging; moving/rotating entities are excluded.
     pub fn ledge_trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
-        let query = SweepBounds::new(start, end, half);
-        let mut result = Trace::default();
-        if let Some(tree) = &self.tree {
-            tree.visit(&query, &mut |index| {
-                let hull = &self.hulls[index];
-                if query.overlaps(hull.bounds) {
-                    clip_hull(hull, start, end, half, &mut result);
-                }
-            });
+        self.ledge_trace_with_navigation(start, end, half, None)
+    }
+    fn ledge_trace_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        let key = Self::query_key(start, end, half);
+        if let Some(hit) = self.query_cache.borrow().get(&key).copied() {
+            crate::sim_maps::count("static_query_hits", 1);
+            return hit;
         }
+        crate::sim_maps::count("static_queries_executed", 1);
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::LedgeTraceCalls, 1);
+        }
+        #[cfg(target_os = "vita")]
+        let mut support_hulls = 0u32;
+        let query = SweepBounds::new(start, end, half);
+        let (mut result,tested,_clipped) = nav
+            .and_then(|cache| cache.trace(&self.static_geometry, start, end, half, &query))
+            .unwrap_or_else(|| self.static_geometry.trace(start, end, half, &query));
         for c in &self.settled_supports {
-            for hull in c.hulls().iter() { clip_hull(hull, start, end, half, &mut result); }
+            // Match dynamic collision's conservative broad phase, including SKIN.
+            // Test the placement before asking a lazy template for its hulls.
+            if crate::sim_maps::npc_queries() && c.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
+            for hull in c.hulls().iter() {
+                if crate::sim_maps::npc_queries() && !query.overlaps(hull.bounds) { continue; }
+                crate::sim_maps::count("settled_hull_tests", 1);
+                #[cfg(target_os = "vita")]
+                {
+                    support_hulls += 1;
+                }
+                clip_hull(hull, start, end, half, &mut result);
+            }
+        }
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::StaticHullsTested, tested);
+            add_counter(Counter::StaticHullsClipped, _clipped);
+            add_counter(Counter::SettledHullsClipped, support_hulls);
+        }
+        self.npc_profile.hulls(tested as u64);
+        if self.query_cache_active.get() {
+            let mut cache = self.query_cache.borrow_mut();
+            // Bound scratch memory even when a large cast issues unique queries.
+            if cache.len() < 4096 { cache.insert(key, result); }
         }
         result
     }
     /// Keep movers, doors and live weapon obstacles when using an actor collision mask.
     pub fn copy_dynamic_from(&mut self, other: &Self) {
+        self.invalidate_npc_sight();
         self.dynamic.clone_from(&other.dynamic);
+        self.dynamic_bounds = other.dynamic_bounds;
+        self.dynamic_buckets = other.dynamic_buckets.clone();
         self.traversal.actor_pushes.clone_from(&other.traversal.actor_pushes);
         self.settled_supports.clone_from(&other.settled_supports);
         self.weapon_obstacles.clone_from(&other.weapon_obstacles);
         self.dynamic_liquids.clone_from(&other.dynamic_liquids);
     }
+    /// Host probe: the bits of what the world holds, and what a fixed lattice of body sweeps
+    /// around `feet` and around every dynamic collider gets back from it.
+    #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+    pub(crate) fn probe_dynamic_bits(&self, feet: Vec3) -> (Vec<u32>, Vec<u32>) {
+        let geometry: Vec<u32> = self.dynamic.iter().flat_map(Collider::geometry_bits).collect();
+        let mut sweeps = Vec::new();
+        let mut query = |start: Vec3, end: Vec3| {
+            let t = self.body_trace(start, end);
+            sweeps.push(t.fraction.to_bits());
+            sweeps.extend(t.normal.to_array().map(f32::to_bits));
+            sweeps.push(u32::from(t.start_solid));
+        };
+        let steps = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z].map(|d| d * 48.);
+        for d in steps { query(feet, feet + d); }
+        for c in &self.dynamic {
+            if let Some(b) = c.bounds {
+                let center = (b.min + b.max) * 0.5;
+                for d in steps { query(center + d, center); }
+            }
+        }
+        (geometry, sweeps)
+    }
     pub fn set_dynamic(&mut self, colliders: Vec<Collider>) {
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        {
+            let identical = colliders.len() == self.dynamic.len()
+                && colliders.iter().zip(self.dynamic.iter()).all(|(new, old)| new.probe_contents_same(old));
+            crate::sim_maps::count("mover_publish_calls", 1);
+            crate::sim_maps::count("mover_publish_colliders", colliders.len() as u64);
+            if identical {
+                crate::sim_maps::count("mover_publish_identical", 1);
+                crate::sim_maps::count("mover_publish_identical_colliders", colliders.len() as u64);
+            }
+        }
+        self.invalidate_npc_sight();
+        self.dynamic_buckets = if crate::sim_maps::dynamic_buckets() {
+            crate::sim_maps::count("dynamic_bucket_builds", 1);
+            std::sync::Arc::new(DynamicBucket::build(&colliders))
+        } else { std::sync::Arc::default() };
+        self.dynamic_bounds = colliders.iter().filter_map(|c| c.bounds).reduce(Bounds::union);
+        #[cfg(test)]
+        if let Some(publications) = &mut self.dynamic_publications {
+            publications.push(colliders.clone());
+        }
         self.dynamic = colliders;
     }
     /// Geometry a controller has permanently settled may support hanging and pull-ups.
     /// Active movers are deliberately excluded.
     pub fn set_settled_supports(&mut self, colliders: Vec<Collider>) {
+        self.invalidate_npc_sight();
         self.settled_supports = colliders;
     }
     /// Replace the brush-entity and moving liquid volumes. They add to the map's own liquids.
     pub fn set_dynamic_liquids(&mut self, liquids: Vec<Liquid>) {
         self.dynamic_liquids = liquids;
     }
+    /// True when every point of the box `[min, max]` is outside every liquid.
+    /// `liquid_at` tests a liquid's AABB before its planes, so an AABB that misses the
+    /// box proves every point of the box is outside that liquid. Dynamic liquids are not
+    /// excluded here; the caller falls back to exact per-point probes when any exist.
+    pub(crate) fn liquid_box_clear(&self, min: Vec3, max: Vec3) -> bool {
+        self.dynamic_liquids.is_empty() && self.liquids.iter().all(|(_, hull)| {
+            let b = hull.bounds;
+            min.x > b.max.x || max.x < b.min.x
+                || min.y > b.max.y || max.y < b.min.y
+                || min.z > b.max.z || max.z < b.min.z
+        })
+    }
     /// Exact convex-volume membership, including sloped liquid faces. Liquids are not solids.
-    pub fn liquid_at(&self, point: Vec3) -> i32 {
-        let map_liquid = self.liquids.iter().fold(0, |mask, (contents, hull)| {
+    pub fn liquid_at(&self, point: Vec3) -> i32 {        let map_liquid = self.liquids.iter().fold(0, |mask, (contents, hull)| {
             if point.cmpge(hull.bounds.min).all()
                 && point.cmple(hull.bounds.max).all()
                 && hull
@@ -754,8 +2437,8 @@ impl World {
         None
     }
 
-    pub fn fixture(boxes: &[(Vec3, Vec3)]) -> Self {
-        let hulls = boxes
+    fn box_hulls(boxes: &[(Vec3, Vec3)]) -> Vec<Hull> {
+        boxes
             .iter()
             .map(|&(min, max)| {
                 let mut planes = Vec::new();
@@ -776,7 +2459,12 @@ impl World {
                     bounds: Bounds { min, max },
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub fn fixture(boxes: &[(Vec3, Vec3)]) -> Self {
+        crate::phase_census::solid_publication();
+        let hulls = Self::box_hulls(boxes);
         let tree = if hulls.is_empty() {
             None
         } else {
@@ -786,7 +2474,24 @@ impl World {
             ))
         };
         Self {
+            npc_sight_cache: std::cell::RefCell::default(),
+            query_cache: std::cell::RefCell::default(),
+            query_cache_active: std::cell::Cell::new(false),
+            sight_memo: std::cell::RefCell::default(),
+            sweep_memo: std::cell::RefCell::default(),
             dynamic: Vec::new(),
+            dynamic_bounds: None,
+            dynamic_buckets: std::sync::Arc::default(),
+            flight_hint: std::cell::RefCell::new(None),
+            flight_counts: std::cell::Cell::new([0;4]),
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            flight_probe: std::cell::Cell::default(),
+            light_certificates: std::cell::RefCell::default(),
+            npc_profile: Default::default(),
+            #[cfg(test)]
+            legacy_dynamic_sweeps: false,
+            #[cfg(test)]
+            dynamic_publications: None,
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
             camera_obstacles: Vec::new(),
@@ -795,15 +2500,27 @@ impl World {
             traversal: Default::default(),
             brush_count: hulls.len(),
             patch_count: 0,
-            hulls,
-            tree,
+            static_geometry: std::sync::Arc::new(StaticGeometry::new(hulls, tree)),
+            static_source: None,
             min: Vec3::splat(-10000.),
             max: Vec3::splat(10000.),
         }
     }
     #[cfg(test)]
+    pub fn fixture_unaccelerated(boxes: &[(Vec3, Vec3)]) -> Self {
+        let hulls = Self::box_hulls(boxes);
+        let tree = if hulls.is_empty() { None } else {
+            Some(Node::build(&hulls, &mut (0..hulls.len()).collect::<Vec<_>>()))
+        };
+        let brush_count = hulls.len();
+        let mut world = Self::fixture(&[]);
+        world.static_geometry = std::sync::Arc::new(StaticGeometry::with_acceleration(hulls, tree, false));
+        world.brush_count = brush_count;
+        world
+    }
+    #[cfg(test)]
     pub fn add_liquid(&mut self, min: Vec3, max: Vec3, contents: i32, slope: Option<Plane>) {
-        let mut hull = Self::fixture(&[(min, max)]).hulls.remove(0);
+        let mut hull = Self::box_hulls(&[(min, max)]).remove(0);
         if let Some(p) = slope {
             hull.planes.push(p);
         }
@@ -812,7 +2529,7 @@ impl World {
     #[cfg(test)]
     pub fn ramp_fixture() -> Self {
         let mut world = Self::fixture(&[(vec3(-200., -300., -1000.), vec3(500., 300., 1000.))]);
-        world.hulls[0].planes.push(Plane {
+        std::sync::Arc::get_mut(&mut world.static_geometry).unwrap().hulls[0].planes.push(Plane {
             normal: vec3(-0.5, 0., 1.).normalize(),
             distance: 0.,
         });
@@ -821,12 +2538,21 @@ impl World {
 }
 
 fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace) {
+    clip_hull_impl::<false>(hull,start,end,half,result,&mut sah::Counts::default());
+}
+fn clip_hull_counted(hull:&Hull,start:Vec3,end:Vec3,half:Vec3,result:&mut Trace,counts:&mut sah::Counts) {
+    if crate::phase_census::is_active() || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) {
+        clip_hull_impl::<true>(hull,start,end,half,result,counts);
+    } else {clip_hull_impl::<false>(hull,start,end,half,result,counts);}
+}
+fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace, counts:&mut sah::Counts) {
     let mut enter = f32::NEG_INFINITY;
     let mut leave = 1.0f32;
     let mut normal = Vec3::ZERO;
     let mut starts_out = false;
     let mut ends_out = false;
     for p in &hull.planes {
+        if COUNT {counts.planes+=1;}
         let expanded = p.distance + p.normal.abs().dot(half);
         let a = p.normal.dot(start) - expanded;
         let b = p.normal.dot(end) - expanded;
@@ -869,6 +2595,7 @@ fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace
 // A thin, two-sided triangular prism. Face and edge/axis bevels describe the
 // Minkowski expansion for a box. Tessellation is an approximation of curved patches.
 fn triangle_hull(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
+    crate::sim_maps::count("triangle_hulls_built", 1);
     let cross = (b - a).cross(c - a);
     if cross.length_squared() < 1e-6 {
         return None;
@@ -922,8 +2649,349 @@ fn triangle_hull(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
     })
 }
 
+fn triangle_hull_fast(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
+    crate::sim_maps::count("triangle_hulls_built", 1);
+    let cross = (b - a).cross(c - a);
+    if cross.length_squared() < 1e-6 {
+        return None;
+    }
+    let n = cross.normalize();
+    let thickness = 0.125;
+    let points = [
+        a + n * thickness,
+        b + n * thickness,
+        c + n * thickness,
+        a - n * thickness,
+        b - n * thickness,
+        c - n * thickness,
+    ];
+    // Two faces, six axial normals, and at most seven bevels for each of four edges.
+    const MAX_PLANES: usize = 2 + 6 + 4 * 7;
+    let mut planes = [Plane { normal: Vec3::ZERO, distance: 0. }; MAX_PLANES];
+    let mut kept = 0;
+    let mut push = |normal| {
+        if planes[..kept].iter().any(|p| p.normal.dot(normal) > 0.99999) {
+            return;
+        }
+        let distance = points
+            .iter()
+            .map(|p| normal.dot(*p))
+            .fold(f32::NEG_INFINITY, f32::max);
+        planes[kept] = Plane { normal, distance };
+        kept += 1;
+    };
+    push(n);
+    push(-n);
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    for axis in axes {
+        push(axis);
+        push(-axis);
+    }
+    for edge in [b - a, c - b, a - c, n] {
+        let edge = edge.normalize();
+        let side = edge.cross(n);
+        if side.length_squared() > 1e-6 {
+            push(side.normalize());
+        }
+        for axis in axes {
+            let bevel = edge.cross(axis);
+            if bevel.length_squared() > 1e-6 {
+                let unit = bevel.normalize();
+                push(unit);
+                push(-unit);
+            }
+        }
+    }
+    let min = points.iter().copied().reduce(Vec3::min)?;
+    let max = points.iter().copied().reduce(Vec3::max)?;
+    Some(Hull {
+        planes: planes[..kept].to_vec(),
+        bounds: Bounds { min, max },
+    })
+}
+
+#[cfg(test)]
+mod dynamic_tests;
 #[cfg(test)]
 mod tests {
+    /// `mover_hull_cache` on the real movers: wchess1 lesson spikes (translation only) and the
+    /// potears1 lily pads and branch (rotating every frame). `model_from` against
+    /// `Collider::model` bit for bit over their motion, host ns per collider build split by phase,
+    /// and allocator calls per build in steady state.
+    #[test]
+    #[ignore = "requires local assets (LOOKING_GLASS_TEST_DATA)"]
+    fn mover_hull_cache_cost_on_wchess1_and_potears1() -> anyhow::Result<()> {
+        use super::*;
+        use std::time::Instant;
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&std::env::var("LOOKING_GLASS_TEST_DATA")?))?;
+        let wobble = |a: Vec3| Quat::from_rotation_z(a.y.to_radians()) * Quat::from_rotation_y(a.x.to_radians())
+            * Quat::from_rotation_x(a.z.to_radians());
+        type PoseFn = fn(Vec3, u32, &dyn Fn(Vec3) -> Quat) -> (Vec3, Quat);
+        let spike: PoseFn = |start, k, _| (start - Vec3::Z * ((k % 193) as f32 * 0.5), Quat::IDENTITY);
+        let pool: PoseFn = |base, k, rot| {
+            let r = rot(vec3(2., 10., 2.) * (k as f32 * 0.05 * std::f32::consts::TAU / 5.).sin());
+            (base + r * vec3(16., -8., 4.), r)
+        };
+        let cases: [(&str, fn(&str) -> bool, PoseFn, bool); 2] = [
+            ("wchess1", |n| n.starts_with("bsspike") || n.starts_with("knspike"), spike, false),
+            ("potears1", |n| matches!(n, "woblily1obj" | "woblily2obj" | "swingingbranchobj"), pool, true),
+        ];
+        for (name, pick, pose, solids_only) in cases {
+            let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let origin_of = |e: &std::collections::BTreeMap<String, String>| e.get("origin").map(|o| {
+                let v: Vec<f32> = o.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                Vec3::new(v[0], v[1], v[2])
+            });
+            let mut movers = Vec::new();
+            for e in &map.entities {
+                let Some(target) = e.get("targetname") else { continue };
+                if !pick(target) || !e.contains_key("model") { continue; }
+                let start = map.entities.iter().find(|s| s.get("targetname") == Some(&format!("{target}_start")))
+                    .and_then(origin_of).or_else(|| origin_of(e)).unwrap_or(Vec3::ZERO);
+                movers.push((e["model"].trim_start_matches('*').parse::<usize>()?, start));
+            }
+            assert!(!movers.is_empty(), "{name}");
+            const STEPS: u32 = 400;
+            let masks: &[bool] = if solids_only { &[true] } else { &[true, false] };
+            let (mut old_ns, mut new_ns, mut vert_ns, mut edge_ns, mut transformed_ns) = (0u128, 0u128, 0u128, 0u128, 0u128);
+            let (mut colliders, mut brushes, mut planes, mut corners, mut compared) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut old_alloc, mut new_alloc) = (0u64, 0u64);
+            for &(model, start) in &movers {
+                for &solids in masks {
+                    colliders += 1;
+                    let mut slot = None;
+                    // Exactness over the motion, with the previous collider held as the world holds it.
+                    let mut held = None;
+                    for k in 0..STEPS {
+                        let (at, r) = pose(start, k, &wobble);
+                        let a = Collider::model(&map, model, at, r, solids)?;
+                        let b = Collider::model_from(&map, model, at, r, solids, &mut slot)?;
+                        assert_eq!(a.geometry_bits(), b.geometry_bits(), "{name} model {model}");
+                        held = Some(b);
+                        compared += 1;
+                    }
+                    let (at, r) = pose(start, STEPS + 7, &wobble);
+                    crate::kernel_alloc::heap_begin();
+                    let _ = Collider::model(&map, model, at, r, solids)?;
+                    old_alloc += crate::kernel_alloc::heap_finish()[4];
+                    crate::kernel_alloc::heap_begin();
+                    held = Some(Collider::model_from(&map, model, at, r, solids, &mut slot)?);
+                    new_alloc += crate::kernel_alloc::heap_finish()[4];
+                    let t = Instant::now();
+                    for k in 0..STEPS {
+                        let (at, r) = pose(start, k, &wobble);
+                        held = Some(std::hint::black_box(Collider::model(&map, model, at, r, solids)?));
+                    }
+                    old_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    for k in 0..STEPS {
+                        let (at, r) = pose(start, k, &wobble);
+                        held = Some(std::hint::black_box(Collider::model_from(&map, model, at, r, solids, &mut slot)?));
+                    }
+                    new_ns += t.elapsed().as_nanos();
+                    drop(held);
+                    for i in map.models[model].brushes.clone() {
+                        let brush = &map.brushes[i];
+                        if solids && map.shaders[brush.shader].contents & PLAYER_MASK == 0 { continue; }
+                        let source = map.side_planes[brush.sides.clone()].iter().map(|&p| map.planes[p]).collect::<Vec<_>>();
+                        let vertices = local_vertices(&source)?;
+                        brushes += 1;
+                        planes += source.len() as u64;
+                        corners += vertices.len() as u64;
+                        let t = Instant::now();
+                        for _ in 0..STEPS { std::hint::black_box(local_vertices(std::hint::black_box(&source))?); }
+                        vert_ns += t.elapsed().as_nanos();
+                        let t = Instant::now();
+                        for k in 0..STEPS { std::hint::black_box(hull_edges(&source, std::hint::black_box(&vertices), pose(start, k, &wobble).1)); }
+                        edge_ns += t.elapsed().as_nanos();
+                        let t = Instant::now();
+                        for k in 0..STEPS {
+                            let (at, r) = pose(start, k, &wobble);
+                            std::hint::black_box(Hull::transformed(std::hint::black_box(&source), at, r)?);
+                        }
+                        transformed_ns += t.elapsed().as_nanos();
+                    }
+                }
+            }
+            let per = |ns: u128| (ns as f64 / (colliders * u64::from(STEPS)) as f64).round();
+            println!("MOVER_HULL_BENCH {}", serde_json::json!({
+                "map": name, "movers": movers.len(), "colliders": colliders, "steps": STEPS,
+                "colliders_compared_bit_exact": compared,
+                "brushes_per_collider": brushes as f64 / colliders as f64,
+                "planes_per_brush": planes as f64 / brushes as f64, "corners_per_brush": corners as f64 / brushes as f64,
+                "collider_model_ns": per(old_ns), "model_from_ns": per(new_ns),
+                "phase_vertices_ns": per(vert_ns), "phase_edges_ns": per(edge_ns),
+                "phase_transform_rest_ns": per(transformed_ns.saturating_sub(vert_ns + edge_ns)),
+                "phase_outside_hulls_ns": per(old_ns.saturating_sub(transformed_ns)),
+                "allocator_calls_per_collider_model": old_alloc as f64 / colliders as f64,
+                "allocator_calls_per_model_from": new_alloc as f64 / colliders as f64,
+            }));
+        }
+        Ok(())
+    }
+    #[test]
+    fn acoustic_view_preserves_trace_bits_across_republication() {
+        use super::*;
+
+        let triangle = model_shape::Template::triangles(&[[
+            vec3(-22., -12., 0.),
+            vec3(22., -12., 0.),
+            vec3(0., 20., 0.),
+        ]]);
+        let mut seed = 0x5920_AF41u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10000) as f32 / 10000.
+        };
+        let mut rays = vec![
+            (vec3(-60., 0., 100.), vec3(-60., 0., -10.)), // settled
+            (vec3(0., 28., 100.), vec3(0., 28., -10.)),   // leaf
+            (vec3(60., 0., 100.), vec3(60., 0., -10.)),   // weapon
+            (vec3(60., 0., 45.), vec3(60., 0., 46.)),     // all solid
+            (vec3(0., 500., 10.), vec3(0., 501., 10.)),   // miss
+        ];
+        for _ in 0..4096 {
+            let a = vec3(next() * 240. - 120., next() * 200. - 100., next() * 140. - 40.);
+            let b = a + vec3(next() * 240. - 120., next() * 200. - 100., next() * 140. - 70.);
+            rays.push((a, b));
+        }
+
+        for sah in [false, true] {
+            set_sah_enabled_for_test(Some(sah));
+            for candidates in [false, true] {
+                crate::sim_maps::with_r2_switches([candidates, false, false], || {
+                    crate::sim_maps::with_test_switches([false, false, candidates, false], || {
+                        let mut world = World::fixture(&[(vec3(-100., -80., -25.), vec3(100., 80., 0.))]);
+                        let settled = triangle.at(vec3(-60., 0., 30.), Quat::IDENTITY);
+                        let leaf = triangle.at(vec3(0., 28., 37.), Quat::from_rotation_z(0.4));
+                        world.set_settled_supports(vec![settled.clone()]);
+                        let weapon = crate::combat::Target { id: 7, center: vec3(60., 0., 45.), half: Vec3::splat(8.) };
+                        world.set_weapon_obstacles(vec![weapon]);
+                        // Rotated leaf patches, brush clips, and a moving boulder,
+                        // in the same publication order used by Pool of Tears.
+                        world.set_dynamic(vec![
+                            triangle.at(vec3(0., -30., 24.), Quat::from_rotation_z(-0.6)),
+                            leaf.clone(),
+                            Collider::box_bounds(vec3(-12., -12., 0.), vec3(12., 12., 16.)),
+                            Collider::box_bounds(vec3(30., 15., 0.), vec3(48., 48., 38.)),
+                            Collider::box_bounds(vec3(50., 15., 0.), vec3(80., 36., 22.)),
+                        ]);
+                        if crate::sim_maps::dynamic_buckets() {
+                            assert_eq!(world.dynamic_buckets.len(), 2);
+                        }
+                        let view = world.acoustic_view();
+                        assert_eq!(view.acoustic_scene_key(), world.acoustic_scene_key());
+                        assert!(settled.placement_pending() && leaf.placement_pending());
+                        let mut captured = Vec::with_capacity(rays.len());
+                        for &(a, b) in &rays {
+                            let trace = sight_log::bits(view.sweep(a, b));
+                            assert_eq!(trace, sight_log::bits(world.sweep(a, b, Vec3::ZERO)), "ray {a} -> {b}");
+                            captured.push(trace);
+                        }
+                        assert!(!settled.placement_pending() && !leaf.placement_pending());
+                        assert!(captured[0..3].iter().all(|trace| f32::from_bits(trace.0) < 0.75));
+                        assert!(captured[3].2 && captured[3].3);
+                        assert_eq!(captured[4], sight_log::bits(Trace::default()));
+
+                        world.set_dynamic(vec![triangle.at(vec3(0., 28., 90.), Quat::IDENTITY)]);
+                        world.set_settled_supports(Vec::new());
+                        world.set_weapon_obstacles(Vec::new());
+                        let later = world.acoustic_view();
+                        drop(world);
+                        for (&(a, b), expected) in rays.iter().zip(&captured) {
+                            assert_eq!(sight_log::bits(view.sweep(a, b)), *expected);
+                        }
+                        for (i, &(a, b)) in rays[..3].iter().enumerate() {
+                            assert_ne!(sight_log::bits(later.sweep(a, b)), captured[i]);
+                        }
+                    });
+                });
+            }
+        }
+        set_sah_enabled_for_test(None);
+    }
+
+    #[test]
+    fn flight_witness_does_not_cache_mutable_geometry() {
+        use super::*;
+        let mut world=World::fixture(&[]);
+        let a=Vec3::ZERO; let b=Vec3::X*100.; let h=Vec3::splat(2.);
+        assert!(!world.flight_blocked(a,b,h));
+        world.set_dynamic(vec![Collider::box_bounds(vec3(40.,-20.,-20.),vec3(60.,20.,20.))]);
+        assert!(world.flight_blocked(a,b,h));
+        world.set_dynamic(vec![]);
+        assert!(!world.flight_blocked(a,b,h));
+        world.set_settled_supports(vec![Collider::box_bounds(vec3(40.,-20.,-20.),vec3(60.,20.,20.))]);
+        assert!(world.flight_blocked(a,b,h));
+        world.set_settled_supports(vec![]);
+        world.set_weapon_obstacles(vec![crate::combat::Target{id:1,center:Vec3::X*50.,half:Vec3::splat(10.)}]);
+        assert!(world.flight_blocked(a,b,h));
+        world.set_weapon_obstacles(vec![]);
+        assert!(!world.flight_blocked(a,b,h));
+    }
+    #[test]
+    fn liquid_box_clear_proves_all_five_probes_without_touching_liquid_at() {
+        use super::*;
+        let mut world=World::fixture(&[(vec3(-400.,-400.,-50.),vec3(400.,400.,0.))]);
+        world.add_liquid(vec3(100.,-100.,-100.),vec3(200.,100.,150.),8,None);
+        let shift=Vec3::Z*24.;
+        let mut proved=0;
+        for x in [-500.,0.,50.,99.9,100.,150.,200.,260.,400.] {
+            for z in [-60.,0.,40.,160.] {
+                let a=vec3(x,-150.,z);let b=a+vec3(160.,300.,0.);
+                let clear=world.liquid_box_clear(a.min(b)-shift,a.max(b)-shift);
+                let probes=(0..=4).all(|i| world.liquid_at(a.lerp(b,i as f32/4.)-shift)==0);
+                assert!(!clear||probes,"box certificate skipped a liquid probe at {a} {b} {z}");
+                proved+=u64::from(clear);
+            }
+        }
+        assert!(proved>10,"exercise real box certificates: {proved}");
+        assert!(!world.liquid_box_clear(vec3(120.,0.,0.),vec3(180.,10.,10.)));
+        assert!(!world.liquid_box_clear(vec3(150.,-10.,150.),vec3(160.,10.,170.)));
+        assert!(world.liquid_box_clear(vec3(-500.,-500.,-500.),vec3(-450.,-450.,-450.)));
+        world.set_dynamic_liquids(vec![Liquid{contents:8,volume:Collider::box_bounds(vec3(-900.,-900.,-900.),vec3(-800.,-800.,-800.))}]);
+        assert!(!world.liquid_box_clear(vec3(-500.,-500.,-500.),vec3(-450.,-450.,-450.)),
+            "dynamic liquids must fall back to exact probes");
+    }
+    #[test]
+    fn sweep_blocked_answers_as_the_full_sweep_on_every_kind_of_geometry() {
+        use super::*;
+        for sah in [false, true] {
+            set_sah_enabled_for_test(Some(sah));
+            let mut boxes = vec![(vec3(-400., -400., -40.), vec3(400., 400., 0.))];
+            for i in 0..24 {
+                let x = (i % 6) as f32 * 120. - 300.;
+                let y = (i / 6) as f32 * 150. - 260.;
+                boxes.push((vec3(x, y, 0.), vec3(x + 30. + (i % 5) as f32 * 9., y + 25., 40. + (i % 7) as f32 * 30.)));
+            }
+            let mut world = World::fixture(&boxes);
+            let geometry=std::sync::Arc::get_mut(&mut world.static_geometry).unwrap();
+            geometry.flight_grid=flight_grid::FlightGrid::build(&geometry.hulls);
+            world.set_settled_supports(vec![Collider::box_bounds(vec3(-50., 300., 0.), vec3(50., 340., 90.))]);
+            world.set_dynamic(vec![Collider::box_bounds(vec3(200., -50., 0.), vec3(230., 50., 150.))]);
+            world.set_weapon_obstacles(vec![crate::combat::Target { id: 9, center: vec3(-200., 100., 60.), half: Vec3::splat(20.) }]);
+            let mut seed = 0x2545_F491u32;
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed % 10_000) as f32 / 10_000. };
+            let (mut checked, mut blocked) = (0, 0);
+            for _ in 0..4000 {
+                let a = vec3(next() * 900. - 450., next() * 900. - 450., next() * 240. - 20.);
+                let b = a + vec3(next() * 400. - 200., next() * 400. - 200., next() * 160. - 80.);
+                let half = [Vec3::ZERO, Vec3::splat(0.5), Vec3::splat(8.), Vec3::splat(32.), vec3(24., 24., 40.)][(next() * 5.) as usize % 5];
+                let t = world.sweep(a, b, half);
+                let full = t.start_solid || t.fraction < 1.;
+                assert_eq!(crate::sim_maps::with_sweep_blocked(true, || world.sweep_blocked(a, b, half)), full, "{a} {b} {half} sah={sah}");
+                assert_eq!(crate::sim_maps::with_sweep_any(true, || world.sweep_blocked(a, b, half)), full, "unordered {a} {b} {half} sah={sah}");
+                assert_eq!(world.sweep_blocked(a, b, half), full);
+                assert_eq!(world.flight_blocked(a,b,half),full);
+                assert_eq!(world.flight_blocked(a,b,half),full);
+                checked += 1; blocked += usize::from(full);
+            }
+            assert!(blocked > 500 && checked - blocked > 500, "both answers are exercised: {blocked} of {checked}");
+        }
+        set_sah_enabled_for_test(None);
+    }
     #[test]
     fn trigger_probe_is_inside_a_brush_in_a_disconnected_volume() {
         let world = super::World::fixture(&[
@@ -936,7 +3004,7 @@ mod tests {
                 super::Vec3::new(100., 10., 10.),
             ),
         ]);
-        let collider = super::Collider::from_hulls(world.hulls);
+        let collider = super::Collider::from_hulls(std::sync::Arc::try_unwrap(world.static_geometry).unwrap().hulls.clone());
         assert!(!collider.contains(super::Vec3::ZERO));
         assert!(collider.contains(collider.interior_point().unwrap()));
     }
@@ -983,8 +3051,7 @@ mod tests {
         // Synthetic floor and oblique wall, reproducing the rounded tangent
         // contact encountered beside a school entrance pillar. No game assets.
         let mut world = World::fixture(&[(vec3(-2200., 1400., -600.), vec3(-1300., 2400., -512.))]);
-        let mut wall = World::fixture(&[(vec3(-1800., 1800., -600.), vec3(-1400., 2200., 0.))])
-            .hulls
+        let mut wall = World::box_hulls(&[(vec3(-1800., 1800., -600.), vec3(-1400., 2200., 0.))])
             .remove(0);
         wall.planes.push(Plane {
             normal: vec3(-0.65079135, 0.7592566, 0.),
@@ -1011,7 +3078,7 @@ mod tests {
         let source = World::fixture(&[(vec3(-4., -40., -4.), vec3(52., 40., 480.))]);
         for degrees in [0.1875_f32, 22.5, 45., -45.] {
             let hull = Hull::transformed(
-                &source.hulls[0].planes,
+                &source.static_geometry.hulls[0].planes,
                 vec3(100., 3000., 64.),
                 Quat::from_rotation_y(degrees.to_radians()),
             )
@@ -1136,3 +3203,393 @@ mod tests {
 
 #[cfg(test)]
 mod performance_tests;
+
+#[cfg(test)]
+mod sim_query_tests {
+    use super::*;
+    fn bits(t: Trace) -> [u32; 6] {
+        [t.fraction.to_bits(), t.normal.x.to_bits(), t.normal.y.to_bits(), t.normal.z.to_bits(), t.start_solid as u32, t.all_solid as u32]
+    }
+    #[test]
+    fn settled_pruning_and_scoped_reuse_keep_exact_traces_and_invalidate() {
+        let mut world = World::fixture(&[(vec3(-200., -200., -20.), vec3(200., 200., 0.))]);
+        world.set_settled_supports((-8..=8).map(|x| Collider::box_bounds(vec3(x as f32 * 100., -30., 20.), vec3(x as f32 * 100. + 40., 30., 60.))).collect());
+        let mut probes = Vec::new();
+        for x in -30..=30 {
+            for delta in [Vec3::ZERO, Vec3::Z * 200., vec3(150., -80., 120.)] {
+                for half in [Vec3::ZERO, Vec3::ONE, PLAYER_HALF] {
+                    let at = vec3(x as f32 * 15. + SKIN, -0., 60. + SKIN);
+                    probes.push((at + delta, at - delta, half));
+                }
+            }
+        }
+        let reference = crate::sim_maps::with_test_switches([false; 4], || probes.iter().map(|&(a,b,h)| bits(world.ledge_trace(a,b,h))).collect::<Vec<_>>());
+        crate::sim_maps::with_test_switches([false,false,true,false], || {
+            world.with_npc_queries(|| {
+                for ((a,b,h), expected) in probes.iter().copied().zip(reference) {
+                    assert_eq!(bits(world.ledge_trace(a,b,h)), expected);
+                    assert_eq!(bits(world.ledge_trace(a,b,h)), expected);
+                }
+                assert_eq!(world.query_cache.borrow().len(), probes.len());
+            });
+            assert!(world.query_cache.borrow().is_empty());
+            assert!(!world.query_cache_active.get());
+            let high = vec3(20.,0.,100.); let low = vec3(20.,0.,10.);
+            assert!(world.with_npc_queries(|| world.ledge_trace(high,low,Vec3::ZERO)).fraction < 1.);
+            world.set_settled_supports(Vec::new());
+            assert_eq!(world.with_npc_queries(|| world.ledge_trace(high,low,Vec3::ZERO)).fraction, 1.);
+        });
+    }
+    #[test]
+    fn scoped_query_scratch_retains_capacity_and_clears_on_unwind() {
+        crate::sim_maps::with_test_switches([false, false, true, false], || {
+            let world = World::fixture(&[]);
+            world.with_npc_queries(|| {
+                for i in 0..5000 {
+                    world.ledge_trace(Vec3::X * i as f32, Vec3::ZERO, Vec3::ZERO);
+                }
+                assert_eq!(world.query_cache.borrow().len(), 4096);
+                world.with_npc_queries(|| assert_eq!(world.query_cache.borrow().len(), 4096));
+            });
+            let capacity = world.query_cache.borrow().capacity();
+            assert!(capacity >= 4096);
+            for _ in 0..3 {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    world.with_npc_queries(|| {
+                        assert!(world.query_cache.borrow().is_empty());
+                        world.ledge_trace(Vec3::ZERO, Vec3::Z, Vec3::ZERO);
+                        panic!("exercise scope cleanup");
+                    });
+                }));
+                assert!(result.is_err());
+                assert!(!world.query_cache_active.get());
+                assert!(world.query_cache.borrow().is_empty());
+                assert_eq!(world.query_cache.borrow().capacity(), capacity);
+            }
+            world.ledge_trace(Vec3::ZERO, Vec3::Z, Vec3::ZERO);
+            assert!(world.query_cache.borrow().is_empty());
+        });
+    }
+    #[test]
+    fn distant_settled_template_stays_lazy() {
+        let t = model_shape::Template::triangles(&[[Vec3::ZERO, Vec3::X * 30., Vec3::Y * 30.]]);
+        let c = t.at(Vec3::splat(2000.), Quat::IDENTITY);
+        let mut world = World::fixture(&[]);
+        world.set_settled_supports(vec![c.clone()]);
+        crate::sim_maps::with_test_switches([false,false,true,false], || {
+            assert_eq!(world.ledge_trace(Vec3::ZERO,Vec3::Z,PLAYER_HALF).fraction, 1.);
+            assert!(c.lazy.as_ref().unwrap().pending());
+        });
+    }
+}
+
+/// Test recorder: every `sight_sweep` call with its returned trace and an
+/// independent uncached sweep of the same query at the same moment.
+#[cfg(test)]
+pub(crate) mod sight_log {
+    use super::Trace;
+    pub(crate) type Bits = (u32, [u32; 3], bool, bool);
+    pub(crate) fn bits(t: Trace) -> Bits {
+        (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid)
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Record { pub key: [u32; 9], pub returned: Bits, pub fresh: Bits }
+    thread_local! { static LOG: std::cell::RefCell<Option<Vec<Record>>> = const { std::cell::RefCell::new(None) }; }
+    pub(super) fn record(key: [u32; 9], returned: Trace, fresh: impl FnOnce() -> Trace) {
+        if LOG.with(|l| l.borrow().is_none()) { return; }
+        let record = Record { key, returned: bits(returned), fresh: bits(fresh()) };
+        LOG.with(|l| l.borrow_mut().as_mut().unwrap().push(record));
+    }
+    pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<Record>) {
+        let outer = LOG.with(|l| l.borrow_mut().replace(Vec::new()));
+        let value = run();
+        let log = LOG.with(|l| std::mem::replace(&mut *l.borrow_mut(), outer)).unwrap();
+        (value, log)
+    }
+}
+
+#[cfg(test)]
+mod sight_reuse_tests {
+    use super::*;
+    use super::sight_log::bits;
+    const HALF_SIGHT: Vec3 = Vec3::splat(0.5);
+    fn wall() -> Collider { Collider::fixture(vec3(40., -10., -10.), vec3(50., 10., 10.)) }
+    #[test]
+    fn flag_off_never_opens_a_scope_or_stores_a_trace() {
+        crate::sim_maps::with_sight_query_reuse(false, || {
+            let world = World::fixture(&[]);
+            world.with_sight_reuse(|| {
+                for _ in 0..3 { world.sight_sweep(Vec3::ZERO, Vec3::X * 100., HALF_SIGHT); }
+                assert_eq!(world.sight_memo_state(), (false, 0, 0));
+            });
+        });
+    }
+    fn memo_world() -> World {
+        let mut world = World::fixture(&[(vec3(60., -10., -10.), vec3(70., 10., 10.))]);
+        world.set_dynamic(vec![Collider::fixture(vec3(20., 5., -10.), vec3(30., 15., 10.))]);
+        world
+    }
+    #[test]
+    fn sweep_memo_is_off_by_default_and_never_opens() {
+        let world = memo_world();
+        assert!(!crate::sim_maps::sweep_memo() || std::env::var_os("LOOKING_GLASS_TEST_SWEEP_MEMO").is_some());
+        crate::sim_maps::with_sweep_memo(false, || {
+            let _scope = world.sweep_memo_scope();
+            for _ in 0..3 { world.sweep(Vec3::ZERO, Vec3::X * 100., HALF_SIGHT); }
+            assert_eq!(world.sweep_memo_counts(), (false, 0, 0));
+        });
+    }
+    #[test]
+    fn sweep_memo_repeats_are_bit_identical_and_keys_are_exact_bits() {
+        crate::sim_maps::with_sweep_memo(true, || {
+            let world = memo_world();
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            let expected = bits(world.sweep(start, end, HALF_SIGHT));
+            assert_eq!(world.sweep_memo_counts(), (false, 0, 0), "no scope, no memo");
+            let different = [
+                (vec3(-0., 0., 0.), end, HALF_SIGHT),
+                (start, vec3(f32::from_bits(100f32.to_bits() + 1), 0., 0.), HALF_SIGHT),
+                (start, end, Vec3::splat(0.25)),
+                (start, Vec3::Y * 100., HALF_SIGHT),
+            ];
+            {
+                let _scope = world.sweep_memo_scope();
+                for _ in 0..6 { assert_eq!(bits(world.sweep(start, end, HALF_SIGHT)), expected); }
+                assert_eq!(world.sweep_memo_counts(), (true, 5, 1));
+                // A one-ulp end, -0.0 and a different extent are different questions.
+                for (a, b, h) in different {
+                    let plain = bits(world.sweep_except(a, b, h, None));
+                    assert_eq!(bits(world.sweep(a, b, h)), plain);
+                }
+                assert_eq!(world.sweep_memo_counts(), (true, 5, 5));
+            }
+            assert_eq!(world.sweep_memo_counts(), (false, 5, 5));
+            assert_eq!(bits(world.sweep(start, end, HALF_SIGHT)), expected);
+            assert_eq!(world.sweep_memo_counts(), (false, 5, 5), "closed again");
+        });
+    }
+    #[test]
+    fn sweep_memo_forgets_between_scopes_and_after_every_mutation() {
+        crate::sim_maps::with_sweep_memo(true, || {
+            let mut world = World::fixture(&[]);
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            let probe = |w: &World| {
+                let _scope = w.sweep_memo_scope();
+                let first = bits(w.sweep(start, end, HALF_SIGHT));
+                assert_eq!(bits(w.sweep(start, end, HALF_SIGHT)), first);
+                first
+            };
+            let open = probe(&world);
+            let (_, hits, misses) = world.sweep_memo_counts();
+            assert_eq!(probe(&world), open);
+            assert_eq!(world.sweep_memo_counts(), (false, hits + 1, misses + 1), "a new scope starts empty");
+            let check = |w: &World, blocked: bool| {
+                let got = probe(w);
+                let plain = bits(w.sweep_except(start, end, HALF_SIGHT, None));
+                assert_eq!(got, plain);
+                assert_eq!(got != open, blocked);
+            };
+            world.set_dynamic(vec![wall()]); check(&world, true);
+            world.set_dynamic(vec![]); check(&world, false);
+            world.set_settled_supports(vec![wall()]); check(&world, true);
+            world.set_settled_supports(vec![]); check(&world, false);
+            world.set_weapon_obstacles(vec![crate::combat::Target { id: 7, center: Vec3::X * 45., half: Vec3::splat(5.) }]);
+            check(&world, true);
+            world.set_weapon_obstacles(vec![]); check(&world, false);
+        });
+    }
+    #[test]
+    fn sweep_memo_nested_scope_shares_the_outer_and_only_the_outer_closes() {
+        crate::sim_maps::with_sweep_memo(true, || {
+            let world = memo_world();
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            let _outer = world.sweep_memo_scope();
+            world.sweep(start, end, HALF_SIGHT);
+            {
+                let _inner = world.sweep_memo_scope();
+                world.sweep(start, end, HALF_SIGHT);
+            }
+            assert_eq!(world.sweep_memo_counts(), (true, 1, 1), "still open, still known");
+            world.sweep(start, end, HALF_SIGHT);
+            assert_eq!(world.sweep_memo_counts(), (true, 2, 1));
+        });
+    }
+    #[test]
+    fn sweep_memo_collisions_only_cost_a_miss_and_the_generation_wrap_is_clean() {
+        crate::sim_maps::with_sweep_memo(true, || {
+            let world = memo_world();
+            let end = Vec3::X * 100.;
+            // More different questions than slots: each answer is still the plain answer.
+            let _scope = world.sweep_memo_scope();
+            for round in 0..2 {
+                for i in 0..(SWEEP_MEMO_SLOTS as u32 * 3) {
+                    let start = vec3(0., 0., i as f32 * 0.25);
+                    let plain = bits(world.sweep_except(start, end, HALF_SIGHT, None));
+                    assert_eq!(bits(world.sweep(start, end, HALF_SIGHT)), plain, "round {round} query {i}");
+                }
+            }
+            drop(_scope);
+            // A new world's first scope is generation 1, the same number the wrap lands on, so an
+            // entry from it would read as current if the wrap kept the table.
+            let world = memo_world();
+            let start = Vec3::ZERO;
+            { let _scope = world.sweep_memo_scope(); world.sweep(start, end, HALF_SIGHT); }
+            assert_eq!(world.sweep_memo.borrow().generation, 1);
+            world.sweep_memo.borrow_mut().generation = u32::MAX;
+            let (_, _, misses) = world.sweep_memo_counts();
+            let _scope = world.sweep_memo_scope();
+            assert_eq!(world.sweep_memo.borrow().generation, 1, "zero is what a new slot holds");
+            assert_eq!(bits(world.sweep(start, end, HALF_SIGHT)), bits(world.sweep_except(start, end, HALF_SIGHT, None)));
+            assert_eq!(world.sweep_memo_counts().2, misses + 1, "nothing survives the wrap");
+        });
+    }
+    #[test]
+    fn repeats_inside_a_scope_are_bit_identical_and_keys_are_exact_bits() {
+        crate::sim_maps::with_sight_query_reuse(true, || {
+            let mut world = World::fixture(&[(vec3(60., -10., -10.), vec3(70., 10., 10.))]);
+            world.set_dynamic(vec![Collider::fixture(vec3(20., 5., -10.), vec3(30., 15., 10.))]);
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            let expected = bits(world.sweep(start, end, HALF_SIGHT));
+            assert!(world.sweep(start, end, HALF_SIGHT).fraction < 1.);
+            world.with_sight_reuse(|| {
+                for _ in 0..5 { assert_eq!(bits(world.sight_sweep(start, end, HALF_SIGHT)), expected); }
+                assert_eq!(world.sight_memo_state(), (true, 1, 4));
+                // -0.0, a one-ulp end and a different extent are different queries.
+                world.sight_sweep(vec3(-0., 0., 0.), end, HALF_SIGHT);
+                world.sight_sweep(start, vec3(f32::from_bits(100f32.to_bits() + 1), 0., 0.), HALF_SIGHT);
+                world.sight_sweep(start, end, Vec3::splat(0.25));
+                assert_eq!(world.sight_memo_state(), (true, 4, 4));
+            });
+            assert_eq!(world.sight_memo_state(), (false, 0, 4));
+        });
+    }
+    #[test]
+    fn every_solid_mutation_between_identical_queries_yields_the_new_trace() {
+        crate::sim_maps::with_sight_query_reuse(true, || {
+            let mut world = World::fixture(&[]);
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            // Query twice in a scope (second is a hit), mutate, then repeat.
+            let probe = |w: &World| w.with_sight_reuse(|| {
+                let first = bits(w.sight_sweep(start, end, HALF_SIGHT));
+                assert_eq!(bits(w.sight_sweep(start, end, HALF_SIGHT)), first);
+                first
+            });
+            let open = probe(&world);
+            assert_eq!(open, bits(Trace::default()));
+            let check = |w: &World, blocked: bool| {
+                assert_eq!(w.sight_memo_state().1, 0, "no entry survives a scope or a mutation");
+                let got = probe(w);
+                assert_eq!(got, bits(w.sweep(start, end, HALF_SIGHT)));
+                assert_eq!(got != open, blocked);
+            };
+            world.set_dynamic(vec![wall()]); check(&world, true);
+            world.set_dynamic(vec![]); check(&world, false);
+            world.set_settled_supports(vec![wall()]); check(&world, true);
+            world.set_settled_supports(vec![]); check(&world, false);
+            world.set_weapon_obstacles(vec![crate::combat::Target { id: 7, center: Vec3::X * 45., half: Vec3::splat(5.) }]);
+            check(&world, true);
+            world.set_weapon_obstacles(vec![]); check(&world, false);
+            let mut blocker = World::fixture(&[]);
+            blocker.set_dynamic(vec![wall()]);
+            world.copy_dynamic_from(&blocker); check(&world, true);
+            world.copy_dynamic_from(&World::fixture(&[])); check(&world, false);
+        });
+    }
+    #[test]
+    fn invalidation_clears_entries_even_if_a_mutation_could_follow_a_query() {
+        // Not reachable through the public API (a scope borrows the world); this
+        // drives the private state directly to prove the second line of defence.
+        crate::sim_maps::with_sight_query_reuse(true, || {
+            let mut world = World::fixture(&[]);
+            let (start, end) = (Vec3::ZERO, Vec3::X * 100.);
+            world.sight_memo.get_mut().active = true;
+            assert_eq!(world.sight_sweep(start, end, HALF_SIGHT).fraction, 1.);
+            assert_eq!(world.sight_memo_state().1, 1);
+            world.set_dynamic(vec![wall()]);
+            assert_eq!(world.sight_memo_state().1, 0);
+            assert!(world.sight_sweep(start, end, HALF_SIGHT).fraction < 1.);
+            for mutate in [
+                (|w: &mut World| w.set_settled_supports(vec![])) as fn(&mut World),
+                |w| w.set_weapon_obstacles(vec![]),
+                |w| w.copy_dynamic_from(&World::fixture(&[])),
+                |w| w.set_dynamic(vec![]),
+            ] {
+                world.sight_sweep(start, end, HALF_SIGHT);
+                assert_eq!(world.sight_memo_state().1, 1);
+                mutate(&mut world);
+                assert_eq!(world.sight_memo_state().1, 0);
+            }
+        });
+    }
+    #[test]
+    fn capacity_is_bounded_nesting_shares_and_unwinding_resets() {
+        crate::sim_maps::with_sight_query_reuse(true, || {
+            let world = World::fixture(&[(vec3(60., -10., -10.), vec3(70., 10., 10.))]);
+            let end = Vec3::X * 100.;
+            world.with_sight_reuse(|| {
+                for n in 0..100 {
+                    let start = Vec3::Z * n as f32;
+                    assert_eq!(bits(world.sight_sweep(start, end, HALF_SIGHT)), bits(world.sweep(start, end, HALF_SIGHT)));
+                }
+                assert_eq!(world.sight_memo_state().1, SIGHT_MEMO_ENTRIES);
+                assert_eq!(world.sight_memo.borrow().entries.capacity(), SIGHT_MEMO_ENTRIES);
+                // Past the cap, queries are still exact and simply not stored.
+                let late = Vec3::Z * 99.;
+                assert_eq!(bits(world.sight_sweep(late, end, HALF_SIGHT)), bits(world.sweep(late, end, HALF_SIGHT)));
+                world.with_sight_reuse(|| assert_eq!(world.sight_memo_state().1, SIGHT_MEMO_ENTRIES));
+                assert_eq!(world.sight_memo_state().0, true);
+            });
+            assert_eq!(world.sight_memo_state().1, 0);
+            assert_eq!(world.sight_memo.borrow().entries.capacity(), SIGHT_MEMO_ENTRIES);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.with_sight_reuse(|| {
+                world.sight_sweep(Vec3::ZERO, end, HALF_SIGHT);
+                panic!("unwind through the scope");
+            })));
+            assert!(unwound.is_err());
+            assert_eq!(world.sight_memo_state().0, false);
+            assert_eq!(world.sight_memo_state().1, 0);
+        });
+    }
+}
+
+#[cfg(test)]
+mod npc_sight_tests {
+    use super::*;
+    fn bits(t: Trace) -> (u32, [u32; 3], bool, bool) {
+        (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid)
+    }
+    #[test]
+    fn full_trace_cache_is_bounded_exact_and_invalidated_by_every_solid_publication() {
+        crate::sim_maps::with_think_switches([false, true, false], || {
+            let mut world = World::fixture(&[]);
+            let start = Vec3::ZERO;
+            let end = Vec3::X * 100.;
+            let check = |w: &World| {
+                let expected = bits(w.sweep(start, end, Vec3::splat(0.5)));
+                assert_eq!(bits(w.npc_sight(start, end)), expected);
+                assert_eq!(bits(w.npc_sight(start, end)), expected);
+                assert_eq!(w.npc_sight_cache.borrow().len(), 1);
+            };
+            let wall = || Collider::fixture(vec3(40., -10., -10.), vec3(50., 10., 10.));
+            check(&world);
+            world.set_dynamic(vec![wall()]);
+            assert!(world.npc_sight_cache.borrow().is_empty()); check(&world);
+            world.set_dynamic(vec![]); check(&world);
+            world.set_settled_supports(vec![wall()]);
+            assert!(world.npc_sight_cache.borrow().is_empty()); check(&world);
+            world.set_settled_supports(vec![]); check(&world);
+            world.set_weapon_obstacles(vec![crate::combat::Target { id: 42, center: Vec3::X * 45., half: Vec3::splat(5.) }]);
+            assert!(world.npc_sight_cache.borrow().is_empty()); check(&world);
+            let other = World::fixture(&[]);
+            world.copy_dynamic_from(&other);
+            assert!(world.npc_sight_cache.borrow().is_empty()); check(&world);
+            world.npc_sight(vec3(-0., 0., 0.), end);
+            assert_eq!(world.npc_sight_cache.borrow().len(), 2);
+            for n in 1..300 { world.npc_sight(Vec3::Z * n as f32, end); }
+            assert_eq!(world.npc_sight_cache.borrow().len(), 256);
+            let separate = World::fixture(&[(vec3(40., -10., -10.), vec3(50., 10., 10.))]);
+            assert!(separate.npc_sight(start, end).fraction < 1.);
+            assert_eq!(world.npc_sight(start, end).fraction, 1.);
+        });
+    }
+}

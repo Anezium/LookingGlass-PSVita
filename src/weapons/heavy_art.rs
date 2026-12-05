@@ -1,6 +1,7 @@
 //! Original archive materials and animation-owned smoke; shared GPU resources.
+use crate::mesh::Mesh;
 use super::{
-    heavy::{Kind, State},
+    heavy::Kind,
     Prop,
 };
 use crate::{
@@ -9,6 +10,12 @@ use crate::{
 use anyhow::{Context, Result};
 use macroquad::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The core ribbon scrolls its UVs, so its base skin is uploaded repeat-keyed.
+/// `fx/eyebeam5` resolves to `textures/special/purple`, which other models sample
+/// clamped; the key separation keeps the two samplings apart.
+const CORE_SKIN_SAMPLER: texture::Sampler = texture::Sampler::Repeat;
+
 struct BeamRig {
     skeleton: crate::skeletal::Skeleton,
     pose: Vec<Transform>,
@@ -36,19 +43,10 @@ impl BeamRig {
         let tip = bone("Bone03")?;
         let pose = skeleton.global_pose(&animation.sample(0., false));
         def.skins.insert("all".into(), "fx/eyebeam5".into());
-        let core = Prop::build(a, def, model, specs)?;
-        // The core ribbon uses the base texture directly, with scrolling UVs.
-        for mesh in &core.meshes {
-            if let Some(texture) = &mesh.texture {
-                unsafe {
-                    get_internal_gl().quad_context.texture_set_wrap(
-                        texture.raw_miniquad_id(),
-                        macroquad::miniquad::TextureWrap::Repeat,
-                        macroquad::miniquad::TextureWrap::Repeat,
-                    );
-                }
-            }
-        }
+        let core = Prop::build_sampled(a, def, model, specs, CORE_SKIN_SAMPLER)?;
+        // The core ribbon scrolls its UVs, so its base skin was uploaded
+        // repeat-keyed. Nothing is rewrapped after upload: the shared cache hands
+        // the same texture to other consumers.
         Ok(Self {
             skeleton,
             pose,
@@ -155,24 +153,49 @@ impl BeamRig {
             position, uv, normal: Vec4::ZERO, color: [255; 4],
         })
         .collect();
-        crate::render_fx::effect(&Mesh {
+        crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData { upload_identity: self.core.meshes.first().and_then(|m| m.upload_identity), surface: None,
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
             texture: self.core.meshes.first().and_then(|m| m.texture.clone()),
-        }, crate::materials::Blend::AlphaAdd);
+        }), crate::materials::Blend::AlphaAdd);
     }
 }
 pub(super) struct Art {
     props: Vec<Prop>,
     beam: BeamRig,
-    pub view_muzzle: Option<Vec3>,
     templates: Vec<Attached>,
     emitters: BTreeMap<(usize, u32), Attached>,
     pub atmosphere: std::cell::RefCell<Atmosphere>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Wrap state is GPU state, not texels, so the shared-upload readback cannot
+    /// see it. The beam core must be uploaded repeat-keyed and must never change
+    /// a (possibly shared) sampler after upload.
+    #[test]
+    fn the_beam_core_is_uploaded_repeat_keyed_and_never_rewrapped() {
+        assert_eq!(CORE_SKIN_SAMPLER, texture::Sampler::Repeat);
+        let source = include_str!("heavy_art.rs");
+        assert!(
+            !source.contains(concat!("texture_set", "_wrap")),
+            "no post-upload sampler mutation in the beam: ask for the repeat key instead"
+        );
+    }
+}
 impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
+    }
+    pub(super) fn reset_for_restore(&mut self) {
+        let Self { props, beam, templates: _, emitters, atmosphere: _ } = self;
+        let BeamRig { skeleton: _, pose: _, root: _, tip: _, core } = beam;
+        emitters.clear();
+        core.reset_render_cache();
+        for prop in props {
+            prop.reset_render_cache();
+        }
     }
     pub fn load(a: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<Self> {
         let mut props = vec![];
@@ -223,7 +246,6 @@ impl Art {
         templates[4].orient_velocity("burst1");
         Ok(Self {
             beam: BeamRig::load(a, specs)?,
-            view_muzzle: None,
             props,
             templates,
             emitters: Default::default(),
@@ -233,9 +255,10 @@ impl Art {
     pub fn cannon(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.props[0].draw_frame(pose, scale, fullbright, time, false);
     }
-    pub fn draw(
+    pub(crate) fn draw_input(
         &mut self,
-        s: &State,
+        s: super::heavy::RenderView<'_>,
+        view_muzzle: Option<Vec3>,
         camera: Vec3,
         fullbright: bool,
         first_person: bool,
@@ -243,9 +266,9 @@ impl Art {
     ) {
         let mut active = BTreeSet::new();
         let atmosphere = self.atmosphere.borrow();
-        if let Some(c) = &s.charge {
+        if let Some(c) = s.charge {
             let source = Transform {
-                translation: self.view_muzzle.unwrap_or(c.pose.translation),
+                translation: view_muzzle.unwrap_or(c.pose.translation),
                 ..c.pose
             };
             let view_offset = source.translation - c.pose.translation;
@@ -358,7 +381,7 @@ impl Art {
                     );
             }
         }
-        for v in &s.volleys {
+        for v in s.volleys.iter() {
             let key = (8, v.id);
             active.insert(key);
             self.emitters
@@ -408,7 +431,7 @@ impl Art {
                     );
             }
         }
-        for p in &s.impacts {
+        for p in s.impacts.iter() {
             let pose = Transform {
                 translation: p.origin,
                 rotation: Quat::from_rotation_arc(Vec3::X, p.normal),

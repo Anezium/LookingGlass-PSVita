@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "session_directory": "session-s11-transition-mem",
+  "optional_sequence": [],
+  "sequence": [
+    {
+      "label": "s11-transition-1-A",
+      "arm": "A",
+      "package": "baseline",
+      "config_arm": "baseline",
+      "session": "s11-transition-mem",
+      "map": "hedge3",
+      "visit_key": null,
+      "entry": "Chapters"
+    },
+    {
+      "label": "s11-transition-2-B",
+      "arm": "B",
+      "package": "stack",
+      "config_arm": "stack",
+      "session": "s11-transition-mem",
+      "map": "hedge3",
+      "visit_key": null,
+      "entry": "Chapters"
+    }
+  ],
+  "operations": [
+    "chapter-to-hedge3",
+    "native-load-human-auto-pandemonium",
+    "chapter-back-to-hedge3"
+  ],
+  "pass_rule": {
+    "fixed_before_console_data": true,
+    "no_crash": true,
+    "all_transitions_successful": true,
+    "peak_uordblks_exclusive_bytes": 178257920,
+    "required_transition_lines": true,
+    "required_before_peak_after": true,
+    "missing_samples": "FAIL_OR_UNKNOWN",
+    "peak_is_sampled": true,
+    "peak_arena_exclusive_bytes": 187695104,
+    "required_fordblks": true,
+    "required_arena_minus_uordblks": true,
+    "loading_timeout_seconds": 100,
+    "begin_end_exact_identity": true,
+    "arena_failure_reference_bytes": 187994112,
+    "low_arena_headroom_bytes": 4299008,
+    "arena_headroom_required_per_arm": true,
+    "low_arena_headroom_label": "PASS_LOW_ARENA_HEADROOM",
+    "low_arena_peak_bytes": 183500800,
+    "headroom_label_policy": "headroom <4299008 OR peak arena >=175 MiB; conservative union of the review boundaries"
+  },
+  "qualification_recorder": false,
+  "recorder_reservation_MiB": 0,
+  "console_executed": false,
+  "integration_note": "The required r10b integration candidate has no audio_cache_qualification option; validated r10c three-lever configs are used. Always-on transition instrumentation supplies heap samples.",
+  "optional_operations": [
+    "retry-hedge3"
+  ],
+  "retry_policy": "Only after an inspected natural death with existing safe inputs; otherwise record UNAVAILABLE_NO_VERIFIED_SAFE_DEATH_ROUTE",
+  "forbidden_native_commands": [
+    "reboot"
+  ],
+  "sealed_maps": [
+    "hedge3",
+    "pandemonium"
+  ],
+  "panic_policy": "FAIL; stop; do not retry"
+}
