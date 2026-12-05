@@ -41,6 +41,10 @@ impl ImpactFx {
     }
 }
 
+fn is_empty_tan(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.to_string().contains("Empty TAN model"))
+}
+
 struct Explosion {
     bursts: Vec<ModelBurst>,
     props: BTreeMap<String, Prop>,
@@ -52,7 +56,16 @@ impl Explosion {
         let mut props = BTreeMap::new();
         for burst in &bursts {
             if !props.contains_key(burst.model()) {
-                props.insert(burst.model().to_owned(), Prop::load(a, burst.model(), specs)?);
+                match Prop::load(a, burst.model(), specs) {
+                    Ok(prop) => {
+                        props.insert(burst.model().to_owned(), prop);
+                    }
+                    Err(err) if is_empty_tan(&err) => {
+                        // Retail light-carrier particle models (e.g. fx/dummy/timer.tan)
+                        // have no visible surfaces; keep the burst for its authored dlight.
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(Self { bursts, props })
@@ -451,8 +464,11 @@ mod impact_tests {
 
     #[test]
     fn owned_hatter_tikis_resolve_the_checked_light_groups() {
-        let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE") else { return; };
+        let Some(base) = std::env::var_os("LG_TRACK_D_ASSET_BASE").or_else(|| std::env::var_os("ALICE_BASE_DIR")) else { return; };
         let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let timer = assets.read("models/fx/dummy/timer.tan").unwrap();
+        let err = crate::tan::Model::parse(&timer).with_context(|| "models/fx/dummy/timer.tan").err().expect("timer.tan must fail as empty");
+        assert!(is_empty_tan(&err), "dummy light-carrier TAN must be recognized and skipped");
         for (model, count, life) in [("fx_teacup_exp", 3, 2.), ("fx_kingball_exp", 2, 1.5)] {
             let bytes = assets.read(&format!("models/{model}.tik")).unwrap();
             let text = String::from_utf8_lossy(&bytes);
