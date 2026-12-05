@@ -140,6 +140,20 @@ pub struct State {
     pub stopped: f32,
     pub recharge: f32,
 }
+/// World-owned events resume only after the actual Watch expiry inside
+/// this frame. Player-owned callbacks can subdivide the same real-time slice.
+pub(crate) struct WatchFrame {
+    thaw: f32,
+}
+impl WatchFrame {
+    pub(crate) fn new(real: f32, world: f32) -> Self {
+        Self { thaw: real - world.clamp(0., real) }
+    }
+    pub(crate) fn world_between(&self, start: f32, end: f32) -> f32 {
+        (end - self.thaw).max(0.) - (start - self.thaw).max(0.)
+    }
+}
+
 impl State {
     pub fn validate(&self, invisible: f32) -> Result<()> {
         ensure!(
@@ -349,6 +363,7 @@ fn check_watch_world(assets: &mut crate::assets::Assets) -> Result<()> {
 
 /// Original item meshes share ordinary world depth and fog.
 mod snapshot;
+pub(crate) mod reaction;
 pub(crate) use snapshot::{CollectionEvent, Input as PickupInput};
 
 fn collection_models() -> impl Iterator<Item = &'static str> {
@@ -517,6 +532,15 @@ impl Art {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watch_thaws_at_the_tail_of_a_subdivided_frame() {
+        let clock = super::WatchFrame::new(0.1, 0.02);
+        assert_eq!(clock.world_between(0., 0.04), 0.);
+        assert_eq!(clock.world_between(0.04, 0.07), 0.);
+        assert!((clock.world_between(0.07, 0.1) - 0.02).abs() < 1e-6);
+        assert!((clock.world_between(0.09, 0.1) - 0.01).abs() < 1e-6);
+    }
+
     use super::*;
     #[test]
     fn power_exclusivity_damage_expiry_death_and_resume() {

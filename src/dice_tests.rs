@@ -1,4 +1,73 @@
 #[test]
+fn grounded_lesser_can_close_on_a_target_below_its_body_center() {
+    let world = floor();
+    let mut state = demon(0);
+    let d = state.demon.as_mut().unwrap();
+    let before = d.feet;
+    assert!(move_demon(d, &world, vec3(120., 0., 38.), 120.));
+    assert!(d.feet.x > before.x);
+    assert_eq!(d.feet.z, before.z);
+}
+
+#[test]
+fn authored_tier_melee_distinguishes_reach_and_uses_one_contact_per_actor() {
+    let world = floor();
+    let mut state = demon(0);
+    let mut d = state.demon.take().unwrap();
+    let target = Target { id: 8, center: vec3(165., 0., 80.), half: Vec3::splat(18.) };
+    let targets = [target, target];
+    let ctx = Context { world: &world, targets: &targets };
+    assert!(Strike::for_phase(0, Phase::Melee).unwrap().hits(&d, &data(), &ctx, target).is_empty());
+    d.kind = 2;
+    let hits = Strike::for_phase(2, Phase::Melee).unwrap().hits(&d, &data(), &ctx, target);
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].id, hits[0].damage), (8, 20.));
+    d.kind = 0;
+    let close = Target { center: d.center() + Vec3::X * 8., ..target };
+    let ctx = Context { world: &world, targets: std::slice::from_ref(&close) };
+    assert_eq!(Strike::for_phase(0, Phase::Melee).unwrap().hits(&d, &data(), &ctx, close).len(), 1);
+}
+
+#[test]
+fn dice_transform_scout_traces_to_clear_support_below_the_die() {
+    let world = floor();
+    let at = vec3(23., 42., 28.);
+    for kind in 0..3 {
+        let feet = spawn(&world, at, kind).unwrap();
+        assert_eq!(feet.truncate(), at.truncate());
+        assert!((0. ..=0.1).contains(&feet.z));
+    }
+}
+
+#[test]
+fn tier_attack_choices_consume_chance_only_on_eligible_branches() {
+    let mut seed = 49;
+    assert_eq!(attack_choice(1, 80., false, &mut seed), None);
+    assert_eq!(seed, 49);
+    assert!(matches!(attack_choice(1, 80., true, &mut seed), Some(Phase::Claw | Phase::Melee)));
+    assert_ne!(seed, 49);
+    let next = seed;
+    assert_eq!(attack_choice(2, 119., false, &mut seed), Some(Phase::Melee));
+    assert_eq!(seed, next);
+    assert_eq!(attack_choice(2, 450., false, &mut seed), None);
+    assert_eq!(seed, next);
+}
+
+#[test]
+fn portal_is_serialized_and_stays_frozen_with_its_world_owner() {
+    let mut state = demon(2);
+    state.portal_light = Some(PortalLight { origin: Vec3::Z * 32., age: 4.95 });
+    let world = floor();
+    let ctx = Context { world: &world, targets: &[] };
+    let mut state: State = serde_json::from_value(encoded(&state)).unwrap();
+    state.validate().unwrap();
+    state.advance_timed(0.1, false, &ctx, Vec3::Z * 60., &data());
+    assert_eq!(state.portal_light(), Some((Vec3::Z * 32., 4.95)));
+    state.advance_timed(0.05, true, &ctx, Vec3::Z * 60., &data());
+    assert!(state.portal_light().is_none());
+}
+
+#[test]
 fn summon_navigation_steps_steers_and_refuses_unsupported_ledges() {
     let world=World::fixture(&[
         (vec3(-400.,-400.,-20.),vec3(500.,400.,0.)),

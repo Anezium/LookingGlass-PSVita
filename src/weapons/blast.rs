@@ -117,6 +117,18 @@ mod tests {
         assert!((hits[0].damage - 7.5).abs() < 0.001);
     }
     #[test]
+    fn an_unlisted_owner_can_still_be_the_first_terminal_splash_receiver() {
+        let world = World::fixture(&[]);
+        let owner = Target { id: crate::dice::ALICE, center: Vec3::X * 165., half: Vec3::splat(22.) };
+        let bystander = Target { id: 2, center: Vec3::X * 160., half: Vec3::splat(4.) };
+        let targets = [bystander];
+        let ctx = Context { world: &world, targets: &targets };
+        let hits = Blast::new(Kind::Jack, Vec3::ZERO, 1).damage(&ctx, owner, None);
+        let hit = hits.iter().find(|h| h.id == owner.id).unwrap();
+        assert!((hit.damage - 67.5).abs() < 1e-5);
+    }
+
+    #[test]
     fn outer_splash_is_blocked_by_world_but_native_inner_radius_is_not() {
         let world = World::fixture(&[(vec3(30., -100., -100.), vec3(32., 100., 100.))]);
         let targets = [

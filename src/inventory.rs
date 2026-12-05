@@ -8,6 +8,9 @@ use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 use std::collections::BTreeSet;
 
+use crate::powerups::reaction::{FireMeans, FireSource, Ignition, PainState, Receiver};
+use crate::water::{Immersion, Liquid};
+
 pub const WEAPONS: [(&str, &str); 10] = [
     ("knife", "Vorpal Blade"),
     ("cards", "Cards"),
@@ -150,6 +153,12 @@ pub struct Stats {
     pub staff_component: bool,
     #[serde(default)]
     pub scripted_immunity: f32,
+    #[serde(default)]
+    pub(crate) pain: PainState,
+    #[serde(default)]
+    ignition: Ignition,
+    #[serde(skip)]
+    damage_context: (f32, bool, Liquid),
     pub god: bool,
     #[serde(default)]
     pub notarget: bool,
@@ -185,6 +194,9 @@ impl Default for Stats {
             turtle_air: false,
             staff_component: false,
             scripted_immunity: 0.,
+            pain: Default::default(),
+            ignition: Default::default(),
+            damage_context: Default::default(),
             god: false,
             notarget: false,
             invisible: 0.,
@@ -212,6 +224,7 @@ impl Stats {
             powers: self.powers.clone(), loot: Default::default(),
             turtle_air: self.turtle_air, staff_component: self.staff_component,
             scripted_immunity: self.scripted_immunity, god: self.god,
+            pain: Default::default(), ignition: Default::default(), damage_context: Default::default(),
             notarget: self.notarget, invisible: self.invisible,
             sanity: self.sanity, will: self.will, owned: self.owned,
             selected: self.selected, regen_delay: self.regen_delay,
@@ -224,6 +237,7 @@ impl Stats {
     pub fn validate_save(&self) -> Result<()> {
         ensure!((0. ..=2.).contains(&self.scripted_immunity), "Invalid scripted protection");
         self.powers.validate(self.invisible)?;
+        ensure!(self.pain.valid() && self.ignition.valid(), "Invalid saved damage reaction");
         ensure!(self.recovery_clock.is_finite() && self.recovery_clock >= 0.
             && self.recovery_map.len() <= 128, "Invalid saved recovery clock");
         ensure!(self.field_clock.is_finite() && self.field_clock >= 0.
@@ -326,6 +340,10 @@ impl Stats {
     pub fn equipped(&self) -> Option<usize> {
         (self.copies(self.selected) > 0).then_some(self.selected)
     }
+    pub(crate) fn aim_weapon(&self) -> Option<usize> {
+        self.held_weapon.map_or_else(|| self.equipped(), |slot| (slot < WEAPONS.len()).then_some(slot))
+    }
+
     pub fn copies(&self, i: usize) -> u8 {
         self.owned.get(i).copied().unwrap_or(0)
     }
@@ -348,18 +366,58 @@ impl Stats {
             }
         }
     }
+    pub(crate) fn damage_context(&mut self, yaw: f32, immersion: Immersion, feet_liquid: i32) {
+        self.damage_context = (yaw, immersion.level > 0, Liquid::from_contents(feet_liquid));
+    }
+
+    pub(crate) fn liquid_damage(&mut self, amount: f32, liquid: Liquid) {
+        self.receive_damage(amount, Vec3::ZERO, (liquid == Liquid::Lava)
+            .then_some((FireMeans::Lava, FireSource::World)));
+    }
+
+    pub(crate) fn weapon_damage(&mut self, hit: crate::combat::Hit) {
+        let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Alice };
+        self.receive_damage(hit.damage, hit.knockback, FireMeans::from_hit(hit.kind).map(|means| (means, source)));
+    }
+
+    pub(crate) fn pain_locks_movement(&self) -> bool {
+        self.pain.current.is_some_and(|p| p.full_body && p.elapsed > 0.)
+    }
+
     pub fn damage(&mut self, amount: f32) {
-        // Host oracle fixture only; the console build has no such branch.
-        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-        if crate::sim_maps::probe::jabberwock_fire() { return; }
-        if !self.god && self.scripted_immunity == 0. && amount.is_finite() && amount > 0. {
-            self.sanity = (self.sanity - amount * self.difficulty.incoming()).max(self.minimum_sanity.clamp(0., self.sanity.min(100.)));
-            if !self.alive() {
-                self.powers.clear_effects();
-                self.invisible = 0.;
+        self.receive_damage(amount, Vec3::ZERO, None);
+    }
+
+    fn receive_damage(&mut self, amount: f32, incoming: Vec3, fire: Option<(FireMeans, FireSource)>) {
+        if self.debit_damage(amount) && !self.ignition.burning() {
+            if let Some((means, source)) = fire {
+                self.ignition.try_start(Receiver::Player, true, means, source);
+            }
+            if !self.ignition.burning() {
+                let (yaw, wet, _) = self.damage_context;
+                self.pain.request(amount * self.difficulty.incoming(), wet, yaw, incoming);
             }
         }
     }
+
+    fn debit_damage(&mut self, amount: f32) -> bool {
+        // Host oracle fixture only; the console build has no such branch.
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        if crate::sim_maps::probe::jabberwock_fire() { return false; }
+        if self.god || !self.alive() || self.scripted_immunity != 0. || !amount.is_finite() || amount <= 0. {
+            return false;
+        }
+        let before = self.sanity;
+        self.sanity = (before - amount * self.difficulty.incoming()).max(self.minimum_sanity.clamp(0., before.min(100.)));
+        if !self.alive() {
+            self.powers.clear_effects();
+            self.invisible = 0.;
+            self.pain.clear();
+            self.ignition.clear();
+        }
+        self.alive() && self.sanity < before
+    }
+
     pub fn set_health(&mut self, value: f32) -> Result<()> {
         ensure!(
             (0. ..=MAX_CHEAT_HEALTH).contains(&value),
@@ -369,6 +427,8 @@ impl Stats {
         if !self.alive() {
             self.powers.clear_effects();
             self.invisible = 0.;
+            self.pain.clear();
+            self.ignition.clear();
         }
         Ok(())
     }
@@ -426,6 +486,12 @@ impl Stats {
             return;
         }
         self.scripted_immunity = (self.scripted_immunity - dt).max(0.);
+        self.pain.tick(dt);
+        for burn in self.ignition.advance(dt, self.damage_context.2, Receiver::Player) {
+            let damage = if burn.source == FireSource::Alice { burn.damage * self.difficulty.outgoing() } else { burn.damage };
+            self.debit_damage(damage);
+        }
+        if !self.alive() { return; }
         self.invisible = self.powers.update_glass(self.invisible, dt);
         self.powers.update(dt);
         self.regen_delay = 0.;
@@ -474,6 +540,8 @@ impl Stats {
         field.next = self.field_clock + 0.2;
     }
     pub fn restore(&mut self) {
+        self.pain.clear();
+        self.ignition.clear();
         self.invisible = 0.;
         self.powers.clear_effects();
         self.sanity = 100.;
@@ -537,6 +605,16 @@ impl Stats {
     pub(crate) fn weapon_hit_amount(&self, hit: crate::combat::Hit) -> f32 {
         if hit.kind.is_demon() { hit.damage } else { self.attack_damage(hit.damage) }
     }
+    pub(crate) fn kick_player(&self, player: &mut crate::movement::Player, hit: crate::combat::Hit) {
+        if player.uses_retail_motion() {
+            // The movement bridge expects authored K, not a velocity already
+            // divided by Alice's mass and weighted for self-damage.
+            player.apply_authored_damage_kick(hit.knockback, !hit.kind.is_demon(), 0);
+        } else {
+            player.knockback(self.weapon_hit_impulse(hit));
+        }
+    }
+
     pub(crate) fn weapon_hit_impulse(&self, hit: crate::combat::Hit) -> Vec3 {
         let mass_scale = 500. / 200.;
         hit.knockback * mass_scale * if hit.kind.is_demon() { 1. } else { 0.25 }
@@ -1219,6 +1297,54 @@ mod tests {
         s.update_for_visit(0.5, "b");
         assert_eq!(s.will(), held - 0.2);
     }
+    #[test]
+    fn alice_damage_is_not_blocked_by_pain_and_old_saves_default_reactions() {
+        let mut stats = Stats::default();
+        stats.damage(20.);
+        let first = stats.pain.current.unwrap();
+        stats.pain.begin();
+        stats.damage(30.);
+        assert_eq!(stats.sanity(), 50.);
+        assert_eq!(stats.pain.current.unwrap().clip, first.clip);
+        let mut json = serde_json::to_value(&stats).unwrap();
+        json.as_object_mut().unwrap().remove("pain");
+        json.as_object_mut().unwrap().remove("ignition");
+        let restored: Stats = serde_json::from_value(json).unwrap();
+        restored.validate_save().unwrap();
+        assert_eq!(restored.sanity(), stats.sanity());
+        assert!(restored.pain.current.is_none());
+    }
+
+    #[test]
+    fn alice_weapon_ignition_survives_reload_and_stops_at_wet_feet() {
+        use crate::combat::{DamageKind, Hit};
+        let mut stats = Stats::default();
+        stats.weapon_damage(Hit { id: crate::dice::ALICE, damage: 1., kind: DamageKind::FireSword, knockback: Vec3::ZERO });
+        stats.update(0.025);
+        assert_eq!(stats.sanity(), 99.);
+        let mut stats: Stats = serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
+        stats.validate_save().unwrap();
+        stats.update(0.025);
+        assert!((stats.sanity() - 98.85).abs() < 1e-5);
+        stats.damage_context(0., Immersion::default(), 32);
+        stats.update(0.2);
+        assert!((stats.sanity() - 98.85).abs() < 1e-5);
+        assert!(!stats.ignition.burning());
+    }
+
+    #[test]
+    fn retail_movement_receives_authored_kick_once_with_the_correct_owner_class() {
+        use crate::combat::{DamageKind, Hit};
+        let stats = Stats::default();
+        for (kind, velocity) in [(DamageKind::Fire, 62.5), (DamageKind::DemonFire, 250.)] {
+            let mut player = crate::movement::Player::retail(Vec3::ZERO);
+            stats.kick_player(&mut player, Hit {
+                id: crate::dice::ALICE, damage: 1., kind, knockback: Vec3::X * 100.,
+            });
+            assert_eq!(player.velocity, Vec3::X * velocity);
+        }
+    }
+
     #[test]
     fn alice_hit_composes_skill_by_side_and_rage_by_the_held_toy() {
         use crate::{combat::{DamageKind, Hit}, powerups::{Difficulty, Kind}};

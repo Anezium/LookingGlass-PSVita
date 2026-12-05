@@ -73,6 +73,44 @@ impl Notice {
     }
 }
 
+/// The authored foldout is open at frames 0 and 100 and edge-on halfway.
+#[derive(Default)]
+struct Foldout {
+    initialized: bool,
+    displayed: Option<usize>,
+    requested: Option<usize>,
+    phase: f32,
+}
+
+impl Foldout {
+    fn select(&mut self, requested: Option<usize>) {
+        if !self.initialized {
+            self.initialized = true;
+            self.displayed = requested;
+            self.requested = requested;
+            self.phase = 1.;
+        } else if self.requested != requested {
+            self.requested = requested;
+            if self.phase >= 0.5 {
+                // Reverse an in-flight opening without moving the hinge.
+                self.phase = 1. - self.phase;
+            }
+        }
+    }
+
+    fn advance(&mut self, dt: f32, duration: f32) {
+        if self.phase >= 1. || !self.initialized { return; }
+        self.phase = (self.phase + dt.max(0.) / duration).min(1.);
+        if self.phase >= 0.5 { self.displayed = self.requested; }
+    }
+
+    fn frame(&self, frames: usize) -> f32 { self.phase * (frames - 1) as f32 }
+}
+
+fn riser_frame(value: f32, frames: usize) -> f32 {
+    (1. - value.clamp(0., 100.) / 100.) * (frames - 1) as f32
+}
+
 pub struct Hud {
     pub ui: std::rc::Rc<crate::ui::Ui>,
     meters: [Texture2D; 2],
@@ -80,6 +118,9 @@ pub struct Hud {
     power_icons: [Texture2D; 3],
     pickup_models: std::cell::RefCell<Vec<crate::weapons::Prop>>,
     foldout: crate::tan::Model,
+    item_foldout: crate::tan::Model,
+    fold_states: std::cell::RefCell<[Foldout; 2]>,
+    fold_duration: f32,
     bar: crate::tan::Model,
     riser: crate::tan::Model,
     back: crate::tan::Model,
@@ -114,7 +155,10 @@ impl Hud {
                 ),
             )?);
         }
+        let switch = crate::tan::Model::parse(&assets.read("models/ui/pieces/foldout/switch.tan")?)?;
+        let fold_duration = (switch.surfaces[0].frames.len() - 1) as f32 * switch.frame_time;
         Ok(Self {
+            fold_duration,
             pickup_models: std::cell::RefCell::new(pickup_models),
             ui: crate::ui::Ui::load(assets)?,
             meters,
@@ -125,6 +169,8 @@ impl Hud {
                 load(assets, "models/ui/glass.ftx")?,
             ],
             foldout: crate::tan::Model::parse(&assets.read("models/ui/hud/foldout/folding.tan")?)?,
+            item_foldout: crate::tan::Model::parse(&assets.read("models/ui/hud/itemfoldout/folding.tan")?)?,
+            fold_states: Default::default(),
             bar: crate::tan::Model::parse(&assets.read("models/ui/hud/bar/notmoving.tan")?)?,
             riser: crate::tan::Model::parse(&assets.read("models/ui/hud/riser/rising.tan")?)?,
             back: crate::tan::Model::parse(&assets.read("models/ui/hud/back/notmoving.tan")?)?,
@@ -140,6 +186,13 @@ impl Hud {
         self.notice.announce(text);
     }
     pub(crate) fn apply(&mut self, ops: &mut Vec<HudOp>) {
+        let dt: f32 = ops.iter().filter_map(|op| match op {
+            HudOp::Tick(dt) => Some(*dt),
+            _ => None,
+        }).sum();
+        for state in self.fold_states.get_mut().iter_mut() {
+            state.advance(dt, self.fold_duration);
+        }
         self.notice.apply(ops);
     }
     pub fn draw_notice(&self, view: &HudView, prefs: &crate::preferences::Preferences) {
@@ -150,10 +203,15 @@ impl Hud {
         }
     }
     fn icon(&self, index: usize, r: Rect, color: Color) {
-        self.foldout_icon(&self.icons[index], r, false, color);
+        self.foldout_icon(&self.icons[index], r, false, 0., color);
     }
-    fn foldout_icon(&self, texture: &Texture2D, r: Rect, mirror: bool, color: Color) {
-        let points = &self.foldout.surfaces[0].frames[0];
+    fn fold_model(&self, mirror: bool) -> &crate::tan::Model {
+        if mirror { &self.item_foldout } else { &self.foldout }
+    }
+
+    fn foldout_icon(&self, texture: &Texture2D, r: Rect, mirror: bool, frame: f32, color: Color) {
+        let model = self.fold_model(mirror);
+        let points = &model.surfaces[0].frames[0];
         let (min, max) = bounds(points);
         let scale = (r.w / (max.x - min.x)).min(r.h / (max.y - min.y));
         let base = vec2(
@@ -161,8 +219,8 @@ impl Hud {
             r.y + (r.h - (max.y - min.y) * scale) * 0.5,
         );
         tan_picture(
-            &self.foldout,
-            0.,
+            model,
+            frame,
             texture,
             base,
             min,
@@ -189,7 +247,7 @@ impl Hud {
         );
         tan_picture(
             &self.riser,
-            (1. - value.clamp(0., 100.) / 100.) * 100.,
+            riser_frame(value, self.riser.surfaces[0].frames.len()),
             &self.liquids[index],
             base,
             min,
@@ -214,7 +272,7 @@ impl Hud {
         // Bar and foldout use the same authored origin. Keep the hinge attached
         // to the handle instead of independently anchoring the card to the screen.
         let (bar_min, bar_max) = bounds(&self.bar.surfaces[0].frames[0]);
-        let (min, max) = bounds(&self.foldout.surfaces[0].frames[0]);
+        let (min, max) = bounds(&self.fold_model(mirror).surfaces[0].frames[0]);
         let scale = scale * METER_SCALE;
         let left = if mirror {
             bar_max.x - max.x
@@ -272,17 +330,24 @@ impl Hud {
         let (w, h) = (screen_width(), screen_height());
         let s = (h / 900.).clamp(0.55, 4.).min(w / 900.);
         let y = h - 64. * s - 385. * s;
+        let mut states = self.fold_states.borrow_mut();
+        states[0].select(stats.equipped());
+        states[1].select(stats.active_power().map(|(kind, _)| kind as usize));
         let weapon_rect = self.meter_icon_rect(24. * s, y, s, false);
-        if let Some((kind, _)) = stats.active_power() {
+        if let Some(kind) = states[1].displayed {
             self.foldout_icon(
-                &self.power_icons[kind as usize],
+                &self.power_icons[kind],
                 self.meter_icon_rect(w - 48. * s, y, s, true),
                 true,
+                states[1].frame(self.item_foldout.surfaces[0].frames.len()),
                 WHITE,
             );
         }
-        if let Some(selected) = stats.equipped() {
-            self.icon(selected, weapon_rect, WHITE);
+        if let Some(selected) = states[0].displayed {
+            self.foldout_icon(
+                &self.icons[selected], weapon_rect, false,
+                states[0].frame(self.foldout.surfaces[0].frames.len()), WHITE,
+            );
             self.ui.fit_label(
                 WEAPONS[selected].1,
                 weapon_rect.right() + 10. * s,
@@ -641,6 +706,27 @@ fn tan_picture(
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+
+    #[test]
+    fn foldout_swaps_at_the_hinge_while_riser_remains_value_driven() {
+        let mut card = Foldout::default();
+        card.select(Some(0));
+        assert_eq!(card.frame(101), 100.);
+        card.select(Some(1));
+        card.advance(0.25, 1.);
+        assert_eq!((card.displayed, card.frame(101)), (Some(0), 25.));
+        card.select(Some(7));
+        card.advance(0.25, 1.);
+        assert_eq!((card.displayed, card.frame(101)), (Some(7), 50.));
+        card.advance(0.25, 1.);
+        card.select(None);
+        assert_eq!(card.frame(101), 25.);
+        card.advance(1., 1.);
+        assert_eq!(card.displayed, None);
+        assert_eq!(riser_frame(75., 101), 25.);
+        assert_eq!(riser_frame(0., 21), 20.);
+        assert_eq!(riser_frame(250., 21), 0.);
+    }
 
     #[test]
     fn announce_before_and_after_tick() {

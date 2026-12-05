@@ -184,6 +184,13 @@ impl Data {
         })
     }
 }
+// The rift owns its lights independently of the spawned actor and flying dice.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PortalLight {
+    origin: Vec3,
+    age: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Die {
     pub position: Vec3,
@@ -307,6 +314,10 @@ pub struct State {
     next_id: u32,
     pub dice: Vec<Die>,
     pub demon: Option<Demon>,
+    #[serde(default)]
+    portal_light: Option<PortalLight>,
+    #[serde(default)]
+    ignition: crate::powerups::reaction::Ignition,
     bolts: Vec<Bolt>,
     #[serde(default)]
     pub beams: Vec<Beam>,
@@ -332,6 +343,8 @@ impl Default for State {
             next_id: 0,
             dice: vec![],
             demon: None,
+            portal_light: None,
+            ignition: Default::default(),
             bolts: vec![],
             beams: vec![],
             seed: 0x6d2b79f5,
@@ -405,7 +418,14 @@ impl State {
         }
         true
     }
+    pub(crate) fn portal_light(&self) -> Option<(Vec3, f32)> {
+        self.portal_light.as_ref().map(|p| (p.origin, p.age))
+    }
+
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.ignition.valid(), "Invalid saved Demon ignition");
+        ensure!(self.portal_light.as_ref().is_none_or(|p| p.origin.is_finite()
+            && (0. ..5.).contains(&p.age)), "Invalid saved Demon Dice rift light");
         ensure!(
             self.dice.len() <= 3
                 && self.bolts.len() <= 32
@@ -482,6 +502,7 @@ impl State {
         });
     }
     pub fn hit(&mut self, hit: Hit) {
+        use crate::powerups::reaction::{FireMeans, FireSource, Receiver};
         if !hit.damage.is_finite() || hit.damage <= 0. {
             return;
         }
@@ -497,9 +518,16 @@ impl State {
             d.recoil.hit(hit.knockback, [150., 200., 400.][d.kind]);
             d.health = (d.health - hit.damage).max(0.);
             if d.health == 0. {
+                self.ignition.clear();
                 d.frozen = hit.kind.means() == combat::DamageKind::Ice;
                 d.set(Phase::Dead);
-            } else if hit.damage >= [35., 40., 75.][d.kind] {
+                return;
+            }
+            if let Some(means) = FireMeans::from_hit(hit.kind) {
+                let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Alice };
+                self.ignition.try_start(Receiver::Actor, true, means, source);
+            }
+            if hit.damage >= [35., 40., 75.][d.kind] {
                 d.set(Phase::Pain);
             }
         }
@@ -508,6 +536,7 @@ impl State {
         if let Some(d) = &mut self.demon {
             if !matches!(d.phase, Phase::Dead | Phase::Vanish) {
                 d.set(Phase::Vanish);
+                self.ignition.clear();
             }
         }
     }
@@ -548,18 +577,21 @@ impl State {
         if dt <= 0. || !dt.is_finite() {
             return out;
         }
-        self.accumulator += dt.min(0.1) as f64;
-        self.world_accumulator += world_dt.clamp(0., dt.min(0.1)) as f64;
-        while self.accumulator + 1e-9 >= 1. / 120. || self.world_accumulator + 1e-9 >= 1. / 120. {
-            let real = self.accumulator + 1e-9 >= 1. / 120.;
-            let world = self.world_accumulator + 1e-9 >= 1. / 120.;
-            if real {
-                self.accumulator -= 1. / 120.;
+        let dt = dt.min(0.1);
+        let world_dt = world_dt.clamp(0., dt);
+        // Watch release is the end of the frame, so a die transformed
+        // before thaw must not advance its demon as if the world were running.
+        for (real_time, actor_time) in [(dt - world_dt, 0.), (world_dt, world_dt)] {
+            if real_time <= 0. { continue; }
+            self.accumulator += f64::from(real_time);
+            self.world_accumulator += f64::from(actor_time);
+            while self.accumulator + 1e-9 >= 1. / 120. || self.world_accumulator + 1e-9 >= 1. / 120. {
+                let real = self.accumulator + 1e-9 >= 1. / 120.;
+                let world = self.world_accumulator + 1e-9 >= 1. / 120.;
+                if real { self.accumulator -= 1. / 120.; }
+                if world { self.world_accumulator -= 1. / 120.; }
+                self.step(real, world, ctx, eye, data, &mut out);
             }
-            if world {
-                self.world_accumulator -= 1. / 120.;
-            }
-            self.step(real, world, ctx, eye, data, &mut out);
         }
         out
     }
@@ -576,6 +608,12 @@ impl State {
             self.cooldown = (self.cooldown - STEP).max(0.);
         }
         if world_active {
+            if let Some(portal) = &mut self.portal_light {
+                portal.age += STEP;
+                if portal.age + 1e-5 >= 5. {
+                    self.portal_light = None;
+                }
+            }
             self.beams.retain_mut(|b| {
                 b.life -= STEP;
                 b.life > 0.
@@ -681,6 +719,7 @@ impl State {
                         .min_by(|a, b| center.distance_squared(a.center)
                             .total_cmp(&center.distance_squared(b.center)));
                     let hostile = target.is_none();
+                    self.portal_light = Some(PortalLight { origin: feet + Vec3::Z * 32., age: 0. });
                     self.demon = Some(Demon {
                         kind,
                         feet,
@@ -716,6 +755,20 @@ impl State {
             return;
         }
         if let Some(d) = &mut self.demon {
+            use crate::{powerups::reaction::Receiver, water::Liquid};
+            if d.health > 0. && d.phase != Phase::Vanish {
+                let medium = Liquid::from_contents(ctx.world.liquid_at(d.feet));
+                for burn in self.ignition.advance(STEP, medium, Receiver::Actor) {
+                    d.health = (d.health - burn.damage).max(0.);
+                    if d.health == 0. {
+                        self.ignition.clear();
+                        d.set(Phase::Dead);
+                        break;
+                    }
+                }
+            } else {
+                self.ignition.clear();
+            }
             d.life = (d.life + STEP).min(1e9);
             d.shield = (d.shield - STEP).max(0.);
             d.feet += d.recoil.step(STEP, ctx.world, d.target());
@@ -906,24 +959,9 @@ impl State {
                                 life: 0.1,
                                 kind: d.kind,
                             });
-                        } else if gap <= if d.kind == 2 { 135. } else { 125. } && turn.abs() < 1.2 {
-                            let (damage, kick) = match (d.kind, d.phase) {
-                                (0, _) => (10., 20.),
-                                (1, _) => (5., 30.),
-                                (_, Phase::Follow) => (20., 100.),
-                                (_, Phase::ChargeHit) => (35., 150.),
-                                _ => (20., 2.),
-                            };
-                            out.hits.push(Hit {
-                                id: t.id,
-                                damage,
-                                kind: if d.kind == 0 {
-                                    combat::DamageKind::DemonElectric
-                                } else {
-                                    combat::DamageKind::DemonMelee
-                                },
-                                knockback: delta.normalize_or_zero() * kick,
-                            });
+                        } else if let Some(strike) = Strike::for_phase(d.kind, d.phase) {
+                            let ctx = Context { world: ctx.world, targets };
+                            out.hits.extend(strike.hits(d, data, &ctx, *t));
                         }
                     }
                     if d.time >= timing.duration {
@@ -940,34 +978,23 @@ impl State {
                         };
                         d.set(next);
                     }
-                } else if d.cooldown <= 0. && sees && gap < 600. {
-                    let roll = crt_draw(&mut self.seed);
-                    let phase = if gap < [120., 125., 120.][d.kind] {
-                        if d.kind == 1 && roll % 2 == 0 {
-                            Phase::Claw
-                        } else {
-                            Phase::Melee
-                        }
-                    } else if d.kind == 2 {
-                        if gap > 450. && roll % 5 != 0 || roll % 3 == 0 {
-                            Phase::ChargeStart
-                        } else if roll % 2 == 0 {
-                            Phase::Ice
-                        } else {
-                            Phase::Ranged
-                        }
-                    } else {
-                        Phase::Ranged
-                    };
-                    d.set(phase);
-                    if data.events.is_empty() {
-                        out.spatial_sounds.push((attack_sound(d), d.center()));
-                    }
                 } else {
                     if d.phase != Phase::Move {
                         d.set(Phase::Move);
                     }
-                    move_demon(d, ctx.world, t.center, data.speed(d));
+                    let cycle_done = (d.time / timing.duration).floor()
+                        > ((d.time - STEP).max(0.) / timing.duration).floor();
+                    let phase = (d.cooldown <= 0. && sees)
+                        .then(|| attack_choice(d.kind, gap, cycle_done, &mut self.seed)).flatten()
+                        .filter(|&phase| Strike::for_phase(d.kind, phase).is_none_or(|strike| gap <= strike.length));
+                    if let Some(phase) = phase {
+                        d.set(phase);
+                        if data.events.is_empty() {
+                            out.spatial_sounds.push((attack_sound(d), d.center()));
+                        }
+                    } else {
+                        move_demon(d, ctx.world, t.center, data.speed(d));
+                    }
                 }
             } else {
                 d.target = None;
@@ -989,8 +1016,110 @@ impl State {
         }
     }
 }
+/// Tier-specific branches from the shipped AI state files. A condition
+/// consumes a draw only after its range/animation predicates have passed.
+fn attack_choice(kind: usize, range: f32, cycle_done: bool, seed: &mut u32) -> Option<Phase> {
+    let chance = |seed: &mut u32, p: f32| (crt_draw(seed) as f32 / 32768.) < p;
+    match kind {
+        0 if cycle_done && range < 115. => Some(Phase::Melee),
+        0 if range < 600. && chance(seed, 0.2) => Some(if range < 120. { Phase::Melee } else { Phase::Ranged }),
+        1 if cycle_done && range < 125. => Some(if chance(seed, 0.5) { Phase::Claw } else { Phase::Melee }),
+        1 if cycle_done && range < 600. => Some(Phase::Ranged),
+        2 if range < 120. => Some(Phase::Melee),
+        2 if cycle_done && chance(seed, 0.6) => {
+            if range >= 450. && chance(seed, 0.8) {
+                Some(Phase::ChargeStart)
+            } else if chance(seed, 0.666) {
+                // Both ranged clips are represented by the resident King.
+                Some(if chance(seed, 0.5) { Phase::Ice } else { Phase::Ranged })
+            } else {
+                Some(Phase::ChargeStart)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Strike {
+    length: f32,
+    half_width: f32,
+    half_height: f32,
+    tag: Option<&'static str>,
+    damage: f32,
+    kick: f32,
+    kind: combat::DamageKind,
+}
+
+impl Strike {
+    fn for_phase(kind: usize, phase: Phase) -> Option<Self> {
+        use combat::DamageKind::{DemonElectric, DemonMelee};
+        let (tag, damage, kick, means) = match (kind, phase) {
+            (0, Phase::Melee) => (None, 10., 20., DemonElectric),
+            (1, Phase::Melee) => (Some("tag_leftarm05"), 5., 30., DemonMelee),
+            (1, Phase::Claw) => (None, 5., 30., DemonMelee),
+            (2, Phase::Melee) => (None, 20., 2., DemonMelee),
+            (2, Phase::Follow) => (None, 20., 100., DemonMelee),
+            (2, Phase::ChargeHit) => (None, 35., 150., DemonMelee),
+            _ => return None,
+        };
+        let (length, height) = if kind == 2 { (125., 128.) } else { (32., 32.) };
+        Some(Self { length, half_width: 16., half_height: height * 0.5,
+            tag, damage, kick, kind: means })
+    }
+
+    fn hits(self, d: &Demon, data: &Data, ctx: &Context<'_>, enemy: Target) -> Vec<Hit> {
+        let forward = vec3(d.yaw.cos(), d.yaw.sin(), 0.);
+        let tag = self.tag.filter(|tag| data.skeletons.get(d.kind)
+            .is_some_and(|s| s.bones.iter().any(|b| b.name == *tag)));
+        // A body-origin sweep includes the attacker's footprint in its reach.
+        // Starting outside that footprint skips a receiver crowded against it.
+        let (origin, reach) = tag.map_or_else(
+            || (d.center(), self.length + d.target().half.x),
+            |tag| (data.muzzle(d, tag), self.length),
+        );
+        let towards = enemy.center - origin;
+        let aim = (forward * towards.truncate().length()).with_z(towards.z)
+            .try_normalize().unwrap_or(forward);
+        let trace = ctx.world.sweep(d.center(), origin, Vec3::ZERO);
+        if trace.start_solid || trace.fraction < 1. {
+            return Vec::new();
+        }
+        let end = origin + aim * reach;
+        let wall = ctx.world.sweep(origin, end, Vec3::ZERO);
+        if wall.start_solid { return Vec::new(); }
+        let end = origin.lerp(end, wall.fraction);
+        let half = vec3(self.half_width, self.half_width, self.half_height);
+        let mut seen = std::collections::BTreeSet::new();
+        ctx.targets.iter().filter_map(|t| {
+            let at = combat::segment_box(origin, end, t.center, t.half + half)?;
+            let contact = origin.lerp(end, at).clamp(t.center - t.half, t.center + t.half);
+            let line = ctx.world.sweep_except(origin, contact, Vec3::ZERO, Some(t.id));
+            (!line.start_solid && line.fraction >= 1. && seen.insert(t.id)).then_some(Hit {
+                id: t.id, damage: self.damage, kind: self.kind,
+                knockback: (t.center - origin).normalize_or_zero() * self.kick,
+            })
+        }).collect()
+    }
+}
+
 fn spawn(world: &World, at: Vec3, kind: usize) -> Option<Vec3> {
     let half = vec3(32., 32., 40.) * SIZE[kind];
+    let place = |feet: Vec3| {
+        let mid = feet + Vec3::Z * half.z;
+        let fit = world.sweep(mid, mid, half);
+        (!fit.start_solid && !fit.all_solid).then_some(feet)
+    };
+    // Transform first tries a line from 64 above the die to 64 below.
+    // The full-size sentient still needs a separate collision fit.
+    let high = at + Vec3::Z * 64.;
+    let low = at - Vec3::Z * 64.;
+    let scout = world.sweep(high, low, Vec3::ZERO);
+    if !scout.start_solid && scout.fraction < 1. && scout.normal.z > 0.7 {
+        if let Some(feet) = place(high.lerp(low, scout.fraction)) {
+            return Some(feet);
+        }
+    }
     for offset in [
         Vec3::ZERO,
         Vec3::X * 72.,
@@ -1036,12 +1165,20 @@ fn move_demon(d: &mut Demon, world: &World, target: Vec3, speed: f32) -> bool {
         let direction = Quat::from_rotation_z(angle.to_radians()) * desired;
         let lookahead = speed.mul_add(STEP, 24.);
         let next = if d.kind == 0 {
-            let end = center + direction * lookahead;
-            let trace = world.sweep(center, end, half);
-            if trace.start_solid || trace.fraction < 1. {
-                continue;
-            }
-            before + direction * speed * STEP
+            // A grounded Lesser's pitched approach can touch the floor
+            // immediately. Preserve the horizontal chase in that case.
+            let clear = |dir: Vec3| {
+                let t = world.sweep(center, center + dir * lookahead, half);
+                !t.start_solid && t.fraction >= 1.
+            };
+            let travel = if clear(direction) {
+                direction
+            } else {
+                let planar = direction.with_z(0.).normalize_or_zero();
+                if planar == Vec3::ZERO || !clear(planar) { continue; }
+                planar
+            };
+            before + travel * speed * STEP
         } else {
             let probe = combat::walk_body(world, before, direction * lookahead, half);
             if probe.distance_squared(before) < 1. {

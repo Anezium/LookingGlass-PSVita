@@ -1296,7 +1296,7 @@ fn snapshot_inputs(
         let (generation, rules) = aim_pointer.capture_rules();
         let input = crate::targeting::Input::capture(
             &rules, &crate::combat::Context { world, targets },
-            crate::targeting::Sight { eye: player.eye(), direction, weapon: can_aim.then(|| stats.equipped()).flatten(), alternate: alice.alternate_attack() },
+            crate::targeting::Sight { eye: player.eye(), direction, weapon: can_aim.then(|| stats.aim_weapon()).flatten(), alternate: alice.alternate_attack() },
             generation, level_art.snapshot_visit.id(),
         );
         if let Some(timing) = timing {
@@ -5441,7 +5441,7 @@ interactions
                     crate::targeting::Sight {
                         eye: player.eye(),
                         direction,
-                        weapon: can_aim.then(|| stats.equipped()).flatten(),
+                        weapon: can_aim.then(|| stats.aim_weapon()).flatten(),
                         alternate: alice.alternate_attack(),
                     },
                     if active { dt } else { 0. },

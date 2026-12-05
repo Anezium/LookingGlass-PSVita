@@ -421,6 +421,7 @@ pub(super) fn step_a_in_place(
     let force_checkpoint = false;
     let mut advance_dialogue = step.advance_dialogue;
     let mut pending_transition = step.pending_transition.take();
+    sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
     macro_rules! pressed {
         ($key:expr) => {
             focused && !console_input && sim.input.key(preferences, $key, true)
@@ -750,7 +751,7 @@ pub(super) fn step_a_in_place(
                         control = Controls::default();
                         sim.player.velocity = Vec3::ZERO;
                     }
-                    if sim.alice.attack_movement_locked() {
+                    if sim.alice.attack_movement_locked() || sim.stats.pain_locks_movement() {
                         control = Controls::default();
                     }
                     drop(control_hooks.take());
@@ -793,7 +794,8 @@ pub(super) fn step_a_in_place(
                     ));
                 }
                 let liquid_damage = std::mem::take(&mut sim.player.liquid_damage);
-                sim.stats.damage(liquid_damage);
+                sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
+                sim.stats.liquid_damage(liquid_damage, sim.player.immersion.kind);
                 if sim.player.breath.hits != before_drowning {
                     audio_step.effect("sound/character/alice/choke1.wav", None);
                 }
@@ -1556,8 +1558,8 @@ pub(super) fn step_b_in_place(
                 .find(|t| t.id == hit.id)
                 .map_or(sim.player.eye(), |t| t.center);
             if hit.id == crate::dice::ALICE {
-                sim.stats.damage(hit.damage);
-                sim.player.apply_authored_damage_kick(sim.stats.weapon_hit_impulse(hit), true, 0);
+                sim.stats.weapon_damage(hit);
+                sim.stats.kick_player(sim.player, hit);
                 continue;
             }
             if hit.id == crate::dice::SUMMON {

@@ -27,6 +27,19 @@ mod tests {
     use super::*;
     use crate::collision::World;
     #[test]
+    fn dry_ice_sweep_can_hit_the_terminal_wall_entity_not_alice() {
+        let mut world = World::fixture(&[]);
+        let ice = Target { id: WALL_BASE, center: Vec3::X * 100., half: Vec3::splat(8.) };
+        let alice = Target { id: crate::dice::ALICE, center: Vec3::ZERO, half: Vec3::splat(12.) };
+        world.set_weapon_obstacles(vec![ice]);
+        let targets = [alice, ice];
+        let ctx = Context { world: &world, targets: &targets };
+        let (hit, sound) = State::default().primary(&ctx, Vec3::ZERO, Vec3::X);
+        assert_eq!(hit.unwrap().id, WALL_BASE);
+        assert!(sound.is_some());
+    }
+
+    #[test]
     fn stream_has_range_falloff_and_no_penetration() {
         let target = Target {
             id: 1,
@@ -418,7 +431,9 @@ impl State {
         if ray.start_solid {
             return (None, None);
         }
-        let hit = combat::contact_box(ctx, origin, end, Vec3::splat(15.));
+        let hit = super::projectile::contact_except(
+            ctx, origin, end, Vec3::splat(15.), Some(crate::dice::ALICE),
+        );
         let damage = hit.map(|(id, f)| Hit {
             id,
             damage: 5. * (1. - f),
