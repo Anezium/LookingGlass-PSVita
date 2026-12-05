@@ -1,4 +1,15 @@
 #[test]
+fn grounded_lesser_can_close_on_a_target_below_its_body_center() {
+    let world = floor();
+    let mut state = demon(0);
+    let d = state.demon.as_mut().unwrap();
+    let before = d.feet;
+    assert!(move_demon(d, &world, vec3(120., 0., 38.), 120.));
+    assert!(d.feet.x > before.x);
+    assert_eq!(d.feet.z, before.z);
+}
+
+#[test]
 fn authored_tier_melee_distinguishes_reach_and_uses_one_contact_per_actor() {
     let world = floor();
     let mut state = demon(0);

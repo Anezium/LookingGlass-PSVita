@@ -985,7 +985,8 @@ impl State {
                     let cycle_done = (d.time / timing.duration).floor()
                         > ((d.time - STEP).max(0.) / timing.duration).floor();
                     let phase = (d.cooldown <= 0. && sees)
-                        .then(|| attack_choice(d.kind, gap, cycle_done, &mut self.seed)).flatten();
+                        .then(|| attack_choice(d.kind, gap, cycle_done, &mut self.seed)).flatten()
+                        .filter(|&phase| Strike::for_phase(d.kind, phase).is_none_or(|strike| gap <= strike.length));
                     if let Some(phase) = phase {
                         d.set(phase);
                         if data.events.is_empty() {
@@ -1164,12 +1165,20 @@ fn move_demon(d: &mut Demon, world: &World, target: Vec3, speed: f32) -> bool {
         let direction = Quat::from_rotation_z(angle.to_radians()) * desired;
         let lookahead = speed.mul_add(STEP, 24.);
         let next = if d.kind == 0 {
-            let end = center + direction * lookahead;
-            let trace = world.sweep(center, end, half);
-            if trace.start_solid || trace.fraction < 1. {
-                continue;
-            }
-            before + direction * speed * STEP
+            // A grounded Lesser's pitched approach can touch the floor
+            // immediately. Preserve the horizontal chase in that case.
+            let clear = |dir: Vec3| {
+                let t = world.sweep(center, center + dir * lookahead, half);
+                !t.start_solid && t.fraction >= 1.
+            };
+            let travel = if clear(direction) {
+                direction
+            } else {
+                let planar = direction.with_z(0.).normalize_or_zero();
+                if planar == Vec3::ZERO || !clear(planar) { continue; }
+                planar
+            };
+            before + travel * speed * STEP
         } else {
             let probe = combat::walk_body(world, before, direction * lookahead, half);
             if probe.distance_squared(before) < 1. {
