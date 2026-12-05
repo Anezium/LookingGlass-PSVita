@@ -497,6 +497,7 @@ pub(crate) struct Gpu {
     range_storage: Vec<std::ops::Range<usize>>,
     shared_storage: std::collections::HashMap<usize, usize>,
     alpha_storage: Vec<(f32, Source)>,
+    alpha_sort: Vec<(f32, Source, usize)>,
     opaque_storage: Vec<(f32, Source)>,
     recycle_storage: Vec<usize>,
     uniform_cache: UniformCache<UNIFORM_FLOATS>,
@@ -662,6 +663,7 @@ impl Gpu {
             preparation: Default::default(), packet_storage: Vec::new(),
             range_storage: Vec::new(), shared_storage: Default::default(),
             alpha_storage: Vec::new(), opaque_storage: Vec::new(), recycle_storage: Vec::new(),
+            alpha_sort: Vec::new(),
             uniform_cache: UniformCache::default(), submit_cache: SubmitCache::default(),
             field_uniforms: crate::render::uniform_fields::Cache::new(meta()),
             merge_cache: Default::default(),
@@ -1226,11 +1228,20 @@ impl WorldContinuity {
         continuation
     }
 }
-fn order(mut list: Vec<(f32, Source)>, sort: bool) -> Vec<(f32, Source)> {
-    // Stable sort keeps authored world layer ties and actor group submission ties.
-    if sort {
-        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+fn order_with_scratch(list: &mut [(f32, Source)], scratch: &mut Vec<(f32, Source, usize)>, sort: bool) {
+    if !sort || list.len() < 2 { return; }
+    scratch.clear();
+    scratch.extend(list.iter().enumerate().map(|(i, &(depth, source))| (depth, source, i)));
+    // Include original ordinal as the tie-break. An unstable sort of this total order has
+    // the same output as the old stable sort, without allocating a temporary each frame.
+    scratch.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    for (dst, &(depth, source, _)) in list.iter_mut().zip(scratch.iter()) {
+        *dst = (depth, source);
     }
+}
+#[cfg(test)]
+fn order(mut list: Vec<(f32, Source)>, sort: bool) -> Vec<(f32, Source)> {
+    order_with_scratch(&mut list, &mut Vec::new(), sort);
     list
 }
 fn center(mesh: &Mesh) -> Vec3 {
@@ -1317,12 +1328,14 @@ struct MergeCache {
     previous_signature: Vec<Signature>,
     steps: Vec<(usize, usize)>,
     kept: Vec<Source>,
-    destinations: Vec<(usize, Vec<usize>)>,
+    // Only the prefix named by destination_ids is live. Reuse each list by slot
+    // even when an alpha reorder or a newly born projectile changes its target.
+    destinations: Vec<Vec<usize>>,
     versions: BTreeMap<usize, Vec<super::prepared::Version>>,
     // A local certificate is valid only for this exact recycled output, even
     // when a target crosses between transparent and opaque merge banks.
     outputs: BTreeMap<usize, super::prepared::Version>,
-    version_scratch: BTreeMap<usize, Vec<super::prepared::Version>>,
+    version_scratch: Vec<super::prepared::Version>,
     destination_ids: Vec<usize>,
     candidates: Vec<(usize, usize, usize, PacketKey, bool)>,
     packing: Vec<PackSource>,
@@ -1477,18 +1490,27 @@ fn merge_cached_options<'a>(
         }
         cache.candidates = candidates;
         cache.previous_signature.clone_from(&signature);
-        cache.destinations.clear();
+        cache.destination_ids.clear();
         for &(target, source) in &cache.steps {
-            if let Some((_, sources)) = cache.destinations.iter_mut().find(|(t,_)| { crate::sim_maps::count("fx_merge_destination_comparisons", 1); *t == target }) { sources.push(source); }
-            else { cache.destinations.push((target, vec![source])); }
+            if let Some(slot) = cache.destination_ids.iter().position(|&id| {
+                crate::sim_maps::count("fx_merge_destination_comparisons", 1);
+                id == target
+            }) {
+                cache.destinations[slot].push(source);
+            } else {
+                let slot = cache.destination_ids.len();
+                cache.destination_ids.push(target);
+                if slot == cache.destinations.len() { cache.destinations.push(Vec::new()); }
+                let sources = &mut cache.destinations[slot];
+                sources.clear();
+                sources.push(source);
+            }
         }
         if !local_reuse { cache.versions.clear(); cache.outputs.clear(); }
         else {
-            cache.versions.retain(|id,_| cache.destinations.iter().any(|(target,_)| target == id));
-            cache.outputs.retain(|id,_| cache.destinations.iter().any(|(target,_)| target == id));
+            cache.versions.retain(|id,_| cache.destination_ids.contains(id));
+            cache.outputs.retain(|id,_| cache.destination_ids.contains(id));
         }
-        cache.destination_ids.clear();
-        cache.destination_ids.extend(cache.destinations.iter().map(|(id,_)| *id));
     }
     cache.signature = signature;
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1498,11 +1520,11 @@ fn merge_cached_options<'a>(
     crate::phase_census::path_count(crate::phase_census::Counter::MergeDestinations, cache.destinations.len() as u64);
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
     let _copy_span = crate::frame_profile::span("fx_merge_copy");
-    for (target, sources) in &cache.destinations {
-        let target = *target;
-        let mut version_storage = std::mem::take(cache.version_scratch.entry(target).or_default());
+    let mut version_storage = std::mem::take(&mut cache.version_scratch);
+    let versioned = crate::render::vita_renderer::config().fx_prepare_cache;
+    for (&target, sources) in cache.destination_ids.iter().zip(&cache.destinations) {
         version_storage.clear();
-        let certified = crate::render::vita_renderer::config().fx_prepare_cache &&
+        let certified = versioned &&
             std::iter::once(target).chain(sources.iter().copied()).all(|id| {
                 if let Some(g) = &groups[id].passes[0].geometry { version_storage.push(g.version); true } else { false }
             });
@@ -1534,7 +1556,6 @@ fn merge_cached_options<'a>(
                 }
                 count("vita_fx_unchanged_merged_groups", 1);
                 crate::phase_census::path_count(crate::phase_census::Counter::MergeUnchanged, 1);
-                cache.version_scratch.insert(target, version_storage);
                 continue;
             }
         }
@@ -1634,8 +1655,14 @@ fn merge_cached_options<'a>(
         }
         }
         if certified {
-            let previous = cache.versions.insert(target, version_storage).unwrap_or_default();
-            cache.version_scratch.insert(target, previous);
+            let previous = cache.versions.entry(target).or_default();
+            // The keyed certificate owns the exact versions. Keep scratch storage at
+            // the maximum warmed width even when a different target is encountered.
+            if previous.capacity() >= version_storage.capacity() {
+                std::mem::swap(previous, &mut version_storage);
+            } else {
+                previous.clone_from(&version_storage);
+            }
             let texture = groups[target].passes[0].mesh.texture.clone();
             let surface = groups[target].passes[0].mesh.surface.clone();
             let upload_identity = groups[target].passes[0].mesh.upload_identity;
@@ -1643,8 +1670,9 @@ fn merge_cached_options<'a>(
             let geometry = super::prepared::Geometry::merged(mesh, if certified_hit {old_version} else {None}, same_topology);
             if local_reuse { cache.outputs.insert(target, geometry.version); }
             groups[target].passes[0].geometry = Some(std::rc::Rc::new(geometry));
-        } else { cache.version_scratch.insert(target, version_storage); cache.outputs.remove(&target); }
+        } else { cache.outputs.remove(&target); }
     }
+    cache.version_scratch = version_storage;
     count("vita_fx_merged_meshes", cache.steps.len() as u64);
     list.clear();
     list.extend(cache.kept.iter().map(|&s| (0., s)));
@@ -1831,7 +1859,8 @@ pub(crate) fn finish_world(
         debug_assert_eq!(next_puff, puffs.len());
         drop(list_time);
         let _sort_time = crate::sim_maps::timer("r26_joint_sort_ns");
-        order(list, crate::render::vita_renderer::config().sort_alpha)
+        order_with_scratch(&mut list, &mut gpu.alpha_sort, crate::render::vita_renderer::config().sort_alpha);
+        list
     };
     let merge_leaf=crate::phase_census::span(crate::phase_census::Region::FinishMergePack);
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -2129,6 +2158,9 @@ pub(crate) fn finish_world(
         }
     }
     gpu.merge_meshes[gpu.ring_phase].retain(|id, _| recycled.contains(id));
+    if c.actor_deferred_layers {
+        super::actor_publication::recycle_deferred(&mut groups, super::actor_max_layers(c));
+    }
     if c.actor_layer_reuse || c.actor_single_prepare {
         for group in &mut groups {super::actor_cache::recycle(&mut group.passes);}
     }
@@ -2364,6 +2396,32 @@ mod tests {
         }
     }
     #[test]
+    fn joint_alpha_sort_matches_stable_bits_without_warm_allocations() {
+        let mut scratch = Vec::new();
+        let mut list = Vec::with_capacity(600);
+        let mut reference = Vec::with_capacity(600);
+        let depths = [3., -0., 0., f32::from_bits(0x7fc00003), -1., f32::NEG_INFINITY, 3.];
+        let fill = |out: &mut Vec<_>, phase| {
+            out.clear();
+            out.extend((0..600).map(|i| (depths[(i + phase) % depths.len()], match i % 3 {
+                0 => Source::World(i), 1 => Source::Actor(i), _ => Source::Puff(i),
+            })));
+        };
+        fill(&mut list, 0);
+        order_with_scratch(&mut list, &mut scratch, true);
+        let stats = crate::kernel_alloc::Scope::begin();
+        for phase in 0..15 {
+            fill(&mut list, phase);
+            reference.clone_from(&list);
+            order_with_scratch(&mut list, &mut scratch, true);
+            // Reference sort is checked outside the allocation scope below.
+        }
+        assert_eq!(stats.finish(), 0);
+        reference.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert!(list.iter().zip(&reference).all(|(a, b)| a.0.to_bits() == b.0.to_bits() && a.1 == b.1));
+    }
+
+    #[test]
     fn versioned_merge_matches_uncached_output_on_reorder_topology_and_vertex_changes() {
         let mut cache=MergeCache::default(); let mut pool=BTreeMap::new();
         let mut publications=(0..3).map(|_|super::super::prepared::Cache::default()).collect::<Vec<_>>();
@@ -2594,7 +2652,9 @@ mod tests {
             (30., Source::Actor(0)),
             (10., Source::Actor(1)),
         ];
-        let sorted = order(input.clone(), true);
+        let mut scratch = Vec::new();
+        let mut sorted = input.clone();
+        order_with_scratch(&mut sorted, &mut scratch, true);
         assert_eq!(
             sorted.iter().map(|p| p.1).collect::<Vec<_>>(),
             vec![
@@ -2604,7 +2664,9 @@ mod tests {
                 Source::Actor(1)
             ]
         );
-        assert_eq!(order(input.clone(), false), input);
+        let mut unsorted = input.clone();
+        order_with_scratch(&mut unsorted, &mut scratch, false);
+        assert_eq!(unsorted, input);
     }
     #[test]
     fn actor_ranges_reject_truncated_and_out_of_bounds_indices() {

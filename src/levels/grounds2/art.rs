@@ -7,7 +7,10 @@ pub(super) struct Art {
     pawn: Puppet,
     bolt: crate::weapons::Prop,
     trail: Option<crate::particles::Attached>,
-    trails: std::collections::BTreeMap<(usize, u32), crate::particles::Attached>,
+    // Visit-owned, indexed by actor slot. Every live projectile still owns its own
+    // births and emitter clock, keyed by serial within that slot.
+    trails: Vec<Vec<(u32, crate::particles::Attached)>>,
+    guard_pose: Vec<Transform>,
 }
 fn action(model: &str) -> &'static str {
     match model {
@@ -54,7 +57,8 @@ impl Art {
             pawn: Puppet::load(a, "c_chess_pawn", &["idle"], &specs)?,
             bolt: crate::weapons::Prop::load_animation(a, "prj_spade", "idle", &specs)?,
             trail: crate::particles::Attached::load(a, "prj_spade", &specs)?,
-            trails: Default::default(),
+            trails: (0..o.saved.actors.len()).map(|_| Vec::new()).collect(),
+            guard_pose: Vec::new(),
         })
     }
 }
@@ -105,53 +109,44 @@ impl LevelArt for Art {
                 self.pawn.draw("idle", age, true, at, 1., bright);
             }
         }
-        self.trails.retain(|(id, serial), _| {
-            o.saved.actors[*id]
-                .body
-                .shots
-                .iter()
-                .any(|s| s.serial == *serial)
-        });
-        for (id, a) in o.saved.actors.iter().enumerate() {
+        self.trails.resize_with(o.saved.actors.len(), Vec::new);
+        for (a, trails) in o.saved.actors.iter().zip(&mut self.trails) {
+            trails.retain(|(serial, _)| a.body.shots.iter().any(|shot| shot.serial == *serial));
             if !a.spawned {
                 continue;
             }
             let electric_consumer = self.guards.electric_consumer(a.electric);
-            self.guards.draw_card(&a.body, bright, camera, atmo);
+            self.guards.draw_royale_card(&a.body, bright, camera, atmo, &mut self.guard_pose);
             drop(electric_consumer);
             self.guards.draw_electric(a.electric);
             for s in &a.body.shots {
-                self.bolt.draw_frame(
-                    Transform {
-                        translation: s.position,
-                        rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
-                    },
-                    1.,
-                    bright,
-                    s.age,
-                    true,
-                );
+                let shot_pose = Transform {
+                    translation: s.position,
+                    rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
+                };
+                self.bolt.draw_frame(shot_pose, 1., bright, s.age, true);
                 if let Some(template) = &self.trail {
-                    self.trails
-                        .entry((id, s.serial))
-                        .or_insert_with(|| template.fork())
-                        .draw(
-                            s.age,
-                            1.,
-                            |time, tag| {
-                                let mut pose = Transform {
-                                    translation: s.position - s.direction * 850. * (s.age - time),
-                                    rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
-                                };
-                                if let Some(tag) = tag {
-                                    pose.translation = self.bolt.point(pose, tag, 1.);
-                                }
-                                pose
-                            },
-                            |_, _, default| default,
-                            camera,
-                            atmo,
-                        );
+                    let slot = trails.iter().position(|(id, _)| *id == s.serial).unwrap_or_else(|| {
+                        trails.push((s.serial, template.fork_cached()));
+                        trails.len() - 1
+                    });
+                    trails[slot].1.draw(
+                        s.age,
+                        1.,
+                        |time, tag| {
+                            let mut pose = Transform {
+                                translation: s.position - s.direction * 850. * (s.age - time),
+                                rotation: shot_pose.rotation,
+                            };
+                            if let Some(tag) = tag {
+                                pose.translation = self.bolt.point(pose, tag, 1.);
+                            }
+                            pose
+                        },
+                        |_, _, default| default,
+                        camera,
+                        atmo,
+                    );
                 }
             }
         }

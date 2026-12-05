@@ -148,6 +148,35 @@ pub(crate) fn sample(
         values
     })
 }
+/// The same frame-local interpolation cache, but retain the caller's allocation.
+pub(crate) fn sample_into(
+    clip: usize,
+    time: f32,
+    looping: bool,
+    out: &mut Vec<Transform>,
+    prepare: impl FnOnce(&mut Vec<Transform>),
+) {
+    let _census = crate::phase_census::span(crate::phase_census::Region::ActorPose);
+    if !overlap::gathering() && !overlap::ready() {
+        prepare(out);
+        return;
+    }
+    SAMPLES.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = (clip, time.to_bits(), looping);
+        if let Some(entry) = c.entries[..c.count].iter().find(|e| e.key == key) {
+            out.clone_from(&entry.values);
+            return;
+        }
+        prepare(out);
+        if overlap::gathering() && c.count < LIMIT {
+            let index = c.count;
+            c.count += 1;
+            c.entries[index].key = key;
+            c.entries[index].values.clone_from(out);
+        }
+    });
+}
 pub(super) fn assert_consumed() {
     POSES.with(|c| c.borrow().assert_consumed());
     PALETTES.with(|c| c.borrow().assert_consumed());

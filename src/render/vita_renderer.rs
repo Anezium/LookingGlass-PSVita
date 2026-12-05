@@ -3463,11 +3463,13 @@ impl Renderer {
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 if world_list::negative("world-list-swap-order") && list.items.len() > 12 { list.items.swap(5, 11); }
             } else {
-            let mut water_parameters: Vec<usize> = Vec::new();
+            let mut water_parameters = water_probe::in_window().then(Vec::new);
             for &(depth, id) in &self.alpha_order {
                 let g = &self.groups[id];
                 let liquid = g.liquid;
-                if liquid && !water_parameters.contains(&g.parameter) { water_parameters.push(g.parameter); }
+                if let Some(seen) = water_parameters.as_mut().filter(|_| liquid) {
+                    if !seen.contains(&g.parameter) { seen.push(g.parameter); }
+                }
                 let model = if reuse { self.models[id].unwrap() }
                     else { model_matrix(&g.recipe, time, transforms).unwrap() };
                 let build_started = if liquid { water_probe::tick() } else { None };
@@ -3512,7 +3514,9 @@ impl Renderer {
                 let texture = g.recipe.textures[g.recipe.stage.frame(time)].raw_miniquad_id();
                 self.prepared.push(Prepared { depth, group: id, texture, uniforms: u, indices: g.indices });
             }
-            water_probe::add_n(|f| &mut f.water_parameters, water_parameters.len() as u64);
+            if let Some(seen) = water_parameters {
+                water_probe::add_n(|f| &mut f.water_parameters, seen.len() as u64);
+            }
             }
             crate::light_profile::render_add(phase, RenderMetrics {
                 parameter_cpu_ns: parameters_started.elapsed().as_nanos() as u64, ..Default::default() });
@@ -4137,13 +4141,13 @@ impl Renderer {
         if self.alpha_fill.partner.is_empty() { self.alpha_fill.pairs.clear(); }
         else { alpha_fill::frame_pairs(&self.prepared, |p| (p.depth, p.group), &self.alpha_fill.partner, &mut self.alpha_fill.pairs); }
         let drop_filter = self.alpha_fill.drop_filter;
-        let world = self
-            .prepared
-            .iter()
-            .enumerate()
+        // Reuse the visibility/order allocation after alpha preparation. finish_world
+        // does not mutate it, but its draw callback needs the rest of the renderer.
+        let mut world = std::mem::take(&mut self.alpha_order);
+        world.clear();
+        world.extend(self.prepared.iter().enumerate()
             .filter(|&(id, _)| !self.alpha_fill.pairs.iter().any(|&(f, a)| id == if drop_filter { f } else { a }))
-            .map(|(id, p)| (p.depth, id))
-            .collect::<Vec<_>>();
+            .map(|(id, p)| (p.depth, id)));
         if !self.alpha_fill.partner.is_empty() { count("vita_world_alpha_merged_pairs", self.alpha_fill.pairs.len() as u64); }
         if self.alpha_fill.active() { self.alpha_fill.interrupt(); }
         let totals = std::cell::RefCell::new(crate::frame_profile::Totals::<3>::profile_only());
@@ -4360,6 +4364,8 @@ impl Renderer {
             water_probe::add(|f| &mut f.world_submit_time, probe_world);
         }, Some(&totals));
         self.prepared.clear();
+        world.clear();
+        self.alpha_order = world;
         self.fx_gpu = Some(gpu);
         water_probe::finish(probe_finish);
         result
