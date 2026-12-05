@@ -261,7 +261,7 @@ pub fn entry_probe(
         let (eye, target, visible) = out;
         let s = camera.last;
         let show = visible && eye.distance(player.feet + Vec3::Z * 32.) > 30.;
-        // The world brush whose 4-unit expansion contains the stop point.
+        // The world brush whose follow-hull expansion contains the stop point.
         let stop = target + (eye - target).normalize_or_zero() * (s.limit + 0.05);
         let mut brushes = Vec::new();
         for b in map.world_brushes.clone() {
@@ -272,7 +272,7 @@ pub fn entry_probe(
             let mut worst = (f32::NEG_INFINITY, 0usize);
             for side in brush.sides.clone() {
                 let plane = map.planes[map.side_planes[side]];
-                let reach = HALF.dot(plane.normal.abs());
+                let reach = FOLLOW_HALF.dot(plane.normal.abs());
                 let d = plane.normal.dot(stop) - plane.distance - reach;
                 if d > worst.0 {
                     worst = (d, map.side_planes[side]);
@@ -334,11 +334,10 @@ pub fn check(assets: &mut crate::assets::Assets) -> anyhow::Result<()> {
                     yaw.sin() * pitch.cos(),
                     pitch.sin(),
                 );
-                let (eye, _, _) = camera.update(&world, player.feet, direction, 220., 1. / 60.);
-                let pivot = player.feet + Vec3::Z * 36.;
-                let sight = world.camera_sweep(pivot, eye, HALF * 0.99);
+                let (eye, target, _) = camera.update(&world, player.feet, direction, 220., 1. / 60.);
+                let sight = world.camera_sweep(target, eye, FOLLOW_HALF * 0.99);
                 ensure!(
-                    !world.camera_sweep(eye, eye, HALF * 0.99).start_solid
+                    !world.camera_sweep(eye, eye, FOLLOW_HALF * 0.99).start_solid
                         && !sight.start_solid
                         && sight.fraction > 0.999,
                     "Camera crossed collision in {name}, feet={:?}, yaw={yaw}",
@@ -371,6 +370,13 @@ mod tests {
         assert!(!world.camera_sweep(eye, eye, HALF * 0.99).start_solid);
         let sight = world.camera_sweep(target, eye, HALF * 0.99);
         assert!(!sight.start_solid && sight.fraction > 0.999);
+    }
+
+    #[test]
+    fn stock_camera_clearance_uses_the_solved_pivot() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        check(&mut assets)
     }
 
     #[test]
