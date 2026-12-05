@@ -36,7 +36,12 @@ impl Difficulty {
         [1.25, 1., 0.7, 0.55][self as usize]
     }
     pub fn duration(self, seconds: f32) -> f32 {
-        (seconds * [1., 1., 0.8, 0.6][self as usize]).floor()
+        if seconds == Kind::Rage.duration() {
+            // Rage subtracts the truncated reduction, not a floored remainder.
+            seconds - (seconds * [0., 0., 0.2, 0.4][self as usize]).trunc()
+        } else {
+            (seconds * [1., 1., 0.8, 0.6][self as usize]).floor()
+        }
     }
     /// Original inhibit bits; Hard and Nightmare share the hard spawn set.
     pub fn allows(self, flags: u32) -> bool {
@@ -567,7 +572,7 @@ mod tests {
     #[test]
     fn recovered_difficulty_rules() {
         for (i, d) in Difficulty::ALL.into_iter().enumerate() {
-            assert_eq!(d.duration(42.), [42., 42., 33., 25.][i]);
+            assert_eq!(d.duration(42.), [42., 42., 34., 26.][i]);
             assert_eq!(d.duration(26.), [26., 26., 20., 15.][i]);
             assert_eq!(d.duration(45.), [45., 45., 36., 27.][i]);
             assert!(!d.allows(1 << [8, 9, 10, 10][i]));

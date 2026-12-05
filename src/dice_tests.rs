@@ -117,3 +117,34 @@ fn expiry_uses_only_unfrozen_fraction_and_preserves_beams_and_bolts() {
     assert!((s.beams[0].life-0.075).abs()<1e-6);
     assert!((s.bolts[0].position.x-20.).abs()<0.001);
 }
+
+#[test]
+fn native_transform_clock_is_saved_and_on_time_without_waiting_for_rest() {
+    let world = floor();
+    let ctx = Context { world: &world, targets: &[] };
+    let origin = Vec3::Z * 60.;
+    let mut s = State { rage: true, ..Default::default() };
+    assert!(s.throw(3, origin, Vec3::X));
+    assert!((s.transform_at.unwrap() - 1.55).abs() < 1e-6);
+    assert_eq!(s.dice[1].velocity, Vec3::X * 300.);
+    let targeted = launch_velocity(Vec3::ZERO, Vec3::X, Some(Vec3::X * 600.));
+    assert!((targeted.length() - 600.).abs() < 0.001 && targeted.z > 0.);
+    assert!((transform_delay(targeted) - 3.05).abs() < 1e-6);
+    for _ in 0..185 {
+        s.advance(STEP, &ctx, origin, &data());
+    }
+    assert!(s.demon.is_none());
+    let mut restored: State = serde_json::from_value(encoded(&s)).unwrap();
+    // Being airborne at the scheduled event does not postpone the transform.
+    for state in [&mut s, &mut restored] {
+        state.dice[0].resting = false;
+        state.dice[0].position.z = 30.;
+        state.dice[0].velocity.z = 20.;
+        state.advance(STEP, &ctx, origin, &data());
+        let king = state.demon.as_ref().unwrap();
+        assert_eq!(king.kind, 2);
+        assert_eq!(king.target().half.z, 80.);
+        assert!(state.dice.is_empty());
+    }
+    assert_eq!(encoded(&s), encoded(&restored));
+}

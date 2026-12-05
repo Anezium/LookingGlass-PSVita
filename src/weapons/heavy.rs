@@ -15,6 +15,7 @@ pub(super) const BEAM: &str = "sound/weapon/staff/beam_loop.wav";
 pub(super) const OFF: &str = "sound/weapon/staff/charge_off.wav";
 pub(super) const LIFT: &str = "sound/weapon/staff/liftoff.wav";
 pub(super) const EXPLODE: &str = "sound/weapon/staff/explode1.wav";
+pub(super) const BUSS_RECOIL_LOCAL: Vec3 = Vec3::new(-31.172_935, -11.666_984, 0.);
 pub(super) const BUSS: &str = "sound/weapon/blunderbuss/bb_fire.wav";
 pub(super) const BUSS_LOOP: &str = "sound/weapon/blunderbuss/bb_loop.wav";
 

@@ -19,7 +19,20 @@ const IDLE: [&str; 3] = ["idle_fly1", "idle1", "idle"];
 const MOVE: [&str; 3] = ["fly_fast", "walk_fast", "walk"];
 const MELEE: [&str; 3] = ["melee", "attack1", "melee1a"];
 const RANGED: [&str; 3] = ["ranged", "attack3", "attack2"];
-const SIZE: [f32; 3] = [1.25, 1.5, 2.8];
+const SIZE: [f32; 3] = [1.25, 1.5, 2.0];
+const DIE_LIFETIME: f32 = 8.;
+fn transform_delay(launch: Vec3) -> f32 {
+    0.05 + 0.005 * launch.length()
+}
+fn launch_velocity(origin: Vec3, aim: Vec3, target: Option<Vec3>) -> Vec3 {
+    target
+        .map(|at| at - origin)
+        .filter(|offset| offset.is_finite() && offset.length_squared() > 0.01)
+        .map_or_else(
+            || aim.try_normalize().unwrap_or(Vec3::X) * 300.,
+            |offset| (offset + Vec3::Z * 400.).normalize_or_zero() * offset.length(),
+        )
+}
 const HEALTH: [f32; 3] = [50., 100., 200.];
 const TOSS: &str = "sound/weapon/dice/dice_toss.wav";
 const OPEN: &str = "sound/weapon/dice/dice_rift_open.wav";
@@ -288,7 +301,10 @@ pub struct State {
     pub beams: Vec<Beam>,
     seed: u32,
     pub cooldown: f32,
-    time: f32,
+    time: f64,
+    // Legacy throws lacked a timer; preserve the saved rolling behavior for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transform_at: Option<f32>,
     accumulator: f64,
     #[serde(default)]
     world_accumulator: f64,
@@ -308,6 +324,7 @@ impl Default for State {
             seed: 0x6d2b79f5,
             cooldown: 0.,
             time: 0.,
+            transform_at: None,
             accumulator: 0.,
             world_accumulator: 0.,
         }
@@ -344,6 +361,9 @@ impl State {
         self.cooldown <= 0. && self.dice.is_empty() && self.demon.is_none()
     }
     pub fn throw(&mut self, count: u8, origin: Vec3, direction: Vec3) -> bool {
+        self.throw_at(count, origin, direction, None)
+    }
+    pub fn throw_at(&mut self, count: u8, origin: Vec3, direction: Vec3, target: Option<Vec3>) -> bool {
         if !self.ready()
             || !(1..=3).contains(&count)
             || !origin.is_finite()
@@ -351,7 +371,12 @@ impl State {
         {
             return false;
         }
+        let launch = launch_velocity(origin, direction, target);
+        if !launch.is_finite() || !(0.05..=15.).contains(&transform_delay(launch)) {
+            return false;
+        }
         self.time = 0.;
+        self.transform_at = Some(transform_delay(launch));
         self.forced_king = count == 3 && self.rage;
         self.cooldown = 6.;
         for i in 0..count {
@@ -363,8 +388,7 @@ impl State {
             let spread = (i as f32 - (count - 1) as f32 * 0.5) * 0.16;
             self.dice.push(Die {
                 position: origin,
-                velocity: Quat::from_rotation_z(spread) * direction.normalize_or_zero() * 200.
-                    + Vec3::Z * 110.,
+                velocity: Quat::from_rotation_z(spread) * launch,
                 age: 0.,
                 resting: false,
                 pip,
@@ -379,6 +403,7 @@ impl State {
                 && self.seed != 0
                 && (0.0..=6.).contains(&self.cooldown)
                 && (0.0..=9.).contains(&self.time)
+                && self.transform_at.is_none_or(|t| !self.dice.is_empty() && (0.05..=15.).contains(&t))
                 && self.accumulator.is_finite()
                 && self.accumulator.abs() < 0.01
                 && self.world_accumulator.is_finite()
@@ -596,7 +621,7 @@ impl State {
             });
         }
         if real_active && !self.dice.is_empty() {
-            self.time += STEP;
+            self.time += 1. / 120.;
             for die in &mut self.dice {
                 die.age += STEP;
                 if die.resting {
@@ -620,19 +645,26 @@ impl State {
                     }
                 }
             }
-            if self.time >= 2. && self.dice.iter().all(|d| d.resting) || self.time >= 8. {
+            let expired = self.time + 1e-7 >= f64::from(DIE_LIFETIME);
+            let due = self.transform_at.map_or_else(
+                || (self.time >= 2. && self.dice.iter().all(|d| d.resting)) || expired,
+                |at| self.time + 1e-7 >= f64::from(at),
+            );
+            if due || expired {
                 let kind = if self.forced_king {
                     2
                 } else {
                     tier(&self.dice.iter().map(|d| d.pip).collect::<Vec<_>>())
                 };
                 let at = self.dice[0].position;
-                self.demon = spawn(ctx.world, at, kind).map(|feet| {
+                let feet = due.then(|| spawn(ctx.world, at, kind)).flatten();
+                // A failed fit can be retried while the die is still alive.
+                if let Some(feet) = feet {
                     let center = feet + Vec3::Z * 40. * SIZE[kind];
                     let hostile = !enemies.iter().any(|t| {
                         t.center.distance(center) < 1200. && visible(ctx.world, center, t.center)
                     });
-                    Demon {
+                    self.demon = Some(Demon {
                         kind,
                         feet,
                         yaw: 0.,
@@ -648,15 +680,18 @@ impl State {
                         frozen: false,
                         recoil: Default::default(),
                         shield: 0.,
-                    }
-                });
-                if self.demon.is_none() {
-                    out.refund += combat::will_cost(6, false);
+                    });
                 }
-                self.dice.clear();
-                self.time = 0.;
-                out.sounds
-                    .push(if self.demon.is_some() { OPEN } else { CLOSE });
+                if self.demon.is_some() || expired {
+                    if self.demon.is_none() {
+                        out.refund += combat::will_cost(6, false);
+                    }
+                    self.dice.clear();
+                    self.time = 0.;
+                    self.transform_at = None;
+                    out.sounds
+                        .push(if self.demon.is_some() { OPEN } else { CLOSE });
+                }
             }
         }
         if !world_active {

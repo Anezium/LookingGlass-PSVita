@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const TOSS: &str = "sound/weapon/jacks/jacks_toss.wav";
 const STEP: f64 = 1. / 120.;
+
+// Compose six affine substeps to get exactly 0.95 * v - 40 * Z
+// over one 20-Hz frame. The Z term includes the native gravity update.
+fn damagebounce_velocity(velocity: Vec3) -> Vec3 {
+    const DAMP: f32 = 0.991_487_56; // 0.95 ^ (1 / 6)
+    const DOWN: f32 = 40. * ((1. - DAMP) / (1. - 0.95));
+    velocity * DAMP - Vec3::Z * DOWN
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     Carrier,
@@ -42,6 +50,12 @@ pub(super) struct Jack {
 mod tests {
     use super::*;
     use crate::collision::World;
+    #[test]
+    fn six_fixed_steps_compose_one_native_damagebounce_update() {
+        let v = vec3(200., -60., 250.);
+        let six_steps = (0..6).fold(v, |vel, _| damagebounce_velocity(vel));
+        assert!(six_steps.distance(v * 0.95 - Vec3::Z * 40.) < 0.001);
+    }
     fn owner() -> Target {
         Target {
             id: crate::dice::ALICE,
@@ -455,14 +469,12 @@ impl State {
                     p.bounce_seek = false;
                     p.previous = p.position;
                 }
-                let gravity = if p.kind == Kind::Carrier {
-                    480.
-                } else if p.kind == Kind::Burst {
-                    0.
-                } else {
-                    800.
-                };
-                p.velocity.z -= gravity * STEP as f32;
+                match p.kind {
+                    Kind::Child => p.velocity = damagebounce_velocity(p.velocity),
+                    Kind::Carrier => p.velocity.z -= 480. * STEP as f32,
+                    Kind::Ball => p.velocity.z -= 800. * STEP as f32,
+                    Kind::Burst => {}
+                }
                 let end = p.position + p.velocity * STEP as f32;
                 let wall = ctx.world.sweep(p.position, end, p.half());
                 let actor = if p.kind == Kind::Burst || p.damage() == 0. {
