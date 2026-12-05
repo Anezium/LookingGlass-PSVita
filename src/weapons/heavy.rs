@@ -301,15 +301,11 @@ impl State {
                     Vec3::ZERO
                 };
                 let wall = ctx.world.sweep(p.position, end, half);
-                let contact = combat::contact_box(ctx, p.position, end, half);
+                let contact = super::projectile::contact_except(ctx, p.position, end, half, Some(owner.id));
                 p.age += t;
                 p.position = p.position.lerp(
                     end,
-                    if wall.start_solid {
-                        0.
-                    } else {
-                        contact.map_or(wall.fraction, |(_, f)| f)
-                    },
+                    contact.map_or(wall.fraction, |(_, f)| f),
                 );
                 p.trail.record(p.age as f32, p.pose());
                 let expired = p.age + 1e-8 >= p.life();
@@ -386,30 +382,9 @@ impl State {
                 let target = (!targets.is_empty()).then(|| targets[next % targets.len()]);
                 v.previous = target.map(|t| t.id);
                 v.next += 1;
-                let random = |seed: &mut u32| {
-                    crate::dice::crt_draw(seed) as f32 / 16384. - 1.
-                };
-                let point = target.map_or_else(
-                    || {
-                        let f = ctx
-                            .world
-                            .sweep(owner.center, owner.center + direction * 800., Vec3::ZERO)
-                            .fraction;
-                        owner.center
-                            + direction * 750. * f
-                            + vec3(random(&mut self.seed), random(&mut self.seed), 0.) * 200.
-                    },
-                    |t| t.center,
-                );
-                let down = vec3(
-                    random(&mut self.seed) * 0.7,
-                    random(&mut self.seed) * 0.7,
-                    -1.,
-                )
-                .normalize();
-                let ceiling = ctx.world.sweep(point, point - down * 1000., Vec3::ZERO);
-                if !ceiling.start_solid {
-                    self.launch(Kind::Comet, point - down * (ceiling.fraction * 950.), down);
+                let (point, spawn, down) = comet_path(ctx, origin, direction, target, &mut self.seed);
+                if let Some(spawn) = spawn {
+                    self.launch(Kind::Comet, spawn, down);
                     out.sounds.push((LIFT, point));
                 }
             }
@@ -471,6 +446,35 @@ impl State {
         }
         out
     }
+}
+
+/// Native delayed comet construction: distinct player-origin probe, target
+/// origin, and ceiling trace. Negative fallback pitch is clamped before the
+/// probe, not after calculating the random displacement.
+fn comet_path(
+    ctx: &Context<'_>, origin: Vec3, aim: Vec3, target: Option<Target>, seed: &mut u32,
+) -> (Vec3, Option<Vec3>, Vec3) {
+    // Comet random displacements use rand / 32767 (both endpoints inclusive),
+    // unlike the roll probability comparison and most other CRT callers.
+    fn centered(seed: &mut u32) -> f32 {
+        (f64::from(crate::dice::crt_draw(seed)) / 32767. * 2. - 1.) as f32
+    }
+    let point = if let Some(t) = target {
+        t.center - Vec3::Z * t.half.z
+    } else {
+        let aim = aim.with_z(aim.z.max(0.)).normalize_or_zero();
+        let f = ctx.world.sweep(origin, origin + aim * 800., Vec3::ZERO).fraction;
+        let x = centered(seed) * 200.;
+        let y = centered(seed) * 200.;
+        origin + aim * (750. * f) + vec3(x, y, 0.)
+    };
+    // This callback stores Y before X.
+    let y = centered(seed) * 0.7;
+    let x = centered(seed) * 0.7;
+    let down = vec3(x, y, -1.).normalize();
+    let ceiling = ctx.world.sweep(point, point - down * 1000., Vec3::ZERO);
+    let at = (!ceiling.start_solid).then(|| point - down * (ceiling.fraction * 950.));
+    (point, at, down)
 }
 
 #[cfg(test)]
@@ -732,6 +736,28 @@ mod tests {
             assert_eq!(s.shots.len(), usize::from(!alternate));
         }
     }
+    #[test]
+    fn comet_path_uses_entity_origin_and_clamps_fallback_pitch_before_draws() {
+        let world = World::fixture(&[]);
+        let ctx = Context { world: &world, targets: &[] };
+        let t = Target { id: 2, center: vec3(400., 0., 64.), half: Vec3::splat(24.) };
+        let mut seed = 12;
+        let (point, spawn, down) = comet_path(&ctx, Vec3::ZERO, Vec3::X, Some(t), &mut seed);
+        assert_eq!(point, vec3(400., 0., 40.));
+        assert_eq!(spawn, Some(point - down * 950.));
+        let mut expected = 12;
+        let y = (f64::from(crate::dice::crt_draw(&mut expected)) / 32767. * 2. - 1.) as f32;
+        let x = (f64::from(crate::dice::crt_draw(&mut expected)) / 32767. * 2. - 1.) as f32;
+        assert_eq!(down, vec3(x * 0.7, y * 0.7, -1.).normalize());
+        assert_eq!(seed, expected);
+        let mut other = 12;
+        let (a, _, _) = comet_path(&ctx, Vec3::ZERO, vec3(1., 0., -3.), None, &mut other);
+        let mut flat = 12;
+        let (b, _, _) = comet_path(&ctx, Vec3::ZERO, Vec3::X, None, &mut flat);
+        assert_eq!(a, b);
+        assert_eq!(other, flat);
+    }
+
     #[test]
     fn comets_cycle_aim_ranked_visible_enemies_after_restoration() {
         let world = World::fixture(&[(vec3(80., 40., -100.), vec3(90., 300., 300.))]);

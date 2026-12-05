@@ -284,21 +284,21 @@ impl Projectile {
                 let radial =
                     Quat::from_axis_angle(axis, i as f32 * std::f32::consts::FRAC_PI_4) * right;
                 let to = self.position + radial * 16.;
-                let trace = ctx.world.sweep(self.position, to, Vec3::splat(8.));
-                if trace.start_solid {
-                    return None;
-                }
-                let origin = self.position.lerp(to, trace.fraction);
-                let child = Self::new(
+                let mut child = Self::new(
                     Kind::Fragment,
-                    origin,
+                    to,
                     axis + radial * 0.25,
                     owner_target.or(self.target),
                     self.seed,
                 );
-                // Construction owns the spin draw. Advance the parent stream
-                // to that state once, rather than consuming a second draw.
+                // ProjectileAttack constructs the projectile before its
+                // placement probes. A rejected slot still consumes its spin.
                 self.seed = child.seed;
+                let trace = ctx.world.sweep(self.position, to, Vec3::splat(8.));
+                if trace.start_solid {
+                    return None;
+                }
+                child.position = self.position.lerp(to, trace.fraction);
                 Some(child)
             })
             .collect()
@@ -472,12 +472,18 @@ impl Projectile {
 /// Alice's projectiles exclude the thrower during entity contact selection.
 /// A destructible target may also own the corresponding world obstacle.
 fn toy_contact(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Option<(usize, f32)> {
+    contact_except(ctx, start, end, half, Some(crate::dice::ALICE))
+}
+
+pub(super) fn contact_except(
+    ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3, exclude: Option<usize>,
+) -> Option<(usize, f32)> {
     let nearest = ctx.targets.iter()
-        .filter(|t| t.id != crate::dice::ALICE)
+        .filter(|t| Some(t.id) != exclude)
         .filter_map(|t| combat::segment_box(start, end, t.center, t.half + half).map(|f| (t.id, f)))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let wall = ctx.world.sweep_except(start, end, half, Some(nearest.0));
-    (!wall.start_solid && nearest.1 < wall.fraction).then_some(nearest)
+    (!wall.start_solid && !wall.all_solid && nearest.1 < wall.fraction).then_some(nearest)
 }
 
 /// Run births for the remaining portion of this frame, rather than delaying all
@@ -537,7 +543,9 @@ pub(super) fn retain_selection(previous: Option<usize>, candidates: &[Target]) -
 pub(super) fn aim_candidates(
     ctx: &Context<'_>, origin: Vec3, aim: Vec3, order: AimOrder,
 ) -> Vec<Target> {
-    let forward = aim.normalize_or_zero();
+    let forward = aim.try_normalize();
+    let Some(forward) = forward else { return Vec::new(); };
+    let mut admitted = std::collections::BTreeSet::new();
     let mut ranked: Vec<_> = ctx.targets.iter().copied().filter_map(|t| {
         if !enemy_candidate(&t) {
             return None;
@@ -548,7 +556,8 @@ pub(super) fn aim_candidates(
             return None;
         }
         let angle = (offset / distance).dot(forward);
-        (angle >= std::f32::consts::FRAC_1_SQRT_2 && can_trace_target(ctx, origin, t))
+        (angle >= std::f32::consts::FRAC_1_SQRT_2 && !admitted.contains(&t.id)
+            && can_trace_target(ctx, origin, t) && admitted.insert(t.id))
             .then_some((t, distance, angle))
     }).collect();
     ranked.sort_by(|a, b| match order {
@@ -564,7 +573,8 @@ pub(super) fn can_trace_target(ctx: &Context<'_>, origin: Vec3, target: Target) 
     if wall.start_solid {
         return false;
     }
-    let first = ctx.targets.iter()
+    let first = ctx.targets.iter().filter(|t| t.id != target.id)
+        .chain(std::iter::once(&target))
         .filter(|t| !(t.center - origin).abs().cmple(t.half).all())
         .filter_map(|t| combat::segment_box(origin, target.center, t.center, t.half)
             .map(|f| (t.id, f)))
@@ -591,7 +601,7 @@ pub(super) fn melee_toy(ctx: &Context<'_>, origin: Vec3, aim: Vec3, mallet: bool
     ctx.targets
         .iter()
         .filter_map(|t| {
-            if seen.contains(&t.id) {
+            if t.id == crate::dice::ALICE || seen.contains(&t.id) {
                 return None;
             }
             let fraction = combat::segment_box(
@@ -964,6 +974,30 @@ mod tests {
         assert_eq!(retain_selection(Some(3), &candidates), Some(2));
     }
     #[test]
+    fn acquisition_lists_do_not_cycle_duplicate_physical_targets() {
+        let world = open();
+        let same = Target { id: 8, center: Vec3::X * 100., half: Vec3::ONE };
+        let other = Target { id: 9, center: vec3(120., 12., 0.), half: Vec3::ONE };
+        let targets = [same, same, other];
+        let ctx = Context { world: &world, targets: &targets };
+        for order in [AimOrder::Angle, AimOrder::Nearest] {
+            let ids: Vec<_> = aim_candidates(&ctx, Vec3::ZERO, Vec3::X, order)
+                .into_iter().map(|t| t.id).collect();
+            assert_eq!(ids, [8, 9]);
+        }
+    }
+
+    #[test]
+    fn melee_excludes_thrower_and_retains_all_receivers_in_the_volume() {
+        let world = open();
+        let actor = |id, center| Target { id, center, half: Vec3::splat(4.) };
+        let targets = [actor(crate::dice::ALICE, vec3(1., 0., 12.)),
+            actor(7, vec3(24., 0., 12.)), actor(11, vec3(40., 7., 12.))];
+        let ctx = Context { world: &world, targets: &targets };
+        assert_eq!(melee(&ctx, Vec3::ZERO, Vec3::X).iter().map(|h| h.id).collect::<Vec<_>>(), [7, 11]);
+    }
+
+    #[test]
     fn sweep_excludes_the_owner_before_resolving_projectile_contact() {
         let world = open();
         let targets = [
@@ -987,6 +1021,30 @@ mod tests {
         }
         assert_eq!(p.seed, expected);
     }
+    #[test]
+    fn blocked_fragment_births_do_not_change_later_random_draws() {
+        let open = open();
+        let blocked = World::fixture(&[(Vec3::splat(-10.), Vec3::splat(10.))]);
+        let make = || Projectile::new(Kind::Carrier, Vec3::ZERO, Vec3::X, None, 7);
+        let mut free = make();
+        let mut obstructed = make();
+        assert_eq!(free.fragments(&ctx(&open), None).len(), 8);
+        assert!(obstructed.fragments(&ctx(&blocked), None).is_empty());
+        assert_eq!(free.seed, obstructed.seed);
+    }
+
+    #[test]
+    fn owner_exclusion_does_not_hide_the_terminal_destructible_surface() {
+        let mut world = open();
+        let wall = Target { id: crate::weapons::ice::WALL_BASE, center: Vec3::X * 50., half: Vec3::splat(8.) };
+        world.set_weapon_obstacles(vec![wall]);
+        let owner = Target { id: crate::dice::ALICE, center: Vec3::ZERO, half: Vec3::splat(15.) };
+        let targets = [owner, wall];
+        let ctx = Context { world: &world, targets: &targets };
+        assert_eq!(contact_except(&ctx, Vec3::ZERO, Vec3::X * 100., Vec3::ONE, Some(owner.id)).unwrap().0, wall.id);
+        assert_eq!(contact_except(&ctx, Vec3::ZERO, Vec3::X * 100., Vec3::ONE, None).unwrap().0, owner.id);
+    }
+
     #[test]
     fn melee_respects_intervening_wall_instead_of_ignoring_all_ice_obstacles() {
         let mut world = open();
