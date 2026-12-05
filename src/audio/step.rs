@@ -95,12 +95,17 @@ impl AudioStep {
         }
     }
 
-    pub fn alice_inflicted_pain(&mut self, hit: crate::combat::Hit) {
-        // fgame's Actor pain handler adds 1/4 of positive damage to the
-        // Player attacker. Summon damage and the receiver's aggregate damage
-        // are not Player-inflicted Actor pain.
-        if !hit.kind.is_demon() && hit.damage.is_finite() && hit.damage > 0. {
-            self.ops.push(AudioOp::CombatScore(hit.damage * 0.25));
+    /// fgame's Actor pain handler adds 1/4 of positive damage to the Player
+    /// attacker. The receiver's outcome decides pain, not whether it made a
+    /// sound; summon damage and blocked hits score nothing.
+    pub fn alice_inflicted_pain(
+        &mut self,
+        contact: &crate::combat::Contact,
+        outcome: &crate::combat::HitOutcome,
+    ) {
+        let score = outcome.music_score(contact);
+        if score > 0. {
+            self.ops.push(AudioOp::CombatScore(score));
         }
     }
 
@@ -221,15 +226,21 @@ mod tests {
 
     #[test]
     fn actor_pain_scores_the_player_attacker_not_aggregate_feedback() {
-        use crate::combat::{DamageKind, Hit};
+        use crate::combat::{Contact, DamageKind, Hit, HitOutcome, Inflictor};
         let hit = Hit { id: 2, kind: DamageKind::Knife, damage: 60., knockback: Vec3::ZERO };
+        let pain = HitOutcome::debit(100., 40., None);
         let mut step = AudioStep::default();
         step.feedback(Feedback { damage: 100., ..Default::default() });
-        step.alice_inflicted_pain(Hit { kind: DamageKind::DemonFire, ..hit });
-        step.alice_inflicted_pain(Hit { damage: f32::NAN, ..hit });
+        let alice = |h| Contact::from_alice(h, Inflictor::Body);
+        step.alice_inflicted_pain(&alice(Hit { kind: DamageKind::DemonFire, ..hit }), &pain);
+        step.alice_inflicted_pain(&alice(Hit { damage: f32::NAN, ..hit }), &pain);
+        // An audible shield block and a refused hit are not pain.
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::blocked(Some("sound/block.wav")));
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::default());
         assert!(step.ops.is_empty());
-        step.alice_inflicted_pain(hit);
-        step.alice_inflicted_pain(hit);
+        // Silent accepted pain scores exactly like audible pain.
+        step.alice_inflicted_pain(&alice(hit), &pain);
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::debit(100., 40., Some("sound/pain.wav")));
         assert!(matches!(step.ops.as_slice(), [AudioOp::CombatScore(15.), AudioOp::CombatScore(15.)]));
     }
 

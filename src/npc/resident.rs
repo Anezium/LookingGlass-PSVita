@@ -569,6 +569,7 @@ impl Resident {
         out.cue_sounds.extend(f.cue_sounds);
         out.impulse += f.impulse;
         out.summon_hits.extend(f.summon_hits);
+        out.player_hits.extend(f.player_hits);
         out.spatial_sounds.extend(f.spatial_sounds);
         out.spatial_sounds
             .extend(f.sounds.into_iter().map(|s| (s, self.position())));

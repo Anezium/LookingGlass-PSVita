@@ -33,6 +33,14 @@ pub(super) struct Shot {
     pub ended: Option<f32>,
 }
 impl Shot {
+    /// `prj_syringe` carries `ignore_deadtime`; `prj_teacup` does not.
+    pub(super) fn deadtime(&self) -> crate::powerups::Deadtime {
+        if self.syringe {
+            crate::powerups::Deadtime::Exempt
+        } else {
+            crate::powerups::Deadtime::Shifted
+        }
+    }
     fn splash(&self, w: &World, target: Target, direct: Option<usize>, out: &mut Feedback) {
         let (damage, radius) = if self.syringe { (90., 150.) } else { (40., 100.) };
         combat::splash(&combat::Context { world: w, targets: &[target] }, self.at, direct,
@@ -171,7 +179,7 @@ impl Boss {
         let fx = &mut self.impact_fx;
         super::art::ImpactFx::advance(fx, dt, stopped);
         self.shots.retain_mut(|s| {
-            if stopped && !s.syringe {
+            if s.deadtime().waits(stopped) {
                 return true;
             }
             s.age += dt;
@@ -518,6 +526,59 @@ mod parity_tests {
             target.center.x = radius;
             s.splash(&w, target, None, &mut out);
             assert_eq!(out.damage, damage * 0.5);
+        }
+    }
+
+    /// D21: the syringe carries `ignore_deadtime`, the teacup does not. A save
+    /// on either side of the stop and of the thaw continues identically.
+    #[test]
+    fn deadtime_holds_teacups_but_not_syringes_across_stop_and_thaw_saves() {
+        let w = World::fixture(&[]);
+        let eye = vec3(5000., 0., 20.);
+        // (stopped, steps): running, stopped, thawed.
+        let frames = [(false, 6), (true, 24), (false, 12)];
+        let run = |b: &mut Boss, from: usize| {
+            let mut out = Feedback::default();
+            for &(stopped, steps) in &frames[from..] {
+                for _ in 0..steps {
+                    b.projectile_step(STEP, &w, eye, stopped, &mut out);
+                }
+            }
+        };
+        let start = || {
+            let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+            b.shots.push(Shot { velocity: Vec3::X * 300., ..shot(false) });
+            b.shots.push(Shot { id: 2, at: Vec3::Y * 200., ..shot(true) });
+            b
+        };
+        let mut whole = start();
+        run(&mut whole, 0);
+        let mut cup = start();
+        let mut out = Feedback::default();
+        for _ in 0..6 {
+            cup.projectile_step(STEP, &w, eye, false, &mut out);
+        }
+        let before = (cup.shots[0].at, cup.shots[0].age, cup.shots[1].age);
+        for _ in 0..24 {
+            cup.projectile_step(STEP, &w, eye, true, &mut out);
+        }
+        assert_eq!((cup.shots[0].at, cup.shots[0].age), (before.0, before.1), "the teacup waits");
+        assert!(cup.shots[1].age > before.2, "the syringe keeps real time");
+        for cut in 1..frames.len() {
+            let mut b = start();
+            let mut out = Feedback::default();
+            for &(stopped, steps) in &frames[..cut] {
+                for _ in 0..steps {
+                    b.projectile_step(STEP, &w, eye, stopped, &mut out);
+                }
+            }
+            let mut b: Boss = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            run(&mut b, cut);
+            assert_eq!(
+                serde_json::to_value(&b.shots).unwrap(),
+                serde_json::to_value(&whole.shots).unwrap(),
+                "save before frame {cut}"
+            );
         }
     }
 

@@ -1658,7 +1658,8 @@ pub struct Visuals {
     combat_aim: Vec3,
     pub shots: u64,
     pub impacts: u64,
-    pub hits: Vec<Hit>,
+    /// Typed contacts in production order (C3). `take_hits` flattens them for older callers.
+    pub hits: Vec<combat::Contact>,
     prop_geometry: Vec<Arc<PropGeometry>>,
     view_muzzle: Option<Vec3>,
     selected_target: Option<usize>,
@@ -2108,7 +2109,7 @@ impl Visuals {
                 s.apply(crate::inventory::PickupKind::Will, dice_events.refund);
             }
         }
-        self.hits.extend(dice_events.hits);
+        self.hits.extend(dice_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         sounds.extend(dice_events.sounds);
         self.spatial_sounds.extend(dice_events.spatial_sounds);
         let mut cursor = 0.;
@@ -2294,7 +2295,7 @@ impl Visuals {
                     );
                     let (hit, sound) = self.ice.primary(context, origin, aimed);
                     if let Some(hit) = hit {
-                        self.hits.push(hit);
+                        self.hits.push(combat::Contact::from_alice(hit, combat::Inflictor::Projectile));
                         self.impacts += 1;
                     }
                     if let Some(sound) = sound {
@@ -2392,7 +2393,9 @@ impl Visuals {
                             }
                         }
                     }
-                    self.hits.extend(hits);
+                    self.hits.extend(hits.into_iter().map(|h| {
+                        combat::Contact::from_alice(h, combat::Inflictor::Body).at(origin, -direction)
+                    }));
                     self.burst(
                         origin + direction * 32.,
                         -direction,
@@ -2473,7 +2476,7 @@ impl Visuals {
         let e = self
             .heavy
             .advance(dt, context, owner, pose, self.time_stopped, stats);
-        self.hits.extend(e.hits);
+        self.hits.extend(e.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         self.spatial_sounds.extend(e.sounds);
         self.impacts += e.impacts;
         self.spatial_sounds.extend(
@@ -2484,17 +2487,20 @@ impl Visuals {
             ),
         );
         let je = self.jacks.advance(dt, context, owner, self.combat_aim);
-        self.hits.extend(je.hits);
+        self.hits.extend(je.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Projectile)));
         self.spatial_sounds.extend(je.sounds);
         for (position, normal) in je.impacts {
             self.burst(position, normal, SKYBLUE);
             self.impacts += 1;
         }
         let bomb_events = self.bombs.advance(dt, context, owner, &self.bomb_data);
-        self.hits.extend(bomb_events.hits);
+        self.hits.extend(bomb_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Projectile)));
         self.spatial_sounds.extend(bomb_events.sounds);
         for blast in bomb_events.blasts {
-            self.hits.extend(blast.damage(context, owner, None));
+            let at = blast.origin;
+            self.hits.extend(blast.damage(context, owner, None).into_iter().map(|h| {
+                combat::Contact::from_alice(h, combat::Inflictor::Blast).at(at, Vec3::ZERO)
+            }));
             self.blasts.push(blast);
             self.impacts += 1;
         }
@@ -2539,7 +2545,7 @@ impl Visuals {
         let impacts = projectile::advance(
             &mut self.projectiles,
             dt,
-            self.time_stopped,
+            world_dt,
             context,
             target,
         );
@@ -2550,8 +2556,9 @@ impl Visuals {
             if impact.blast {
                 let blast =
                     blast::Blast::new(blast::Kind::Croquet, impact.position, self.impacts as u32);
-                self.hits
-                    .extend(blast.damage(context, owner, impact.hit.map(|h| h.id)));
+                self.hits.extend(blast.damage(context, owner, impact.hit.map(|h| h.id)).into_iter().map(|h| {
+                    combat::Contact::from_alice(h, combat::Inflictor::Blast).at(impact.position, impact.normal)
+                }));
                 self.blasts.push(blast);
             }
             if let Some(hit) = impact.hit {
@@ -2562,7 +2569,10 @@ impl Visuals {
                         self.impacts as u32,
                     ));
                 }
-                self.hits.push(hit);
+                self.hits.push(
+                    combat::Contact::from_alice(hit, combat::Inflictor::Projectile)
+                        .at(impact.position, impact.normal),
+                );
             }
             if !impact.blast || impact.hit.is_some() {
                 self.spatial_sounds.push((
@@ -3607,6 +3617,52 @@ mod tests {
         restored.validate_save().unwrap();
         assert!(restored.pain_locks_movement());
         assert_eq!(shots(&funded(&mut a, &mut stats, 0.85, 0, Some(false))), 1);
+    }
+
+    /// REVIEW-W2 P2-4: a hostile hit on grip or cinematic entry, then a save
+    /// and reload during the hold, must never leave Alice in a movement lock.
+    #[test]
+    fn grip_or_script_hold_cannot_leave_a_saved_pain_movement_lock() {
+        fn reload(s: &crate::inventory::Stats) -> crate::inventory::Stats {
+            let restored: crate::inventory::Stats =
+                serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap();
+            restored.validate_save().unwrap();
+            restored
+        }
+        // What `Character::update_funded` does on every held frame.
+        fn hold(a: &mut Actions, s: &mut crate::inventory::Stats) {
+            let base = a.pose.clone();
+            a.reset(&base);
+            s.pain.release_for_hold();
+        }
+        let mut a = test_actions();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        stats.damage(30.);
+        funded(&mut a, &mut stats, 0.10, 0, None);
+        assert!(stats.pain_locks_movement(), "full-body pain is playing at grip entry");
+        hold(&mut a, &mut stats);
+        let mut stats = reload(&stats);
+        assert!(!stats.pain_locks_movement());
+        assert!(stats.pain.current.is_none());
+        // The reaction cooldown survives the hold: no second pain at once.
+        stats.damage(30.);
+        assert!(stats.pain.current.is_none());
+        // A hit during the hold after the cooldown waits for the action layer.
+        stats.pain.tick(2.5);
+        stats.damage(30.);
+        hold(&mut a, &mut stats);
+        let mut stats = reload(&stats);
+        let pending = stats.pain.current.expect("pain requested during the hold");
+        assert_eq!(pending.elapsed, 0.);
+        assert!(!stats.pain_locks_movement());
+        // The hold ends: the pain plays once and releases within its clip.
+        let mut frames = 0;
+        while stats.pain.current.is_some() {
+            funded(&mut a, &mut stats, 0.10, 0, None);
+            frames += 1;
+            assert!(frames <= 30, "pain must end within its clip");
+        }
+        assert!(!stats.pain_locks_movement());
     }
 
     #[test]

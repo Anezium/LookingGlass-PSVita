@@ -618,7 +618,7 @@ impl Route {
                         )
                     });
                 }
-                self.stats.damage(f.damage);
+                self.stats.feedback_damage(&f);
                 self.player.knockback(f.impulse);
                 self.damage += f.damage;
             }
@@ -642,7 +642,7 @@ impl Route {
                     )
                 });
             }
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }
@@ -675,7 +675,7 @@ impl Route {
                     )
                 });
             }
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }

@@ -175,15 +175,20 @@ impl Boss {
         (self.random >> 8) as f32 / 16777216.
     }
     pub fn hit(&mut self, h: Hit) -> Option<&'static str> {
+        self.hit_outcome(h).sound
+    }
+    /// Every accepted Tweedle hit is silent, including the one that enters Pain.
+    pub fn hit_outcome(&mut self, h: Hit) -> combat::HitOutcome {
         if self.health <= 0. || h.damage <= 0. || !h.damage.is_finite() {
-            return None;
+            return combat::HitOutcome::default();
         }
+        let before = self.health;
         self.health = (self.health - h.damage).max(0.);
         if self.health == 0. {
             self.frozen = h.kind.means() == DamageKind::Ice;
             self.set(Action::Dead);
             self.grenades.clear();
-            return None;
+            return combat::HitOutcome::debit(before, 0., None);
         }
         if !matches!(
             self.action,
@@ -192,7 +197,7 @@ impl Boss {
         {
             self.set(Action::Pain);
         }
-        None
+        combat::HitOutcome::debit(before, self.health, None)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -602,6 +607,32 @@ impl Funhouse {
 mod pain_parity {
     use super::*;
 
+    #[test]
+    fn tweedle_hits_are_silent_but_accepted_pain_for_combat_music() {
+        use crate::combat::{Contact, Hit, Inflictor};
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        let mut b = Boss::new(1, 0, false, pose);
+        b.action = Action::Walk;
+        let hit = Hit { id: 1, damage: 60., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let before = b.health;
+        let outcome = b.hit_outcome(hit);
+        // Every Tweedle branch is silent, including the one that enters Pain.
+        assert_eq!(outcome.sound, None);
+        assert!(outcome.pain && !outcome.blocked);
+        assert_eq!(outcome.accepted, before - b.health);
+        let contact = Contact::from_alice(hit, Inflictor::Body);
+        assert_eq!(outcome.music_score(&contact), 15.);
+        // A summon strike moves health but is not the Player's pain.
+        let demon = Hit { kind: DamageKind::DemonMelee, ..hit };
+        let summoned = b.hit_outcome(Hit { kind: DamageKind::Other, ..hit });
+        assert_eq!(summoned.music_score(&Contact::from_alice(demon, Inflictor::Body)), 0.);
+        // A dead Tweedle refuses the hit and scores nothing.
+        b.health = 0.;
+        b.action = Action::Dead;
+        let refused = b.hit_outcome(hit);
+        assert!(!refused.pain && refused.accepted == 0.);
+        assert_eq!(refused.music_score(&contact), 0.);
+    }
     #[test]
     fn dee_and_dum_close_and_timeout_gates_are_independent() {
         let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };

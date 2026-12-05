@@ -388,15 +388,33 @@ impl Stats {
         self.receive_damage(amount, Vec3::ZERO, None);
     }
 
+    /// Enemy feedback: typed fire strikes may ignite, then the aggregate
+    /// amount is debited once so pain still sees the frame's total.
+    pub(crate) fn feedback_damage(&mut self, f: &crate::combat::Feedback) {
+        for hit in &f.player_hits {
+            if let Some(means) = FireMeans::from_hit(hit.kind) {
+                let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Enemy };
+                self.try_ignite(hit.damage, means, source);
+            }
+        }
+        self.damage(f.damage);
+    }
+
+    /// D23: the catch-fire gate runs before god, scripted protection and the
+    /// health debit. Only a living receiver and a positive amount reach it.
+    fn try_ignite(&mut self, amount: f32, means: FireMeans, source: FireSource) {
+        if self.alive() && amount.is_finite() && amount > 0. {
+            self.ignition.try_start(Receiver::Player, crate::combat::blood_enabled(), means, source);
+        }
+    }
+
     fn receive_damage(&mut self, amount: f32, incoming: Vec3, fire: Option<(FireMeans, FireSource)>) {
+        if let Some((means, source)) = fire {
+            self.try_ignite(amount, means, source);
+        }
         if self.debit_damage(amount) && !self.ignition.burning() {
-            if let Some((means, source)) = fire {
-                self.ignition.try_start(Receiver::Player, true, means, source);
-            }
-            if !self.ignition.burning() {
-                let (yaw, wet, _) = self.damage_context;
-                self.pain.request(amount * self.difficulty.incoming(), wet, yaw, incoming);
-            }
+            let (yaw, wet, _) = self.damage_context;
+            self.pain.request(amount * self.difficulty.incoming(), wet, yaw, incoming);
         }
     }
 
@@ -1330,6 +1348,102 @@ mod tests {
         stats.update(0.2);
         assert!((stats.sanity() - 98.85).abs() < 1e-5);
         assert!(!stats.ignition.burning());
+    }
+
+    #[test]
+    fn catch_fire_precedes_immunity_and_burn_ticks_still_respect_it() {
+        use crate::combat::{DamageKind, Hit};
+        let hit = Hit { id: crate::dice::ALICE, damage: 30., kind: DamageKind::Blunderbuss, knockback: Vec3::ZERO };
+        let god: fn(&mut Stats) = |s| s.god = true;
+        let scripted: fn(&mut Stats) = |s| s.scripted_immunity = 2.;
+        for protect in [god, scripted] {
+            let mut stats = Stats::default();
+            protect(&mut stats);
+            stats.weapon_damage(hit);
+            assert!(stats.ignition.burning(), "the gate runs before immunity");
+            assert_eq!(stats.sanity(), 100.);
+            stats.god = false;
+            stats.scripted_immunity = 2.;
+            stats.update(0.05);
+            assert_eq!(stats.sanity(), 100., "each burn tick passes the receiver's gates");
+        }
+        // A dead receiver never catches fire.
+        let mut dead = Stats::default();
+        dead.set_health(0.).unwrap();
+        dead.weapon_damage(hit);
+        assert!(!dead.ignition.burning());
+    }
+
+    #[test]
+    fn enemy_fire_strikes_ignite_alice_and_debit_the_frame_total_once() {
+        use crate::combat::{DamageKind, Feedback};
+        let mut f = Feedback::default();
+        f.strike(crate::dice::ALICE, 20., Vec3::ZERO, DamageKind::Blunderbuss);
+        f.strike(crate::dice::ALICE, 5., Vec3::ZERO, DamageKind::Other);
+        assert_eq!((f.damage, f.player_hits.len()), (25., 1));
+        let mut merged = Feedback::default();
+        merged.absorb(f);
+        let mut stats = Stats::default();
+        stats.feedback_damage(&merged);
+        assert_eq!(stats.sanity(), 75.);
+        assert_eq!(stats.ignition.source(), Some(FireSource::Enemy));
+        // A hostile burn tick takes the receiver's incoming scale, not Alice's outgoing one.
+        stats.difficulty = crate::powerups::Difficulty::Hard;
+        stats.update(0.05);
+        assert!((stats.sanity() - (75. - 0.15 * 1.4)).abs() < 1e-4);
+    }
+
+    /// Save a burning Alice one millisecond before her next 50 ms burn tick,
+    /// restore it in a separate process, and compare the tick with an
+    /// in-process continuation of the same save.
+    #[test]
+    fn burn_tick_matches_after_a_process_isolated_reload() {
+        use crate::combat::{DamageKind, Hit};
+        let mut stats = Stats::default();
+        stats.weapon_damage(Hit { id: crate::dice::ALICE, damage: 1., kind: DamageKind::FireSword, knockback: Vec3::ZERO });
+        stats.update(0.049);
+        assert_eq!(stats.sanity(), 99.);
+        let save = serde_json::to_string(&stats).unwrap();
+        let mut local: Stats = serde_json::from_str(&save).unwrap();
+        local.update(0.001);
+        assert!((local.sanity() - 98.85).abs() < 1e-5, "the tick lands on the restored side");
+        let dir = std::env::temp_dir().join(format!("lg-w2b-burn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save.json");
+        std::fs::write(&path, &save).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "inventory::tests::burn_reload_child", "--ignored", "--test-threads=1"])
+            .env("LG_W2B_BURN_SAVE", &path)
+            .output()
+            .unwrap();
+        let child = std::fs::read_to_string(path.with_extension("out"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let child: Stats = serde_json::from_str(&child.unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&child).unwrap(), serde_json::to_value(&local).unwrap());
+    }
+
+    #[test]
+    #[ignore = "child process of burn_tick_matches_after_a_process_isolated_reload"]
+    fn burn_reload_child() {
+        let Some(path) = std::env::var_os("LG_W2B_BURN_SAVE") else { return; };
+        let path = std::path::PathBuf::from(path);
+        let mut stats: Stats = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        stats.validate_save().unwrap();
+        stats.update(0.001);
+        std::fs::write(path.with_extension("out"), serde_json::to_string(&stats).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v1_0_burn_saves_without_newer_fields_still_load() {
+        let mut json = serde_json::to_value(Stats::default()).unwrap();
+        json["ignition"] = serde_json::json!({
+            "active": { "source": "Alice", "duration": 3.0, "elapsed": 0.2, "next_frame": 5 },
+            "seed": 9,
+        });
+        let stats: Stats = serde_json::from_value(json).unwrap();
+        stats.validate_save().unwrap();
+        assert_eq!(stats.ignition.source(), Some(FireSource::Alice));
     }
 
     #[test]

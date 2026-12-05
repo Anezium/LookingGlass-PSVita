@@ -19,6 +19,20 @@ pub(super) enum Kind {
     Ball,
 }
 
+impl Kind {
+    /// D21: `prj_knife` (`ignore_deadtime 0`), `w_playingcard`, `prj_cardmirv`,
+    /// `prj_carddrunk` and `croquetball` all carry `ignore_deadtime`, so every
+    /// generic Alice projectile keeps real time while the Watch stops the world.
+    /// A legacy save migrates to one of those kinds.
+    pub(super) fn deadtime(self) -> crate::powerups::Deadtime {
+        match self {
+            Self::Legacy | Self::Blade | Self::Card | Self::Carrier | Self::Fragment | Self::Ball => {
+                crate::powerups::Deadtime::Exempt
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Projectile {
     #[serde(default)]
@@ -488,10 +502,11 @@ pub(super) fn contact_except(
 
 /// Run births for the remaining portion of this frame, rather than delaying all
 /// fragments to the next rendered frame. Every split is recorded in the save.
+/// `world_dt` is the unfrozen part of `dt`; each kind takes its own clock.
 pub(super) fn advance(
     projectiles: &mut Vec<Projectile>,
     dt: f32,
-    _stopped: bool,
+    world_dt: f32,
     ctx: &Context<'_>,
     owner_target: Option<usize>,
 ) -> Vec<Impact> {
@@ -501,7 +516,10 @@ pub(super) fn advance(
     }
     let mut pending: std::collections::VecDeque<_> = std::mem::take(projectiles)
         .into_iter()
-        .map(|p| (p, dt.min(1.) as f64))
+        .map(|p| {
+            let time = p.kind.deadtime().advance(dt.min(1.), world_dt);
+            (p, time as f64)
+        })
         .collect();
     let mut processed = 0;
     while let Some((mut p, time)) = pending.pop_front() {
@@ -510,7 +528,10 @@ pub(super) fn advance(
             break;
         }
         p.migrate();
-        // Both omitted and explicit zero ignore_deadtime arguments opt out.
+        if time <= 0. {
+            projectiles.push(p);
+            continue;
+        }
         let mut births = Vec::new();
         p.run(time, ctx, &mut impacts, &mut births, owner_target);
         pending.extend(births);
@@ -651,7 +672,7 @@ mod tests {
             let mut ps = vec![Projectile::new(Kind::Ball, Vec3::ZERO, Vec3::X, None, 1)];
             let mut explosions = 0;
             for frame in 0..hz * 5 {
-                let events = advance(&mut ps, 1. / hz as f32, true, &ctx(&world), None);
+                let events = advance(&mut ps, 1. / hz as f32, 0., &ctx(&world), None);
                 explosions += events.iter().filter(|e| e.blast).count();
                 if frame == hz - 1 {
                     assert!((ps[0].position.x - 2500.).abs() < 0.05);
@@ -675,7 +696,7 @@ mod tests {
             targets: &targets,
         };
         let mut ps = vec![Projectile::new(Kind::Ball, Vec3::ZERO, Vec3::X, None, 1)];
-        let events = advance(&mut ps, 0.1, false, &ctx, None);
+        let events = advance(&mut ps, 0.1, 0.1, &ctx, None);
         assert_eq!(events.len(), 1);
         assert!(events[0].blast);
         assert_eq!(events[0].hit.unwrap().damage, 30.);
@@ -726,7 +747,7 @@ mod tests {
             Projectile::thrown_blade(Vec3::ZERO, Vec3::X),
             Projectile::new(Kind::Card, Vec3::ZERO, Vec3::X, None, 1),
         ];
-        advance(&mut ps, 0.5, true, &ctx(&world), None);
+        advance(&mut ps, 0.5, 0., &ctx(&world), None);
         assert!((ps[0].position.x - 600.).abs() < 0.01);
         assert!((ps[0].age - 0.5).abs() < 1e-6);
         assert!((ps[1].position.x - 350.).abs() < 0.01);
@@ -871,13 +892,13 @@ mod tests {
             );
         }
         let mut ps = vec![Projectile::new(Kind::Carrier, Vec3::ZERO, Vec3::X, None, 7)];
-        advance(&mut ps, 0.099, false, &ctx(&world), None);
+        advance(&mut ps, 0.099, 0.099, &ctx(&world), None);
         assert_eq!(ps.len(), 1);
-        advance(&mut ps, 0.002, false, &ctx(&world), None);
+        advance(&mut ps, 0.002, 0.002, &ctx(&world), None);
         assert_eq!(ps.len(), 9);
         assert_eq!(ps[0].kind, Kind::Carrier);
         assert!(ps[1..].iter().all(|p| (p.age - 0.001).abs() < 0.000001));
-        advance(&mut ps, 0.1, false, &ctx(&world), None);
+        advance(&mut ps, 0.1, 0.1, &ctx(&world), None);
         assert_eq!(ps.len(), 9);
     }
     #[test]
@@ -918,7 +939,7 @@ mod tests {
                 19,
             )];
             for frame in 0..hz {
-                advance(&mut ps, 1. / hz as f32, false, &ctx(&world), None);
+                advance(&mut ps, 1. / hz as f32, 1. / hz as f32, &ctx(&world), None);
                 if frame == hz / 2 {
                     ps = serde_json::from_str(&serde_json::to_string(&ps).unwrap()).unwrap();
                 }
@@ -946,15 +967,56 @@ mod tests {
                 None,
                 19,
             )];
-            advance(&mut ps, before, false, &ctx(&world), None);
+            advance(&mut ps, before, before, &ctx(&world), None);
             let mut restored: Vec<Projectile> =
                 serde_json::from_str(&serde_json::to_string(&ps).unwrap()).unwrap();
-            advance(&mut ps, 0.3, false, &ctx(&world), None);
-            advance(&mut restored, 0.3, false, &ctx(&world), None);
+            advance(&mut ps, 0.3, 0.3, &ctx(&world), None);
+            advance(&mut restored, 0.3, 0.3, &ctx(&world), None);
             assert_eq!(
                 serde_json::to_value(ps).unwrap(),
                 serde_json::to_value(restored).unwrap()
             );
+        }
+    }
+    /// D21: every generic Alice projectile is authored `ignore_deadtime`, so a
+    /// Watch stop changes nothing, and a save before the stop, inside it, or
+    /// across the thaw tail continues with the same sequence and pose.
+    #[test]
+    fn exempt_projectiles_keep_real_time_through_stop_and_thaw_saves() {
+        let world = open();
+        let targets = [Target { id: 5, center: vec3(700., 0., 0.), half: Vec3::splat(16.) }];
+        let ctx = Context { world: &world, targets: &targets };
+        for kind in [Kind::Legacy, Kind::Blade, Kind::Card, Kind::Carrier, Kind::Fragment, Kind::Ball] {
+            assert_eq!(kind.deadtime(), crate::powerups::Deadtime::Exempt);
+        }
+        // (real, world) per frame: running, stopped, the thaw frame, running.
+        let frames = [(0.1, 0.1), (0.2, 0.), (0.1, 0.04), (0.1, 0.1), (0.3, 0.3)];
+        let start = || vec![
+            Projectile::thrown_blade(Vec3::ZERO, Vec3::X),
+            Projectile::new(Kind::Card, Vec3::Y * 40., Vec3::X, None, 3),
+            Projectile::new(Kind::Carrier, -Vec3::Y * 40., Vec3::X, None, 7),
+        ];
+        let run = |ps: &mut Vec<Projectile>, frames: &[(f32, f32)], unfrozen: bool| {
+            let mut seen = Vec::new();
+            for &(real, world) in frames {
+                for i in advance(ps, real, if unfrozen { real } else { world }, &ctx, None) {
+                    seen.push((i.position.to_array(), i.model, i.hit.map(|h| h.id)));
+                }
+            }
+            seen
+        };
+        let mut plain = start();
+        let without_watch = run(&mut plain, &frames, true);
+        let mut whole = start();
+        assert_eq!(run(&mut whole, &frames, false), without_watch);
+        assert!(!without_watch.is_empty());
+        for cut in 1..frames.len() {
+            let mut ps = start();
+            let mut seen = run(&mut ps, &frames[..cut], false);
+            let mut ps: Vec<Projectile> = serde_json::from_str(&serde_json::to_string(&ps).unwrap()).unwrap();
+            seen.extend(run(&mut ps, &frames[cut..], false));
+            assert_eq!(seen, without_watch, "save before frame {cut}");
+            assert_eq!(serde_json::to_value(&ps).unwrap(), serde_json::to_value(&whole).unwrap());
         }
     }
     #[test]

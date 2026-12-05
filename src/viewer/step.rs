@@ -352,6 +352,16 @@ pub(super) fn step_a(
     (job, result)
 }
 
+/// Resident NPCs still report a message and a sound. A chess shield's block
+/// is audible but refuses the damage, so it is not pain.
+fn npc_outcome(message: &str, sound: &'static str, damage: f32) -> crate::combat::HitOutcome {
+    if message == "Shield blocked the hit" {
+        crate::combat::HitOutcome::blocked(Some(sound))
+    } else {
+        crate::combat::HitOutcome::from_sound(damage, Some(sound))
+    }
+}
+
 fn apply_world_hazard(
     stats: &mut crate::inventory::Stats, player: &mut Player, events: &interaction::Events,
 ) -> bool {
@@ -1014,7 +1024,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &feedback.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.damage(feedback.damage);
+                sim.stats.feedback_damage(&feedback);
                 if feedback.will_drain > 0. {
                     sim.stats
                         .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1053,7 +1063,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &f.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.damage(f.damage);
+                sim.stats.feedback_damage(&f);
                 sim.player.knockback(f.impulse);
                 audio_step.feedback(f);
                 if before_stage == crate::duchess::Stage::Waiting && d.cinematic() {
@@ -1358,7 +1368,7 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.damage(f.damage);
+            sim.stats.feedback_damage(&f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
@@ -1403,12 +1413,16 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.damage(f.damage);
+            sim.stats.feedback_damage(&f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
         crate::spike_log::sim(crate::spike_log::Sim::Npcs);
         sim.npcs.summon(sim.alice.ally_target());
+        sim.npcs.victim_health(crate::snark::VictimHealth {
+            alice: Some(sim.stats.sanity()),
+            summon: sim.alice.summon_health(),
+        });
         sim.npcs.activate_levels(&sim.interactions.levels);
         sim.npcs.notarget(sim.stats.ignores_alice());
         if active && !sim.story.busy() && !sim.interactions.scripted() && world_dt > 0. {
@@ -1448,7 +1462,7 @@ pub(super) fn step_b_in_place(
         for &hit in &feedback.summon_hits {
             sim.alice.hit_summon(hit);
         }
-        sim.stats.damage(feedback.damage);
+        sim.stats.feedback_damage(&feedback);
         if feedback.will_drain > 0. {
             sim.stats
                 .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1548,11 +1562,13 @@ pub(super) fn step_b_in_place(
         if let Some(message) = sim.alice.take_weapon_notice() {
             hud_ops.push(HudOp::Announce(message.into()));
         }
-        for mut hit in sim.alice.take_hits() {
+        for contact in sim.alice.take_contacts() {
+            use crate::combat::HitOutcome;
+            let mut hit = contact.hit();
             hit.damage = sim.stats.weapon_hit_amount(hit);
             // The dispatch below normalizes summoned damage kinds to their
-            // means of death. Keep the original attacker for music scoring.
-            let pain_for_music = hit;
+            // means of death. The contact keeps the original attacker for scoring.
+            let contact = crate::combat::Contact { damage: hit.damage, ..contact };
             if sim.alice.hit_ice(hit) {
                 continue;
             }
@@ -1585,29 +1601,32 @@ pub(super) fn step_b_in_place(
                 }
                 hit.kind = hit.kind.means();
             }
+            let delivered = crate::combat::Contact { kind: hit.kind, ..contact };
+            let score = |audio_step: &mut AudioStep, outcome: &HitOutcome| {
+                audio_step.alice_inflicted_pain(&contact, outcome);
+                if let Some(sound) = outcome.sound {
+                    audio_step.effect(sound, Some(hit_origin));
+                }
+            };
             if hit.id == crate::duchess::ID {
                 // A projectile still in flight after Alice dies must not lock retry in a defeat cinematic.
                 if !sim.stats.alive() {
                     continue;
                 }
-                if let Some(sound) = sim
-                    .interactions
-                    .duchess
-                    .as_mut()
-                    .and_then(|d| d.hit(hit.damage))
-                {
-                    audio_step.alice_inflicted_pain(pain_for_music);
-                    audio_step.effect(sound, Some(hit_origin));
+                if let Some(outcome) = sim.interactions.duchess.as_mut().map(|d| d.hit_outcome(hit.damage)) {
+                    score(audio_step, &outcome);
                 }
                 continue;
             }
             // Each registration's exact hit range comes before the `>= encounters::BASE`
             // catch-all below, which would otherwise swallow every registry id.
-            if let Some(sound) = sim.interactions.hit_level(hit) {
-                if let Some(sound) = sound {
-                    audio_step.alice_inflicted_pain(pain_for_music);
-                    audio_step.effect(sound, Some(hit_origin));
-                }
+            // Same order as `Interactions::hit_level`: Pool's ants, then the registry.
+            let level = match sim.interactions.pool.as_mut().and_then(|p| p.hit(hit)) {
+                Some(sound) => Some(HitOutcome::from_sound(hit.damage, sound)),
+                None => crate::level::hit_outcome(&mut sim.interactions.levels, &delivered),
+            };
+            if let Some(outcome) = level {
+                score(audio_step, &outcome);
                 continue;
             }
             if hit.id >= crate::encounters::BASE {
@@ -1617,8 +1636,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit(hit))
                 {
-                    audio_step.alice_inflicted_pain(pain_for_music);
-                    audio_step.effect(sound, Some(hit_origin));
+                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
@@ -1640,17 +1658,14 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit_attack(hit))
                 {
-                    audio_step.alice_inflicted_pain(pain_for_music);
-                    audio_step.effect(sound, Some(hit_origin));
+                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
             if let Some((message, sound)) = sim.npcs.hit(hit) {
-                if message != "Shield blocked the hit" {
-                    audio_step.alice_inflicted_pain(pain_for_music);
-                }
+                let outcome = npc_outcome(&message, sound, hit.damage);
                 hud_ops.push(HudOp::Announce(message.into()));
-                audio_step.effect(sound, Some(hit_origin));
+                score(audio_step, &outcome);
             }
         }
         sim.world.set_weapon_obstacles(sim.alice.ice_targets());
@@ -2033,6 +2048,24 @@ mod tests {
     use super::*;
     use crate::{level::LevelController, story::Story};
     use std::any::Any;
+
+    /// MU04: an audible shield block is not pain, a silent accepted hit is.
+    #[test]
+    fn audible_block_scores_nothing_and_silent_pain_scores_a_quarter() {
+        use crate::combat::{Contact, DamageKind, Hit, HitOutcome, Inflictor};
+        let hit = Hit { id: 3, damage: 40., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let contact = Contact::from_alice(hit, Inflictor::Projectile);
+        let mut audio = AudioStep::default();
+        let blocked = npc_outcome("Shield blocked the hit", "sound/shield.wav", hit.damage);
+        assert!(blocked.blocked && blocked.sound.is_some() && !blocked.pain);
+        audio.alice_inflicted_pain(&contact, &blocked);
+        assert!(audio.ops.is_empty());
+        let silent = HitOutcome::debit(300., 260., None);
+        audio.alice_inflicted_pain(&contact, &silent);
+        assert!(matches!(audio.ops.as_slice(), [AudioOp::CombatScore(s)] if *s == 10.));
+        let audible = npc_outcome("Enemy hit / 20 health", "sound/pain.wav", hit.damage);
+        assert!(audible.pain && !audible.blocked);
+    }
 
     struct Checkpoint {
         pending: bool,

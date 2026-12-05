@@ -191,6 +191,7 @@ impl Garden {
             f.sounds.extend(r.sounds);
             f.spatial_sounds.extend(r.spatial_sounds);
             f.summon_hits.extend(r.summon_hits);
+            f.player_hits.extend(r.player_hits);
         }
         f
     }

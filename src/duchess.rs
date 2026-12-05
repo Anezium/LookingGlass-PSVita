@@ -516,12 +516,16 @@ impl Duchess {
         )
     }
     pub fn hit(&mut self, damage: f32) -> Option<&'static str> {
-        self.target()?;
-        if !damage.is_finite() || damage <= 0. {
-            return None;
+        self.hit_outcome(damage).sound
+    }
+    /// A nonlethal hit that fails the pain roll is silent but still accepted pain.
+    pub fn hit_outcome(&mut self, damage: f32) -> combat::HitOutcome {
+        if self.target().is_none() || !damage.is_finite() || damage <= 0. {
+            return combat::HitOutcome::default();
         }
+        let before = self.state.health;
         self.state.health = (self.state.health - damage).max(0.);
-        if self.state.health == 0. {
+        let sound = if self.state.health == 0. {
             self.action(Action::Death);
             self.stage(Stage::Dying);
             self.state.shots.clear();
@@ -534,7 +538,8 @@ impl Duchess {
             Some("sound/character/duchess/pain1.wav")
         } else {
             None
-        }
+        };
+        combat::HitOutcome::debit(before, self.state.health, sound)
     }
     pub fn threatened(&mut self, incoming: bool) {
         if incoming
@@ -1878,6 +1883,27 @@ mod tests {
     }
     fn floor() -> World {
         World::fixture(&[(vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.))])
+    }
+    #[test]
+    fn silent_nonlethal_hits_are_accepted_pain_for_combat_music() {
+        use crate::combat::{Contact, DamageKind, Hit, Inflictor};
+        let mut d = boss();
+        let mut p = Player::new(vec3(200., 0., 0.));
+        let mut f = Feedback::default();
+        for _ in 0..110 {
+            d.step(&floor(), &mut p, &mut f);
+        }
+        assert!(d.target().is_some());
+        d.state.pain_rng = 57;
+        let hit = Hit { id: ID, damage: 20., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let outcome = d.hit_outcome(hit.damage);
+        // The roll fails: no sound and no Pain action, but health was removed.
+        assert_eq!(outcome.sound, None);
+        assert_ne!(d.state.action, Action::Pain);
+        assert!(outcome.pain && outcome.accepted == 20.);
+        assert_eq!(outcome.music_score(&Contact::from_alice(hit, Inflictor::Projectile)), 5.);
+        let demon = Hit { kind: DamageKind::DemonFire, ..hit };
+        assert_eq!(outcome.music_score(&Contact::from_alice(demon, Inflictor::Body)), 0.);
     }
     #[test]
     fn phase_is_temporary_and_pain_cannot_stunlock_every_hit() {
