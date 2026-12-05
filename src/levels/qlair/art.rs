@@ -12,6 +12,7 @@ pub(super) struct Art {
     effects: effects::Art,
     impact_lights: crate::particles::model_lights::ModelLights,
     magic_lights: crate::particles::model_lights::ModelLights,
+    alice_halo_lights: crate::particles::model_lights::ModelLights,
     actor_lights: QueenLights,
 }
 impl Art {
@@ -104,6 +105,7 @@ impl Art {
             effects: effects::Art::load(a, o)?,
             impact_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)?,
             magic_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queenlight", "rise", false)?,
+            alice_halo_lights: crate::particles::model_lights::ModelLights::load(a, "alice_halo", "idle", true)?,
             actor_lights: QueenLights::load(a, &o.data)?,
             puppets,
             props,
@@ -200,6 +202,13 @@ impl LevelArt for Art {
         // toggle the *trail* emitters only. No unconditional flight light here.
         if s.phase == Phase::Birth && (16. ..q.data.pull_end()).contains(&s.time) {
             self.magic_lights.append(q.data.points["alice_magic_power"], s.time - 16., out);
+        }
+        if s.powered && matches!(s.phase, Phase::Intro | Phase::Birth) {
+            let (clip, clock, pose) = q.alice_performance();
+            let gut = self.puppets["alice"].looping_tag("tag_gut", clip, clock, pose, 1.);
+            if let Some(gut) = gut {
+                self.alice_halo_lights.append(gut, s.clock, out);
+            }
         }
     }
 
@@ -758,5 +767,9 @@ fn owned_queen_magic_and_blaster_impact_use_separate_authored_emitters() -> Resu
     out.clear();
     magic.append(pose, 30., &mut out);
     assert!(out.is_empty());
+    let halo = ModelLights::load(&mut assets, "alice_halo", "idle", true)?;
+    halo.append(pose, 0.1, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|light| light.only_models && light.radius == 300.));
     Ok(())
 }
