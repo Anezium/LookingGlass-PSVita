@@ -80,8 +80,8 @@ impl Hints {
     pub fn load(assets: &mut Assets, map: &Bsp, name: &str) -> Result<Self> {
         let mut table = BTreeMap::new();
         for file in ["cat_idle", "cat_unhelp", "cat_action", name] {
-            if let Ok(bytes) = assets.read(&format!("dialog/{file}.tlk")) {
-                table.extend(story::subtitles(&bytes));
+            if let Ok(lines) = story::read_subtitles(assets, &format!("dialog/{file}.tlk")) {
+                table.extend(lines);
             }
         }
         // Some BSP hints refer to lines stored in a different map's TLK.
@@ -91,7 +91,7 @@ impl Hints {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         for file in tables {
-            for (path, text) in story::subtitles(&assets.read(&file)?) {
+            for (path, text) in story::read_subtitles(assets, &file)? {
                 if path.contains("/cheshire_cat/") {
                     table.entry(path).or_insert(text);
                 }

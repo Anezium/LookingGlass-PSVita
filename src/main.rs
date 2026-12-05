@@ -745,7 +745,7 @@ fn run() -> Result<()> {
     #[cfg(feature = "vita_renderer")]
     let (reopen, buffered, override_pack) = {
         let config = render::vita_renderer::config();
-        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language)
+        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language.clone())
     };
     #[cfg(not(feature = "vita_renderer"))]
     let (reopen, buffered, override_pack) = (false, false, None);

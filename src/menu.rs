@@ -356,7 +356,7 @@ fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
 }
 
 impl GameRow {
-    fn label(self, vita: bool, language: LanguageChoice, cap_30: bool) -> String {
+    fn label(self, vita: bool, language: &LanguageChoice, cap_30: bool) -> String {
         match self {
             Look if vita => "Stick Sensitivity",
             InvertLook if vita => "Invert Look",
@@ -413,7 +413,7 @@ impl GameRow {
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
             Subtitles => draft.subtitles = !draft.subtitles,
-            Language => draft.language = displayed_language(draft.language, available).next(available, delta as i32),
+            Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
             FrameLimit => draft.vita_cap_30 = Some(!draft.vita_cap_30.unwrap_or(false)),
         }
     }
@@ -423,12 +423,12 @@ fn settings_button(x: f32, label: &'static str, action: Click) -> Button {
     Button::text(Rect::new(x, 400., 100., 35.), label, action)
 }
 
-fn displayed_language(choice: LanguageChoice, available: &[PackLanguage]) -> LanguageChoice {
-    if choice.installed(available) { choice } else { LanguageChoice::English }
+fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]) -> &'a LanguageChoice {
+    if choice.installed(available) { choice } else { &LanguageChoice::English }
 }
 
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
-    let language = displayed_language(draft.language, available);
+    let language = displayed_language(&draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
         rect: Rect::new(65., y, 226., if !vita && row.slider(draft, vita).is_some() { 45. } else { 26. }),
         text: row.label(vita, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
@@ -496,7 +496,7 @@ fn reset_controls(draft: &mut Preferences, vita: bool, controller: bool) {
     }
 }
 
-fn settings_saved(startup_language: LanguageChoice, saved: LanguageChoice, frame_limit_changed: bool) -> &'static str {
+fn settings_saved(startup_language: &LanguageChoice, saved: &LanguageChoice, frame_limit_changed: bool) -> &'static str {
     if frame_limit_changed { "Settings saved - restart to apply" }
     else if saved != startup_language { "Settings saved - restart for language" }
     else { "Settings saved" }
@@ -563,8 +563,9 @@ impl Menu {
         let mut layouts = BTreeMap::new();
         let mut credits = Vec::new();
         for name in ["main", "controls", "loadsave", "newgame", "quit", "credits"] {
-            let data = assets.read(&format!("ui/{name}.urc"))?;
-            let source = crate::story::decode_localized_text(&data);
+            let path = format!("ui/{name}.urc");
+            let data = assets.read(&path)?;
+            let source = crate::story::decode_localized_text(&data, assets.text_encoding(&path));
             if name == "credits" {
                 for line in source.lines() {
                     let t = bsp::tokens(line)?;
@@ -1855,7 +1856,7 @@ impl Menu {
                                         crate::render::vita_renderer::prepare_gamma(prefs.gamma);
                                         self.open(Page::Settings, prefs, audio.settings);
                                         let restart_cap = self.vita && prefs.vita_cap_30.is_some_and(|cap| cap != self.startup_cap_30);
-                                        self.message = settings_saved(self.startup_language, prefs.language, restart_cap).into();
+                                        self.message = settings_saved(&self.startup_language, &prefs.language, restart_cap).into();
                                     }
                                     Err(e) => {
                                         self.message = format!("Could not save settings: {e}")
@@ -1969,8 +1970,8 @@ mod tests {
             Language.adjust(&mut draft, true, dir, &installed);
             assert_eq!(draft.language, choice);
         }
-        assert_eq!(settings_saved(LanguageChoice::Auto, draft.language, false), "Settings saved - restart for language");
-        assert_eq!(settings_saved(LanguageChoice::French, draft.language, false), "Settings saved");
+        assert_eq!(settings_saved(&LanguageChoice::Auto, &draft.language, false), "Settings saved - restart for language");
+        assert_eq!(settings_saved(&LanguageChoice::French, &draft.language, false), "Settings saved");
         assert_eq!(game_buttons(true, &draft, &[], false)[8].text, "Language: English");
         assert_eq!(draft.language, LanguageChoice::French);
         draft.language = LanguageChoice::Auto;
@@ -1980,13 +1981,34 @@ mod tests {
         }
     }
     #[test]
+    fn game_language_cycles_custom_packs_and_keeps_a_missing_preference() {
+        let mut draft = Preferences::default();
+        let available: Vec<PackLanguage> = serde_json::from_value(serde_json::json!([
+            "french",
+            {"custom": "custom_pack.pk3"},
+            {"custom": "czech.pk3"},
+            {"custom": "pak5_dutch2.pk3"},
+            {"custom": "pak5_italiano.pk3"},
+        ])).unwrap();
+        for expected in ["English", "French", "Custom Pack", "Czech", "Dutch", "Italian", "Auto"] {
+            Language.adjust(&mut draft, true, 1., &available);
+            assert_eq!(game_buttons(true, &draft, &available, false)[8].text, format!("Language: {expected}"));
+        }
+        Language.adjust(&mut draft, false, -1., &available);
+        assert_eq!(game_buttons(false, &draft, &available, false)[5].text, "Language: Italian");
+        assert_eq!(settings_saved(&LanguageChoice::Auto, &draft.language, false), "Settings saved - restart for language");
+        assert_eq!(game_buttons(false, &draft, &available[..4], false)[5].text, "Language: English");
+        assert_eq!(draft.language.label(), "Italian");
+    }
+
+    #[test]
     fn vita_frame_limit_row_cycles_and_requests_restart() {
         let mut draft = Preferences::default();
         assert_eq!(game_buttons(true, &draft, &[], true)[9].text, "Frame Limit: 30 FPS");
         FrameLimit.adjust(&mut draft, true, 1., &[]);
         assert_eq!(draft.vita_cap_30, Some(true));
         assert_eq!(game_buttons(true, &draft, &[], false)[9].text, "Frame Limit: 30 FPS");
-        assert_eq!(settings_saved(draft.language, draft.language, true), "Settings saved - restart to apply");
+        assert_eq!(settings_saved(&draft.language, &draft.language, true), "Settings saved - restart to apply");
         FrameLimit.adjust(&mut draft, true, -1., &[]);
         assert_eq!(draft.vita_cap_30, Some(false));
         assert_eq!(game_buttons(true, &draft, &[], true)[9].text, "Frame Limit: Off");

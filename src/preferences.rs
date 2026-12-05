@@ -1,5 +1,5 @@
 //! Runtime preferences, independent of campaign saves and original engine cvars.
-use crate::assets::PackLanguage;
+use crate::assets::{PackFilename, PackLanguage};
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ fn neutral_gamma(gamma: &f32) -> bool {
     *gamma == 1.
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LanguageChoice {
     #[default]
@@ -112,52 +112,79 @@ pub enum LanguageChoice {
     French,
     German,
     Spanish,
+    Custom(PackFilename),
 }
 
 impl LanguageChoice {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [Self::Auto, Self::English, Self::French, Self::German, Self::Spanish];
 
-    pub fn label(self) -> &'static str {
-        match self {
+    pub fn label(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self {
             Self::Auto => "Auto",
             Self::English => "English",
             Self::French => "French",
             Self::German => "German",
             Self::Spanish => "Spanish",
+            Self::Custom(filename) => return PackLanguage::label_for_filename(filename),
+        })
+    }
+
+    fn from_pack(pack: PackLanguage) -> Self {
+        match pack {
+            PackLanguage::French => Self::French,
+            PackLanguage::German => Self::German,
+            PackLanguage::Spanish => Self::Spanish,
+            PackLanguage::Custom(filename) => Self::Custom(filename),
         }
     }
 
-    fn pack(self) -> Option<PackLanguage> {
-        match self {
-            Self::Auto | Self::English => None,
-            Self::French => Some(PackLanguage::French),
-            Self::German => Some(PackLanguage::German),
-            Self::Spanish => Some(PackLanguage::Spanish),
+    fn position(&self, available: &[PackLanguage]) -> Option<usize> {
+        let filename = match self {
+            Self::Auto | Self::English => return None,
+            Self::French => PackLanguage::FRENCH_FILE,
+            Self::German => PackLanguage::GERMAN_FILE,
+            Self::Spanish => PackLanguage::SPANISH_FILE,
+            Self::Custom(filename) => filename.as_str(),
+        };
+        available.iter().position(|pack| pack.filename() == filename).or_else(|| {
+            // Legacy preferences still find the official file if its casing was changed.
+            if matches!(self, Self::Custom(_)) {
+                return None;
+            }
+            available.iter().position(|pack| pack.filename().eq_ignore_ascii_case(filename))
+        })
+    }
+
+    pub fn installed(&self, available: &[PackLanguage]) -> bool {
+        matches!(self, Self::Auto | Self::English) || self.position(available).is_some()
+    }
+
+    pub fn next(&self, available: &[PackLanguage], direction: i32) -> Self {
+        let index = if *self == Self::Auto {
+            0
+        } else {
+            self.position(available).map_or(1, |i| i + 2)
+        };
+        match (index as i32 + direction.signum()).rem_euclid(available.len() as i32 + 2) as usize {
+            0 => Self::Auto,
+            1 => Self::English,
+            i => Self::from_pack(available[i - 2].clone()),
         }
-    }
-
-    pub fn installed(self, available: &[PackLanguage]) -> bool {
-        self.pack().is_none_or(|pack| available.contains(&pack))
-    }
-
-    pub fn next(self, available: &[PackLanguage], direction: i32) -> Self {
-        let len = Self::ALL.len() as i32;
-        (1..=len)
-            .map(|step| Self::ALL[(self as i32 + step * direction.signum()).rem_euclid(len) as usize])
-            .find(|choice| choice.installed(available))
-            .unwrap_or_default()
     }
 
     pub fn resolve(
-        self,
+        &self,
         override_pack: Option<PackLanguage>,
         available: &[PackLanguage],
         system_pack: impl FnOnce() -> Option<PackLanguage>,
     ) -> Option<PackLanguage> {
-        override_pack.or_else(|| match self {
-            Self::Auto => system_pack(),
-            choice => choice.pack(),
-        }).filter(|pack| available.contains(pack))
+        match override_pack {
+            Some(pack) => Self::from_pack(pack).position(available),
+            None if *self == Self::Auto => Self::from_pack(system_pack()?).position(available),
+            None => self.position(available),
+        }
+        .map(|i| available[i].clone())
     }
 }
 
@@ -463,9 +490,35 @@ mod tests {
         #[cfg(feature = "vita_renderer")]
         {
             let config: crate::render::vita_renderer::Config = serde_json::from_str(r#"{"pack_language":"spanish"}"#).unwrap();
-            assert_eq!(LanguageChoice::French.resolve(config.pack_language, &[French, Spanish], || panic!("override wins")), Some(Spanish));
+            assert_eq!(LanguageChoice::French.resolve(config.pack_language.clone(), &[French, Spanish], || panic!("override wins")), Some(Spanish));
             assert_eq!(LanguageChoice::French.resolve(config.pack_language, &[French], || panic!("override wins")), None);
         }
+    }
+
+    #[test]
+    fn custom_language_preferences_round_trip_and_reject_unsafe_names() {
+        let raw = serde_json::json!({"language": {"custom": "custom_pack.pk3"}});
+        let prefs = Preferences::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let filename = "custom_pack.pk3".to_owned().try_into().unwrap();
+        assert_eq!(prefs.language, LanguageChoice::Custom(filename));
+        let value = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(value["language"], raw["language"]);
+        assert_eq!(Preferences::parse(&serde_json::to_vec(&value).unwrap()).unwrap(), prefs);
+        let pack: PackLanguage = serde_json::from_value(value["language"].clone()).unwrap();
+        assert_eq!(prefs.language.resolve(None, &[pack.clone()], || panic!("not Auto")), Some(pack));
+        assert_eq!(prefs.language.resolve(None, &[PackLanguage::French], || panic!("not Auto")), None);
+
+        for unsafe_name in ["../secret.pk3", "loc/secret.pk3", "loc\\secret.pk3",
+            "base..pk3", "D:secret.pk3", "null\0.pk3", "not-an-archive.txt"]
+        {
+            let language = serde_json::json!({"custom": unsafe_name});
+            let raw = serde_json::json!({"language": language});
+            assert!(Preferences::parse(&serde_json::to_vec(&raw).unwrap()).is_err(), "{unsafe_name:?}");
+            assert!(serde_json::from_value::<PackLanguage>(language).is_err(), "{unsafe_name:?}");
+        }
+
+        let renamed = PackLanguage::Custom("BASE_F.PK3".to_owned().try_into().unwrap());
+        assert_eq!(LanguageChoice::French.resolve(None, &[renamed.clone()], || None), Some(renamed));
     }
     #[test]
     fn preferences_roundtrip_and_reject_invalid_values() {

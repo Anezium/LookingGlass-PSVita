@@ -55,6 +55,12 @@ pub(crate) struct FontMetrics {
     glyphs: Vec<Rect>,
     height: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FontFace {
+    Primary,
+    Fallback,
+}
+
 impl FontMetrics {
     pub(crate) fn load(assets: &mut Assets, name: &str) -> Result<Self> {
         let tokens = bsp::tokens(&String::from_utf8_lossy(
@@ -122,16 +128,80 @@ impl FontMetrics {
         }
     }
     pub(crate) fn glyph(&self, c: char) -> Option<Rect> {
-        let c = match c {
-            '’' | '‘' => '\'',
-            '“' | '”' => '"',
-            '—' | '–' => '-',
-            '¡' => '!',
-            _ => c,
-        };
         let i = *self.indices.get(c as usize)?;
         (i >= 0).then(|| self.glyphs[i as usize])
     }
+
+    pub(crate) fn resolve_glyph(&self, fallback: Option<&Self>, c: char) -> Option<(FontFace, Rect)> {
+        let exact = |c| {
+            self.glyph(c).map(|rect| (FontFace::Primary, rect)).or_else(|| {
+                fallback?.glyph(c).map(|rect| (FontFace::Fallback, rect))
+            })
+        };
+        // Check both atlases before substituting. In particular, keep Latin-1
+        // accents from Courier and use them for Hungarian double acutes.
+        let mut candidate = Some(c);
+        while let Some(c) = candidate {
+            if let Some(glyph) = exact(c) {
+                return Some(glyph);
+            }
+            candidate = approximate_glyph(c);
+        }
+        if !c.is_control() && !c.is_whitespace() {
+            return exact('?');
+        }
+        None
+    }
+}
+
+fn approximate_glyph(c: char) -> Option<char> {
+    Some(match c {
+        'Ű' => 'Ü',
+        'ű' => 'ü',
+        'Ő' => 'Ö',
+        'ő' => 'ö',
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ă' | 'Ą' => 'A',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ă' | 'ą' => 'a',
+        'Ć' | 'Č' | 'Ç' => 'C',
+        'ć' | 'č' | 'ç' => 'c',
+        'Ď' | 'Đ' => 'D',
+        'ď' | 'đ' => 'd',
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ě' | 'Ę' => 'E',
+        'è' | 'é' | 'ê' | 'ë' | 'ě' | 'ę' => 'e',
+        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'Ĺ' | 'Ľ' | 'Ł' => 'L',
+        'ĺ' | 'ľ' | 'ł' => 'l',
+        'Ñ' | 'Ń' | 'Ň' => 'N',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'O',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'Ŕ' | 'Ř' => 'R',
+        'ŕ' | 'ř' => 'r',
+        'Ś' | 'Š' | 'Ş' | 'Ș' => 'S',
+        'ś' | 'š' | 'ş' | 'ș' | 'ß' => 's',
+        'Ť' | 'Ţ' | 'Ț' => 'T',
+        'ť' | 'ţ' | 'ț' => 't',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ů' => 'U',
+        'ù' | 'ú' | 'û' | 'ü' | 'ů' | 'µ' => 'u',
+        'Ý' | 'Ÿ' => 'Y',
+        'ý' | 'ÿ' => 'y',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ź' | 'ż' | 'ž' => 'z',
+        '\u{00a0}' => ' ',
+        '’' | '‘' | '‚' => '\'',
+        '“' | '”' | '„' => '"',
+        '—' | '–' | '−' => '-',
+        '¡' => '!',
+        '‹' | '«' => '<',
+        '›' | '»' => '>',
+        'ˇ' | '˘' => '^',
+        '˛' | '¸' => ',',
+        '˝' | '¨' => '"',
+        '˙' => '.',
+        '´' => '\'',
+        _ => return None,
+    })
 }
 
 impl BitmapFont {
@@ -144,18 +214,15 @@ impl BitmapFont {
     }
 
     fn glyph(&self, c: char) -> (&Texture2D, Rect, f32) {
-        if let Some(glyph) = self.metrics.glyph(c) {
-            return (&self.texture, glyph, 1.);
-        }
-        if let Some(font) = &self.fallback {
-            if let Some(glyph) = font.metrics.glyph(c) {
-                return (&font.texture, glyph, self.metrics.height / font.metrics.height);
+        let fallback = self.fallback.as_deref();
+        match self.metrics.resolve_glyph(fallback.map(|font| &font.metrics), c) {
+            Some((FontFace::Primary, glyph)) => (&self.texture, glyph, 1.),
+            Some((FontFace::Fallback, glyph)) => {
+                let font = fallback.unwrap();
+                (&font.texture, glyph, self.metrics.height / font.metrics.height)
             }
+            None => (&self.texture, Rect::default(), 1.),
         }
-        let missing = if c as usize >= 256 {
-            self.metrics.glyph('?').unwrap_or_default()
-        } else { Rect::default() };
-        (&self.texture, missing, 1.)
     }
 
     fn advance(&self, c: char) -> f32 {
@@ -267,7 +334,7 @@ impl Ui {
         font.fallback = Some(Rc::clone(&courier));
         let mut body = BitmapFont::load(assets, "verdana-12")?;
         // Verdana lacks Latin-1 letters and Asrafel's 128..256 entries are hollow boxes;
-        // courier-14 has real Latin-1 glyphs for French, German and Spanish text.
+        // courier-14 has real Latin-1 glyphs for localized text.
         body.fallback = Some(Rc::clone(&courier));
         let ui = Rc::new(Self {
             resource: Default::default(),
@@ -456,5 +523,46 @@ fn nine(t: &Texture2D, r: Rect, b: f32) {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn retail_fonts_keep_exact_latin1_and_cover_central_european_letters() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else {
+            eprintln!("Skipping retail font check without ALICE_BASE_DIR");
+            return Ok(());
+        };
+        let mut assets = Assets::open(Path::new(&base))?;
+        let body = FontMetrics::load(&mut assets, "verdana-12")?;
+        let courier = FontMetrics::load(&mut assets, "courier-14")?;
+        let mut menu = FontMetrics::load(&mut assets, "asrafel")?;
+        menu.strip_high_placeholders();
+
+        for primary in [&body, &menu] {
+            for c in "ëïéàèìòùáíóúý".chars() {
+                let expected = courier.glyph(c).with_context(|| format!("Missing exact Courier glyph for {c:?}"))?;
+                assert!(expected.w > 0. && expected.h > 0.);
+                assert_eq!(primary.resolve_glyph(Some(&courier), c), Some((FontFace::Fallback, expected)));
+            }
+            for (original, approximation) in "čďěňřšťůžőűłńśźżČĎĚŇŘŠŤŮŽŐŰŁŃŚŹŻ"
+                .chars().zip("cdenrstuzöülnszzCDENRSTUZÖÜLNSZZ".chars())
+            {
+                let actual = primary.resolve_glyph(Some(&courier), original);
+                assert!(actual.is_some(), "Missing fallback for {original:?}");
+                assert_eq!(actual, primary.resolve_glyph(Some(&courier), approximation), "{original:?}");
+            }
+            let missing = primary.resolve_glyph(Some(&courier), '?');
+            for c in crate::story::WINDOWS_1250_HIGH.into_iter().filter(|c| c.is_alphabetic()) {
+                let actual = primary.resolve_glyph(Some(&courier), c);
+                assert!(actual.is_some_and(|(_, r)| r.w > 0. && r.h > 0.), "Missing letter {c:?}");
+                assert_ne!(actual, missing, "Generic fallback for {c:?}");
+            }
+        }
+        Ok(())
     }
 }
