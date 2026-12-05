@@ -50,6 +50,14 @@ pub struct Fog {
     pub shader: String,
     pub brush: usize,
 }
+/// Absent worldspawn keys inherit the level's scripted/default values independently.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FarPlane {
+    pub distance: Option<f32>,
+    pub color: Option<Vec3>,
+    pub cull: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct Bsp {
     pub visibility: crate::visibility::Visibility,
@@ -119,6 +127,21 @@ fn bounded(first: usize, size: usize, total: usize) -> Result<std::ops::Range<us
 }
 
 impl Bsp {
+    pub fn world_farplane(&self) -> Result<FarPlane> {
+        let Some(world) = self.entities.iter().find(|e| e.get("classname").is_some_and(|s| s == "worldspawn"))
+            else { return Ok(FarPlane::default()) };
+        let distance = world.get("farplane").map(|s| s.parse::<f32>()).transpose()?;
+        ensure!(distance.is_none_or(|v| v.is_finite() && v >= 0.), "Invalid world farplane");
+        let color = world.get("farplane_color")
+            .map(|s| crate::interaction::vector(s).context("Invalid world farplane color")).transpose()?;
+        let cull = world.get("farplane_cull").map(|s| match s.as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => bail!("Invalid world farplane cull"),
+        }).transpose()?;
+        Ok(FarPlane { distance, color, cull })
+    }
+
     pub fn parse(b: &[u8]) -> Result<Self> {
         ensure!(b.len() >= 172, "Truncated FAKK BSP header");
         ensure!(&b[..4] == b"FAKK", "Expected an Alice FAKK BSP");
@@ -595,6 +618,28 @@ mod tests {
         assert_eq!(bsp.side_shaders, [0, 1]);
         b[start + 12..start + 16].copy_from_slice(&2i32.to_le_bytes());
         assert!(Bsp::parse(&b).unwrap_err().to_string().contains("side material"));
+    }
+
+    #[test]
+    fn stock_worldspawn_farplanes() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        for (name, distance, color) in [
+            ("centipede1", Some(2500.), vec3(0., 0.082353, 0.168627)),
+            ("utemple", Some(1500.), vec3(0., 0.2, 0.25)),
+            ("hedge2", None, Vec3::splat(0.2)),
+            ("hedge3", None, Vec3::splat(0.2)),
+        ] {
+            let mut map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let mut expected = FarPlane { distance, color: Some(color), cull: None };
+            assert_eq!(map.world_farplane()?, expected, "{name}");
+            for (value, flag) in [("0", false), ("1", true)] {
+                map.entities[0].insert("farplane_cull".into(), value.into());
+                expected.cull = Some(flag);
+                assert_eq!(map.world_farplane()?, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

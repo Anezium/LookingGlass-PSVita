@@ -38,6 +38,38 @@ pub struct Immersion {
     pub kind: Liquid,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LiquidHits {
+    // At most one hit can be due during an ordinary frame. Keep the three
+    // raw causes distinct even when a caller advances several frames at once.
+    amounts: [f32; 3],
+}
+
+impl LiquidHits {
+    pub(crate) fn empty(&self) -> bool {
+        self.amounts == [0.; 3]
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.amounts.iter().all(|v| v.is_finite() && *v >= 0.)
+    }
+
+    pub(crate) fn record(&mut self, kind: Liquid, damage: f32) {
+        let index = match kind {
+            Liquid::Water | Liquid::Dry => 0,
+            Liquid::Slime => 1,
+            Liquid::Lava => 2,
+        };
+        self.amounts[index] += damage;
+    }
+
+    pub(crate) fn hits(self) -> impl Iterator<Item = (Liquid, f32)> {
+        [Liquid::Water, Liquid::Slime, Liquid::Lava]
+            .into_iter()
+            .zip(self.amounts)
+            .filter(|(_, amount)| *amount > 0.)
+    }
+}
+
 /// Shared world-effects clock. Drowning and both harmful media compete for
 /// one strict deadline. Relative fixed ticks avoid drift and survive saves.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -50,23 +82,28 @@ impl HazardClock {
         self.remaining == 0
     }
 
-    pub(crate) fn tick(&mut self, immersion: Immersion, breath: &mut Breath) -> f32 {
+    #[cfg(test)]
+    fn tick(&mut self, immersion: Immersion, breath: &mut Breath) -> f32 {
+        self.hit(immersion, breath).map_or(0., |(_, damage)| damage)
+    }
+
+    pub(crate) fn hit(&mut self, immersion: Immersion, breath: &mut Breath) -> Option<(Liquid, f32)> {
         breath.sample(immersion.level == 3);
         if self.remaining > 0 {
             self.remaining -= 1;
-            return 0.;
+            return None;
         }
-        let (damage, delay) = match immersion.kind {
-            Liquid::Lava => (10. * f32::from(immersion.level), 24),
-            Liquid::Slime => (3. * f32::from(immersion.level), 48),
+        let (kind, damage, delay) = match immersion.kind {
+            Liquid::Lava => (Liquid::Lava, 10. * f32::from(immersion.level), 24),
+            Liquid::Slime => (Liquid::Slime, 3. * f32::from(immersion.level), 48),
             _ if breath.expired() => {
                 breath.hits += 1;
-                (12., 60)
+                (Liquid::Water, 12., 60)
             }
-            _ => return 0.,
+            _ => return None,
         };
         self.remaining = delay;
-        damage
+        Some((kind, damage))
     }
 }
 
@@ -432,6 +469,22 @@ mod tests {
         assert_eq!(clock.tick(water, &mut breath), 12.);
         assert_eq!(breath.hits, 1);
         assert_eq!(clock.tick(lava, &mut breath), 0.);
+    }
+
+    #[test]
+    fn pending_lava_hit_preserves_the_producing_medium_after_a_dry_exit_and_reload() {
+        let mut world = World::fixture(&[]);
+        world.set_dynamic_liquids(vec![crate::collision::Liquid {
+            contents: 8, volume: crate::collision::Collider::box_bounds(Vec3::splat(-80.), Vec3::splat(80.))
+        }]);
+        let mut player = crate::movement::Player::retail(Vec3::ZERO);
+        player.tick(&world, Default::default());
+        player.feet = Vec3::X * 100.;
+        player.tick(&world, Default::default());
+        assert_eq!(player.immersion.kind, Liquid::Dry);
+        let mut resumed: crate::movement::Player = serde_json::from_value(serde_json::to_value(player).unwrap()).unwrap();
+        assert_eq!(resumed.take_liquid_hits().collect::<Vec<_>>(), [(Liquid::Lava, 30.)]);
+        assert_eq!(resumed.take_liquid_hits().count(), 0);
     }
 
     #[test]

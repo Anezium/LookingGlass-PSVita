@@ -196,6 +196,14 @@ pub(crate) fn accept_mover_block(remaining: &mut f32, period: f32) -> bool {
 }
 
 
+/// ScriptSlave notifies its block handler on physical rejection even while
+/// damage is cooling down. The mapped School and Hedge scripts register no
+/// block handler. A failed trial must already have restored the body and pose.
+pub(crate) fn script_slave_block(remaining: &mut f32, configured_damage: f32, on_block: impl FnOnce()) -> f32 {
+    on_block();
+    if accept_mover_block(remaining, SCRIPT_SLAVE_BLOCK_PERIOD) { configured_damage } else { 0. }
+}
+
 struct Door {
     id: Id,
     name: String,
@@ -251,7 +259,17 @@ struct Trigger {
     health: f32,
     bounds: (Vec3, Vec3),
 }
+/// Frame-independent C5 sample. Moving fog and sky retain their original
+/// visit-controller clocks, including Garden 3's saved three-stage pulse.
+#[derive(Debug)]
+pub struct WorldSample {
+    pub farplane: crate::bsp::FarPlane,
+    pub sky_origin: Option<Vec3>,
+    pub liquid: crate::water::Immersion,
+}
+
 pub struct Interactions {
+    world_farplane: crate::bsp::FarPlane,
     pub presentation: crate::sky_sequence::Controller,
     pub event_world: Runtime,
     gym_entity: Option<Id>,
@@ -353,6 +371,7 @@ impl Interactions {
     #[cfg(test)]
     pub fn empty() -> Self {
         Self {
+            world_farplane: Default::default(),
             presentation: Default::default(),
             event_world: Runtime::new(
                 Registry::default(),
@@ -475,6 +494,7 @@ impl Interactions {
             triggers.len()
         );
         let mut result = Self {
+            world_farplane: Default::default(),
             presentation: Default::default(),
             event_world: Runtime::new(
                 Registry::new(&map.entities),
@@ -502,9 +522,25 @@ impl Interactions {
             used: 0,
             touched: 0,
         };
+        result.world_farplane = map.world_farplane()?;
         result.configure_events(map)?;
         Ok(result)
     }
+    pub fn world_sample(&self, liquid: crate::water::Immersion) -> WorldSample {
+        let (script_fog, sky_origin) = self.presentation.inputs();
+        let mut farplane = self.world_farplane;
+        if let Some(fog) = self.levels.iter().find_map(|s| s.ctl.scene_fog()).or(script_fog)
+            .or(self.presentation.initial_farplane) {
+            farplane.color = Some(fog.truncate());
+            farplane.distance = Some(fog.w);
+        }
+        if let Some(distance) = self.levels.iter().find_map(|s| s.ctl.fog_distance()) {
+            farplane.distance = Some(distance);
+        }
+        let sky_origin = self.levels.iter().find_map(|s| s.ctl.sky_origin()).or(sky_origin);
+        WorldSample { farplane, sky_origin, liquid }
+    }
+
     pub fn set_entry(
         &mut self,
         assets: &mut crate::assets::Assets,
@@ -2642,6 +2678,10 @@ pub fn check(assets: &mut crate::assets::Assets) -> Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         let interaction = Interactions::load(&map)?;
         let atmosphere = crate::environment::Atmosphere::load(assets, &name, &map, &specs)?;
+        let spawn = map.spawn_feet().0;
+        let world = World::from_bsp(&map)?;
+        let sample = interaction.world_sample(crate::water::Immersion::sample(&world, spawn.0));
+        println!("{name}: world farplane {:?}, sky {:?}, spawn liquid {:?}", sample.farplane, sample.sky_origin, sample.liquid);
         doors += interaction.doors.len();
         triggers += interaction.triggers.len();
         fogs += atmosphere.volumes.len();
@@ -2699,7 +2739,8 @@ fn check_school_floor(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<(
         for fps in [30, 60, 144] {
             let mut p = Player::spawn(&world, vec3(-3580., 2432., -624. + 48.)).unwrap();
             let mut clock = FixedClock::default();
-            for _ in 0..fps * 2 {
+            // The checked walk spans 368 units at 104 units/s, plus acceleration.
+            for _ in 0..fps * 4 {
                 clock.advance(
                     1. / fps as f64,
                     &world,
@@ -2714,6 +2755,9 @@ fn check_school_floor(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<(
                     "Fell through steam floor at {fps} Hz: {:?}",
                     p.feet
                 );
+                if p.feet.y > 2800. {
+                    break;
+                }
             }
             anyhow::ensure!(p.feet.y > 2800., "Steam floor path blocked: {:?}", p.feet);
             println!("PASS steam floor {entry:?}, {fps} Hz: {:?}", p.feet);
@@ -2851,6 +2895,32 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn garden_fog_pulse_is_visit_local_and_restores_at_the_same_phase() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden3.bsp")?)?;
+        let mut visit = Interactions::load(&map)?;
+        visit.set_entry(&mut assets, &map, "garden3", Some("garden3_start1"))?;
+        let mut world = World::from_bsp(&map)?;
+        visit.sync(&mut world);
+        let mut p = Player::spawn(&world, spawn(&map, Some("garden3_start1")).0).unwrap();
+        let mut story = crate::story::Story::load(&mut assets, "garden3");
+        assert_eq!(visit.world_sample(p.immersion).farplane.distance, Some(1800.));
+        visit.skip_cinematic(&map, &mut world, &mut p, &mut story)?;
+        visit.advance_school(0.05, &map, &mut world, &mut p)?;
+        for _ in 0..50 { visit.advance_school(0.1, &map, &mut world, &mut p)?; }
+        let sample = visit.world_sample(p.immersion);
+        assert!((sample.farplane.distance.unwrap() - 2750.).abs() < 1.);
+        let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(&visit.snapshot())?)?;
+        let mut copy = Interactions::load(&map)?;
+        copy.set_entry(&mut assets, &map, "garden3", Some("garden3_start1"))?;
+        assert_eq!(copy.world_sample(p.immersion).farplane.distance, Some(1800.));
+        copy.restore(&saved, &map)?;
+        assert_eq!(copy.world_sample(p.immersion).farplane, sample.farplane);
+        Ok(())
+    }
+
+    #[test]
     fn retail_hand_reach_uses_blocked_ray_station_not_the_door_center() {
         let map = fixture();
         let mut world = World::from_bsp(&map).unwrap();
@@ -2899,6 +2969,11 @@ pub(crate) mod tests {
         slave = advance_block_gate(slave, 0.2);
         assert!(accept_mover_block(&mut slave, SCRIPT_SLAVE_BLOCK_PERIOD));
         assert_eq!(door.angle, -30.);
+        let mut callbacks = 0;
+        slave = 0.;
+        assert_eq!(script_slave_block(&mut slave, 1000., || callbacks += 1), 1000.);
+        assert_eq!(script_slave_block(&mut slave, 1000., || callbacks += 1), 0.);
+        assert_eq!(callbacks, 2);
     }
 
     #[test]

@@ -361,7 +361,7 @@ pub async fn render(a: &mut Assets) -> Result<()> {
                     r.world
                         .traversal
                         .rope(g.id)
-                        .map(|rope| (rope.model, r.player.feet + Vec3::Z * 40.))
+                        .map(|rope| (rope.model, r.player.rope_hand()))
                 }),
                 &r.interactions.transforms(),
             );

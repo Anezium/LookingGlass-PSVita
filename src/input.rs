@@ -717,13 +717,7 @@ impl Input {
         self.running_with(prefs, shift, Preferences::vita_emulation())
     }
     fn running_with(&self, prefs: &Preferences, shift: bool, handheld: bool) -> bool {
-        if handheld && (cfg!(target_os = "vita") || self.pad.move_axis != Vec2::ZERO) {
-            if prefs.always_run {
-                self.pad.move_axis != Vec2::ZERO
-            } else {
-                analog_run(self.pad.move_axis)
-            }
-        } else { prefs.run(shift) }
+        prefs.run(shift) && (!handheld || !prefs.always_run || analog_run(self.pad.move_axis))
     }
     pub fn movement(&self) -> Vec2 {
         self.pad.move_axis
@@ -953,6 +947,19 @@ mod vita_preset_tests {
         assert_eq!(resumed_axis(Vec2::X, &mut look_neutral), Vec2::X);
     }
     #[test]
+    fn handheld_run_uses_the_rebound_action() {
+        let mut p = Preferences::default();
+        p.apply_vita_preset();
+        let row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();
+        p.bindings[row] = "H".into();
+        let mut input = Input::default();
+        input.focused = true;
+        input.pad.move_axis = Vec2::X;
+        let shift = input.action_with(&p, "Shift", false, |key, edge| key == "H" && !edge);
+        assert!(input.running_with(&p, shift, true));
+    }
+
+    #[test]
     fn analog_walk_run_threshold_and_physical_prompt_names() {
         let mut needs_neutral = true;
         assert_eq!(resumed_axis(vec2(0., 1.), &mut needs_neutral), Vec2::ZERO);
@@ -962,20 +969,21 @@ mod vita_preset_tests {
         assert!(!analog_run(vec2(0.64, 0.)));
         assert!(analog_run(vec2(0.65, 0.)));
         assert!(analog_run(vec2(0.5, 0.5)));
-        let p = Preferences::default();
+        let mut p = Preferences::default();
         let mut input = Input::default();
-        input.pad.move_axis = vec2(0.35, 0.);
-        assert!(!input.running_with(&p, false, true));
-        input.pad.move_axis = vec2(0., 1.);
-        assert!(input.running_with(&p, false, true));
-        assert!(!input.running_with(&p, false, false)); // Desktop preference behavior survives.
-        let mut p = p;
-        p.always_run = true;
-        input.pad.move_axis = vec2(0.01, 0.);
-        assert!(input.running_with(&p, false, true));
-        assert!(input.running_with(&p, true, true));
-        input.pad.move_axis = Vec2::ZERO;
-        assert!(!input.running_with(&p, true, true));
+        for axis in [0., 0.35, RUN_THRESHOLD, 1.] {
+            input.pad.move_axis = vec2(axis, 0.);
+            for (always_run, shift, handheld_run, desktop_run) in [
+                (false, false, false, false),
+                (false, true, true, true),
+                (true, false, axis >= RUN_THRESHOLD, true),
+                (true, true, false, false),
+            ] {
+                p.always_run = always_run;
+                assert_eq!(input.running_with(&p, shift, true), handheld_run);
+                assert_eq!(input.running_with(&p, shift, false), desktop_run);
+            }
+        }
         p.apply_vita_preset();
         input.using_pad = true; // Analog use must not switch prompts to XInput labels.
         for (action, label) in [("Space", "Cross"), ("E", "Square"), ("Enter", "Triangle"),

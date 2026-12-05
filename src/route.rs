@@ -544,8 +544,9 @@ impl Route {
         if self.player.liquid_damage > 0. {
             trace(|| format!("liquid t{} -{}", self.ticks, self.player.liquid_damage));
         }
-        self.stats
-            .damage(std::mem::take(&mut self.player.liquid_damage));
+        for (kind, amount) in self.player.take_liquid_hits() {
+            self.stats.liquid_damage(amount, kind);
+        }
         self.jumps += self.player.jumps - jumps;
         if self.player.landings > landings {
             let lost = self.stats.fall(self.player.landing_speed);

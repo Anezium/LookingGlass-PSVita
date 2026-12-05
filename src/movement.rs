@@ -176,7 +176,11 @@ struct Climb {
     raised: Vec3,
     end: Vec3,
     elapsed: f32,
+    #[serde(default = "legacy_climb_duration")]
+    duration: f32,
 }
+
+fn legacy_climb_duration() -> f32 { 0.65 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RopeGrip {
@@ -285,6 +289,10 @@ pub struct Player {
     pub breath: crate::water::Breath,
     #[serde(default)]
     pub rope: Option<RopeGrip>,
+    #[serde(default, skip_serializing_if = "crate::rope::Swings::empty")]
+    pub(crate) swings: crate::rope::Swings,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) grip_impaired: bool,
     #[serde(default, skip_serializing_if = "crate::rope::RegrabLockouts::is_empty")]
     rope_lockouts: crate::rope::RegrabLockouts,
     #[serde(default, skip_serializing_if = "zero")]
@@ -321,6 +329,8 @@ pub struct Player {
     pub immersion: Immersion,
     pub swimming: bool,
     pub liquid_damage: f32,
+    #[serde(default, skip_serializing_if = "crate::water::LiquidHits::empty")]
+    liquid_hits: crate::water::LiquidHits,
     pub climbs: u64,
     pub climb_height: f32,
     pub climb_direction: Vec2,
@@ -355,6 +365,7 @@ impl Player {
             "Invalid saved retail motion state"
         );
         self.rope_lockouts.validate()?;
+        self.swings.validate()?;
         anyhow::ensure!((0. ..FIXED_DT).contains(&self.managed_rope_clock), "Invalid managed rope clock");
         anyhow::ensure!(
             (0.0..=0.1).contains(&self.updraft_time)
@@ -372,13 +383,15 @@ impl Player {
                 && self.ground_normal.is_finite()
                 && self.ground_normal.length_squared() <= 1.01
                 && self.immersion.level <= 3
-                && self.liquid_damage >= 0.,
+                && self.liquid_damage.is_finite() && self.liquid_damage >= 0.
+                && self.liquid_hits.valid(),
             "Invalid saved movement state: velocity {:?}, ground {:?}, motion {}, facing {}, water {}, damage {}",
             self.velocity, self.ground_normal, self.script_motion, self.script_facing, self.immersion.level, self.liquid_damage
         );
         if let Some(c) = &self.climb {
             anyhow::ensure!(
-                (0.0..=0.65).contains(&c.elapsed)
+                [0.65, 1.25, 1.65, 2.25].contains(&c.duration)
+                    && (0.0..=c.duration).contains(&c.elapsed)
                     && c.start.is_finite()
                     && c.raised.is_finite()
                     && c.end.is_finite(),
@@ -410,6 +423,8 @@ impl Player {
             tea: false,
             breath: Default::default(),
             rope: None,
+            swings: Default::default(),
+            grip_impaired: false,
             rope_lockouts: Default::default(),
             managed_rope_clock: 0.,
             knockback_time: 0.,
@@ -432,12 +447,21 @@ impl Player {
             immersion: Immersion::default(),
             swimming: false,
             liquid_damage: 0.,
+            liquid_hits: Default::default(),
             climbs: 0,
             climb_height: 0.,
             climb_direction: Vec2::ZERO,
             climb: None,
         }
     }
+    pub(crate) fn take_liquid_hits(&mut self) -> impl Iterator<Item = (crate::water::Liquid, f32)> {
+        let amount = std::mem::take(&mut self.liquid_damage);
+        let mut hits = std::mem::take(&mut self.liquid_hits);
+        if amount == 0. { hits = Default::default(); }
+        else if hits.empty() { hits.record(self.immersion.kind, amount); }
+        hits.hits()
+    }
+
     pub(crate) fn uses_retail_motion(&self) -> bool {
         self.retail_motion
     }
@@ -533,6 +557,8 @@ impl Player {
     pub fn release_rope(&mut self) {
         if let Some(grip) = self.rope.take() {
             self.finish_rope_release(grip.id, false);
+        } else if let Some(id) = self.swings.owner() {
+            self.finish_rope_release(id, false);
         } else if self.script_motion == 1 {
             self.script_motion = 0;
         }
@@ -556,6 +582,7 @@ impl Player {
 
     pub(crate) fn finish_rope_release(&mut self, id: crate::entity::Id, jump_off: bool) {
         self.rope_lockouts.release(id);
+        self.swings.release(id, (jump_off && !self.grounded).then(|| Vec2::from_angle(self.script_facing)));
         if self.script_motion == 1 {
             self.script_motion = 0;
         }
@@ -594,17 +621,22 @@ impl Player {
         }
     }
 
+    pub(crate) fn rope_hand(&self) -> Vec3 { self.swings.hand(self.feet) }
+
     pub fn rope_prompt(&self, world: &World) -> Option<&'static str> {
         if self.ledge.is_some() {
             Some("Forward or Space pull up / A-D move along edge / Back or Ctrl let go")
         } else if self.rope.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
+        } else if self.retail_motion {
+            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| "E grab rope")
         } else {
             crate::rope::nearest_available(world, self.eye(), 76., &self.rope_lockouts)
                 .map(|_| "E grab rope")
         }
     }
     pub fn validate_world(&self, world: &World) -> anyhow::Result<()> {
+        self.swings.validate_world(world, self)?;
         if let Some(hang) = &self.ledge {
             anyhow::ensure!(
                 hang.valid_contact(world)
@@ -620,7 +652,7 @@ impl Player {
                 .ok_or_else(|| anyhow::anyhow!("Saved rope is unavailable"))?;
             anyhow::ensure!(
                 g.length <= r.length
-                    && ((self.feet + Vec3::Z * 40.).distance(r.anchor) - g.length).abs() < 0.1
+                    && (self.rope_hand().distance(r.anchor) - g.length).abs() < 0.1
                     && self.script_motion == 1
                     && self.climb.is_none(),
                 "Saved rope grip is detached"
@@ -632,15 +664,21 @@ impl Player {
         // Keep Space's existing climb binding. E while rising jumps off, as
         // does a jump-only edge from callers that expose a separate control.
         let jump_off = (input.jump && input.rise <= 0.) || (input.use_pressed && input.rise > 0.);
-        if input.use_pressed || jump_off {
+        if input.use_pressed || jump_off || self.grip_impaired {
             if let Some(grip) = self.rope.take() {
-                self.finish_rope_release(grip.id, jump_off);
+                self.finish_rope_release(grip.id, jump_off && !self.grip_impaired);
                 input.jump = false;
                 input.use_pressed = false;
                 return false;
             }
         }
-        if self.rope.is_none() && self.knockback_time <= 0. {
+        if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none() {
+            if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
+                if let Some(length) = self.swings.mount(world, r, &mut self.feet) {
+                    self.rope = Some(RopeGrip { id: r.id, length, rise: 0. });
+                }
+            }
+        } else if !self.retail_motion && self.rope.is_none() && self.knockback_time <= 0. && !self.grip_impaired {
             let automatic = !self.grounded && self.immersion.level < 2;
             if input.use_pressed || automatic {
                 if let Some(r) = crate::rope::nearest_available(
@@ -674,16 +712,20 @@ impl Player {
             return false;
         };
         let before = g.length;
-        crate::rope::step_grip(
-            world,
-            r.anchor,
-            r.length,
-            &mut self.feet,
-            &mut g.length,
-            &mut self.velocity,
-            *input,
-            FIXED_DT,
-        );
+        if self.swings.held(g.id) {
+            self.swings.step(world, r, &mut self.feet, &mut g.length, &mut self.velocity, *input, FIXED_DT);
+        } else {
+            crate::rope::step_grip(
+                world,
+                r.anchor,
+                r.length,
+                &mut self.feet,
+                &mut g.length,
+                &mut self.velocity,
+                *input,
+                FIXED_DT,
+            );
+        }
         g.rise = if (before - g.length).abs() > 0.001 {
             (before - g.length).signum()
         } else {
@@ -780,6 +822,7 @@ impl Player {
         self.sliding = false;
         self.ledge_cooldown = (self.ledge_cooldown - FIXED_DT).max(0.);
         self.rope_lockouts.tick();
+        self.swings.free_step(world, FIXED_DT);
         self.knockback_time = (self.knockback_time - FIXED_DT).max(0.);
         self.force_gates.tick();
         let thermal = if self.retail_motion {
@@ -812,7 +855,16 @@ impl Player {
             self.climb = None;
         }
         self.immersion = self.sample_immersion(world, self.feet);
-        self.liquid_damage += self.hazard_clock.tick(Immersion::sample(world, self.feet), &mut self.breath);
+        if self.liquid_damage == 0. {
+            self.liquid_hits = Default::default();
+        }
+        if let Some((kind, amount)) = self.hazard_clock.hit(Immersion::sample(world, self.feet), &mut self.breath) {
+            if self.liquid_damage > 0. && self.liquid_hits.empty() {
+                self.liquid_hits.record(self.immersion.kind, self.liquid_damage);
+            }
+            self.liquid_hits.record(kind, amount);
+            self.liquid_damage += amount;
+        }
         if let Some(mut hang) = self.ledge.take() {
             if let Some((feet, complete)) = hang.tick(world, self.feet, input) {
                 self.feet = feet;
@@ -900,6 +952,20 @@ impl Player {
         let landed_before_move = !previous_ground && self.grounded && !self.swimming;
         if landed_before_move {
             self.record_landing(world, fall, self.feet, ground_end, ground);
+        }
+        if self.retail_motion && self.grounded && self.ledge_cooldown == 0.
+            && self.knockback_time == 0. && self.immersion.level < 2 && input.use_pressed
+            && input.rise >= 0. && input.wish.dot(self.facing_vector(input.wish)) > 0.25
+        {
+            if let Some(hang) = crate::ledge::Hang::catch_profile(world, self.feet, self.feet,
+                self.velocity, self.facing_vector(input.wish), input, true, true) {
+                self.feet = hang.start;
+                self.climb_direction = hang.forward;
+                self.velocity = Vec3::ZERO;
+                self.grounded = false;
+                self.ledge = Some(hang);
+                return;
+            }
         }
         if ((self.swimming && input.rise > 0.)
             || (self.grounded && (input.jump || input.use_pressed)))
@@ -1163,7 +1229,7 @@ impl Player {
                 velocity.truncate()
             };
             if let Some(hang) =
-                crate::ledge::Hang::catch(world, start, self.feet, velocity, direction, input)
+                crate::ledge::Hang::catch_profile(world, start, self.feet, velocity, direction, input, self.retail_motion, false)
             {
                 self.feet = hang.start;
                 self.velocity = Vec3::ZERO;
@@ -1278,13 +1344,19 @@ impl Player {
         (self.landing_event, self.landing_speed) =
             fall.landing(from.lerp(to, hit.fraction).z, flags);
     }
+    pub(crate) fn facing_vector(&self, wish: Vec2) -> Vec2 {
+        self.gait_yaw.map(Vec2::from_angle).unwrap_or_else(|| {
+            if wish.length_squared() > 0.01 { wish.normalize() } else { Vec2::from_angle(self.script_facing) }
+        })
+    }
+
     pub fn climbing(&self) -> bool {
         self.climb.is_some()
     }
     pub fn climb_progress(&self) -> Option<f32> {
         self.climb
             .as_ref()
-            .map(|c| (c.elapsed / 0.65).clamp(0., 1.))
+            .map(|c| (c.elapsed / c.duration).clamp(0., 1.))
     }
     fn try_climb(&mut self, world: &World, wish: Vec2) -> bool {
         if self.try_climb_direction(world, wish) {
@@ -1316,7 +1388,7 @@ impl Player {
         }
         // Water puts the collider's feet deeper than the old waist-high float.
         // Preserve the same reach above the surface, with the same clearance tests.
-        let reach = if self.swimming { 84. } else { 64. };
+        let reach = if self.swimming { 84. } else if self.retail_motion { 68. } else { 64. };
         let raised = self.feet + Vec3::Z * (reach + 2.);
         let up = world.body_trace(self.feet, raised);
         if up.start_solid || up.fraction < 1. {
@@ -1338,6 +1410,11 @@ impl Player {
         {
             return false;
         }
+        let duration = if self.retail_motion && !self.swimming {
+            // Trace contact includes the collision skin. Compare the support planes.
+            let Some(time) = crate::ledge::short_climb_time((height * 16.).round() / 16.) else { return false };
+            time
+        } else { legacy_climb_duration() };
         self.climb_height = height;
         self.climb_direction = wish.normalize();
         self.climb = Some(Climb {
@@ -1345,6 +1422,7 @@ impl Player {
             raised,
             end,
             elapsed: 0.,
+            duration,
         });
         self.climbs += 1;
         self.velocity = Vec3::ZERO;
@@ -1355,7 +1433,7 @@ impl Player {
     fn tick_climb(&mut self, world: &World) {
         let climb = self.climb.as_mut().unwrap();
         climb.elapsed += FIXED_DT;
-        let t = (climb.elapsed / 0.65).min(1.);
+        let t = (climb.elapsed / climb.duration).min(1.);
         // Three checked segments, matching the preflight clearance tests.
         let corner = Vec3::new(climb.end.x, climb.end.y, climb.raised.z);
         let next = if t < 0.4 {

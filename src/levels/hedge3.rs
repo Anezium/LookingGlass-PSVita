@@ -30,12 +30,18 @@ struct Mechanism {
     velocity: f32,
     #[serde(default)]
     stops: u32,
+    #[serde(default, skip_serializing_if = "zero_timer")]
+    door_block_remaining: f32,
 }
+
+fn zero_timer(t: &f32) -> bool { *t == 0. }
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     version: u8,
     machines: Vec<Mechanism>,
     crush: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crushers: Option<motion::CrusherCycle>,
 }
 impl state::State for Saved {
     const VERSION: u8 = 1;
@@ -44,6 +50,7 @@ impl state::State for Saved {
     }
     fn validate(&self, _: state::Visit) -> Result<()> {
         ensure!(self.machines.len() <= 128, "Too many Hedge machines");
+        if let Some(pair) = &self.crushers { pair.validate()?; }
         for m in &self.machines {
             ensure!(
                 m.time.is_finite() && (0. ..=1e8).contains(&m.time),
@@ -52,6 +59,7 @@ impl state::State for Saved {
             ensure!(m.stops <= 1_000_000, "Invalid door stop counter");
             state::fraction("Hedge door", m.door)?;
             state::clock("Hedge door hold", m.hold, 10.)?;
+            state::clock("Hedge door block deadline", m.door_block_remaining, interaction::DOOR_BLOCK_PERIOD)?;
             state::clock("Hedge sink", m.depth, 1000.)?;
             ensure!(
                 m.velocity.is_finite() && m.velocity.abs() < 1000.,
@@ -73,6 +81,7 @@ impl Labyrinth {
             version: 1,
             machines: vec![Mechanism::default(); objects.len()],
             crush: false,
+            crushers: None,
         };
         let mut out = Self {
             objects,

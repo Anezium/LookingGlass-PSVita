@@ -4643,7 +4643,7 @@ pub async fn run(
                         .rope
                         .as_ref()
                         .and_then(|g| world.traversal.rope(g.id))
-                        .map(|r| (r.model, player.feet + Vec3::Z * 40.))
+                        .map(|r| (r.model, player.rope_hand()))
                 });
             scene.update_ropes(&world, world_dt, rope_hand, &dynamic_input.transforms);
         }
