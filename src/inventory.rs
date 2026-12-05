@@ -359,10 +359,25 @@ impl Stats {
         self.notarget || self.invisible > 0.
     }
     pub fn fall(&mut self, speed: f32) -> f32 {
+        // Route callers pass the dry-equivalent landing speed.
+        use crate::movement::FallEvent;
+        let event = if speed > 0. {
+            FallEvent::from_score(0.0001 * (speed * speed))
+        } else {
+            FallEvent::None
+        };
+        self.fall_event(event)
+    }
+    pub(crate) fn fall_event(&mut self, event: crate::movement::FallEvent) -> f32 {
+        use crate::movement::FallEvent::*;
+        let amount = match event {
+            None | Soft => return 0.,
+            Light => 5.,
+            Hard => 20.,
+            Severe => 1000.,
+        };
         let before = self.sanity;
-        if speed.is_finite() && speed > 550. {
-            self.damage(((speed - 550.) * 0.15).floor());
-        }
+        self.damage(amount);
         before - self.sanity
     }
     /// Debit an accepted gameplay action, never selection, a busy click or an unsupported attack.
@@ -1086,7 +1101,7 @@ mod tests {
         }
         assert_eq!((a.will(), b.will()), (50., 50.));
         assert_eq!(a.fall(300.), 0.);
-        assert!(a.fall(800.) > 30.);
+        assert_eq!(a.fall(800.), 5.);
         let before = a.will();
         a.update(0.);
         assert_eq!(a.will(), before);

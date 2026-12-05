@@ -782,7 +782,7 @@ pub(super) fn step_a_in_place(
                     let lost = if *sim.spawn_landing {
                         0.
                     } else {
-                        sim.stats.fall(sim.player.landing_speed)
+                        sim.stats.fall_event(sim.player.landing_event)
                     };
                     *sim.spawn_landing = false;
                     if lost > 0. {

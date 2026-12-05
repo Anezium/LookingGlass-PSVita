@@ -3,6 +3,89 @@
 use crate::{collision::World, traversal::Rope};
 use macroquad::prelude::*;
 
+// Integer simulation ticks avoid drift at the exact one-second boundary.
+const REGRAB_TICKS: u8 = 120;
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegrabLockouts(Vec<(crate::entity::Id, u8)>);
+impl RegrabLockouts {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn tick(&mut self) {
+        self.0.retain_mut(|(_, ticks)| {
+            *ticks -= 1;
+            *ticks > 0
+        });
+    }
+
+    pub(crate) fn release(&mut self, id: crate::entity::Id) {
+        if let Some((_, ticks)) = self.0.iter_mut().find(|(rope, _)| *rope == id) {
+            *ticks = REGRAB_TICKS;
+        } else {
+            self.0.push((id, REGRAB_TICKS));
+        }
+    }
+
+    fn blocks(&self, id: crate::entity::Id) -> bool {
+        self.0.iter().any(|(rope, _)| *rope == id)
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.0.len() <= REGRAB_TICKS as usize
+                && self
+                    .0
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (id, ticks))| (1..=REGRAB_TICKS).contains(ticks)
+                        && !self.0[..i].iter().any(|(other, _)| other == id)),
+            "Invalid saved rope re-grab lockout"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn nearest_available<'a>(
+    world: &'a World,
+    eye: Vec3,
+    reach: f32,
+    lockouts: &RegrabLockouts,
+) -> Option<&'a Rope> {
+    if lockouts.is_empty() {
+        return world.traversal.nearest_rope(world, eye, reach);
+    }
+    if world.traversal.managed_ropes {
+        return None;
+    }
+    // Same reach and clear ray as an ordinary grab, but a blocked nearer
+    // rope must not hide another eligible rope.
+    world
+        .traversal
+        .ropes
+        .iter()
+        .filter(|r| r.enabled && r.length > 32. && !lockouts.blocks(r.id))
+        .filter_map(|r| {
+            let hand = vec3(
+                r.anchor.x,
+                r.anchor.y,
+                eye.z.clamp(r.anchor.z - r.length, r.anchor.z - 24.),
+            );
+            let hit = world.sweep(eye, hand, Vec3::splat(0.5));
+            let distance = eye.distance(hand);
+            (distance < reach && !hit.start_solid && hit.fraction >= 1.).then_some((r, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(r, _)| r)
+}
+
+/// The checked Cartesian pendulum already carries tangential swing velocity.
+pub(crate) fn jump_off(velocity: &mut Vec3, facing: f32) {
+    let (sin, cos) = facing.sin_cos();
+    *velocity += vec3(cos * 100., sin * 100., 300.);
+}
+
 /// Swept, frictionless contact for a strand particle. Keep the tangential part
 /// of both the remaining displacement and its inertia when it touches a wall.
 fn slide_particle(world: &World, from: Vec3, to: Vec3, velocity: Vec3) -> (Vec3, Vec3) {

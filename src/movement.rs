@@ -1,5 +1,5 @@
 //! Fixed-step movement with the PC dry-movement acceleration and step limits.
-use crate::collision::World;
+use crate::collision::{Trace, World, SURF_NO_DAMAGE};
 use crate::water::Immersion;
 #[cfg(test)]
 use macroquad::prelude::vec3;
@@ -11,9 +11,9 @@ pub const FIXED_DT: f32 = 1. / 120.;
 pub const WALK_SPEED: f32 = 104.;
 const RUN_SPEED: f32 = 320.;
 const STEP_HEIGHT: f32 = 31.;
-// Keep the port's established downhill snap. The PC step retry is not a
-// general downward snap, and reusing its height here would pull Alice off edges.
-const GROUND_SNAP: f32 = 20.;
+// Separate from the step-up retry, despite using the same trace distance.
+const DOWNHILL_SNAP: f32 = 31.;
+const FOOTING_PROBE: f32 = 2.;
 pub const GRAVITY: f32 = 800.;
 // The PC animation event adds half gravity to the incoming vertical speed.
 const JUMP_SPEED: f32 = GRAVITY * 0.5;
@@ -51,6 +51,69 @@ pub struct RopeGrip {
     pub length: f32,
     pub rise: f32,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FallEvent {
+    #[default]
+    None,
+    Soft,
+    Light,
+    Hard,
+    Severe,
+}
+impl FallEvent {
+    pub(crate) fn from_score(score: f32) -> Self {
+        if !score.is_finite() {
+            Self::None
+        } else if score > 135. {
+            Self::Severe
+        } else if score > 95. {
+            Self::Hard
+        } else if score > 60. {
+            Self::Light
+        } else if score > 14. {
+            Self::Soft
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FallSample {
+    feet_z: f32,
+    velocity_z: f32,
+    gravity: f32,
+    water_level: u8,
+}
+impl FallSample {
+    fn impact(self, contact_z: f32) -> Option<f32> {
+        let acceleration = -self.gravity;
+        let dz = contact_z - self.feet_z;
+        let discriminant = self.velocity_z * self.velocity_z + 2. * acceleration * dz;
+        if acceleration == 0. || !discriminant.is_finite() || discriminant < 0. {
+            return None;
+        }
+        let time = (-self.velocity_z - discriminant.sqrt()) / acceleration;
+        let impact = self.velocity_z + acceleration * time;
+        impact.is_finite().then_some(impact)
+    }
+
+    fn landing(self, contact_z: f32, surface_flags: i32) -> (FallEvent, f32) {
+        if surface_flags & SURF_NO_DAMAGE != 0 || self.water_level >= 3 {
+            return (FallEvent::None, 0.);
+        }
+        let Some(impact) = self.impact(contact_z) else {
+            return (FallEvent::None, 0.);
+        };
+        let attenuation: f32 = [1., 0.5, 0.25][self.water_level as usize];
+        let score = 0.0001 * (impact * impact) * attenuation;
+        (
+            FallEvent::from_score(score),
+            impact.abs() * attenuation.sqrt(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Player {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,8 +126,8 @@ pub struct Player {
     pub breath: crate::water::Breath,
     #[serde(default)]
     pub rope: Option<RopeGrip>,
-    #[serde(default)]
-    rope_cooldown: f32,
+    #[serde(default, skip_serializing_if = "crate::rope::RegrabLockouts::is_empty")]
+    rope_lockouts: crate::rope::RegrabLockouts,
     #[serde(default)]
     pub knockback_time: f32,
     #[serde(default)]
@@ -86,7 +149,10 @@ pub struct Player {
     pub ground_normal: Vec3,
     pub jumps: u64,
     pub landings: u64,
+    /// Dry-equivalent impact speed for existing route and diagnostic callers.
     pub landing_speed: f32,
+    #[serde(skip)]
+    pub(crate) landing_event: FallEvent,
     pub immersion: Immersion,
     pub swimming: bool,
     pub liquid_damage: f32,
@@ -113,9 +179,9 @@ impl Player {
             );
         }
         self.breath.validate()?;
+        self.rope_lockouts.validate()?;
         anyhow::ensure!(
             (0.0..=0.1).contains(&self.updraft_time)
-                && (0.0..=0.5).contains(&self.rope_cooldown)
                 && (0.0..=0.25).contains(&self.knockback_time)
                 && self.rope.as_ref().is_none_or(|r| r.length.is_finite()
                     && r.length >= 32.
@@ -152,7 +218,7 @@ impl Player {
             tea: false,
             breath: Default::default(),
             rope: None,
-            rope_cooldown: 0.,
+            rope_lockouts: Default::default(),
             knockback_time: 0.,
             updraft_time: 0.,
             script_motion: 0,
@@ -167,6 +233,7 @@ impl Player {
             jumps: 0,
             landings: 0,
             landing_speed: 0.,
+            landing_event: FallEvent::None,
             immersion: Immersion::default(),
             swimming: false,
             liquid_damage: 0.,
@@ -183,8 +250,9 @@ impl Player {
         }
     }
     pub fn release_rope(&mut self) {
-        self.rope = None;
-        self.rope_cooldown = 0.5;
+        if let Some(grip) = self.rope.take() {
+            self.rope_lockouts.release(grip.id);
+        }
         if self.script_motion == 1 {
             self.script_motion = 0;
         }
@@ -209,9 +277,7 @@ impl Player {
         } else if self.rope.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else {
-            world
-                .traversal
-                .nearest_rope(world, self.eye(), 76.)
+            crate::rope::nearest_available(world, self.eye(), 76., &self.rope_lockouts)
                 .map(|_| "E grab rope")
         }
     }
@@ -239,22 +305,30 @@ impl Player {
         }
         Ok(())
     }
-    fn tick_rope(&mut self, world: &World, input: Controls) -> bool {
-        if input.use_pressed && self.rope.is_some() {
+    fn tick_rope(&mut self, world: &World, input: &mut Controls) -> bool {
+        // Keep Space's existing climb binding. E while rising jumps off, as
+        // does a jump-only edge from callers that expose a separate control.
+        let jump_off = (input.jump && input.rise <= 0.) || (input.use_pressed && input.rise > 0.);
+        if (input.use_pressed || jump_off) && self.rope.is_some() {
             self.release_rope();
-            if input.rise > 0. {
-                self.velocity.z = self.velocity.z.max(JUMP_SPEED);
+            input.jump = false;
+            input.use_pressed = false;
+            if jump_off && !self.grounded {
+                crate::rope::jump_off(&mut self.velocity, self.script_facing);
+                // Don't accelerate or catch a ledge during the release slice.
+                // The next slice can still grab a different rope.
+                self.knockback_time = self.knockback_time.max(FIXED_DT);
             }
-            self.knockback_time = 0.2;
             return false;
         }
-        if self.rope.is_none() && self.rope_cooldown <= 0. && self.knockback_time <= 0. {
+        if self.rope.is_none() && self.knockback_time <= 0. {
             let automatic = !self.grounded && self.immersion.level < 2;
             if input.use_pressed || automatic {
-                if let Some(r) = world.traversal.nearest_rope(
+                if let Some(r) = crate::rope::nearest_available(
                     world,
                     self.eye(),
                     if input.use_pressed { 76. } else { 28. },
+                    &self.rope_lockouts,
                 ) {
                     let hand = self.feet + Vec3::Z * 40.;
                     let length = hand.distance(r.anchor).clamp(32., r.length);
@@ -288,7 +362,7 @@ impl Player {
             &mut self.feet,
             &mut g.length,
             &mut self.velocity,
-            input,
+            *input,
             FIXED_DT,
         );
         g.rise = if (before - g.length).abs() > 0.001 {
@@ -330,9 +404,9 @@ impl Player {
                 player
             })
     }
-    pub fn tick(&mut self, world: &World, input: Controls) {
+    pub fn tick(&mut self, world: &World, mut input: Controls) {
         self.ledge_cooldown = (self.ledge_cooldown - FIXED_DT).max(0.);
-        self.rope_cooldown = (self.rope_cooldown - FIXED_DT).max(0.);
+        self.rope_lockouts.tick();
         self.knockback_time = (self.knockback_time - FIXED_DT).max(0.);
         self.steam = world.traversal.updraft(self.feet);
         self.updraft_time = if self.steam {
@@ -381,15 +455,22 @@ impl Player {
             self.ledge_cooldown = 0.5;
             self.velocity = -Vec3::Z * 30.;
         }
-        if self.tick_rope(world, input) {
+        if self.tick_rope(world, &mut input) {
             return;
         }
         if self.climb.is_some() {
             self.tick_climb(world);
             return;
         }
+        let fall = FallSample {
+            feet_z: self.feet.z,
+            velocity_z: self.velocity.z,
+            gravity,
+            water_level: self.immersion.level,
+        };
         let previous_ground = self.grounded;
-        let ground = world.body_trace(self.feet, self.feet - Vec3::Z * 2.);
+        let ground_end = self.feet - Vec3::Z * FOOTING_PROBE;
+        let ground = world.body_trace(self.feet, ground_end);
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
             && ground.normal.z >= GROUND_Z
@@ -408,6 +489,10 @@ impl Player {
             || (self.immersion.level >= 2 && !self.grounded
                 && (was_swimming || self.velocity.z <= 0.))
             || (was_swimming && self.immersion.level == 1 && !self.grounded);
+        let landed_before_move = !previous_ground && self.grounded && !self.swimming;
+        if landed_before_move {
+            self.record_landing(world, fall, self.feet, ground_end, ground);
+        }
         if ((self.swimming && input.rise > 0.)
             || (self.grounded && (input.jump || input.use_pressed)))
             && self.knockback_time <= 0.
@@ -588,25 +673,54 @@ impl Player {
         if !was_ground {
             self.velocity.z -= gravity * FIXED_DT * 0.5;
         }
-        // Only supported walking follows small downward steps; airborne players keep their arc.
-        let distance = if was_ground && !jump { GROUND_SNAP } else { 2. };
-        let down = world.body_trace(self.feet, self.feet - Vec3::Z * distance);
-        self.grounded = !down.start_solid
-            && down.fraction < 1.
-            && down.normal.z >= GROUND_Z
+        let mut from = self.feet;
+        let mut to = from - Vec3::Z * FOOTING_PROBE;
+        let mut down = world.body_trace(from, to);
+        let is_support = |hit: Trace| {
+            !hit.start_solid && !hit.all_solid && hit.fraction < 1. && hit.normal.z >= GROUND_Z
+                && !jump && (was_ground || self.velocity.dot(hit.normal) <= 1.)
+        };
+        // Refresh ordinary footing first. Only dry walkers who lost support or
+        // an airborne apex can follow the longer drop. Authored launches and
+        // deliberate jumps must keep their trajectories.
+        if !is_support(down)
             && !jump
-            && (was_ground || self.velocity.dot(down.normal) <= 1.);
+            && !launch
+            && self.updraft_time <= 0.
+            && (was_ground || (fall.velocity_z >= 0. && self.velocity.z <= 0.))
+            && Immersion::sample(world, from).level == 0
+        {
+            if let Some(feet) = downhill_snap(world, from) {
+                from = feet;
+                to = from - Vec3::Z * FOOTING_PROBE;
+                down = world.body_trace(from, to);
+            }
+        }
+        self.feet = from;
+        self.grounded = is_support(down);
         if self.grounded {
-            self.feet -= Vec3::Z * distance * down.fraction;
+            self.feet = from.lerp(to, down.fraction);
             self.ground_normal = down.normal;
             self.velocity -= self.ground_normal * self.velocity.dot(self.ground_normal);
-            if !previous_ground {
-                self.landings += 1;
-                self.landing_speed =
-                    (-velocity.z).max(0.) * if self.immersion.level > 0 { 0.5 } else { 1. };
+            if !previous_ground && !landed_before_move {
+                self.record_landing(world, fall, from, to, down);
             }
         }
         self.immersion = Immersion::sample(world, self.feet);
+    }
+
+    fn record_landing(
+        &mut self,
+        world: &World,
+        fall: FallSample,
+        from: Vec3,
+        to: Vec3,
+        hit: Trace,
+    ) {
+        self.landings += 1;
+        let flags = world.landing_surface_flags(from, to, hit);
+        (self.landing_event, self.landing_speed) =
+            fall.landing(from.lerp(to, hit.fraction).z, flags);
     }
     pub fn climbing(&self) -> bool {
         self.climb.is_some()
@@ -718,6 +832,18 @@ fn zero(n: &f32) -> bool {
 fn vec3_z(mut v: Vec3, z: f32) -> Vec3 {
     v.z = z;
     v
+}
+
+fn downhill_snap(world: &World, feet: Vec3) -> Option<Vec3> {
+    let end = feet - Vec3::Z * DOWNHILL_SNAP;
+    let trace = world.body_trace(feet, end);
+    if trace.start_solid || trace.all_solid || trace.fraction >= 1. {
+        return None;
+    }
+    // Sweep to the first plane, even if steep, then let the ordinary probe
+    // decide whether we can stand. The endpoint guard protects patch seams.
+    let contact = feet.lerp(end, trace.fraction);
+    world.body_clear(contact).then_some(contact)
 }
 
 fn ground_friction(velocity: Vec2, requested_speed: f32) -> Vec2 {
@@ -983,6 +1109,290 @@ mod tests {
         World::fixture(&[(vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.))])
     }
     #[test]
+    fn dry_walker_snaps_to_drops_under_31_units_but_not_32() {
+        for drop in [18., 20., 30., 31., 32.] {
+            let world = World::fixture(&[
+                (vec3(-100., -100., -10.), vec3(100., 100., 0.)),
+                (vec3(-100., -100., 0.), vec3(0., 100., drop)),
+            ]);
+            let mut player =
+                Player::spawn(&world, vec3(14.9, 0., EYE_HEIGHT + drop + 0.04)).unwrap();
+            assert!(player.grounded);
+            player.velocity.x = WALK_SPEED;
+            player.tick(
+                &world,
+                Controls {
+                    wish: Vec2::X,
+                    ..Default::default()
+                },
+            );
+            assert!(player.feet.x > 15. && world.body_clear(player.feet));
+            // An exact endpoint is not a fractional hit (the 31u sweep ends
+            // just outside the lower plane's skin in this fixture).
+            assert_eq!(player.grounded, drop < DOWNHILL_SNAP, "{drop}u drop");
+            assert_eq!(player.landings, 0);
+            if player.grounded {
+                assert!((player.feet.z - crate::collision::SKIN).abs() < 0.001);
+            }
+        }
+        let world = floor();
+        assert!(downhill_snap(&world, Vec3::Z * (30.99 + crate::collision::SKIN)).is_some());
+        assert!(downhill_snap(&world, Vec3::Z * (31. + crate::collision::SKIN)).is_none());
+        assert!(downhill_snap(&world, Vec3::Z * -1.).is_none());
+    }
+
+    #[test]
+    fn downhill_snap_catches_only_a_dry_apex_and_does_not_require_a_walkable_hit() {
+        let world = floor();
+        for (vertical, snaps) in [(0., true), (3., true), (-1., false), (10., false)] {
+            let mut player = Player::new(Vec3::Z * 30.);
+            player.velocity.z = vertical;
+            player.tick(&world, Controls::default());
+            assert_eq!(player.grounded, snaps, "incoming vz={vertical}");
+            assert_eq!(player.landings, u64::from(snaps));
+        }
+
+        let mut wet = floor();
+        wet.set_dynamic_liquids(vec![crate::collision::Liquid {
+            contents: 32,
+            volume: crate::collision::Collider::box_bounds(
+                vec3(-100., -100., 0.),
+                vec3(100., 100., 40.),
+            ),
+        }]);
+        let mut player = Player::new(Vec3::Z * 30.);
+        player.tick(&wet, Controls::default());
+        assert_eq!(player.immersion.level, 1);
+        assert!(!player.grounded && player.feet.z > 29.);
+
+        let steep = World::slope_fixture(2.);
+        let from = Vec3::Z * 57.;
+        let contact = downhill_snap(&steep, from).expect("steep hit can move the feet");
+        let probe = steep.body_trace(contact, contact - Vec3::Z * FOOTING_PROBE);
+        assert!(steep.body_clear(contact) && probe.normal.z < GROUND_Z);
+        let mut player = Player::new(from);
+        player.tick(&steep, Controls::default());
+        assert!(!player.grounded && player.feet.z < 31.);
+    }
+
+    #[test]
+    fn fall_impact_uses_the_downward_root_and_strict_score_thresholds() {
+        use FallEvent::*;
+        for incoming in [-760., 760.] {
+            let fall = FallSample {
+                feet_z: 16.,
+                velocity_z: incoming,
+                gravity: GRAVITY,
+                water_level: 0,
+            };
+            assert!((fall.impact(0.).unwrap() + 603200_f32.sqrt()).abs() < 0.001);
+            assert_eq!(fall.landing(0., 0).0, Light);
+        }
+        let rest = FallSample {
+            feet_z: 0.,
+            velocity_z: 0.,
+            gravity: GRAVITY,
+            water_level: 0,
+        };
+        assert_eq!(rest.impact(1.), Option::None);
+        assert_eq!(
+            FallSample {
+                gravity: 0.,
+                ..rest
+            }
+            .impact(-1.),
+            Option::None
+        );
+        for (threshold, at, above) in [
+            (14., None, Soft),
+            (60., Soft, Light),
+            (95., Light, Hard),
+            (135., Hard, Severe),
+        ] {
+            assert_eq!(FallEvent::from_score(threshold), at);
+            assert_eq!(FallEvent::from_score(threshold.next_up()), above);
+        }
+    }
+
+    #[test]
+    fn fall_damage_resolves_every_water_depth_and_scales_once() {
+        use crate::{inventory::Stats, powerups::Difficulty};
+        for (speed, by_depth) in [
+            (500., [0., 0., 0., 0.]),
+            (800., [5., 0., 0., 0.]),
+            (1000., [20., 0., 0., 0.]),
+            (1200., [1000., 5., 0., 0.]),
+            (1600., [1000., 20., 5., 0.]),
+            (2000., [1000., 1000., 20., 0.]),
+            (2400., [1000., 1000., 1000., 0.]),
+        ] {
+            for (water_level, damage) in by_depth.into_iter().enumerate() {
+                let fall = FallSample {
+                    feet_z: 0.,
+                    velocity_z: -speed,
+                    gravity: GRAVITY,
+                    water_level: water_level as u8,
+                };
+                assert_eq!(
+                    fall.landing(0., SURF_NO_DAMAGE | 0x80),
+                    (FallEvent::None, 0.)
+                );
+                let (event, effective_speed) = fall.landing(0., 0x80);
+                for (difficulty, factor) in Difficulty::ALL.into_iter().zip([0.75, 1., 1.4, 1.75]) {
+                    let mut stats = Stats::default();
+                    stats.difficulty = difficulty;
+                    stats.set_health(2000.).unwrap();
+                    assert_eq!(stats.fall_event(event), damage * factor);
+                    stats.set_health(2000.).unwrap();
+                    assert_eq!(stats.fall(effective_speed), damage * factor);
+                    stats.god = true;
+                    assert_eq!(stats.fall_event(event), 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn landing_scores_with_pre_step_immersion_before_entering_water() {
+        let mut world = floor();
+        world.set_dynamic_liquids(vec![crate::collision::Liquid {
+            contents: 32,
+            volume: crate::collision::Collider::box_bounds(
+                vec3(-100., -100., 0.),
+                vec3(100., 100., 5.),
+            ),
+        }]);
+        let mut player = Player::new(Vec3::Z * 10.);
+        player.velocity.z = -1200.;
+        player.tick(&world, Controls::default());
+        assert_eq!(player.immersion.level, 1);
+        assert_eq!(
+            (player.landings, player.landing_event),
+            (1, FallEvent::Severe)
+        );
+    }
+
+    fn rope_fixture() -> (World, Player) {
+        use crate::{entity::Id, traversal::Rope};
+        let mut world = World::fixture(&[]);
+        world.traversal.ropes.push(Rope {
+            id: Id(1),
+            model: 1,
+            enabled: true,
+            origin: Vec3::ZERO,
+            anchor: Vec3::Z * 200.,
+            length: 240.,
+        });
+        let mut player = Player::new(Vec3::Z * 100.);
+        player.tick(&world, Controls::default()); // airborne auto-grab
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(1)));
+        (world, player)
+    }
+
+    #[test]
+    fn rope_jump_adds_to_the_existing_swing_and_preserves_climb_binding() {
+        let (world, mut player) = rope_fixture();
+        let initial_length = player.rope.as_ref().unwrap().length;
+        player.tick(
+            &world,
+            Controls {
+                jump: true,
+                rise: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(player.rope.as_ref().unwrap().length < initial_length);
+        player.script_facing = std::f32::consts::FRAC_PI_2;
+        player.velocity = vec3(27., 60., -145.);
+        player.tick(
+            &world,
+            Controls {
+                use_pressed: true,
+                rise: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(player.rope.is_none());
+        assert!(player
+            .velocity
+            .abs_diff_eq(vec3(27., 160., 155. - GRAVITY * FIXED_DT), 0.001));
+
+        let (world, mut grounded) = rope_fixture();
+        grounded.grounded = true;
+        let before = grounded.velocity;
+        assert!(!grounded.tick_rope(
+            &world,
+            &mut Controls {
+                jump: true,
+                ..Default::default()
+            }
+        ));
+        assert!(grounded.rope.is_none());
+        assert_eq!(grounded.velocity, before);
+    }
+
+    #[test]
+    fn rope_regrab_expires_after_exactly_120_ticks_and_survives_reload() {
+        use crate::entity::Id;
+        let (world, mut player) = rope_fixture();
+        player.tick(
+            &world,
+            Controls {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(player.rope.is_none());
+        for tick in 1..=120 {
+            if tick == 61 {
+                player = serde_json::from_value(serde_json::to_value(&player).unwrap()).unwrap();
+                player.validate_save().unwrap();
+            }
+            player.feet = Vec3::Z * 100.;
+            player.velocity = Vec3::ZERO;
+            player.tick(
+                &world,
+                Controls {
+                    use_pressed: tick % 2 == 0,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                player.rope.as_ref().map(|g| g.id),
+                (tick == 120).then_some(Id(1)),
+                "tick {tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn rope_lockout_does_not_hide_another_grab_candidate() {
+        use crate::entity::Id;
+        let (mut world, mut player) = rope_fixture();
+        player.release_rope();
+        let r = &world.traversal.ropes[0];
+        world.traversal.ropes.push(crate::traversal::Rope {
+            id: Id(2),
+            model: 2,
+            enabled: true,
+            origin: Vec3::ZERO,
+            anchor: r.anchor + Vec3::Y * 12.,
+            length: r.length,
+        });
+        player.tick(&world, Controls::default());
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(2)));
+        player.release_rope();
+        player.tick(
+            &world,
+            Controls {
+                use_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert!(player.rope.is_none());
+    }
+
+    #[test]
     fn dry_jump_arc_and_run_momentum_survive_releasing_the_run_modifier() {
         let world = floor();
         for (initial_x, wish, expected_reach) in
@@ -1187,7 +1597,7 @@ mod tests {
             assert_eq!(stats.sanity() < 100., damaging);
             if damaging {
                 assert!((880.0..910.0).contains(&p.landing_speed));
-                assert!((45.0..55.0).contains(&stats.sanity()));
+                assert_eq!(stats.sanity(), 95.);
             }
         }
     }

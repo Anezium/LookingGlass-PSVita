@@ -17,6 +17,7 @@ use anyhow::{ensure, Result};
 use macroquad::prelude::vec3;
 use macroquad::prelude::{Quat, Vec3};
 
+pub(crate) const SURF_NO_DAMAGE: i32 = 0x1;
 pub const SKIN: f32 = 0.03125;
 pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 28.);
 pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 28.);
@@ -1173,7 +1174,15 @@ struct SightMemo {
 /// Immutable backing shared by main-thread collision and acoustic packets.
 /// No caches, lazy colliders or traversal state cross the producer boundary.
 #[derive(Debug)]
-pub(crate) struct StaticGeometry { hulls: Vec<Hull>, tree: Option<Node>, sah: Option<sah::Hierarchy>, flight_grid: Option<flight_grid::FlightGrid> }
+pub(crate) struct StaticGeometry {
+    hulls: Vec<Hull>,
+    tree: Option<Node>,
+    sah: Option<sah::Hierarchy>,
+    flight_grid: Option<flight_grid::FlightGrid>,
+    // Sparse by hull index. Only materials relevant to landing need storage.
+    landing_materials: Vec<(usize, i32)>,
+}
+type MapHulls = (Vec<Hull>, Vec<(i32, Hull)>, usize, Vec<(usize, i32)>);
 /// Host-only per-class totals for one flight route search. `ns` buckets: grid
 /// certificate, short static traversal, witness recheck, long fallback traversal,
 /// mutable geometry, liquid probes, whole clear call. `count` buckets: calls, blocked answers, grid,
@@ -1261,13 +1270,21 @@ impl StaticGeometry {
             Node::Branch{left,right,..}=>2*std::mem::size_of::<Node>()+tree(left)+tree(right),
         }}
         [self.flight_grid.as_ref().map_or(0,|g|g.bytes())+self.hulls.capacity()*std::mem::size_of::<Hull>()
+            +self.landing_materials.capacity()*std::mem::size_of::<(usize,i32)>()
             +self.hulls.iter().map(|h|h.planes.capacity()*std::mem::size_of::<crate::bsp::Plane>()).sum::<usize>(),
             self.tree.as_ref().map_or(0,tree),self.sah.as_ref().map_or(0,|h|h.storage_bytes())]
     }
     /// The tree and the SAH are pure functions of the hull list and the acceleration switches,
     /// and nothing mutates a built geometry, so a live geometry over bit-identical hulls with
     /// the same acceleration is the geometry this build would produce.
+    #[cfg(test)]
     fn shared_or_built(hulls: Vec<Hull>, accelerate: bool) -> std::sync::Arc<Self> {
+        Self::shared_map_geometry(hulls, accelerate, Vec::new())
+    }
+
+    fn shared_map_geometry(
+        hulls: Vec<Hull>, accelerate: bool, landing_materials: Vec<(usize, i32)>,
+    ) -> std::sync::Arc<Self> {
         let share = share_switch();
         if share {
             let accelerated = accelerate && sah_switch() && !hulls.is_empty();
@@ -1275,7 +1292,8 @@ impl StaticGeometry {
                 let mut live = live.borrow_mut();
                 live.retain(|g| g.strong_count() > 0);
                 live.iter().filter_map(std::sync::Weak::upgrade)
-                    .find(|g| g.sah.is_some() == accelerated && same_bits(&g.hulls, &hulls))
+                    .find(|g| g.sah.is_some() == accelerated && g.landing_materials == landing_materials
+                        && same_bits(&g.hulls, &hulls))
             });
             if let Some(found) = found {
                 eprintln!("[lg/collision] geometry_share hit hulls={} sah={accelerated}", hulls.len());
@@ -1294,7 +1312,9 @@ impl StaticGeometry {
                 Node::build(&hulls, &mut indices)
             })
         };
-        let built = std::sync::Arc::new(Self::with_acceleration(hulls, tree, accelerate));
+        let built = std::sync::Arc::new(Self::with_landing_materials(
+            hulls, tree, accelerate, landing_materials,
+        ));
         if share { LIVE_GEOMETRY.with(|live| live.borrow_mut().push(std::sync::Arc::downgrade(&built))); }
         built
     }
@@ -1302,6 +1322,12 @@ impl StaticGeometry {
         Self::with_acceleration(hulls, tree, true)
     }
     fn with_acceleration(hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool) -> Self {
+        Self::with_landing_materials(hulls, tree, accelerate, Vec::new())
+    }
+
+    fn with_landing_materials(
+        hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool, landing_materials: Vec<(usize, i32)>,
+    ) -> Self {
         let sah = if accelerate && sah_switch() {
             tree.as_ref().map(|tree| sah::Hierarchy::build_with(&hulls, tree, collision_build_fast()))
         } else {
@@ -1311,7 +1337,7 @@ impl StaticGeometry {
         let flight_grid=crate::render::vita_renderer::config().sim_flight_memo.then(||flight_grid::FlightGrid::build(&hulls)).flatten();
         #[cfg(not(feature="vita_renderer"))]
         let flight_grid=None;
-        let out=Self {hulls,tree,sah,flight_grid};
+        let out=Self {hulls,tree,sah,flight_grid,landing_materials};
         if crate::allocation_census::enabled(){
             use std::sync::atomic::Ordering::Relaxed;
             for (counter,n) in R13_GEOMETRY_BYTES.iter().zip(out.census_capacities()){counter.fetch_add(n,Relaxed);}
@@ -1727,13 +1753,21 @@ impl World {
     pub fn actor_world(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, 1 | 0x20000, true)
     }
-    /// The static hulls of `map` under `mask`, its liquids, and how many hulls are brushes.
-    fn map_hulls(map: &Bsp, mask: i32) -> Result<(Vec<Hull>, Vec<(i32, Hull)>, usize)> {
+    /// Static hulls under `mask`, liquids, the brush count and landing materials.
+    fn map_hulls(map: &Bsp, mask: i32) -> Result<MapHulls> {
         let mut hulls = Vec::new();
         let mut liquids = Vec::new();
+        let mut landing_materials = Vec::new();
+        let mut push_solid = |hulls: &mut Vec<Hull>, hull, flags| {
+            if flags & SURF_NO_DAMAGE != 0 {
+                landing_materials.push((hulls.len(), flags));
+            }
+            hulls.push(hull);
+        };
         for index in map.world_brushes.clone() {
             let brush = &map.brushes[index];
-            let contents = map.shaders[brush.shader].contents;
+            let shader = &map.shaders[brush.shader];
+            let contents = shader.contents;
             if contents & (mask | LIQUID_MASK) == 0 {
                 continue;
             }
@@ -1771,7 +1805,9 @@ impl World {
                 liquids.push((contents & LIQUID_MASK, hull.clone()));
             }
             if contents & mask != 0 {
-                hulls.push(hull);
+                // Bsp retains the brush shader rather than the individual side
+                // shaders. The stock nodamage brushes use it on every side.
+                push_solid(&mut hulls, hull, shader.flags);
             }
         }
         let brush_count = hulls.len();
@@ -1800,7 +1836,7 @@ impl World {
                         vertices[t[1] as usize],
                         vertices[t[2] as usize],
                     ) {
-                        hulls.push(hull);
+                        push_solid(&mut hulls, hull, shader.flags);
                     }
                 }
                 continue;
@@ -1812,11 +1848,11 @@ impl World {
                     v[t[1] as usize].position,
                     v[t[2] as usize].position,
                 ) {
-                    hulls.push(hull);
+                    push_solid(&mut hulls, hull, shader.flags);
                 }
             }
         }
-        Ok((hulls, liquids, brush_count))
+        Ok((hulls, liquids, brush_count, landing_materials))
     }
     /// Drop this world's hold on its map's static geometry while the map is unloaded.
     /// Until `restore_static` it answers static queries as an empty map. Every other
@@ -1832,8 +1868,8 @@ impl World {
     pub(crate) fn restore_static(&mut self, map: &Bsp) -> Result<()> {
         let Some(source) = self.static_source.filter(|s| s.released) else { return Ok(()); };
         let _r13_memory = crate::allocation_census::Scope::new(3);
-        let (hulls, _, _) = Self::map_hulls(map, source.mask)?;
-        self.static_geometry = StaticGeometry::shared_or_built(hulls, source.accelerate);
+        let (hulls, _, _, landing_materials) = Self::map_hulls(map, source.mask)?;
+        self.static_geometry = StaticGeometry::shared_map_geometry(hulls, source.accelerate, landing_materials);
         self.static_source = Some(StaticSource { released: false, ..source });
         Ok(())
     }
@@ -1842,9 +1878,9 @@ impl World {
     fn from_bsp_mask(map: &Bsp, mask: i32, accelerate: bool) -> Result<Self> {
         crate::phase_census::solid_publication();
         let _r13_memory = crate::allocation_census::Scope::new(3);
-        let (hulls, liquids, brush_count) = Self::map_hulls(map, mask)?;
+        let (hulls, liquids, brush_count, landing_materials) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
-        let geometry = StaticGeometry::shared_or_built(hulls, accelerate);
+        let geometry = StaticGeometry::shared_map_geometry(hulls, accelerate, landing_materials);
         Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
     }
 
@@ -2370,6 +2406,57 @@ impl World {
     pub fn body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
         self.sweep(feet + PLAYER_CENTER, end + PLAYER_CENTER, PLAYER_HALF)
     }
+    /// Recover material only for accepted landings, without adding it to every
+    /// cached sight/movement trace. Reuse the canonical clip and hull order.
+    pub(crate) fn landing_surface_flags(&self, from: Vec3, to: Vec3, contact: Trace) -> i32 {
+        let geometry = &self.static_geometry;
+        if geometry.landing_materials.is_empty() || contact.start_solid || contact.fraction >= 1. {
+            return 0;
+        }
+        let start = from + PLAYER_CENTER;
+        let end = to + PLAYER_CENTER;
+        let half = PLAYER_HALF;
+        let query = SweepBounds::new(start, end, half);
+        let mut trace = Trace::default();
+        let mut winner = None;
+        if let Some(tree) = &geometry.tree {
+            tree.visit(&query, &mut |i| {
+                let hull = &geometry.hulls[i];
+                if query.overlaps(hull.bounds) && clip_hull(hull, start, end, half, &mut trace) {
+                    winner = Some(i);
+                }
+            });
+        }
+        let Some(index) = winner else {
+            return 0;
+        };
+        let Ok(material) = geometry
+            .landing_materials
+            .binary_search_by_key(&index, |&(i, _)| i)
+        else {
+            return 0;
+        };
+        // A closer mutable contact wins the original sweep. Settled supports
+        // and weapon obstacles can also replace a clamped, zero-fraction hit.
+        if trace.fraction != contact.fraction || trace.normal != contact.normal {
+            return 0;
+        }
+        for collider in self
+            .settled_supports
+            .iter()
+            .chain(self.weapon_obstacles.iter().map(|(_, c)| c))
+        {
+            if collider.bounds.is_some_and(|b| query.overlaps(b))
+                && collider
+                    .hulls()
+                    .iter()
+                    .any(|h| clip_hull(h, start, end, half, &mut trace))
+            {
+                return 0;
+            }
+        }
+        geometry.landing_materials[material].1
+    }
     pub fn body_clear(&self, feet: Vec3) -> bool {
         !self.body_trace(feet, feet).start_solid
     }
@@ -2541,15 +2628,16 @@ impl World {
     }
 }
 
-fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace) {
-    clip_hull_impl::<false>(hull,start,end,half,result,&mut sah::Counts::default());
+// True only when this hull supplies the current impact plane.
+fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace) -> bool {
+    clip_hull_impl::<false>(hull,start,end,half,result,&mut sah::Counts::default())
 }
 fn clip_hull_counted(hull:&Hull,start:Vec3,end:Vec3,half:Vec3,result:&mut Trace,counts:&mut sah::Counts) {
     if crate::phase_census::is_active() || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) {
         clip_hull_impl::<true>(hull,start,end,half,result,counts);
     } else {clip_hull_impl::<false>(hull,start,end,half,result,counts);}
 }
-fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace, counts:&mut sah::Counts) {
+fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace, counts:&mut sah::Counts) -> bool {
     let mut enter = f32::NEG_INFINITY;
     let mut leave = 1.0f32;
     let mut normal = Vec3::ZERO;
@@ -2564,7 +2652,7 @@ fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: V
         ends_out |= b >= 0.;
         // A start exactly on a face is allowed to move along it or out of it.
         if a >= 0. && b >= a {
-            return;
+            return false;
         }
         if a < 0. && b < 0. {
             continue;
@@ -2579,7 +2667,7 @@ fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: V
             leave = leave.min((a + SKIN) / (a - b));
         }
         if enter > leave {
-            return;
+            return false;
         }
     }
     if !starts_out {
@@ -2588,12 +2676,14 @@ fn clip_hull_impl<const COUNT:bool>(hull: &Hull, start: Vec3, end: Vec3, half: V
             result.all_solid = true;
             result.fraction = 0.;
         }
-        return;
+        return false;
     }
     if enter.is_finite() && enter < leave && enter < result.fraction {
         result.fraction = enter.max(0.);
         result.normal = normal;
+        return true;
     }
+    false
 }
 
 // A thin, two-sided triangular prism. Face and edge/axis bevels describe the
@@ -3050,6 +3140,36 @@ mod tests {
         world.set_dynamic_liquids(Vec::new());
         assert_eq!(world.liquid_at(in_map), 0x08);
     }
+    #[test]
+    fn landing_material_follows_the_winning_support() {
+        use super::*;
+        use crate::movement::{Controls, FallEvent, Player};
+        let mut world = World::fixture(&[
+            (vec3(-100., -100., -30.), vec3(100., 100., -10.)),
+            (vec3(-100., -100., -10.), vec3(100., 100., 0.)),
+        ]);
+        let geometry = std::sync::Arc::get_mut(&mut world.static_geometry).unwrap();
+        geometry.landing_materials = vec![(0, SURF_NO_DAMAGE)];
+        let event = |world: &World| {
+            let mut player = Player::new(Vec3::Z * 10.);
+            player.velocity.z = -1200.;
+            player.tick(world, Controls::default());
+            assert!(player.grounded);
+            assert_eq!(player.landings, 1);
+            player.landing_event
+        };
+        assert_eq!(event(&world), FallEvent::Severe);
+        std::sync::Arc::get_mut(&mut world.static_geometry)
+            .unwrap()
+            .landing_materials = vec![(1, SURF_NO_DAMAGE)];
+        assert_eq!(event(&world), FallEvent::None);
+        world.set_dynamic(vec![Collider::box_bounds(
+            vec3(-100., -100., 0.),
+            vec3(100., 100., 0.5),
+        )]);
+        assert_eq!(event(&world), FallEvent::Severe);
+    }
+
     #[test]
     fn tangent_landing_at_large_coordinates_does_not_pin_player_or_break_saving() {
         // Synthetic floor and oblique wall, reproducing the rounded tangent
