@@ -33,6 +33,8 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Chase,
+    Run,
+    Scream,
     Pepper,
     Pig,
     Smack,
@@ -45,7 +47,9 @@ pub enum Action {
 impl Action {
     fn clip(self) -> &'static str {
         match self {
-            Self::Chase => "run",
+            Self::Chase => "walk_normal",
+            Self::Run => "run",
+            Self::Scream => "walk_stop_scream",
             Self::Pepper => "attack_4",
             Self::Pig => "attack_2",
             Self::Smack => "attack_3",
@@ -57,6 +61,41 @@ impl Action {
         }
     }
 }
+const fn selector_seed() -> u32 { 0xD0C4_0DE5 }
+
+fn approach_action(
+    action: Action, distance: f32, visible: bool, clip_done: bool, time: f32,
+    can_grab: bool, mut roll: impl FnMut(f32) -> bool,
+) -> Option<Action> {
+    let ranged = |roll: &mut dyn FnMut(f32) -> bool| {
+        if roll(0.30) { Action::Pig } else { Action::Pepper }
+    };
+    match action {
+        Action::Chase => {
+            if distance >= 350. {
+                Some(Action::Run)
+            } else if distance < 110. && visible {
+                let grab = roll(0.50);
+                Some(if grab && can_grab { Action::Grab } else { Action::Smack })
+            } else if clip_done && distance >= 250. && roll(0.30) {
+                Some(ranged(&mut roll))
+            } else if clip_done && distance < 250. && roll(0.80) {
+                Some(Action::Pepper)
+            } else if clip_done && time >= 4. && roll(0.40) {
+                Some(Action::Scream)
+            } else {
+                None
+            }
+        }
+        Action::Run if clip_done => {
+            if roll(0.40) { Some(ranged(&mut roll)) }
+            else if distance < 300. { Some(Action::Chase) }
+            else { None }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Shot {
     pub position: Vec3,
@@ -98,6 +137,8 @@ pub struct State {
     pain: f32,
     #[serde(default)]
     pain_rng: u32,
+    #[serde(default = "selector_seed")]
+    selector_rng: u32,
     accumulator: f64,
     home: Vec3,
     pub notarget: bool,
@@ -107,6 +148,7 @@ pub struct Timing {
     pub clips: BTreeMap<String, (f32, f32)>,
     death_focus: Vec<Vec3>,
     muzzles: [Vec3; 2],
+    gait: [f32; 2],
 }
 impl Timing {
     fn load(a: &mut Assets) -> Result<Self> {
@@ -115,8 +157,9 @@ impl Timing {
         let mut clips = BTreeMap::new();
         let mut death_focus = Vec::new();
         let mut muzzles = [Vec3::ZERO; 2];
+        let mut gait = [0.; 2];
         for name in [
-            "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
+            "idle_1", "walk_normal", "walk_stop_scream", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
         ] {
             let file = d
@@ -124,6 +167,9 @@ impl Timing {
                 .get(name)
                 .with_context(|| format!("Duchess animation missing: {name}"))?;
             let c = Animation::parse(&a.read(&format!("{}/{file}", d.path))?, s.bones.len())?;
+            if matches!(name, "walk_normal" | "run") {
+                gait[usize::from(name == "run")] = c.distance * d.scale / c.duration();
+            }
             if let Some((index, tag, frame)) = match name {
                 "attack_4" => Some((0, "tag_barrel", 7.)),
                 "attack_2" => Some((1, "tag_pigbaby", 21.)),
@@ -171,6 +217,7 @@ impl Timing {
             death_focus,
             intro_tracks,
             muzzles,
+            gait,
         })
     }
     fn duration(&self, action: Action) -> f32 {
@@ -342,6 +389,7 @@ impl Duchess {
                 dodge_wait: 0.,
                 pain: 0.,
                 pain_rng: 0xD0C4_E55,
+                selector_rng: selector_seed(),
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
@@ -494,7 +542,7 @@ impl Duchess {
             && self.state.dodge_wait <= 0.
             && matches!(
                 self.state.action,
-                Action::Chase | Action::Pepper | Action::Pig
+                Action::Chase | Action::Run | Action::Pepper | Action::Pig
             )
         {
             self.action(Action::Phase);
@@ -791,7 +839,7 @@ impl Duchess {
             self.state.feet + Vec3::Z * 64.,
             player.eye(),
             self.state.notarget,
-            self.state.action != Action::Chase,
+            !matches!(self.state.action, Action::Chase | Action::Run),
         );
         let target_feet = if victim == crate::dice::SUMMON {
             eye - Vec3::Z * self.state.opponents.summon.unwrap().half.z
@@ -860,36 +908,37 @@ impl Duchess {
             self.state.yaw = delta.y.atan2(delta.x);
         }
         match self.state.action {
-            Action::Chase => {
-                if visible && self.state.wait <= 0. {
-                    let a = if distance < 110. {
-                        if self.state.attacks % 2 == 0 && victim == crate::dice::ALICE {
-                            Action::Grab
-                        } else {
-                            Action::Smack
-                        }
-                    } else if self.state.attacks % 3 == 2 {
-                        Action::Pig
-                    } else {
-                        Action::Pepper
+            Action::Chase | Action::Run => {
+                let action = self.state.action;
+                let duration = self.timing.duration(action);
+                let clip_done = (old_clock / duration).floor() < (self.state.clock / duration).floor();
+                let rng = &mut self.state.selector_rng;
+                if let Some(next) = approach_action(action, distance, visible, clip_done,
+                    self.state.clock, victim == crate::dice::ALICE, |chance| {
+                        *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((*rng >> 8) as f32 / 16_777_216.) < chance
+                    })
+                {
+                    self.action(next);
+                    let sound = match next {
+                        Action::Grab => Some("sound/character/duchess/attack_1.wav"),
+                        Action::Smack => Some("sound/character/duchess/attack_3.wav"),
+                        Action::Pig => Some("sound/character/duchess/attack_2.wav"),
+                        Action::Pepper => Some("sound/character/duchess/attack_4.wav"),
+                        _ => None,
                     };
-                    self.action(a);
-                    self.state.attacks += 1;
-                    out.spatial_sounds.push((
-                        match a {
-                            Action::Grab => "sound/character/duchess/attack_1.wav",
-                            Action::Smack => "sound/character/duchess/attack_3.wav",
-                            Action::Pig => "sound/character/duchess/attack_2.wav",
-                            _ => "sound/character/duchess/attack_4.wav",
-                        },
-                        self.state.feet + Vec3::Z * 64.,
-                    ));
+                    if let Some(sound) = sound {
+                        self.state.attacks += 1;
+                        out.spatial_sounds.push((sound, self.state.feet + Vec3::Z * 64.));
+                    }
                 } else if distance > 90. {
-                    self.walk(
-                        world,
-                        delta.truncate().normalize_or_zero(),
-                        if distance > 350. { 190. } else { 100. },
-                    );
+                    self.walk(world, delta.truncate().normalize_or_zero(),
+                        self.timing.gait[usize::from(action == Action::Run)]);
+                }
+            }
+            Action::Scream => {
+                if self.state.clock >= self.timing.duration(Action::Scream) {
+                    self.action(Action::Chase);
                 }
             }
             Action::Phase => {
@@ -949,7 +998,7 @@ impl Duchess {
             }
             Action::Grab => {
                 if self.state.clock >= self.timing.duration(Action::Grab) {
-                    if distance < 120. && visible {
+                    if distance < 120. {
                         self.state.home = player.feet;
                         self.action(Action::Bite);
                     } else {
@@ -1182,7 +1231,7 @@ impl Art {
             a,
             "c_duchess",
             &[
-                "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3",
+                "idle_1", "walk_normal", "walk_stop_scream", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3",
                 "attack_4", "pain1", "death",
             ],
             &specs,
@@ -1322,7 +1371,7 @@ impl Art {
                     (
                         d.state.action.clip(),
                         d.state.clock,
-                        d.state.action == Action::Chase || d.state.action == Action::Phase,
+                        matches!(d.state.action, Action::Chase | Action::Run | Action::Phase),
                     )
                 };
             let grow = if d.state.stage == Stage::Expanding {
@@ -1474,7 +1523,7 @@ impl Art {
             self.duchess.draw_effects(
                 clip,
                 d.state.clock,
-                matches!(d.state.action, Action::Chase | Action::Phase),
+                matches!(d.state.action, Action::Chase | Action::Run | Action::Phase),
                 pose,
                 1.,
                 camera,
@@ -1776,7 +1825,7 @@ mod tests {
     }
     fn boss() -> Duchess {
         let clips = [
-            "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
+            "idle_1", "walk_normal", "walk_stop_scream", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
         ]
         .into_iter()
@@ -1808,6 +1857,7 @@ mod tests {
                 dodge_wait: 0.,
                 pain: 0.,
                 pain_rng: 0xD0C4_E55,
+                selector_rng: selector_seed(),
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
@@ -1817,6 +1867,7 @@ mod tests {
                 clips,
                 death_focus: vec![Vec3::Z * 100.],
                 muzzles: [vec3(34., 0., 80.); 2],
+                gait: [100., 190.],
             },
             objects: vec![],
             groups: vec![],
@@ -1976,4 +2027,25 @@ pub(crate) fn capture_hud(
             WHITE,
         );
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn duchess_selector_respects_clip_edges_and_ordered_probability_draws() {
+    let pick = |action, distance, visible, done, time, can_grab, rolls: &[f32]| {
+        let mut rolls = rolls.iter();
+        approach_action(action, distance, visible, done, time, can_grab, |chance|
+            *rolls.next().expect("unexpected chance draw") < chance)
+    };
+    assert_eq!(pick(Action::Chase, 350., true, true, 6., true, &[]), Some(Action::Run));
+    assert_eq!(pick(Action::Chase, 109., true, false, 0., true, &[0.49]), Some(Action::Grab));
+    assert_eq!(pick(Action::Chase, 109., true, false, 0., true, &[0.5]), Some(Action::Smack));
+    assert_eq!(pick(Action::Chase, 110., true, false, 6., true, &[]), None);
+    assert_eq!(pick(Action::Chase, 249., true, true, 2., true, &[0.79]), Some(Action::Pepper));
+    assert_eq!(pick(Action::Chase, 250., true, true, 2., true, &[0.29, 0.29]), Some(Action::Pig));
+    assert_eq!(pick(Action::Chase, 250., true, true, 4., true, &[0.3, 0.39]), Some(Action::Scream));
+    assert_eq!(pick(Action::Run, 299., true, true, 2., true, &[0.39, 0.3]), Some(Action::Pepper));
+    assert_eq!(pick(Action::Run, 299., true, true, 2., true, &[0.4]), Some(Action::Chase));
+    assert_eq!(pick(Action::Run, 300., true, true, 2., true, &[0.4]), None);
 }

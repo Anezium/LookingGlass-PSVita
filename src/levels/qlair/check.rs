@@ -128,10 +128,82 @@ fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump:
         .unwrap()
         .0
 }
+/// A live hit can leave Alice between the planner's 24-tick input cells.
+fn recover_second_footing(world: &World, start: &Player, safe: Vec3, goal: Vec3)
+    -> Option<Vec<Controls>>
+{
+    let toward = |point: Vec3| (point - start.feet).truncate().normalize_or_zero();
+    let mut headings = vec![Vec2::ZERO, toward(safe), toward(goal),
+        -start.velocity.truncate().normalize_or_zero()];
+    headings.extend((0..8).map(|i| {
+        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+        vec2(angle.cos(), angle.sin())
+    }));
+    let mut candidates = Vec::new();
+    for &first in &headings {
+        let mut initial = start.clone();
+        let initial_input = Controls { wish: first, ..Default::default() };
+        for _ in 0..12 {
+            initial.tick(world, initial_input);
+            if initial.feet.z < 825. { break; }
+        }
+        if initial.feet.z < 825. { continue; }
+        if initial.grounded {
+            candidates.push((initial, vec![initial_input; 12]));
+            continue;
+        }
+        for &next in &headings {
+            let input = Controls { wish: next, ..Default::default() };
+            let mut p = initial.clone();
+            for n in 1..=144 {
+                p.tick(world, input);
+                if p.feet.z < 825. { break; }
+                if p.grounded {
+                    let mut recovery = vec![initial_input; 12];
+                    recovery.extend(std::iter::repeat_n(input, n));
+                    candidates.push((p, recovery));
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|(a, _), (b, _)| a.feet.distance_squared(safe)
+        .total_cmp(&b.feet.distance_squared(safe)));
+    // Try spatially distinct landings. Multiple input prefixes can produce an
+    // identical landing while a live knockback owns control.
+    let mut checked = Vec::<Vec3>::new();
+    for (p, inputs) in candidates {
+        if checked.iter().any(|at| p.feet.distance_squared(*at) < 16.) { continue; }
+        checked.push(p.feet);
+        if crate::route::Route::plan(world, &p, goal, 40.).is_ok() { return Some(inputs); }
+        if checked.len() == 12 { break; }
+    }
+    None
+}
+
 /// The outer circuit has landings narrower than one 24-tick planner action.
 /// Check the live displacement on every tick so a projectile cannot turn the
 /// remainder of a planned jump into 23 more ticks of input toward the drop.
 fn navigate_second(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
+    let feet = r.player.feet;
+    // The full Hard replay leaves the southwest fighting shelf just before
+    // a live volley. Land on the broad southern pedestal before the eastward
+    // jump, instead of using the exposed northeast tip as one long crossing.
+    if r.difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics
+        && feet.x < -220. && feet.y < 4080. && goal.x > 500. && goal.y > 4400.
+    {
+        let high = vec3(-132., 3796., 996.);
+        let low = high - Vec3::Z * 140.;
+        let floor = r.world.body_trace(high, low);
+        ensure!(!floor.start_solid && floor.fraction < 1. && floor.normal.z > 0.65,
+            "Southern staging pedestal has no standing support");
+        navigate_second_leg(r, high.lerp(low, floor.fraction))
+            .context("Southern staging pedestal")?;
+    }
+    navigate_second_leg(r, goal)
+}
+
+fn navigate_second_leg(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
     let mut last_ground = r.player.grounded.then_some(r.player.feet);
     for _ in 0..18 {
         if owner(&r.interactions).saved.phase != Phase::Queen2 {
@@ -162,37 +234,23 @@ fn navigate_second(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
             if r.player.grounded && r.player.feet.distance(goal) < tolerance {
                 return Ok(());
             }
-        } else if !r.player.grounded {
+        } else {
             let safe = last_ground.unwrap_or(goal);
-            let mut landing = None;
-            for i in 0..=8 {
-                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                let wish = if i == 8 { Vec2::ZERO } else { vec2(angle.cos(), angle.sin()) };
-                let input = Controls { wish, ..Default::default() };
-                let mut p = r.player.clone();
-                for _ in 0..90 {
-                    p.tick(&r.world, input);
-                    if p.feet.z < 825. { break; }
-                    if p.grounded {
-                        let score = p.feet.distance_squared(safe);
-                        if landing.is_none_or(|(best, _)| score < best) {
-                            landing = Some((score, input));
-                        }
-                        break;
-                    }
-                }
-            }
-            let Some((_, input)) = landing else { break; };
-            for _ in 0..90 {
+            let Some(recovery) = recover_second_footing(&r.world, &r.player, safe, goal) else {
+                break;
+            };
+            for input in recovery {
+                let mut expected = r.player.clone();
+                expected.tick(&r.world, input);
                 r.tick(input)?;
                 if owner(&r.interactions).saved.phase != Phase::Queen2 { return Ok(()); }
-                if r.player.grounded {
-                    last_ground = Some(r.player.feet);
+                if r.player.grounded { last_ground = Some(r.player.feet); }
+                if expected.feet.distance(r.player.feet) > 3.
+                    || expected.velocity.distance(r.player.velocity) > 45.
+                {
                     break;
                 }
             }
-        } else {
-            break;
         }
     }
     anyhow::bail!("No supported route to {goal:?} from {:?}, last footing {last_ground:?}", r.player.feet)
@@ -973,7 +1031,9 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 // The western station has a narrow, exposed firing ledge. Take
                 // its essence and keep circling instead of trading homing volleys
                 // there; the southern platform provides room to finish the fight.
-                if corner % 4 == 3 {
+                let exposed_east = corner % 4 == 1
+                    && difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics;
+                if corner % 4 == 3 || exposed_east {
                     continue;
                 }
                 let axis = if corner % 2 == 0 { Vec2::X } else { Vec2::Y };
@@ -1098,4 +1158,22 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             "Finale route timed out"
         );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn second_arena_recovery_commits_a_supported_input_sequence() {
+    // A landing is not success unless a route can continue to the next station.
+    let world = World::fixture(&[
+        (vec3(-120., -120., 855.), vec3(120., 120., 912.)),
+        (vec3(155., -120., 855.), vec3(480., 120., 912.)),
+    ]);
+    let mut player = Player::new(vec3(12., -8., 990.));
+    player.velocity = vec3(40., 20., 50.);
+    let goal = vec3(300., 0., 912.03);
+    let inputs = recover_second_footing(&world, &player, vec3(20., -8., 912.), goal)
+        .expect("airborne displacement should recover to a traversable floor");
+    for input in inputs { player.tick(&world, input); }
+    assert!(player.grounded && world.body_clear(player.feet));
+    assert!(crate::route::Route::plan(&world, &player, goal, 40.).is_ok());
 }

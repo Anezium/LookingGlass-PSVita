@@ -619,6 +619,47 @@ impl Piece {
             _ => {}
         }
     }
+    /// Follow a map-authored one-way drop with normal body sweeps and gravity.
+    /// This is not a fallback for ordinary chase, which rejects unsupported steps.
+    pub(crate) fn follow_drop(
+        &mut self, world: &World, landing: Vec3, dt: f32, speed: f32,
+    ) -> bool {
+        if dt <= 0. || !matches!(self.phase, Phase::Idle | Phase::Chase)
+            || self.feet.z <= landing.z + 1.
+        {
+            return false;
+        }
+        let body = self.target(0);
+        let Some(landing) = world.actor_footing(landing, Vec3::Z * body.half.z, body.half, 32.) else {
+            return false;
+        };
+        let delta = (landing - self.feet).truncate();
+        let stride = delta.clamp_length_max(speed * dt).extend(0.);
+        let across = world.sweep(body.center, body.center + stride, body.half);
+        if across.start_solid || (across.fraction == 0. && self.falling == 0.) {
+            return false;
+        }
+        if self.phase != Phase::Chase {
+            self.set(Phase::Chase);
+        }
+        if delta.length_squared() > 0.1 {
+            self.yaw = delta.y.atan2(delta.x);
+        }
+        self.time = (self.time + dt).min(10.);
+        self.feet += stride * across.fraction;
+        self.falling = (self.falling + 800. * dt).min(800.);
+        let center = self.target(0).center;
+        let fall = Vec3::Z * (self.falling * dt).min((self.feet.z - landing.z).max(0.));
+        let down = world.sweep(center, center - fall, body.half);
+        if !down.start_solid {
+            self.feet -= fall * down.fraction;
+        }
+        if down.start_solid || down.fraction < 1. {
+            self.falling = 0.;
+        }
+        true
+    }
+
     fn walk(&mut self, world: &World, delta: Vec3, step: f32, sidestep: bool) -> bool {
         let direction = delta.truncate().extend(0.).normalize_or_zero();
         for angle in if sidestep {

@@ -1,6 +1,7 @@
 //! Small, persistent ground detours. Every edge uses the actor's real supported hull.
 use super::*;
 use crate::collision::NavSweepCache;
+pub(crate) mod pth;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Detour {
@@ -18,6 +19,31 @@ impl Detour {
                 .all(|p| p.is_finite() && p.abs().max_element() < 100_000.)
             && self.retry.is_finite()
             && (0. ..=0.5).contains(&self.retry)
+    }
+    pub(crate) fn inactive(&self) -> bool {
+        self.path.is_empty() && self.goal.is_none() && self.retry == 0.
+    }
+    pub(crate) fn has_waypoints(&self) -> bool { !self.path.is_empty() }
+    pub(crate) fn authored_step(
+        &mut self, world: &World, graph: &pth::Graph, feet: Vec3, goal: Vec3,
+        half: Vec3, stride: f32, dt: f32,
+    ) -> Vec3 {
+        self.retry = (self.retry - dt).max(0.);
+        if self.goal.is_some_and(|p| p.distance_squared(goal) > 96. * 96.) {
+            self.clear();
+        }
+        self.goal = Some(goal);
+        if self.path.is_empty() && self.retry == 0. {
+            self.path = graph.grounded_route(world, feet, goal, half);
+            self.retry = 0.5;
+        }
+        while self.path.first().is_some_and(|at| at.distance_squared(feet) < 3. * 3.) {
+            self.path.remove(0);
+        }
+        let Some(&next) = self.path.first() else { return feet; };
+        let moved = walk_body(world, feet, (next - feet).with_z(0.).clamp_length_max(stride), half);
+        if moved == feet { self.path.clear(); }
+        moved
     }
     pub fn clear(&mut self) {
         *self = Self::default();
