@@ -542,7 +542,9 @@ fn puzzle_room(r: &mut Route) -> Result<()> {
     // under her.
     secure(r, "the walkway's start", 1000., 1300., 12.)?;
     r.navigate(vec3(1300.0, 576.0, 0.0))?;
-    r.walk_xy(vec2(1456.0, 576.0))?;
+    // The approach can finish on either side of the break in the landing.
+    // Require a supported path to its far side before engaging at the bridge.
+    r.navigate(vec3(1456.0, 576.0, 0.0))?;
     // A Boojum that perches out of reach only wakes when Alice comes within 1,200 units of it,
     // and from the middle of the floor the far ones are still asleep: they wake on the
     // walkway, where their screams shove Alice off it. Standing at the floor's east end

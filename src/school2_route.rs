@@ -44,6 +44,38 @@ fn stroll(r: &mut Route, goals: &[Vec3]) -> Result<()> {
     }
     Ok(())
 }
+// The third gym lamp swings east-west over the middle of the intersecting beams.
+// Cross its plane beyond the eastern end of the swing, then rejoin the diagonal.
+const GYM_CROSSING: [Vec3; 5] = [
+    vec3(1724., -2822., 440.),
+    vec3(1960., -2822., 440.),
+    vec3(1960., -2878., 440.),
+    vec3(1836., -2878., 440.),
+    vec3(1880., -2940., 440.),
+];
+// Bleed off the incoming velocity before turning on a narrow beam. At walking
+// speed a seven-unit waypoint can be reached with enough momentum to leave it.
+fn beam(r: &mut Route, goal: Vec3) -> Result<()> {
+    let mut best = (f32::MAX, 0);
+    for tick in 0..3600 {
+        let delta = goal - r.player.feet;
+        let velocity = r.player.velocity.truncate();
+        if delta.length() < 3. && velocity.length() < 12. && r.player.grounded {
+            return Ok(());
+        }
+        if delta.length() < best.0 - 1. {
+            best = (delta.length(), tick);
+        } else if tick - best.1 > 240 {
+            return r.navigate(goal);
+        }
+        let desired = (delta.truncate() * 4.).clamp_length_max(90.);
+        r.tick(Controls {
+            wish: ((desired * 2. - velocity) / 100.).clamp_length_max(1.),
+            ..Default::default()
+        })?;
+    }
+    anyhow::bail!("Missed gym beam at {goal:?} from {:?}", r.player.feet)
+}
 fn portal(r: &mut Route, goal: Vec3) -> Result<()> {
     let count = r.teleports;
     for _ in 0..2400 {
@@ -125,42 +157,42 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.walk(vec3(1710., -2000., 448.), false)?;
     r.navigate(vec3(1600., -2275., 440.))?;
     for goal in [
-        vec3(1750., -2275., 440.),
+        vec3(1600., -2300., 440.),
+        vec3(1748., -2300., 440.),
         vec3(1472., -2560., 440.),
         vec3(1710., -2800., 440.),
     ] {
-        r.walk(goal, false)?;
+        beam(r, goal)?;
     }
-    r.navigate(vec3(1880., -2940., 440.))?;
+    for goal in GYM_CROSSING { beam(r, goal)?; }
     r.walk(vec3(2077., -3090., 440.), false)?;
-    // The three Boojums have to be defeated before the laboratory opens: fight them, then let
-    // the quest notice.
-    for _ in 0..40 {
+    r.wait_for_cinematic()?;
+    // The gym spawns are below Alice. From the wall the beam occludes the
+    // surviving fliers, so engage from its two open sightlines as they approach.
+    for pass in 0..40 {
         r.clear(1400.)?;
         if r.interactions.school2.as_ref().unwrap().quest.stage
-            == crate::school2_quest::Stage::Laboratory
-        {
-            break;
+            == crate::school2_quest::Stage::Laboratory { break; }
+        match pass {
+            4 => beam(r, vec3(2020., -3044., 440.))?,
+            10 => beam(r, vec3(1880., -2940., 440.))?,
+            _ => {}
         }
         r.wait(1.)?;
     }
-    anyhow::ensure!(
-        r.interactions.school2.as_ref().unwrap().quest.stage
-            == crate::school2_quest::Stage::Laboratory,
-        "Boojum battle did not finish {:?}",
-        r.interactions.school2.as_ref().unwrap().quest.stage
-    );
-    println!(
-        "PASS entrance, lever, upper gym and three Boojums: {} ticks, {} shots, {} swings, {} cards, {} damage taken",
-        r.ticks, r.shots, r.swings, r.cards, r.damage
-    );
     // Leave the way Alice came up. Stepping off the balcony saves a walk but costs 42 Sanity
     // (a 440-unit fall), which the fights that follow cannot spare.
-    r.walk(vec3(1880., -2940., 440.), false)?;
+    // The enemies spawn beneath the beams. Fight from successive sightlines as
+    // Alice retraces the walk, including the open sightline on the gym floor.
+    for goal in GYM_CROSSING.into_iter().rev() {
+        beam(r, goal)?;
+        r.clear(1400.)?;
+    }
     for goal in [
         vec3(1710., -2800., 440.),
         vec3(1472., -2560., 440.),
-        vec3(1750., -2275., 440.),
+        vec3(1748., -2300., 440.),
+        vec3(1600., -2300., 440.),
         vec3(1600., -2275., 440.),
         vec3(1710., -2000., 448.),
         vec3(1950., -2016., 400.),
@@ -172,6 +204,17 @@ pub fn drive(r: &mut Route) -> Result<()> {
         r.navigate(goal)?;
         r.clear(700.)?;
     }
+    let gym = r.interactions.school2.as_ref().unwrap();
+    anyhow::ensure!(
+        gym.quest.stage == crate::school2_quest::Stage::Laboratory,
+        "Boojum battle did not finish {:?}; gym actors (active, health, feet): {:?}",
+        gym.quest.stage, gym.boojums[..3].iter()
+            .map(|b| (b.active, b.health, b.feet)).collect::<Vec<_>>()
+    );
+    println!(
+        "PASS entrance, lever, upper gym and three Boojums: {} ticks, {} shots, {} swings, {} cards, {} damage taken",
+        r.ticks, r.shots, r.swings, r.cards, r.damage
+    );
     stroll(
         r,
         &[
