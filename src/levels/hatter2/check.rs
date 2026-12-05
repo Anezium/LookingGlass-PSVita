@@ -135,16 +135,16 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         o.restore(&saved, &map)?;
         println!("PASS Hatter {hz}Hz clock, two bounded reinforcements, pause and restore");
     }
-    // A lethal hit during the tower phase must still finish all three malfunctions.
+    // A sub-threshold but nonlethal hit reaches malfunction on the next active state edge.
     o.saved.cycle = 6600;
     o.saved.boss.at = o.data.points["tower_up"].translation;
     o.hit(Hit {
         id: BASE,
-        damage: 3000.,
+        damage: o.saved.boss.health - 99.,
         kind: crate::combat::DamageKind::Knife,
         knockback: Vec3::ZERO,
     });
-    for _ in 0..120 * 40 {
+    for _ in 0..120 * 60 {
         o.combat(&mut Combat {
             dt: battle::STEP,
             world: &world,

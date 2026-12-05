@@ -6,6 +6,7 @@ pub(super) enum Action {
     Idle,
     Ready,
     Walk,
+    WalkCane,
     Run,
     Cane,
     Slap,
@@ -33,24 +34,9 @@ pub(super) struct Shot {
 }
 impl Shot {
     fn splash(&self, w: &World, target: Target, direct: Option<usize>, out: &mut Feedback) {
-        if direct == Some(target.id) {
-            return;
-        }
         let (damage, radius) = if self.syringe { (90., 150.) } else { (40., 100.) };
-        let offset = target.center - self.at;
-        let distance = offset.length();
-        if distance >= radius {
-            return;
-        }
-        if distance >= radius * 0.25 {
-            let trace = w.sweep(self.at, target.center, Vec3::ZERO);
-            if trace.start_solid || trace.fraction < 1. {
-                return;
-            }
-        }
-        let falloff = 1. - distance / radius;
-        out.damage += damage * falloff;
-        out.impulse += offset.normalize_or_zero() * 100. * falloff;
+        combat::splash(&combat::Context { world: w, targets: &[target] }, self.at, direct,
+            radius, damage, 100., combat::DamageKind::Other, out);
     }
 }
 
@@ -110,7 +96,8 @@ impl Boss {
         match self.action {
             Action::Idle | Action::Gone => "stand_base",
             Action::Ready => "ready",
-            Action::Walk => "walk_cane",
+            Action::Walk => "walk",
+            Action::WalkCane => "walk_cane",
             Action::Run => "run",
             Action::Cane => "attack_cane",
             Action::Slap => "attack_bitchslap",
@@ -130,7 +117,7 @@ impl Boss {
     pub fn loops(&self) -> bool {
         matches!(
             self.action,
-            Action::Idle | Action::Ready | Action::Walk | Action::Run
+            Action::Idle | Action::Ready | Action::Walk | Action::WalkCane | Action::Run
         )
     }
     pub fn target(&self) -> Target {
@@ -145,14 +132,24 @@ impl Boss {
             return;
         }
         self.health = (self.health - h.damage).max(0.);
-        if self.health <= 100. {
-            self.health = 100.;
-            self.set(Action::DeathStart);
+        if self.health == 0. {
+            self.set(Action::DeathEnd);
             self.shots.clear();
             return;
         }
-        if self.action != Action::Pain && combat::pain::roll(&mut self.random, h.damage, 75.) {
+        if matches!(self.action, Action::Walk | Action::WalkCane | Action::Run)
+            && combat::pain::roll(&mut self.random, h.damage, 75.) {
             self.set(Action::Pain);
+        }
+    }
+    fn check_malfunction(&mut self) -> bool {
+        if self.health < 100. && matches!(self.action,
+            Action::Idle | Action::Ready | Action::Walk | Action::WalkCane | Action::Run | Action::Pain)
+        {
+            self.set(Action::DeathStart);
+            true
+        } else {
+            false
         }
     }
     pub fn projectile_step(
@@ -203,7 +200,8 @@ impl Boss {
             if let Some((id, f)) = hit {
                 s.at = s.at.lerp(next, f);
                 s.ended = Some(s.age);
-                out.damage += if s.syringe { 20. } else { 10. };
+                out.strike(id, if s.syringe { 20. } else { 10. }, Vec3::ZERO,
+                    if s.syringe { combat::DamageKind::Poison } else { combat::DamageKind::Other });
                 s.splash(w, target, Some(id), out);
             } else if wall.start_solid
                 || wall.fraction < 1.
@@ -232,6 +230,9 @@ impl Boss {
     ) {
         if self.action == Action::Gone {
             return;
+        }
+        if active {
+            self.check_malfunction();
         }
         let dt = STEP;
         let clip = self.clip();
@@ -295,6 +296,7 @@ impl Boss {
                 Action::Idle
                     | Action::Ready
                     | Action::Walk
+                    | Action::WalkCane
                     | Action::Run
                     | Action::RocketDraw
                     | Action::CupOpen
@@ -316,18 +318,17 @@ impl Boss {
             && clear
         {
             if matches!(self.action, Action::Cane | Action::Slap) {
-                let reach = if self.action == Action::Cane {
-                    190.
-                } else {
-                    150.
-                };
-                if distance < reach
-                    && to.z.abs() < 150.
-                    && vec2(self.yaw.cos(), self.yaw.sin()).dot(to.truncate().normalize_or_zero())
-                        > 0.5
-                {
-                    out.damage += 15.;
-                    out.impulse += to.normalize_or_zero() * 300.;
+                let size = if self.action == Action::Cane { vec3(96., 128., 64.) } else { Vec3::splat(48.) };
+                let origin = self.at + Vec3::Z * 100.;
+                let forward = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
+                let left = Vec3::Z.cross(forward);
+                let offset = eye - Vec3::Z * 20. - origin;
+                let half = crate::collision::PLAYER_HALF;
+                if combat::segment_box(Vec3::ZERO, Vec3::X * size.y,
+                    vec3(offset.dot(forward), offset.dot(left), offset.z),
+                    vec3(half.dot(forward.abs()), half.dot(left.abs()) + size.x, half.z + size.z),
+                ).is_some() {
+                    out.strike(crate::dice::ALICE, 15., offset.normalize_or_zero() * 300., combat::DamageKind::Other);
                 }
             } else if self.shots.len() < 24 {
                 let syringe = self.action == Action::Rocket;
@@ -356,7 +357,7 @@ impl Boss {
                 });
             }
         }
-        if mobile && clear && matches!(self.action, Action::Walk | Action::Run) && distance > 135. {
+        if mobile && clear && matches!(self.action, Action::Walk | Action::WalkCane | Action::Run) && distance > 135. {
             use crate::ant::Timing;
             self.at = combat::walk_body(
                 &d.arena,
@@ -366,6 +367,14 @@ impl Boss {
                     * dt,
                 vec3(36., 36., 124.),
             );
+        }
+        if matches!(self.action, Action::Walk | Action::WalkCane) && mobile && !notarget {
+            if distance > 400. { self.set(Action::Run); return; }
+            if clear && distance < 150. {
+                let next = if self.rand() < 0.4 { Action::Cane } else { Action::Slap };
+                self.set(next);
+                return;
+            }
         }
         if self.time < duration {
             return;
@@ -380,8 +389,8 @@ impl Boss {
                 self.set(Action::Cup);
             }
             Action::Rocket | Action::Cup => {
-                self.repeats += 1;
-                let again = self.repeats < 4 && self.rand() < 0.333;
+                self.repeats = self.repeats.saturating_add(1);
+                let again = self.rand() < 0.333;
                 self.set(if again {
                     self.action
                 } else if self.action == Action::Rocket {
@@ -389,6 +398,19 @@ impl Boss {
                 } else {
                     Action::CupClose
                 });
+            }
+            Action::Cane | Action::Slap | Action::RocketBack | Action::CupClose => self.set(Action::Walk),
+            Action::Walk | Action::WalkCane | Action::Run if mobile && !notarget => {
+                let next = if (self.action == Action::Run || distance >= 150.) && self.rand() < 0.4 {
+                    if self.rand() < 0.5 { Action::CupOpen } else { Action::RocketDraw }
+                } else if self.action == Action::Run && distance < 350. {
+                    Action::Walk
+                } else if self.action == Action::Walk && self.rand() < 0.5 {
+                    Action::WalkCane
+                } else if self.action == Action::WalkCane && self.rand() < 0.2 {
+                    Action::Walk
+                } else { self.action };
+                self.set(next);
             }
             _ => {
                 let next = if !clear {
@@ -429,19 +451,18 @@ impl Boss {
         ensure!(
             (0. ..=2600.).contains(&self.health)
                 && self.malfunctions <= 3
-                && self.repeats <= 4
                 && self.shots.len() <= 24,
             "Invalid Hatter resources"
         );
         ensure!(
             if self.dying() {
                 if matches!(self.action, Action::DeathEnd | Action::Gone) {
-                    self.health == 0. && self.malfunctions == 3
+                    self.health == 0. && matches!(self.malfunctions, 0 | 3)
                 } else {
-                    self.health == 100. && self.malfunctions < 3
+                    self.health > 0. && self.health <= 100. && self.malfunctions < 3
                 }
             } else {
-                self.health > 100.
+                self.health > 0.
             },
             "Invalid death sequence"
         );
@@ -516,6 +537,31 @@ mod parity_tests {
         h.damage = 75.;
         b.pain_wait = 0.7;
         b.hit(h);
+        assert_eq!(b.action, Action::Rocket);
+        b.set(Action::Walk);
+        b.hit(h);
         assert_eq!(b.action, Action::Pain);
+    }
+
+    #[test]
+    fn malfunction_is_strict_and_only_starts_on_a_checked_state() {
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.health = 100.;
+        assert!(!b.check_malfunction());
+        b.set(Action::Cup);
+        let mut h = Hit { id: BASE, damage: 1., kind: combat::DamageKind::Knife, knockback: Vec3::ZERO };
+        b.hit(h);
+        assert_eq!(b.health, 99.);
+        assert!(!b.check_malfunction());
+        b.set(Action::Walk);
+        assert!(b.check_malfunction());
+        assert_eq!(b.action, Action::DeathStart);
+        assert_eq!(b.health, 99.);
+
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        h.damage = 3000.;
+        b.hit(h);
+        assert_eq!(b.action, Action::DeathEnd);
+        assert_eq!(b.malfunctions, 0);
     }
 }
