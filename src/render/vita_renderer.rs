@@ -5001,7 +5001,8 @@ mod tests {
             let mut expected = serde_json::to_value(old).unwrap();
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
-                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip"] {
+                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
+                        "world_dlight"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
@@ -6362,11 +6363,14 @@ mod tests {
     }
     #[test]
     fn world_lighting_flags_are_independent_opt_ins_and_overbright_is_bounded() {
-        for c in [Config::default(), parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0] {
-            assert_eq!(c.world_lightmap_mode, WorldLightmapMode::Legacy2x);
-            assert_eq!(c.atlas_overbright(), 0);
-            assert!(!c.world_dlight);
-        }
+        let def = Config::default();
+        assert_eq!(def.world_lightmap_mode, WorldLightmapMode::Legacy2x);
+        assert_eq!(def.atlas_overbright(), 0);
+        assert!(!def.world_dlight);
+        let rel = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;
+        assert_eq!(rel.world_lightmap_mode, WorldLightmapMode::Legacy2x);
+        assert_eq!(rel.atlas_overbright(), 0);
+        assert!(rel.world_dlight);
         for bits in 0..=2 {
             let c = parse_runtime_config(format!(
                 r#"{{"world_lightmap_mode":"pc_lm","world_lightmap_overbright_bits":{bits},"world_dlight":true}}"#
