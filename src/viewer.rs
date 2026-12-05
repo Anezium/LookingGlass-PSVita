@@ -4852,6 +4852,9 @@ interactions
         let snapshot_log = crate::render::vita_renderer::config().snapshot_log_enabled();
         #[cfg(not(feature="vita_renderer"))]
         let snapshot_log = false;
+        // The retail server samples the player view origin, even when a third-person
+        // or cinematic camera is positioned elsewhere.
+        let liquid_screen = crate::render_snapshot::LiquidScreenBlend::capture(&world, player.eye(), &scene.map);
         let hud_snapshot_timing = snapshot_log.then(SnapshotTiming::start);
         let hud_snapshot = snapshot_enabled.then(|| crate::render_snapshot::HudInput {
             visit: level_art.snapshot_visit.id(),
@@ -5025,6 +5028,7 @@ interactions
         let captured_hud_view = snapshot_world_free.then(|| HudView::capture(&input));
         if spike_world_reads { crate::spike_log::world_last_read(); }
         let lag_free = lag_dispatch && worker_complete && snapshot_world_free && active && focused
+            && !liquid_screen.visible() // the retained lag tail does not carry a pre-HUD blend
             && stats.alive() && !paused && !menu && !inventory_menu && !console.open && !console_input
             && !lag_control::mute_fences_lag(normal_key, audio.settings.muted)
             && context_before == (menu, inventory_menu, console.open, paused)
@@ -5543,6 +5547,7 @@ interactions
         let mut hud_path=crate::phase_census::span(crate::phase_census::Region::HudDraw);
         crate::phase_census::count_under(crate::phase_census::Region::Hud,crate::phase_census::Counter::HudDraw,1);
         set_default_camera();
+        liquid_screen.draw();
         let hud_timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Hud);
         #[cfg(feature = "vita_renderer")]
         let mut hud_submitted = false;
