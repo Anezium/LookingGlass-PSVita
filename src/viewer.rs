@@ -1879,6 +1879,7 @@ pub async fn run(
             restore_install_yield!($($guards)?);
             skip_scene = crate::cinematic::Skip::default();
             audio.load(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+            if let Some(music) = level.story.music { audio.restore_music(&mut assets, music); }
             audio.install_story_voices(&mut story, &maps[current]);
             install_timing.mark("audio_load");
             scene.prepare_level_gpu();
@@ -2125,7 +2126,11 @@ pub async fn run(
                 entry: entry_spawn.clone(),
                 interactions: $interactions,
                 npcs: npcs.snapshot(),
-                story: story.snapshot(),
+                story: {
+                    let mut presentation = story.snapshot();
+                    presentation.music = Some(audio.music_snapshot());
+                    presentation
+                },
                 hints: hints.snapshot(),
                 environment_clock,
                 pickup_clock,

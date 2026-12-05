@@ -374,6 +374,7 @@ impl Story {
             repeat: seq.repeat,
         };
         Snapshot {
+            music: None,
             seen: self.seen.clone(),
             queue: self.queue.iter().map(reference).collect(),
             current: self
@@ -1013,6 +1014,9 @@ struct SequenceSave {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    // Visit-scoped presentation data. Story playback itself does not own the music mixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) music: Option<crate::audio::SavedMusic>,
     seen: BTreeSet<String>,
     queue: Vec<SequenceSave>,
     current: Option<(SequenceSave, usize, f32)>,

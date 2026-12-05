@@ -28,6 +28,8 @@ pub(crate) enum AudioOp {
         origin: Option<Vec3>,
     },
     Animation(events::Cue),
+    CombatScore(f32),
+    MusicScene { override_mood: bool, volume_ramp: bool },
     Voice(VoiceRequest),
     World {
         clocks: Vec<world::Clock>,
@@ -71,6 +73,9 @@ impl AudioStep {
     }
 
     pub fn feedback(&mut self, feedback: Feedback) {
+        if feedback.damage > 0. {
+            self.ops.push(AudioOp::CombatScore(feedback.damage * 0.25));
+        }
         for (path, origin) in feedback.cue_sounds {
             self.effect(path, Some(origin));
         }
@@ -85,6 +90,12 @@ impl AudioStep {
     pub fn world(&mut self, interactions: &Interactions, mut loops: Vec<LoopCue>) {
         let clocks = world::collect(interactions, &mut loops);
         let mood = interactions.levels.iter().find_map(|s| s.ctl.music_mood());
+        self.ops.push(AudioOp::MusicScene {
+            override_mood: interactions.scripted(),
+            volume_ramp: interactions.levels.iter().any(|slot| {
+                slot.reg.id == "funhouse" && slot.ctl.scene_id().is_some_and(|scene| scene != "Cat_Jack_Dialog")
+            }),
+        });
         self.ops.push(AudioOp::World {
             clocks,
             mood,
@@ -138,6 +149,11 @@ impl AudioStep {
                 } => audio.world_effect_at(&path, origin),
                 AudioOp::Effect { path, origin: None } => audio.world_effect(&path),
                 AudioOp::Animation(cue) => audio.animation(cue),
+                AudioOp::CombatScore(score) => audio.director.score(score),
+                AudioOp::MusicScene { override_mood, volume_ramp } => {
+                    audio.mood_override = override_mood;
+                    audio.director.scene(volume_ramp);
+                }
                 AudioOp::Voice(VoiceRequest::Play {
                     path,
                     offset_seconds,
@@ -168,6 +184,7 @@ impl AudioStep {
                     voice_paused,
                 } => {
                     audio.prepare(assets, world, listener, submerged, dt);
+                    audio.tick_director(assets, if paused { 0. } else { dt });
                     audio.update_clocks(dt, world_dt, listener, yaw, paused, voice_paused);
                 }
             }
@@ -274,7 +291,7 @@ mod tests {
         }
         assert_eq!(replay.loops.len(), 32);
         assert!(direct.loops.keys().eq(replay.loops.keys()));
-        assert!(replay.voice.is_none());
+        assert!(replay.dialogue.story().is_none());
 
         for _ in 0..3 {
             direct.prepare(&mut assets, &world, Vec3::ZERO, false, DT);
