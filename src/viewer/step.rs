@@ -431,7 +431,7 @@ pub(super) fn step_a_in_place(
             if !scripted_view && held!(KeyCode::Down) {
                 *sim.pitch -= dt;
             }
-            *sim.pitch = sim.pitch.clamp(-1.5, 1.5);
+            *sim.pitch = sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
             let forward = vec3(
                 sim.yaw.cos() * sim.pitch.cos(),
                 sim.yaw.sin() * sim.pitch.cos(),
@@ -481,7 +481,7 @@ pub(super) fn step_a_in_place(
                     .interactions
                     .pandemonium
                     .as_ref()
-                    .is_some_and(|p| p.prompt(&sim.world, sim.player.eye()).is_some());
+                    .is_some_and(|p| p.prompt_for(&sim.world, sim.player).is_some());
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
                 {
                     scopes.frame("frame_interaction_search");
@@ -649,6 +649,7 @@ pub(super) fn step_a_in_place(
                 let before_drowning = sim.player.breath.hits;
                 let before_air_warning = sim.player.breath.warning_age().is_some();
                 sim.stats.prepare_player(sim.player);
+                sim.player.set_gait_context(*sim.yaw, *sim.pitch, sim.stats.equipped(), sim.alice.gait_clips());
                 let before_grounded = sim.player.grounded;
                 // A supported spawn has already landed before its first tick.
                 // Its first later fall must receive ordinary fall damage.
@@ -678,7 +679,7 @@ pub(super) fn step_a_in_place(
                 let mut control = Controls {
                     use_pressed: use_pressed
                         && matches!(owner, UseOwner::SharedRope | UseOwner::Traversal),
-                    wish: wish.clamp_length_max(1.),
+                    wish,
                     swim: movement.clamp_length_max(1.),
                     rise: f32::from(held!(KeyCode::Space)) - f32::from(held!(KeyCode::LeftControl)),
                     jump: !overlay_before && pressed!(KeyCode::Space),
@@ -750,7 +751,8 @@ pub(super) fn step_a_in_place(
                         && sim.player.immersion.level == 0
                         && !sim.input.running(preferences, held!(KeyCode::LeftShift)),
                     jumped: sim.player.jumps > before_jumps,
-                    landed: sim.player.landings > before_landings && before_fall < -90.,
+                    landed: !sim.player.uses_retail_motion()
+                        && sim.player.landings > before_landings && before_fall < -90.,
                 });
                 audio_step.ops.push(AudioOp::Water {
                     dt,
@@ -1518,7 +1520,7 @@ pub(super) fn step_b_in_place(
                 .map_or(sim.player.eye(), |t| t.center);
             if hit.id == crate::dice::ALICE {
                 sim.stats.damage(hit.damage);
-                sim.player.knockback(hit.knockback * 2.5);
+                sim.player.apply_authored_damage_kick(hit.knockback, true, 0);
                 continue;
             }
             if hit.id == crate::dice::SUMMON {
@@ -1917,7 +1919,7 @@ pub(super) fn step_b_in_place(
     let camera_out = CameraOut {
         position: camera,
         target,
-        up: pand_camera.map_or(Vec3::Z, |c| c.up),
+        up: pand_camera.map_or_else(|| crate::camera::gameplay_up(camera, target, *sim.yaw), |c| c.up),
         fovy: sim
             .interactions
             .beyond
@@ -1929,7 +1931,9 @@ pub(super) fn step_b_in_place(
                     .iter()
                     .find_map(|s| s.ctl.scene_fovy(aspect))
             })
-            .unwrap_or(75.0f32.to_radians()),
+            .unwrap_or_else(|| crate::camera::gameplay_fovy(
+                aspect, liquid_contents & crate::collision::LIQUID_MASK != 0, *sim.environment_clock,
+            )),
     };
     // Restore the pre-overlap census boundary: the transform capture keeps
     // billing to camera_transforms_ropes, under camera_scene, as it did

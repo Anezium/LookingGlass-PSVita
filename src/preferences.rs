@@ -233,7 +233,7 @@ impl Default for Preferences {
             gamma: 1.,
             sensitivity: 1.,
             invert_mouse: false,
-            camera_distance: 132.,
+            camera_distance: crate::camera::DEFAULT_DISTANCE,
             always_run: false,
             subtitles: true,
             language: LanguageChoice::Auto,

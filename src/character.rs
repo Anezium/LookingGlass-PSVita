@@ -19,7 +19,7 @@ pub(crate) mod skinning;
 pub(crate) fn skinning_bench_begin() {skinning::bench_begin();}
 pub(crate) fn skinning_bench_end() {skinning::bench_end();}
 
-pub(crate) const CLIPS: [&str; 32] = [
+pub(crate) const CLIPS: [&str; 37] = [
     "idle_base_01",
     "walk_nowep",
     "run_nowep",
@@ -52,7 +52,15 @@ pub(crate) const CLIPS: [&str; 32] = [
     "ledge_pullup",
     "rope_climb_up_left",
     "rope_climb_down_right",
+    "walk_back_smallwep",
+    "walk_back_bigwep",
+    "run_back_nowep",
+    "run_back_smallwep",
+    "run_back_bigwep",
 ];
+
+const LAND_TIME: f32 = 0.6;
+const LAND_BLEND: f32 = 0.15;
 
 fn rope_pair(index: usize) -> Option<usize> {
     match index {
@@ -278,6 +286,8 @@ impl Animator {
             } else {
                 Motion::Tread
             }
+        } else if player.jump_pose().is_some() {
+            Motion::Takeoff
         } else if !player.grounded {
             if jump
                 || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
@@ -296,7 +306,7 @@ impl Animator {
             } else {
                 Motion::Walk
             }
-        } else if land || (self.motion == Motion::Land && self.time < 0.4) {
+        } else if land || (self.motion == Motion::Land && self.time < LAND_TIME) {
             Motion::Land
         } else {
             Motion::Idle
@@ -306,10 +316,17 @@ impl Animator {
             self.previous_offset = self.offset;
             self.transition = 0.;
             self.motion = next;
-            // The controller jumps immediately; skip the original pre-jump anticipation.
-            self.time = if next == Motion::Takeoff { 0.25 } else { 0. };
+            // Keep the anticipation pose continuous when its impulse fires.
+            self.time = if next == Motion::Takeoff && jump {
+                self.time.min(self.clips[3].duration())
+            } else {
+                0.
+            };
         }
+        let authored = player.gait_pose();
         let index = match self.motion {
+            Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().0,
+            Motion::Takeoff if player.jump_pose().is_some_and(|(running, _)| running) => 2,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
             Motion::Death => {
                 if player.immersion.level == 3 {
@@ -398,6 +415,10 @@ impl Animator {
                 self.time -= clip.duration();
             }
             hang.elapsed
+        } else if let Some((_, phase)) = player.jump_pose().filter(|_| self.motion == Motion::Takeoff) {
+            phase
+        } else if let Some((_, phase)) = authored.filter(|_| matches!(self.motion, Motion::Walk | Motion::Run)) {
+            if phase + 1e-5 < self.time { phase + duration } else { phase }
         } else if matches!(self.motion, Motion::Walk | Motion::Run) {
             clip.advance_distance(
                 self.time,
@@ -439,7 +460,8 @@ impl Animator {
         } else {
             self.time = self.time.min(clip.duration());
         }
-        self.transition = (self.transition + dt / 0.12).min(1.);
+        let blend = if self.motion == Motion::Land { LAND_BLEND } else { 0.12 };
+        self.transition = (self.transition + dt / blend).min(1.);
         let sample = self.sample(index);
         let t = self.transition * self.transition * (3. - 2. * self.transition);
         // The frog stroke is authored ~24 units lower than the upright tread pose.
@@ -991,6 +1013,10 @@ impl AliceSim {
         self.visuals.finish_staff(&mut self.actions);
         self.actions.finish_frame();
         sounds
+    }
+
+    pub(crate) fn gait_clips(&self) -> Arc<[Animation]> {
+        self.animator.clips.clone()
     }
 
     pub fn ice_locked(&self) -> bool {
@@ -2792,7 +2818,7 @@ fn draw_skin_deformed(
 
 /// Sweep a small camera box along the view arm to avoid looking through walls.
 pub fn follow_camera(world: &World, feet: Vec3, direction: Vec3) -> (Vec3, Vec3, bool) {
-    follow_camera_at(world, feet, direction, 132.)
+    follow_camera_at(world, feet, direction, crate::camera::DEFAULT_DISTANCE)
 }
 pub fn follow_camera_at(
     world: &World,
@@ -3882,7 +3908,13 @@ mod tests {
         p.landings += 1;
         a.update(0.1, &p, false);
         assert_eq!(a.motion, Motion::Land);
-        for _ in 0..8 {
+        assert!(a.sound_span.unwrap().1.entered);
+        assert!((a.transition - (0.1 / LAND_BLEND)).abs() < 1e-6);
+        for _ in 0..4 {
+            a.update(0.1, &p, false);
+        }
+        assert_eq!(a.motion, Motion::Land);
+        for _ in 0..4 {
             a.update(0.1, &p, false);
         }
         assert_eq!(a.motion, Motion::Idle);
@@ -3894,8 +3926,8 @@ mod tests {
     fn following_camera_stops_before_walls_and_hides_skin_when_cramped() {
         let wall = World::fixture(&[(vec3(-60., -100., -100.), vec3(-50., 100., 100.))]);
         let (camera, target, visible) = follow_camera(&wall, Vec3::ZERO, Vec3::X);
-        assert!(camera.x > -46. && camera.x < -45. && visible);
-        assert!(!wall.sweep(camera, camera, Vec3::splat(3.9)).start_solid);
+        assert!(camera.x > -45. && camera.x < -44. && visible);
+        assert!(!wall.sweep(camera, camera, Vec3::splat(4.99)).start_solid);
         assert!(target.distance(camera) > 1.);
         let tight = World::fixture(&[(vec3(-60., -100., -100.), vec3(-20., 100., 100.))]);
         let (_, _, visible) = follow_camera(&tight, Vec3::ZERO, Vec3::X);

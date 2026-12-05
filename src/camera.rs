@@ -6,12 +6,28 @@ mod handoff;
 pub use handoff::Handoff;
 
 const HALF: Vec3 = Vec3::splat(4.);
+const FOLLOW_HALF: Vec3 = Vec3::splat(5.);
+const CAMERA_HEIGHT: f32 = 16.;
+const VERTICAL_DISPLACEMENT: f32 = 16.;
+pub(crate) const DEFAULT_DISTANCE: f32 = 128.;
+
+pub(crate) fn gameplay_up(eye: Vec3, target: Vec3, yaw: f32) -> Vec3 {
+    let dir = (target - eye).normalize_or_zero();
+    if dir.z.abs() < 0.9999 { Vec3::Z }
+    else { vec3(-yaw.cos(), -yaw.sin(), 0.) * dir.z.signum() }
+}
+
+pub(crate) fn gameplay_fovy(aspect: f32, submerged: bool, time: f32) -> f32 {
+    let warp = if submerged { (time * std::f32::consts::TAU * 0.4).sin() } else { 0. };
+    let horizontal = (90. + warp).to_radians();
+    2. * ((horizontal * 0.5).tan() / aspect.max(0.01)).atan() - warp.to_radians()
+}
+
 const RELEASE_DELAY: f32 = 0.12;
 
 #[derive(Default)]
 pub struct Follow {
     previous_feet: Option<Vec3>,
-    height: f32,
     arm: f32,
     release: f32,
     visible: bool,
@@ -60,27 +76,18 @@ impl Follow {
             .previous_feet
             .is_none_or(|last| last.distance(feet) > 128.);
         self.previous_feet = Some(feet);
-        let pivot = feet + Vec3::Z * 36.;
-        // Filter small steps/landings vertically, without lagging mouse aim or strafing.
-        self.height = if fresh {
-            pivot.z
+        let base = feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
+        let pivot = base + Vec3::Z * CAMERA_HEIGHT;
+        let offset = -direction * distance.clamp(0., 1024.) + Vec3::Z * VERTICAL_DISPLACEMENT;
+        // Don't solve from inside a low ceiling. The lower reference leaves the
+        // player's collision hull, the accepted eye and visibility independent.
+        let lower = feet + Vec3::Z * CAMERA_HEIGHT;
+        let pivot = if world.camera_sweep(pivot, pivot, FOLLOW_HALF).start_solid {
+            lower
         } else {
-            (self.height + (pivot.z - self.height) * (1. - (-18. * dt).exp()))
-                .clamp(pivot.z - 12., pivot.z + 12.)
+            pivot
         };
-        let mut target = vec3(pivot.x, pivot.y, self.height);
-        let anchor_hit = world.camera_sweep(pivot, target, HALF);
-        target = pivot.lerp(
-            target,
-            if anchor_hit.start_solid {
-                0.
-            } else {
-                anchor_hit.fraction
-            },
-        );
-        let shoulder = vec3(direction.y, -direction.x, 0.).normalize_or_zero() * 24.;
-        let offset = -direction * distance.clamp(0., 1024.) + Vec3::Z * 12. + shoulder;
-        self.resolve(world, target, offset, dt, fresh, f32::INFINITY)
+        self.resolve(world, pivot, offset, dt, fresh, f32::INFINITY, FOLLOW_HALF)
     }
 
     /// Preserve the rail camera's framing, but keep its arm out of tunnel walls.
@@ -112,6 +119,7 @@ impl Follow {
             dt.clamp(0., 0.05),
             fresh,
             anticipated,
+            HALF,
         );
         crate::cinematic::Camera::look(eye, target)
     }
@@ -124,9 +132,10 @@ impl Follow {
         dt: f32,
         fresh: bool,
         anticipated: f32,
+        half: Vec3,
     ) -> (Vec3, Vec3, bool) {
         let length = offset.length();
-        let hit = world.camera_sweep(target, target + offset, HALF);
+        let hit = world.camera_sweep(target, target + offset, half);
         let limit = length * if hit.start_solid { 0. } else { hit.fraction };
         #[cfg(not(target_os = "vita"))]
         {
@@ -428,6 +437,24 @@ mod tests {
     }
 
     #[test]
+    fn gameplay_rig_uses_cardinal_arm_and_horizontal_lens() {
+        let world = World::fixture(&[]);
+        for forward in [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y, Vec3::Z] {
+            let (eye, pivot, _) = Follow::default().update(&world, Vec3::ZERO, forward, DEFAULT_DISTANCE, 0.);
+            assert_eq!(pivot, Vec3::Z * 74.);
+            assert_eq!(eye, pivot - forward * 128. + Vec3::Z * 16.);
+        }
+        assert_eq!(gameplay_up(Vec3::ZERO, Vec3::X, 0.), Vec3::Z);
+        assert!(gameplay_up(Vec3::ZERO, Vec3::Z, 0.).cross(Vec3::Z).length() > 0.99);
+        let aspect = 16. / 9.;
+        let dry = gameplay_fovy(aspect, false, 0.);
+        assert!((dry.to_degrees() - 58.7155).abs() < 0.001);
+        assert_eq!(gameplay_fovy(aspect, true, 0.), dry);
+        assert!(gameplay_fovy(aspect, true, 0.625) < dry);
+        assert!(gameplay_fovy(aspect, true, 1.875) > dry);
+    }
+
+    #[test]
     fn intermittent_obstacles_cannot_pump_camera_back_and_forth() {
         let empty = World::fixture(&[]);
         let wall = wall(-50.);
@@ -483,15 +510,15 @@ mod tests {
         let mut camera = Follow::default();
         camera.update(&empty, Vec3::ZERO, Vec3::X, 132., 0.);
         let (eye, target, _) = camera.update(&empty, Vec3::Z * 18., Vec3::X, 132., 1. / 60.);
-        assert!((42. ..54.).contains(&target.z));
+        assert_eq!(target.z, 92.);
         assert_eq!(
             camera.update(&empty, Vec3::Z * 18., Vec3::X, 132., 0.).0,
             eye
         );
         let (_, target, _) = camera.update(&empty, Vec3::Z * 1000., Vec3::X, 132., 1. / 60.);
-        assert_eq!(target.z, 1036.);
+        assert_eq!(target.z, 1074.);
         camera.reset();
         let (_, target, _) = camera.update(&empty, Vec3::Z * 18., Vec3::X, 132., 0.);
-        assert_eq!(target.z, 54.);
+        assert_eq!(target.z, 92.);
     }
 }

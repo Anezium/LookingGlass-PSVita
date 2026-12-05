@@ -28,7 +28,7 @@ impl RegrabLockouts {
         }
     }
 
-    fn blocks(&self, id: crate::entity::Id) -> bool {
+    pub(crate) fn blocks(&self, id: crate::entity::Id) -> bool {
         self.0.iter().any(|(rope, _)| *rope == id)
     }
 

@@ -309,7 +309,15 @@ impl Bsp {
         })
     }
 
+    /// Compatibility coordinates for consumers of the original port's entry API.
     pub fn spawn(&self) -> (Vec3, f32) {
+        let (feet, yaw) = self.spawn_feet();
+        (feet.legacy_entry(), yaw)
+    }
+
+    pub(crate) fn spawn_feet(&self) -> (crate::movement::SpawnFeet, f32) {
+        use crate::movement::SpawnFeet;
+
         let entity = self
             .entities
             .iter()
@@ -328,15 +336,15 @@ impl Bsp {
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.)
                         .to_radians();
-                    return (vec3(c[0], c[1], c[2] + 48.), yaw);
+                    return (SpawnFeet(vec3(c[0], c[1], c[2])), yaw);
                 }
             }
         }
         (
-            self.vertices
+            SpawnFeet(self.vertices
                 .first()
-                .map(|v| v.position + vec3(0., 0., 64.))
-                .unwrap_or(Vec3::ZERO),
+                .map(|v| v.position + vec3(0., 0., 16.))
+                .unwrap_or(-Vec3::Z * crate::movement::EYE_HEIGHT)),
             0.,
         )
     }

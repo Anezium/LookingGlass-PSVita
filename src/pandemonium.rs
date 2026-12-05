@@ -112,6 +112,8 @@ pub struct Pandemonium {
     air: Vec<Vec3>,
     air_times: Vec<f32>,
     ropes: Vec<(usize, Vec3, f32)>,
+    rope_ids: Vec<crate::entity::Id>,
+    rope_release_requested: bool,
     key: Vec3,
     cart_base: Vec3,
     end: Vec3,
@@ -273,7 +275,8 @@ impl Pandemonium {
             .context("Airship Gnome attachment missing")?;
         let mut objects = Vec::new();
         let mut ropes = Vec::new();
-        for e in map.entities.iter().filter(|e| supported(e)) {
+        let mut rope_ids = Vec::new();
+        for (ordinal, e) in map.entities.iter().enumerate().filter(|(_, e)| supported(e)) {
             let model = e["model"][1..].parse::<usize>()?;
             let base = vector(&e["origin"]).context("Invalid mover origin")?;
             let name = e
@@ -283,6 +286,7 @@ impl Pandemonium {
             if e["classname"] == "func_rope" {
                 let m = &map.models[model];
                 ropes.push((objects.len(), base + Vec3::Z * m.max.z, m.max.z - m.min.z));
+                rope_ids.push(crate::entity::Id(ordinal));
             }
             objects.push(Object {
                 name,
@@ -324,6 +328,8 @@ impl Pandemonium {
             air,
             air_times,
             ropes,
+            rope_ids,
+            rope_release_requested: false,
             key: point(map, "gnome_key")?,
             cart_base: point(map, "minecart")?,
             end: point(map, "minecart_endnode2")?,
@@ -462,6 +468,7 @@ impl Pandemonium {
             "Invalid Pandemonium save"
         );
         self.state = s.clone();
+        self.rope_release_requested = false;
         self.rebuild(map)
     }
     pub fn validate_player(&self, player: &Player) -> Result<()> {
@@ -592,7 +599,9 @@ impl Pandemonium {
         }
     }
     pub fn release_rope(&mut self) {
+        // Explicit free-camera entry has no movement slice or gameplay jump.
         self.state.grip = None;
+        self.rope_release_requested = false;
     }
     pub fn controlled(&self) -> bool {
         self.cinematic() || self.state.grip.is_some()
@@ -603,14 +612,25 @@ impl Pandemonium {
         } else if self.state.grip.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else {
-            self.near_rope(world, eye).map(|_| "E grab rope")
+            self.near_rope(world, eye, |_| true).map(|_| "E grab rope")
         }
     }
-    fn near_rope(&self, world: &World, eye: Vec3) -> Option<usize> {
+    pub(crate) fn prompt_for(&self, world: &World, player: &Player) -> Option<&'static str> {
+        if self.cinematic() || self.state.grip.is_some() {
+            return self.prompt(world, player.eye());
+        }
+        self.near_rope(world, player.eye(), |i| !player.rope_locked(self.rope_ids[i]))
+            .map(|_| "E grab rope")
+    }
+
+    fn near_rope(&self, world: &World, eye: Vec3, available: impl Fn(usize) -> bool) -> Option<usize> {
         self.ropes
             .iter()
             .enumerate()
             .find_map(|(i, (_, top, length))| {
+                if !available(i) {
+                    return None;
+                }
                 let hand = vec3(top.x, top.y, eye.z.clamp(top.z - length, top.z - 24.));
                 let t = world.sweep(eye, hand, Vec3::splat(0.5));
                 (eye.distance(hand) < 76. && !t.start_solid && t.fraction >= 1.).then_some(i)
@@ -627,21 +647,21 @@ impl Pandemonium {
         if self.state.cart == Cart::Boarding && self.state.time == 0. {
             self.state.board_from = player.feet;
         }
-        if use_pressed
-            && !self.cinematic()
-            && self.state.grip.take().is_none()
-            && player.knockback_time <= 0.
-        {
-            if let Some(index) = self.near_rope(world, player.eye()) {
-                self.state.grip = Some(Grip {
-                    index,
-                    length: self.ropes[index]
-                        .1
-                        .distance(player.feet + Vec3::Z * 40.)
-                        .clamp(32., self.ropes[index].2),
-                    velocity: Vec3::ZERO,
-                    hand: player.feet + Vec3::Z * 40.,
-                });
+        if use_pressed && !self.cinematic() {
+            if self.state.grip.is_some() {
+                self.rope_release_requested = true;
+            } else if player.knockback_time <= 0. {
+                if let Some(index) = self.near_rope(world, player.eye(), |i| {
+                    !player.rope_locked(self.rope_ids[i])
+                }) {
+                    self.state.grip = Some(Grip {
+                        index,
+                        length: self.ropes[index].1.distance(player.feet + Vec3::Z * 40.)
+                            .clamp(32., self.ropes[index].2),
+                        velocity: player.velocity,
+                        hand: player.feet + Vec3::Z * 40.,
+                    });
+                }
             }
         }
         let delta = self.key - player.eye();
@@ -677,14 +697,21 @@ impl Pandemonium {
         if self.cinematic() {
             return true;
         }
-        if player.knockback_time > 0. && self.state.grip.is_some() {
-            self.release_rope();
-            player.script_motion = 0;
-            return false;
+        let requested = std::mem::take(&mut self.rope_release_requested);
+        let jump_off = (input.jump && input.rise <= 0.) || (requested && input.rise > 0.);
+        if requested || jump_off || player.knockback_time > 0. {
+            if let Some(grip) = self.state.grip.take() {
+                if player.knockback_time <= 0. {
+                    player.velocity = grip.velocity;
+                }
+                player.finish_rope_release(self.rope_ids[grip.index], jump_off);
+                return false;
+            }
         }
         let Some(grip) = &mut self.state.grip else {
             return false;
         };
+        player.advance_managed_rope_lockouts(dt);
         let (_, anchor, max) = self.ropes[grip.index];
         let before_length = grip.length;
         let mut remaining = dt.min(0.1);
@@ -1794,6 +1821,39 @@ fn check_ship_yaw(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_stock_managed_ropes_release_through_player_lockouts() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let mut pan = Pandemonium::load(&mut assets, &map)?;
+        let world = World::fixture(&[]);
+        assert_eq!(pan.rope_ids.len(), 2);
+        for index in 0..2 {
+            let (_, anchor, length) = pan.ropes[index];
+            let hand = anchor - Vec3::Z * (length / 2.);
+            let mut player = Player::new(hand - Vec3::Z * 40.);
+            player.script_motion = 1;
+            pan.state.grip = Some(Grip { index, length: length / 2., hand, velocity: Vec3::X * 25. });
+            assert!(!pan.control(crate::movement::FIXED_DT, &world, &mut player, Controls {
+                jump: true, ..Default::default()
+            }));
+            assert!(pan.state.grip.is_none());
+            assert_eq!(player.velocity, vec3(125., 0., 300.));
+            assert_eq!(player.script_motion, 0);
+            assert!(player.rope_locked(pan.rope_ids[index]));
+            assert!(!player.rope_locked(pan.rope_ids[1 - index]));
+            pan.update(&world, &player, true);
+            assert!(pan.state.grip.is_none());
+            for _ in 0..119 { player.tick_rope_lockouts(); }
+            assert!(player.rope_locked(pan.rope_ids[index]));
+            player.tick_rope_lockouts();
+            assert!(!player.rope_locked(pan.rope_ids[index]));
+        }
+        Ok(())
+    }
+
 
     /// The six nodes of the departure path (map coordinates), three seconds apart.
     fn path() -> (Vec<Vec3>, Vec<f32>) {

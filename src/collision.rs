@@ -18,11 +18,13 @@ use macroquad::prelude::vec3;
 use macroquad::prelude::{Quat, Vec3};
 
 pub(crate) const SURF_NO_DAMAGE: i32 = 0x1;
+pub(crate) const SURF_SLICK: i32 = 0x2;
+pub(crate) const SURF_STRICT_GROUND: i32 = 0x0200_0000;
 pub const SKIN: f32 = 0.03125;
-pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 28.);
-pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 28.);
+pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 32.);
+pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 32.);
 // Solid plus player-clip. Water, triggers, and monster-only clips are not solid.
-const PLAYER_MASK: i32 = 1 | 0x10000;
+const PLAYER_MASK: i32 = 0x0201_0001;
 pub const LIQUID_MASK: i32 = 0x08 | 0x10 | 0x20;
 
 #[derive(Clone, Copy, Debug)]
@@ -943,6 +945,17 @@ impl Default for Trace {
         }
     }
 }
+/// The winning support in the world's current publication order. World
+/// brushes/patches share one identity, while typed movers publish separate
+/// collider slots. Weapon geometry already carries an owner ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SupportKey {
+    World,
+    Settled(usize),
+    Dynamic(usize),
+    Weapon(usize),
+}
+
 /// Spatially sorted groups of four AABBs. Query results are sorted back into
 /// publication order before narrow phase, including equal-fraction contacts.
 #[derive(Debug)]
@@ -1759,7 +1772,7 @@ impl World {
         let mut liquids = Vec::new();
         let mut landing_materials = Vec::new();
         let mut push_solid = |hulls: &mut Vec<Hull>, hull, flags| {
-            if flags & SURF_NO_DAMAGE != 0 {
+            if flags & (SURF_NO_DAMAGE | SURF_SLICK | SURF_STRICT_GROUND) != 0 {
                 landing_materials.push((hulls.len(), flags));
             }
             hulls.push(hull);
@@ -2406,6 +2419,35 @@ impl World {
     pub fn body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
         self.sweep(feet + PLAYER_CENTER, end + PLAYER_CENTER, PLAYER_HALF)
     }
+    pub(crate) fn body_support(&self, feet: Vec3, end: Vec3, contact: Trace) -> Option<SupportKey> {
+        if contact.start_solid || contact.fraction >= 1. {
+            return None;
+        }
+        let start = feet + PLAYER_CENTER;
+        let end = end + PLAYER_CENTER;
+        let half = PLAYER_HALF;
+        let query = SweepBounds::new(start, end, half);
+        let mut winner = self.static_geometry.trace(start, end, half, &query).0;
+        let mut key = SupportKey::World;
+        let mut test = |collider: &Collider, candidate: SupportKey| {
+            let hit = collider.trace_query(start, end, half, &query);
+            if hit.fraction < winner.fraction {
+                winner = hit;
+                key = candidate;
+            }
+        };
+        for (i, c) in self.settled_supports.iter().enumerate() {
+            test(c, SupportKey::Settled(i));
+        }
+        for (i, c) in self.dynamic.iter().enumerate() {
+            test(c, SupportKey::Dynamic(i));
+        }
+        for (owner, c) in &self.weapon_obstacles {
+            test(c, SupportKey::Weapon(*owner));
+        }
+        (winner.fraction == contact.fraction && winner.normal == contact.normal).then_some(key)
+    }
+
     /// Recover material only for accepted landings, without adding it to every
     /// cached sight/movement trace. Reuse the canonical clip and hull order.
     pub(crate) fn landing_surface_flags(&self, from: Vec3, to: Vec3, contact: Trace) -> i32 {
@@ -2605,6 +2647,17 @@ impl World {
         world.brush_count = brush_count;
         world
     }
+    #[cfg(test)]
+    pub(crate) fn stock_liquid_feet(&self, bit: i32) -> Option<Vec3> {
+        self.liquids.iter()
+            .filter(|(contents, _)| contents & bit != 0)
+            .flat_map(|(_, hull)| {
+                let center = (hull.bounds.min + hull.bounds.max) * 0.5;
+                [center, vec3(center.x, center.y, hull.bounds.min.z + 1.)]
+            })
+            .find(|&feet| self.liquid_at(feet + Vec3::Z) & bit != 0 && self.body_clear(feet))
+    }
+
     #[cfg(test)]
     pub fn add_liquid(&mut self, min: Vec3, max: Vec3, contents: i32, slope: Option<Plane>) {
         let mut hull = Self::box_hulls(&[(min, max)]).remove(0);
@@ -3246,7 +3299,7 @@ mod tests {
         assert!(corrected.z > 0. && corrected.distance(feet) <= 1. && w.body_clear(corrected));
         assert!(w.correct_footing(vec3(0., 0., -2.)).is_none());
         assert!(w.correct_footing(Vec3::Z).is_none());
-        let roof = (vec3(-100., -100., 56.02), vec3(100., 100., 56.04));
+        let roof = (vec3(-100., -100., 64.02), vec3(100., 100., 64.04));
         let tight = World::fixture(&[floor, roof]);
         assert!(
             tight.correct_footing(feet).is_none(),

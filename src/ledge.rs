@@ -10,7 +10,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PULL_TIME: f32 = 2.35;
 const HAND_HEIGHT: f32 = 60.875;
-const SHIMMY_SPEED: f32 = 11.63 / 0.8;
+const SHIMMY_TIME: f32 = 0.8;
+
+fn shimmy_step(side: f32) -> f32 {
+    let travel = if side < 0. { 11.670094 } else { 11.592028 };
+    side * travel / SHIMMY_TIME * FIXED_DT
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hang {
@@ -218,7 +223,7 @@ impl Hang {
         }
         let right = vec2(self.forward.y, -self.forward.x);
         let side = input.wish.dot(right).clamp(-1., 1.);
-        let candidate = feet + right.extend(0.) * side * SHIMMY_SPEED * FIXED_DT;
+        let candidate = feet + right.extend(0.) * shimmy_step(side);
         let can_shimmy = side.abs() > 0.25
             && clear(world, feet, candidate)
             && contact(world, candidate, self.forward).is_some_and(|z| (z - self.top).abs() < 0.2);
@@ -227,7 +232,7 @@ impl Hang {
             self.elapsed = 0.;
         }
         self.side = side;
-        self.elapsed = (self.elapsed + FIXED_DT).rem_euclid(if side == 0. { 2. } else { 0.8 });
+        self.elapsed = (self.elapsed + FIXED_DT).rem_euclid(if side == 0. { 2. } else { SHIMMY_TIME });
         if can_shimmy {
             self.start = candidate;
         }
@@ -693,4 +698,14 @@ mod tests {
         }
         assert!(p.feet.y > 14. && p.feet.y < 15.);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn authored_shimmy_distance_differs_by_side() {
+    let ticks = SHIMMY_TIME / FIXED_DT;
+    assert!((shimmy_step(-1.) * ticks + 11.670094).abs() < 1e-5);
+    assert!((shimmy_step(1.) * ticks - 11.592028).abs() < 1e-5);
+    assert_eq!(shimmy_step(0.), 0.);
 }

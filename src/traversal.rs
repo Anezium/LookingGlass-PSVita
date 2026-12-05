@@ -41,6 +41,35 @@ pub struct Traversal {
     pub ropes: Vec<Rope>,
     pub managed_ropes: bool,
 }
+/// Relative deadlines for the one simulated player. Each source is accepted
+/// independently, in BSP order, even while several volumes overlap.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ForceGates(Vec<(Id, u8)>);
+
+impl ForceGates {
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub(crate) fn tick(&mut self) {
+        self.0.retain_mut(|(_, left)| {
+            *left = left.saturating_sub(1);
+            *left > 0
+        });
+    }
+
+    fn accept(&mut self, id: Id, interval: u8) -> bool {
+        if self.0.iter().any(|(key, _)| *key == id) { return false; }
+        self.0.push((id, interval));
+        true
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.0.len() <= 512 && self.0.iter().enumerate().all(|(i, (id, left))| {
+            (1..=24).contains(left) && !self.0[..i].iter().any(|(other, _)| other == id)
+        }), "Invalid saved force deadlines");
+        Ok(())
+    }
+}
+
 fn number(e: &std::collections::BTreeMap<String, String>, key: &str, default: f32) -> f32 {
     e.get(key)
         .and_then(|s| s.parse::<f32>().ok())
@@ -116,7 +145,7 @@ impl Traversal {
                     volume: Collider::model(map, model, origin, Quat::IDENTITY, false)?,
                     origin,
                     direction,
-                    speed: number(e, "speed", 1000.).clamp(-1., 10000.),
+                    speed: number(e, "speed", 1000.).clamp(-10000., 10000.),
                     launch,
                     accelerate: class == "trigger_accelerate",
                 });
@@ -159,6 +188,43 @@ impl Traversal {
         }
         launch
     }
+    pub(crate) fn push_retail(&self, feet: Vec3, velocity: &mut Vec3, gates: &mut ForceGates) -> bool {
+        let center = feet + PLAYER_CENTER;
+        let mut launch = false;
+        for push in self.pushes.iter().filter(|p| p.enabled && !(p.accelerate && p.speed == -1.)) {
+            if !push.volume.touches(center, center + *velocity * crate::movement::FIXED_DT, PLAYER_HALF)
+                || !gates.accept(push.id, 24) {
+                continue;
+            }
+            if push.accelerate {
+                *velocity += push.direction * push.speed;
+            } else if push.launch {
+                *velocity = push.direction;
+                launch = true;
+            } else {
+                *velocity += push.direction * (push.speed - velocity.dot(push.direction));
+            }
+        }
+        launch
+    }
+
+    pub(crate) fn thermal_retail(&self, feet: Vec3, velocity: &mut Vec3, gates: &mut ForceGates) -> bool {
+        let center = feet + PLAYER_CENTER;
+        let mut accepted = false;
+        for push in self.pushes.iter().filter(|p| p.enabled && p.accelerate && p.speed == -1.) {
+            if push.volume.touches(center, center + *velocity * crate::movement::FIXED_DT, PLAYER_HALF)
+                && gates.accept(push.id, 12) {
+                if velocity.z > 50. {
+                    velocity.z *= 0.9;
+                } else if velocity.z < -50. {
+                    velocity.z *= 0.95;
+                }
+                accepted = true;
+            }
+        }
+        accepted
+    }
+
     pub fn updraft(&self, feet: Vec3) -> bool {
         let center = feet + PLAYER_CENTER;
         self.pushes.iter().any(|p| {
@@ -421,6 +487,29 @@ pub fn water_probe(world: &World, origin: Vec3) -> Option<Vec3> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retail_force_acceptance_is_per_source_and_thermal_sentinel_is_exact() {
+        let volume = Collider::fixture(Vec3::splat(-200.), Vec3::splat(200.));
+        let push = |id, speed| Push {
+            id: Id(id), enabled: true, volume: volume.clone(), origin: Vec3::ZERO,
+            direction: Vec3::X, speed, launch: false, accelerate: true,
+        };
+        let forces = Traversal { pushes: vec![push(1, -1.), push(2, 20.), push(3, -2.)], ..Default::default() };
+        let mut gates = ForceGates::default();
+        let mut velocity = Vec3::Z * 100.;
+        assert!(forces.thermal_retail(Vec3::ZERO, &mut velocity, &mut gates));
+        assert_eq!(velocity.z, 90.);
+        assert!(!forces.push_retail(Vec3::ZERO, &mut velocity, &mut gates));
+        assert_eq!(velocity.x, 18.);
+        for slice in 1..=24 {
+            gates.tick();
+            assert_eq!(forces.thermal_retail(Vec3::ZERO, &mut velocity, &mut gates), slice % 12 == 0);
+            forces.push_retail(Vec3::ZERO, &mut velocity, &mut gates);
+            assert_eq!(velocity.x, if slice == 24 { 36. } else { 18. });
+        }
+        assert!((velocity.z - 72.9).abs() < 1e-4);
+    }
+
     use super::*;
     use crate::movement::{Controls, FixedClock};
     fn current_world() -> World {

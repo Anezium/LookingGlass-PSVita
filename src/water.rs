@@ -1,5 +1,5 @@
 //! Liquid membership and provisional swimming support, independent of original game code.
-use crate::{collision::World, movement::EYE_HEIGHT};
+use crate::{collision::World, movement::STANDING_EYE_HEIGHT};
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 
@@ -31,18 +31,74 @@ impl Liquid {
             Self::Lava => vec4(0.45, 0.09, 0.015, 500.),
         }
     }
-    pub fn damage_per_second(self) -> f32 {
-        match self {
-            Self::Slime => 8.,
-            Self::Lava => 25.,
-            _ => 0.,
-        }
-    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Immersion {
     pub level: u8,
     pub kind: Liquid,
+}
+
+/// Shared world-effects clock. Drowning and both harmful media compete for
+/// one strict deadline. Relative fixed ticks avoid drift and survive saves.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HazardClock {
+    remaining: u8,
+}
+
+impl HazardClock {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub(crate) fn tick(&mut self, immersion: Immersion, breath: &mut Breath) -> f32 {
+        breath.sample(immersion.level == 3);
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            return 0.;
+        }
+        let (damage, delay) = match immersion.kind {
+            Liquid::Lava => (10. * f32::from(immersion.level), 24),
+            Liquid::Slime => (3. * f32::from(immersion.level), 48),
+            _ if breath.expired() => {
+                breath.hits += 1;
+                (12., 60)
+            }
+            _ => return 0.,
+        };
+        self.remaining = delay;
+        damage
+    }
+}
+
+pub(crate) fn drag(velocity: Vec3, immersion: Immersion, dt: f32) -> Vec3 {
+    let factor = if immersion.kind == Liquid::Slime { 5. } else { 1. };
+    velocity * (1. - immersion.level as f32 * factor * dt).max(0.)
+}
+
+pub(crate) fn steer(
+    mut velocity: Vec3,
+    direction: Vec3,
+    immersion: Immersion,
+    shell: bool,
+    dt: f32,
+) -> Vec3 {
+    let slime = immersion.kind == Liquid::Slime;
+    velocity = drag(velocity, immersion, dt);
+    if slime {
+        velocity.z = velocity.z.max(-10.);
+    }
+    let mut wish = if direction.length_squared() < 1e-8 {
+        -Vec3::Z * if shell || slime { 10. } else { 60. }
+    } else {
+        direction.clamp_length_max(1.) * 200.
+    };
+    if slime && immersion.level == 3 {
+        wish.z = wish.z.max(-10.);
+    }
+    wish = wish.clamp_length_max(if shell { 200. } else { 100. });
+    let axis = wish.normalize_or_zero();
+    let add = (wish.length() - velocity.dot(axis)).clamp(0., 6. * wish.length() * dt);
+    velocity + axis * add
 }
 
 /// Remaining air is derived from a persisted elapsed clock, never a wall-clock time.
@@ -94,14 +150,20 @@ impl Breath {
         );
         Ok(())
     }
-    pub fn tick(&mut self, underwater: bool) -> f32 {
-        if !underwater {
-            self.submerged = 0.;
-            self.next_hurt = 0.;
-            return 0.;
+    fn sample(&mut self, underwater: bool) {
+        if underwater {
+            self.submerged = (self.submerged + 1. / 120.).min(86400.);
+        } else {
+            self.refill();
         }
-        self.submerged = (self.submerged + 1. / 120.).min(86400.);
-        if self.submerged > self.capacity() + 1e-8 && self.submerged + 1e-8 >= self.next_hurt {
+    }
+    fn expired(&self) -> bool {
+        self.submerged > self.capacity() + 1e-8
+    }
+    #[cfg(test)]
+    fn tick(&mut self, underwater: bool) -> f32 {
+        self.sample(underwater);
+        if self.expired() && self.submerged + 1e-8 >= self.next_hurt {
             self.next_hurt = self.submerged + 0.5;
             self.hits += 1;
             12.
@@ -109,24 +171,31 @@ impl Breath {
             0.
         }
     }
+
 }
 impl Immersion {
     pub fn sample(world: &World, feet: Vec3) -> Self {
+        Self::sample_at(world, feet, [1., (STANDING_EYE_HEIGHT * 0.75).trunc(), STANDING_EYE_HEIGHT], false)
+    }
+    pub(crate) fn sample_legacy(world: &World, feet: Vec3) -> Self {
+        Self::sample_at(world, feet, [1., 28., crate::movement::EYE_HEIGHT], true)
+    }
+    fn sample_at(world: &World, feet: Vec3, probes: [f32; 3], combine: bool) -> Self {
         let mut mask = 0;
         let mut level = 0;
-        for z in [1., 28., EYE_HEIGHT] {
+        for z in probes {
             let c = world.liquid_at(feet + Vec3::Z * z);
             if c == 0 {
                 break;
             }
-            mask |= c;
+            if level == 0 || combine {
+                mask |= c;
+            }
             level += 1;
         }
-        Self {
-            level,
-            kind: Liquid::from_contents(mask),
-        }
+        Self { level, kind: Liquid::from_contents(mask) }
     }
+
 }
 
 pub fn check(assets: &mut crate::assets::Assets) -> anyhow::Result<()> {
@@ -321,6 +390,76 @@ pub fn check(assets: &mut crate::assets::Assets) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn keep_grounds_and_hatter_stock_materials_feed_world_damage() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        for (map, bit, kind, amount, delay) in [
+            ("keep", 16, Liquid::Slime, 3., 48),
+            ("grounds2", 8, Liquid::Lava, 10., 24),
+            ("hatter1", 16, Liquid::Slime, 3., 48),
+        ] {
+            let bsp = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{map}.bsp"))?)?;
+            let world = World::from_bsp(&bsp)?;
+            let feet = world.stock_liquid_feet(bit)
+                .ok_or_else(|| anyhow::anyhow!("No standing probe in {map} {kind:?}"))?;
+            let immersion = Immersion::sample(&world, feet);
+            assert_eq!(immersion.kind, kind, "{map} {feet:?}");
+            let mut dmg = HazardClock::default();
+            let mut air = Breath::default();
+            assert_eq!(dmg.tick(immersion, &mut air), amount * f32::from(immersion.level));
+            for _ in 0..delay { assert_eq!(dmg.tick(immersion, &mut air), 0.); }
+            assert_eq!(dmg.tick(immersion, &mut air), amount * f32::from(immersion.level));
+            println!("{map} {feet:?}: {kind:?} depth {}", immersion.level);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn world_effects_share_a_strict_deadline_across_lava_slime_and_drowning() {
+        let lava = Immersion { level: 2, kind: Liquid::Lava };
+        let slime = Immersion { level: 3, kind: Liquid::Slime };
+        let water = Immersion { level: 3, kind: Liquid::Water };
+        let mut breath = Breath::default();
+        let mut clock = HazardClock::default();
+        assert_eq!(clock.tick(lava, &mut breath), 20.);
+        for _ in 0..24 { assert_eq!(clock.tick(slime, &mut breath), 0.); }
+        assert_eq!(clock.tick(slime, &mut breath), 9.);
+        let saved = serde_json::to_string(&clock).unwrap();
+        let mut clock: HazardClock = serde_json::from_str(&saved).unwrap();
+        breath.submerged = 5.;
+        for _ in 0..48 { assert_eq!(clock.tick(water, &mut breath), 0.); }
+        assert_eq!(clock.tick(water, &mut breath), 12.);
+        assert_eq!(breath.hits, 1);
+        assert_eq!(clock.tick(lava, &mut breath), 0.);
+    }
+
+    #[test]
+    fn retail_drag_and_wish_do_not_hard_cap_momentum_or_use_tea() {
+        let water = Immersion { level: 3, kind: Liquid::Water };
+        let slime = Immersion { level: 3, kind: Liquid::Slime };
+        let dt = crate::movement::FIXED_DT;
+        assert_eq!(drag(Vec3::X * 100., water, dt), Vec3::X * 97.5);
+        assert_eq!(drag(Vec3::X * 100., slime, dt), Vec3::X * 87.5);
+        assert!(steer(Vec3::X * 250., Vec3::X, water, false, dt).x > 240.);
+        assert!((steer(Vec3::ZERO, Vec3::X, water, false, dt).x - 5.).abs() < 1e-5);
+        assert!((steer(Vec3::ZERO, Vec3::X, water, true, dt).x - 10.).abs() < 1e-5);
+        assert!(steer(Vec3::ZERO, Vec3::ZERO, water, false, dt).z
+            < steer(Vec3::ZERO, Vec3::ZERO, water, true, dt).z);
+        assert_eq!(steer(-Vec3::Z * 300., -Vec3::Z, slime, false, dt).z, -10.);
+    }
+
+    #[test]
+    fn samples_stop_at_first_dry_and_do_not_or_in_upper_liquid() {
+        let mut world = World::fixture(&[]);
+        world.add_liquid(Vec3::splat(-200.), vec3(200., 200., 10.), 32, None);
+        world.add_liquid(vec3(-200., -200., 42.), vec3(200., 200., 57.), 8, None);
+        assert_eq!(Immersion::sample(&world, Vec3::ZERO), Immersion { level: 2, kind: Liquid::Water });
+        world.add_liquid(vec3(-200., -200., 57.), vec3(200., 200., 62.), 16, None);
+        assert_eq!(Immersion::sample(&world, Vec3::ZERO), Immersion { level: 3, kind: Liquid::Water });
+        assert_eq!(Immersion::sample(&world, -Vec3::Z * 24.).level, 1);
+    }
+
+    #[test]
     fn shallow_slime_jump_clears_bank_and_resumes_in_midair() {
         use crate::movement::{Controls, Player};
         let mut w=World::fixture(&[
@@ -360,7 +499,7 @@ mod tests {
         );
         assert_eq!(world.liquid_at(vec3(-100., 0., 0.)), 0); // Inside bounds, outside sloped face.
         assert_eq!(Immersion::sample(&world, vec3(50., 0., -30.)).level, 3);
-        assert_eq!(Immersion::sample(&world, vec3(0., 0., -30.)).level, 2);
+        assert_eq!(Immersion::sample(&world, vec3(0., 0., -45.)).level, 2);
         assert_eq!(Immersion::sample(&world, vec3(0., 0., -10.)).level, 1);
         assert_eq!(
             Immersion::sample(&world, vec3(0., 0., 10.)).kind,
@@ -505,7 +644,7 @@ mod tests {
             for _ in 0..fps {
                 clock.advance(1. / fps as f64, &w, &mut p, input);
             }
-            assert!((p.liquid_damage - 24.).abs() < 0.001);
+            assert_eq!(p.liquid_damage, 27.);
             let before = (p.feet, p.liquid_damage);
             clock.pause();
             clock.advance(0., &w, &mut p, input);
