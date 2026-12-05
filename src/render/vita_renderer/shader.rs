@@ -77,6 +77,28 @@ void main(){
  gl_FragColor=vec4(fogged(rgb,Alpha.z),a);
 }"#;
 
+const LEGACY_LIGHTMAP_SAMPLE: &str = "min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0)";
+
+pub(super) fn lightmap_fragment(source: &str, mode: super::WorldLightmapMode) -> std::borrow::Cow<'_, str> {
+    match mode {
+        super::WorldLightmapMode::Legacy2x => source.into(),
+        super::WorldLightmapMode::PcLm => {
+            assert_eq!(source.matches(LEGACY_LIGHTMAP_SAMPLE).count(), 1);
+            source.replace(LEGACY_LIGHTMAP_SAMPLE, "texture2D(LightAtlas,sampleUV).rgb").into()
+        }
+    }
+}
+
+pub(super) fn dlight_fragment(source: &str) -> String {
+    const FOG_POSITION: &str = "varying highp vec3 worldPosition;";
+    const STATIC_RGB: &str =
+        " vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Surface.y*(1.0-Surface.w))*Gain.rgb;";
+    assert_eq!(source.matches(STATIC_RGB).count(), 1);
+    let varying = if source.contains(FOG_POSITION) { "" } else { FOG_POSITION };
+    source.replace("precision mediump float;", &format!("precision mediump float;\n{varying}\nuniform highp vec4 WorldLightPos, WorldLightColor;"))
+        .replace(STATIC_RGB, &format!("{STATIC_RGB}\n highp vec3 q=(worldPosition-WorldLightPos.xyz)*WorldLightPos.w;\n highp float d=max(0.0,1.0-dot(q,q));\n rgb+=diffuse.rgb*Gain.rgb*WorldLightColor.rgb*(d*d);"))
+}
+
 /// The world vertex shader. With `water_normals` it also applies `deformVertexes wavenormal`
 /// (Deform.x = 4: spread in Deform.y, direction in MoveDir, wave in Wave) to the model-space
 /// normal before the environment and dot-alpha terms read it, as `Deform::normal` does on the
@@ -276,6 +298,15 @@ pub fn meta() -> ShaderMeta {
     }
 }
 
+pub(super) fn dlight_meta() -> ShaderMeta {
+    let mut meta = meta();
+    meta.uniforms.uniforms.extend([
+        UniformDesc::new("WorldLightPos", UniformType::Float4),
+        UniformDesc::new("WorldLightColor", UniformType::Float4),
+    ]);
+    meta
+}
+
 pub const SKY_VERTEX: &str = r#"#version 100
 attribute vec2 position; varying lowp float height;
 void main(){height=position.y*0.5+0.5;gl_Position=vec4(position,0.999,1.0);}"#;
@@ -287,6 +318,26 @@ void main(){gl_FragColor=mix(Bottom,Top,clamp(height,0.0,1.0));}"#;
 mod low_fog_tests {
     use super::*;
     use crate::render::vita_renderer::Config;
+
+    #[test]
+    fn calibrated_and_lit_variants_only_change_the_world_rgb_terms() {
+        use super::super::WorldLightmapMode::{Legacy2x, PcLm};
+        let full = crate::environment::fragment(FRAGMENT);
+        let low = low_fragment(false);
+        let config = Config { low_fog: true, low_fog_per_vertex: true, ..Config::default() };
+        let (_, per_vertex_fog) = low_fog_sources(&config, 2);
+        for source in [&full, &low, &per_vertex_fog, &sky_fade_fragment(&per_vertex_fog)] {
+            assert_eq!(lightmap_fragment(source, Legacy2x), source.as_str());
+            let calibrated = lightmap_fragment(source, PcLm);
+            assert_eq!(calibrated.matches("texture2D(").count(), source.matches("texture2D(").count());
+            assert_eq!(calibrated.replacen("texture2D(LightAtlas,sampleUV).rgb", LEGACY_LIGHTMAP_SAMPLE, 1), *source);
+            assert!(!calibrated.contains("WorldLightPos"));
+            let lit = dlight_fragment(&calibrated);
+            assert_eq!(lit.matches("varying highp vec3 worldPosition;").count(), 1);
+            assert!(lit.find("rgb+=diffuse").unwrap() < lit.find("gl_FragColor").unwrap());
+            assert_eq!(lit.matches("texture2D(").count(), calibrated.matches("texture2D(").count());
+        }
+    }
 
     #[test]
     fn exact_fog_specialization_keeps_live_volume_slots_and_shares_ray_length() {

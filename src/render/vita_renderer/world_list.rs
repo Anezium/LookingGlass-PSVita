@@ -97,20 +97,21 @@ impl WorldList {
     /// A run never moves an item. Its existing shared IBO ranges must already follow one another
     /// in the submitted order. Disjoint padded screen bounds also preserve draw-boundary effects
     /// (equal depth and implicit derivatives); the union includes every group already joined.
-    pub fn adjacent_run(&self, start: usize, groups: &[Group], projection: Mat4) -> (usize, i32) {
+    pub fn adjacent_run(&self, start: usize, groups: &[Group], projection: Mat4,
+        mut same_route: impl FnMut(&Item, &Group) -> bool) -> (usize, i32) {
         let first = self.items[start];
         let draw = self.draws[first.group as usize];
         let group = &groups[first.group as usize];
         let mut end = start + 1;
         let mut indices = draw.indices;
-        if !submit::static_opaque(&group.recipe) { return (end, indices); }
+        if !adjacent_group(group) { return (end, indices); }
         let mut coverage = None;
         for next in &self.items[end..] {
             let other = self.draws[next.group as usize];
             let other_group = &groups[next.group as usize];
             if !adjacent_state(draw, first, indices, other, *next)
                 || group.recipe.rank != other_group.recipe.rank
-                || !submit::static_opaque(&other_group.recipe) { break; }
+                || !adjacent_group(other_group) || !same_route(next, other_group) { break; }
             // Most neighbours differ in state or IBO range. Do not project eight corners for
             // those; certify coverage only after the cheap range/state test succeeds.
             let Some(joined) = coverage.or_else(|| submit::projected(group, projection))
@@ -148,6 +149,10 @@ impl WorldList {
     }
 }
 
+fn adjacent_group(group: &Group) -> bool {
+    group.immutable && submit::static_opaque(&group.recipe) && group.recipe.stage.alpha_test == 0
+}
+
 fn adjacent_state(first: ListDraw, item: Item, indices: i32, next: ListDraw, other: Item) -> bool {
     first.vertex == next.vertex && first.index == next.index && first.atlas == next.atlas
         && first.pipeline == next.pipeline && first.low == next.low
@@ -156,7 +161,7 @@ fn adjacent_state(first: ListDraw, item: Item, indices: i32, next: ListDraw, oth
 }
 fn adjacent_ranges(base: i32, count: i32, next_base: i32, next_count: i32) -> bool {
     base >= 0 && count > 0 && next_count > 0 && count % 3 == 0 && next_count % 3 == 0
-        && base.checked_add(count) == Some(next_base) && count.checked_add(next_count).is_some()
+        && base.checked_add(count) == Some(next_base) && next_base.checked_add(next_count).is_some()
 }
 
 /// Uniform payloads by value inside one pass, so a draw can compare one integer instead of 143 words.
@@ -196,17 +201,25 @@ pub(super) struct Planner<P, B> {
 impl<P: Copy + Eq, B: Copy + Eq> Planner<P, B> {
     pub fn new() -> Self { Self { pipeline: None, depth: false, bindings: None, uniforms: [None; 3] } }
     #[inline] pub fn observe(&mut self, pipeline: P, program: usize, bindings: B, uniforms: u32) -> state_cache::Applications {
+        let mut result = self.observe_external(pipeline, bindings);
+        result.uniforms = self.uniforms[program] != Some(uniforms);
+        self.uniforms[program] = Some(uniforms);
+        result
+    }
+
+    /// A separately packed program changes binding state, not the legacy class table.
+    #[inline]
+    pub fn observe_external(&mut self, pipeline: P, bindings: B) -> state_cache::Applications {
         let changed = self.pipeline != Some(pipeline);
         let result = state_cache::Applications {
             pipeline: changed,
             depth: !self.depth,
             bindings: changed || self.bindings != Some(bindings),
-            uniforms: self.uniforms[program] != Some(uniforms),
+            uniforms: true,
         };
         self.pipeline = Some(pipeline);
         self.depth = true;
         self.bindings = Some(bindings);
-        self.uniforms[program] = Some(uniforms);
         result
     }
 }
@@ -294,7 +307,8 @@ mod tests {
         assert!(adjacent_ranges(12, 6, 18, 9));
         for args in [(12,6,21,9), (12,6,6,6), (12,6,15,9), (-3,6,3,6),
             (12,0,12,6), (12,6,18,0), (12,5,17,6), (12,6,18,5),
-            (i32::MAX-2,6,3,6), (0,2147483646,2147483646,6)] {
+            (i32::MAX-2,6,3,6), (0,2147483646,2147483646,6),
+            (i32::MAX-10,6,i32::MAX-4,6)] {
             assert!(!adjacent_ranges(args.0,args.1,args.2,args.3), "{args:?}");
         }
     }
@@ -382,6 +396,22 @@ mod tests {
         assert!(!a.uniforms && a.pipeline && a.bindings);
         assert!(p.observe(1, 0, 2, 5).bindings);
     }
+    #[test]
+    fn lit_to_unlit_rebinds_and_does_not_replace_the_unlit_class() {
+        let mut p = Planner::<u32, u32>::new();
+        assert!(p.observe_external(10, 1).uniforms);
+        let unlit = p.observe(1, 1, 1, 5);
+        assert!(unlit.pipeline && unlit.bindings && unlit.uniforms);
+        let lit = p.observe_external(10, 1);
+        assert!(lit.pipeline && lit.bindings && lit.uniforms);
+        // Same bindings and a different light still visit the dedicated uniform cache.
+        let lit = p.observe_external(10, 1);
+        assert!(!lit.pipeline && !lit.bindings && lit.uniforms);
+        let unlit = p.observe(1, 1, 1, 5);
+        assert!(unlit.pipeline && unlit.bindings && !unlit.uniforms);
+        assert!(p.observe(1, 1, 1, 6).uniforms);
+    }
+
     #[test]
     fn classes_name_payloads_exactly_inside_a_pass() {
         let a = [1; 143];
