@@ -249,7 +249,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     q.saved.parts = base.parts;
     q.saved.attack = Attack::Hatter;
     q.saved.attack_time = 1.;
-    ensure!(!q.actor_lights().is_empty(), "Attack crown lights missing");
+    ensure!(!q.lights().is_empty(), "Attack crown lights missing");
     let growth = q.data.rigs["c_q2_t02"].scales("grow_centipede", 0.);
     for (bone, _) in &growth {
         ensure!(

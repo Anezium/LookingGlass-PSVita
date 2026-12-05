@@ -1,6 +1,5 @@
 use super::*;
 use crate::{npc::Puppet, weapons::Prop};
-use crate::particles::model_lights::{optional, ModelLights, SkeletalLights};
 use std::collections::BTreeMap;
 pub(super) struct Art {
     ui: std::rc::Rc<crate::ui::Ui>,
@@ -10,10 +9,6 @@ pub(super) struct Art {
     essence: crate::loot_art::Art,
     particles: BTreeMap<String, crate::particles::Attached>,
     effects: effects::Art,
-    impact_lights: ModelLights,
-    magic_lights: ModelLights,
-    alice_halo_lights: ModelLights,
-    actor_lights: QueenLights,
 }
 impl Art {
     pub fn load(a: &mut Assets, o: &Queen) -> Result<Self> {
@@ -100,20 +95,23 @@ impl Art {
                 "Finale projectile {model} has neither a mesh nor an effect"
             );
         }
-        Ok(Self {
+        let art = Self {
             ui: crate::ui::Ui::load(a)?,
             effects: effects::Art::load(a, o)?,
-            impact_lights: optional("Queen blaster impact lights",
-                ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)),
-            magic_lights: optional("Queen magic lights", ModelLights::load(a, "fx_queenlight", "rise", false)),
-            alice_halo_lights: optional("Alice halo lights", ModelLights::load(a, "alice_halo", "idle", true)),
-            actor_lights: QueenLights::load(a, &o.data),
             puppets,
             props,
             essence: crate::loot_art::Art::load(a, &specs)?,
             particles,
             halo: Prop::load(a, "alice_halo", &specs)?,
-        })
+        };
+        #[cfg(debug_assertions)]
+        {
+            let headless = o.lights();
+            let mut with_art = headless.clone();
+            art.effect_lights(o, &mut with_art);
+            debug_assert_eq!(with_art, headless);
+        }
+        Ok(art)
     }
     fn actor(
         &mut self,
@@ -142,75 +140,7 @@ impl Art {
         }
     }
 }
-const LIGHT_RIGS: [&str; 3] = ["c_q2_body", "c_q2_halo", "c_q2_t02"];
-
-#[derive(Default)]
-struct QueenLights([SkeletalLights; 3]);
-
-impl QueenLights {
-    /// Each rig's lights fall back on their own. The rigs themselves are
-    /// essential and already loaded with the Queen's data.
-    fn load(assets: &mut Assets, data: &data::Data) -> Self {
-        Self(LIGHT_RIGS.map(|model| {
-            let rig = &data.rigs[model];
-            optional(format_args!("Queen {model} lights"), SkeletalLights::load(assets, model, &rig.events,
-                rig.clips.iter().map(|(key, anim)| {
-                    // Body attack windows (including exit) must not restart an
-                    // emitter while the final pose is still being held.
-                    (key.as_str(), anim.duration(), anim.frame_time, model != "c_q2_body")
-                })))
-        }))
-    }
-
-    fn append(&self, queen: &Queen, out: &mut Vec<crate::lighting::Light>) {
-        let s = &queen.saved;
-        if !matches!(s.phase, Phase::Birth | Phase::Queen2 | Phase::Death) { return; }
-        let [body, halo, head] = LIGHT_RIGS.map(|name| &queen.data.rigs[name]);
-        let (clip, clock, pose) = queen.body_performance();
-        let body_loops = s.phase != Phase::Death;
-        self.0[0].append(clip, clock, s.clock, pose, body.def.scale,
-            |tag| body.tag(tag, clip, clock, pose, body_loops), out);
-        let pose = body.tag("tag_halo", clip, clock, pose, true);
-        let (clip, clock) = queen.halo_performance();
-        self.0[1].append(clip, clock, s.clock, pose, halo.def.scale,
-            |tag| halo.tag(tag, clip, clock, pose, s.phase != Phase::Death), out);
-        if s.parts[1] > 25. && (s.phase != Phase::Birth || s.time >= queen.data.reveal()) {
-            let pose = queen.part_pose(1);
-            let (clip, clock) = queen.part_animation(1);
-            self.0[2].append(clip, clock, s.clock, pose, head.def.scale,
-                |tag| head.tag_watched(tag, clip, clock, pose, true, &s.head_watch), out);
-        }
-    }
-}
-
-fn is_blaster_impact(model: &str, age: f32) -> bool {
-    model == "fx_queen1blaster_splode" && (0. ..0.5).contains(&age)
-}
 impl LevelArt for Art {
-    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
-        let q = level.downcast_ref::<Queen>().unwrap();
-        let s = &q.saved;
-        // This is the Queen controller's private list. Replace its old head
-        // strobe multiplier with the exact light styles and posed attachments.
-        out.clear();
-        self.actor_lights.append(q, out);
-        for impact in s.impacts.iter().filter(|i| is_blaster_impact(&i.model, i.age)) {
-            self.impact_lights.append(Transform { translation: impact.at, rotation: Quat::IDENTITY }, impact.age, out);
-        }
-        // The airborne blaster's light emitter is startoff, and its light/nolight clips
-        // toggle the *trail* emitters only. No unconditional flight light here.
-        if s.phase == Phase::Birth && (16. ..q.data.pull_end()).contains(&s.time) {
-            self.magic_lights.append(q.data.points["alice_magic_power"], s.time - 16., out);
-        }
-        if s.powered && matches!(s.phase, Phase::Intro | Phase::Birth) {
-            let (clip, clock, pose) = q.alice_performance();
-            let gut = self.puppets["alice"].looping_tag("tag_gut", clip, clock, pose, 1.);
-            if let Some(gut) = gut {
-                self.alice_halo_lights.append(gut, s.clock, out);
-            }
-        }
-    }
-
     fn story_pose(&mut self, s: &Story) {
         for (name, actor) in [
             ("alice", "alice"),
@@ -711,19 +641,15 @@ fn owned_queen_strobes_follow_visit_time_and_body_clip_gates() -> Result<()> {
     let mut assets = Assets::open(std::path::Path::new(&base))?;
     let map = Bsp::parse(&assets.read("maps/qlair.bsp")?)?;
     let mut queen = Queen::load(&mut assets, &map)?;
-    let lights = QueenLights::load(&mut assets, &queen.data);
     let style = Style::load(&mut assets, "gfx/light/ls_strobe.tga")?.unwrap();
-    let mut out = Vec::new();
-    lights.append(&queen, &mut out);
-    assert!(out.is_empty());
+    assert!(queen.lights().is_empty());
     queen.saved.phase = Phase::Queen2;
     queen.saved.attack = battle::Attack::Spore;
     let opened = queen.data.rigs["c_q2_body"].duration("attack_slit_spore_open");
     queen.saved.attack_time = opened;
     for time in [0.125, 0.3, 0.525] {
         queen.saved.clock = time;
-        out.clear();
-        lights.append(&queen, &mut out);
+        let out = queen.lights();
         let rgba = style.rgba(time, End::Wrap);
         let (clip, clock, pose) = queen.body_performance();
         assert_eq!(clip, "attack_slit_spore_fire1");
@@ -734,8 +660,7 @@ fn owned_queen_strobes_follow_visit_time_and_body_clip_gates() -> Result<()> {
             && light.radius == 3000. * rgba.w && light.only_models));
     }
     queen.saved.attack = battle::Attack::Idle;
-    out.clear();
-    lights.append(&queen, &mut out);
+    let out = queen.lights();
     assert!(out.iter().all(|light| light.only_models));
     Ok(())
 }

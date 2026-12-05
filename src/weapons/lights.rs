@@ -18,6 +18,8 @@ pub(super) struct Data {
     portal_tags: [Vec3; 2],
     king: ModelLights,
     fuse_style: Option<Style>,
+    jacks_additive: [bool; 3],
+    fuse_additive: [bool; 2],
 }
 
 impl Data {
@@ -40,12 +42,21 @@ impl Data {
             portal: ModelLights::load(assets, "fx_demondice_lensflare", "idle", true)?,
             king: ModelLights::load(assets, "c_demon_king", "idle", true)?,
             fuse_style: Style::load(assets, "gfx/light/jackbomb_lighting.tga")?,
+            jacks_additive: ["prj_jackball", "prj_jacks", "prj_jacks_nosound"]
+                .map(|model| emitter_additive(assets, model, "light")),
+            fuse_additive: [
+                emitter_additive(assets, "prj_jackbomb", "light"),
+                emitter_additive(assets, "prj_jackalt", "biglight"),
+            ],
         })
     }
 
     pub(super) fn append(&self, toys: &Visuals, out: &mut Vec<Light>) {
         out.extend(toys.jacks.pieces.iter().filter(|p| !p.silent || !p.returning)
-            .map(|p| jack_light(p.kind, p.silent, p.position)));
+            .map(|p| {
+                let mode = if p.kind == jacks::Kind::Ball { 0 } else { 1 + usize::from(p.silent) };
+                jack_light(p.kind, p.silent, p.position).with_additive(self.jacks_additive[mode])
+            }));
         for ball in toys.projectiles.iter().filter(|p| p.model == 11) {
             self.croquet.append(ball.pose(), ball.age as f32, out);
         }
@@ -56,7 +67,8 @@ impl Data {
             let rgba = self.fuse_style.as_ref().map_or(vec4(1., 0.5, 0., 1.), |style| {
                 style.rgba(b.age as f32, End::Wrap)
             });
-            out.push(Light::client(at, rgba.truncate(), radius * rgba.w));
+            out.push(Light::client(at, rgba.truncate(), radius * rgba.w)
+                .with_additive(self.fuse_additive[usize::from(stage == 3)]));
         }
         out.extend(toys.blasts.iter().filter_map(blast_light));
         if let Some(c) = &toys.heavy.charge {
@@ -74,6 +86,14 @@ impl Data {
             }
         }
     }
+}
+
+fn emitter_additive(assets: &mut Assets, model: &str, name: &str) -> bool {
+    crate::particles::model_lights::optional(format_args!("{model} {name} light"),
+        crate::particles::attached_lights(assets, model))
+        .into_iter()
+        .find(|(emitter, _, _, _)| emitter == name)
+        .is_some_and(|(_, _, _, light)| light.additive)
 }
 
 fn origin(at: Vec3) -> Transform {
@@ -137,6 +157,8 @@ mod tests {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return; };
         let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
         let data = Data::load(&mut assets).unwrap();
+        assert_eq!(data.jacks_additive, [false, true, true]);
+        assert_eq!(data.fuse_additive, [true, true]);
         for (model, expected) in [(&data.croquet, 125.), (&data.staff[0], 200.),
             (&data.staff[1], 200.), (&data.king, 300.)] {
             let mut out = Vec::new();

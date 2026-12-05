@@ -5,13 +5,14 @@ use anyhow::Result;
 use macroquad::prelude::*;
 use std::cell::RefCell;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Light {
     pub position: Vec3,
     pub color: Vec3,
     pub radius: f32,
     pub only_models: bool,
     pub flare: bool,
+    pub additive: bool,
 }
 /// These are client renderer flags, not the server entity render-effect bits.
 #[derive(Clone, Copy, Debug)]
@@ -39,11 +40,15 @@ impl Light {
             color: (color.clamp(Vec3::ZERO, Vec3::ONE) * 255.).floor() / 255.,
             radius: (radius / 8.).clamp(0., 255.).trunc() * 8.,
             only_models: false,
-            flare: false,
+            flare: false, additive: false,
         }
     }
     pub(crate) fn client(position: Vec3, color: Vec3, radius: f32) -> Self {
-        Self { position, color, radius, only_models: false, flare: false }
+        Self { position, color, radius, only_models: false, flare: false, additive: false }
+    }
+    pub(crate) fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
+        self
     }
 }
 /// CPU reference for the retail projection. The Vita single-pass shader remains bounded.
@@ -455,7 +460,7 @@ mod tests {
             let eye = vec3(0., (frame / 20) as f32 - 5., 0.);
             let lights: Vec<_> = (0..40).map(|i| Light {
                 position: vec3(10., i as f32 - 20. + (frame / 7) as f32, 0.),
-                color: vec3(frame as f32, i as f32, 1.), radius: 100., only_models: i%2==0, flare:i%3==0,
+                color: vec3(frame as f32, i as f32, 1.), radius: 100., only_models: i%2==0, flare:i%3==0, additive: i%5==0,
             }).collect();
             for limit in [2, 8] {
                 let (a,_,_) = select_visible(lights.clone(),eye,limit,true, |l| world.sweep(eye,l.position,Vec3::ZERO).fraction >= 0.995);
@@ -482,7 +487,7 @@ mod tests {
     #[test]
     fn early_visibility_preserves_stable_order_boundary_values_and_flares() {
         let lights: Vec<_> = (0..40).map(|i| Light { position: Vec3::X * i as f32,
-            color: vec3(i as f32, 2., 3.), radius:100., only_models:i%2==0, flare:i%3==0 }).collect();
+            color: vec3(i as f32, 2., 3.), radius:100., only_models:i%2==0, flare:i%3==0, additive: i%5==0 }).collect();
         for mask in 0_u32..256 {
             for limit in [2,8] {
                 let visible = |l: &Light| {
@@ -505,7 +510,7 @@ mod tests {
     #[test]
     fn early_visibility_matches_reference_across_moving_blockers() {
         let lights:Vec<_>=(0..40).map(|i|Light {position:vec3(10.,i as f32-20.,0.),
-            color:Vec3::ONE,radius:100.,only_models:false,flare:true}).collect();
+            color:Vec3::ONE,radius:100.,only_models:false,flare:true,additive:false}).collect();
         for shift in [-30.,-10.,0.,10.,30.] {
             let world=World::fixture(&[(vec3(5.,shift-4.,-20.),vec3(6.,shift+4.,20.))]);
             let visible=|l:&Light|world.sweep(Vec3::ZERO,l.position,Vec3::ZERO).fraction>=0.995;
@@ -522,7 +527,7 @@ mod tests {
                 color: Vec3::ONE,
                 radius: 100.,
                 only_models: false,
-                flare: false,
+                flare: false, additive: false,
             })
             .collect::<Vec<_>>();
         lights.push(Light {
@@ -540,7 +545,7 @@ mod tests {
     fn resolved_selection_survives_world_mutation_until_publication() {
         let mut world = World::fixture(&[]);
         let light = Light { position: Vec3::X * 10., color: Vec3::ONE,
-            radius: 100., only_models: false, flare: true };
+            radius: 100., only_models: false, flare: true, additive: true };
         let input = resolve(vec![light], Vec3::ZERO, &world);
         world.set_dynamic(vec![crate::collision::Collider::fixture(
             vec3(4., -1., -1.), vec3(6., 1., 1.))]);
@@ -551,7 +556,8 @@ mod tests {
             let lights = lights.borrow();
             assert_eq!(lights.models.len(), 1);
             assert_eq!(lights.models[0].position, light.position);
-            assert!(lights.models[0].flare);
+            assert!(lights.models[0].flare && lights.models[0].additive);
+            assert!(lights.world[0].additive);
         });
     }
     #[test]
@@ -594,7 +600,7 @@ mod tests {
                 color: Vec3::ONE,
                 radius: 100.,
                 only_models: false,
-                flare: true,
+                flare: true, additive: false,
             }],
             Vec3::ZERO,
             &world,
@@ -608,7 +614,7 @@ pub(crate) fn selected_bits() -> Vec<Vec<u32>> {
     LIGHTS.with(|lights| lights.borrow().models.iter().map(|l| {
         let mut bits = l.position.to_array().map(f32::to_bits).to_vec();
         bits.extend(l.color.to_array().map(f32::to_bits));
-        bits.extend([l.radius.to_bits(), u32::from(l.only_models), u32::from(l.flare)]);
+        bits.extend([l.radius.to_bits(), u32::from(l.only_models), u32::from(l.flare), u32::from(l.additive)]);
         bits
     }).collect())
 }

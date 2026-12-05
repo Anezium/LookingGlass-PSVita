@@ -2561,6 +2561,7 @@ pub(crate) struct NpcSim {
     /// Registered controllers serving this visit; they own the actors `owns_npc` names.
     levels: Vec<&'static crate::levels::Registration>,
     actors: Vec<Actor>,
+    pending_noise: Vec<combat::perception::PainNoise>,
     pub greetings: u64,
     models: Vec<Arc<ModelData>>,
 }
@@ -2915,6 +2916,15 @@ impl Npcs {
             "Saved NPC cast does not match map"
         );
         if let Some(g)=&mut self.sim.garden {g.restore(s.garden.as_ref(), &mut self.sim.actors)?;}
+        ensure!(s.pending_noise.len() <= s.actors.len(), "Too many saved actor noises");
+        self.sim.pending_noise.clear();
+        for noise in &s.pending_noise {
+            ensure!(noise.at.is_finite(), "Invalid saved actor noise");
+            let source = s.actors.get(noise.source).context("Invalid saved noise source")?;
+            if let Some(id) = self.sim.actors.iter().position(|a| a.spawn == source.spawn) {
+                self.sim.pending_noise.push(combat::perception::PainNoise { source: id, ..*noise });
+            }
+        }
         self.sim.greetings = s.greetings;
         Ok(())
     }
@@ -3232,6 +3242,7 @@ impl Npcs {
             sim: NpcSim {
                 garden,
                 actors,
+                pending_noise: Vec::new(),
                 resident_ambushes,
                 paths,
                 actor_world,
@@ -4060,8 +4071,30 @@ impl NpcSim {
             world.with_npc_queries(|| self.update_cast(dt, world, eye))
         }
     }
+    fn dispatch_pain_noise(&mut self, world: &World) {
+        if self.pending_noise.is_empty() { return; }
+        // Hits enqueue in delivery order, not roster order.
+        let noises = std::mem::take(&mut self.pending_noise);
+        for id in 0..self.actors.len() {
+            if self.registry_owns(&self.actors[id]) || self.legacy_owns(&self.actors[id]) { continue; }
+            let actor = &mut self.actors[id];
+            if let Some(resident) = &mut actor.resident {
+                let alive = resident.active && resident.health() > 0.;
+                let at = resident.target(id).center;
+                if let Some(hearing) = resident.hearing() {
+                    for &noise in &noises { hearing.receive(noise, id, alive, at, world); }
+                }
+            } else if let Some(ant) = &mut actor.ant {
+                let at = ant.target(id).center;
+                let alive = ant.enabled && !ant.script_wait && ant.health > 0.;
+                for &noise in &noises { ant.hearing().receive(noise, id, alive, at, world); }
+            }
+        }
+    }
+
     fn update_cast(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
         let mut feedback = combat::Feedback::default();
+        if dt > 0. { self.dispatch_pain_noise(world); }
         {
             let _garden = profile::controller(profile::Kind::Garden, &world.npc_profile, false);
             if let Some(g)=&mut self.garden {g.update(dt,world,eye,&mut self.actors,&self.models);}
@@ -4399,6 +4432,7 @@ impl NpcSim {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             actors: self.actors.clone(),
+            pending_noise: self.pending_noise.clone(),
             greetings: self.greetings,
             garden: self.garden.as_ref().map(|g|g.saved.clone()),
         }
@@ -4433,7 +4467,7 @@ impl NpcSim {
                 color: vec3(1., 0.7, 0.2),
                 radius: 170.,
                 only_models: false,
-                flare: false,
+                flare: false, additive: false,
             })
             .chain(
                 self.actors
@@ -4449,7 +4483,7 @@ impl NpcSim {
                                 color: vec3(0.25, 0., 0.),
                                 radius: 50.,
                                 only_models: false,
-                                flare: false,
+                                flare: false, additive: false,
                             }]
                         }
                         resident::Body::Card(g) => g
@@ -4465,7 +4499,7 @@ impl NpcSim {
                                 color: vec3(1., 0.45, 0.1),
                                 radius: 120.,
                                 only_models: false,
-                                flare: false,
+                                flare: false, additive: false,
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -4690,7 +4724,11 @@ impl NpcSim {
     pub fn hit(&mut self, hit: combat::Hit) -> Option<(String, &'static str)> {
         let actor = self.actors.get_mut(hit.id)?;
         if let Some(p) = &mut actor.resident {
-            return p.hit(hit).map(|s| {
+            let sound = p.hit(hit);
+            if let Some(noise) = p.hearing().and_then(|h| h.take_pain(hit.id)) {
+                self.pending_noise.push(noise);
+            }
+            return sound.map(|s| {
                 (
                     if p.health() <= 0. {
                         "Enemy defeated".into()
@@ -4754,7 +4792,11 @@ impl NpcSim {
             return None;
         }
         if let Some(ant) = &mut actor.ant {
-            let sound = ant.hit(hit)?;
+            let sound = ant.hit(hit);
+            if let Some(noise) = ant.hearing().take_pain(hit.id) {
+                self.pending_noise.push(noise);
+            }
+            let sound = sound?;
             return Some((
                 if ant.health == 0. {
                     "Ant defeated".into()
@@ -4780,6 +4822,7 @@ impl NpcSim {
         ))
     }
     pub fn reset_combat(&mut self) {
+        self.pending_noise.clear();
         for a in &mut self.actors {
             if a.guard.is_some() {
                 a.guard = Some(Guard::new(a.spawn.origin, a.spawn.yaw, a.spawn.scale));
@@ -4865,6 +4908,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if="Option::is_none")]
     garden: Option<garden::Saved>,
     actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_noise: Vec<combat::perception::PainNoise>,
     greetings: u64,
 }
 impl Snapshot {
@@ -4945,6 +4990,8 @@ impl Snapshot {
         Snapshot {
             garden: self.garden.clone(),
             actors,
+            // Ownership changes can replace or reorder the issuers.
+            pending_noise: Vec::new(),
             greetings: self.greetings,
         }
     }
@@ -6045,6 +6092,7 @@ mod tests {
                 .collect(),
             greetings: 3,
             garden: None,
+            pending_noise: Vec::new(),
         }
     }
     fn names(s: &Snapshot) -> Vec<(String, f32, usize)> {

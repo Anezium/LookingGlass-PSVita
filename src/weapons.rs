@@ -2001,6 +2001,7 @@ impl Visuals {
                         },
                         only_models: false,
                         flare: false,
+                        additive: p.kind == heavy::Kind::Spiral,
                     })
             .chain(
                 self.heavy
@@ -2012,7 +2013,7 @@ impl Visuals {
                         color: vec3(1., 1., 0.),
                         radius: 300.,
                         only_models: false,
-                        flare: false,
+                        flare: false, additive: false,
                     }),
             )
         );

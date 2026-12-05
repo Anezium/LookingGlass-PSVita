@@ -1120,7 +1120,65 @@ fn complete_audio(
 struct LightCertificates { entries: Vec<([u32; 9], bool)>, next: usize }
 
 #[derive(Debug)]
+struct NoisePortal {
+    areas: [i32; 2],
+    sides: [Vec3; 2],
+}
+
+#[derive(Debug, Default)]
+struct NoiseAreas {
+    leaves: crate::visibility::NoiseLeaves,
+    portals: Vec<NoisePortal>,
+}
+
+impl NoiseAreas {
+    fn load(map: &Bsp) -> Self {
+        let leaves = map.visibility.noise_leaves(&map.planes);
+        let mut portals = Vec::new();
+        // The FAKK areaportal contents bit on world brushes marks the
+        // apertures that can connect different compiled leaf areas.
+        for brush in map.world_brushes.clone().map(|index| &map.brushes[index]) {
+            if map.shaders[brush.shader].contents & 0x8000 == 0 {
+                continue;
+            }
+            let mut min = Vec3::splat(f32::NEG_INFINITY);
+            let mut max = Vec3::splat(f32::INFINITY);
+            for &index in &map.side_planes[brush.sides.clone()] {
+                let p = map.planes[index];
+                for axis in 0..3 {
+                    if p.normal.abs()[axis] == 1. {
+                        if p.normal[axis] > 0. { max[axis] = max[axis].min(p.distance); }
+                        else { min[axis] = min[axis].max(-p.distance); }
+                    }
+                }
+            }
+            let size = max - min;
+            if !size.is_finite() || size.min_element() <= 0. {
+                continue;
+            }
+            let axis = (0..3).min_by(|&a, &b| size[a].total_cmp(&size[b])).unwrap();
+            let center = (min + max) * 0.5;
+            // Keep the crossing local to the aperture, never use a ray
+            // between the emitter and receiver to stand in for connectivity.
+            for margin in [1., 4., 8., 16., 32.] {
+                let mut offset = Vec3::ZERO;
+                offset[axis] = size[axis] * 0.5 + margin;
+                let sides = [center - offset, center + offset];
+                if let [Some(a), Some(b)] = sides.map(|p| leaves.area(p)) {
+                    if a != b {
+                        portals.push(NoisePortal { areas: [a, b], sides });
+                        break;
+                    }
+                }
+            }
+        }
+        Self { leaves, portals }
+    }
+}
+
+#[derive(Debug)]
 pub struct World {
+    noise_areas: NoiseAreas,
     // All mutable solid geometry is private and invalidates this bounded cache
     // on publication. Static hulls/tree are immutable for this World's lifetime.
     npc_sight_cache: std::cell::RefCell<std::collections::HashMap<[u32; 9], Trace>>,
@@ -1676,6 +1734,42 @@ impl World {
         let memo = self.sight_memo.borrow();
         (memo.hits, memo.misses)
     }
+    pub(crate) fn noise_areas_connected(&self, start: Vec3, end: Vec3) -> bool {
+        let [Some(from), Some(to)] = [start, end].map(|point| self.noise_areas.leaves.area(point))
+        else { return false; };
+        if from == to { return true; }
+        if self.noise_areas.portals.is_empty() { return false; }
+        let mut reached = vec![from];
+        let mut i = 0;
+        while i < reached.len() {
+            let from = reached[i];
+            i += 1;
+            for portal in &self.noise_areas.portals {
+                let next = if portal.areas[0] == from { portal.areas[1] }
+                    else if portal.areas[1] == from { portal.areas[0] }
+                    else { continue; };
+                if reached.contains(&next) { continue; }
+                let [a, b] = portal.sides;
+                let trace = self.sweep_dynamic(Trace::default(), a, b, Vec3::ZERO);
+                if !trace.start_solid && trace.fraction >= 1. {
+                    if next == to { return true; }
+                    reached.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_noise_portal(&mut self, has_portal: bool) {
+        self.noise_areas = NoiseAreas {
+            leaves: crate::visibility::NoiseLeaves::fixture(),
+            portals: if has_portal {
+                vec![NoisePortal { areas: [2, 1], sides: [Vec3::NEG_X * 8., Vec3::X * 8.] }]
+            } else { Vec::new() },
+        };
+    }
+
     /// Full trace reuse, including dynamic/settled/weapon geometry. Keys use
     /// float bits (no tolerance), and never escape the owning collision world.
     pub(crate) fn npc_sight(&self, start: Vec3, end: Vec3) -> Trace {
@@ -1717,6 +1811,7 @@ impl World {
     fn empty_shell(static_geometry: std::sync::Arc<StaticGeometry>, brush_count: usize, min: Vec3, max: Vec3) -> Self {
         crate::phase_census::solid_publication();
         Self {
+            noise_areas: NoiseAreas::default(),
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
@@ -2016,6 +2111,7 @@ impl World {
         let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
+            noise_areas: NoiseAreas::load(map),
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
@@ -2775,6 +2871,7 @@ impl World {
             ))
         };
         Self {
+            noise_areas: NoiseAreas::default(),
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),

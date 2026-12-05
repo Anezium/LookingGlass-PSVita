@@ -1506,7 +1506,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
         color: vec3(0.4, 0., 0.),
         radius: 10.,
         only_models: false,
-        flare: false,
+        flare: false, additive: false,
     }];
     crate::lighting::fixture_lights(lights);
     clear_background(BLACK);
@@ -1545,7 +1545,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
             color: vec3(0.4, 0., 0.),
             radius: 10.,
             only_models: true,
-            flare: false,
+            flare: false, additive: false,
         }]);
         clear_background(BLACK);
         set_camera(&camera);

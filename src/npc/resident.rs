@@ -388,6 +388,14 @@ impl Resident {
                 _ => true,
             }
     }
+    pub(super) fn hearing(&mut self) -> Option<&mut combat::perception::Hearing> {
+        match &mut self.body {
+            Body::Boojum(b) => Some(b.hearing()),
+            Body::Card(b) => Some(b.hearing()),
+            Body::Wildlife(b) => Some(b.hearing()),
+            _ => None,
+        }
+    }
     pub fn hit(&mut self, hit: combat::Hit) -> Option<&'static str> {
         if !self.active {
             return None;

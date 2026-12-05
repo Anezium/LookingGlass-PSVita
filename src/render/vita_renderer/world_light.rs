@@ -223,6 +223,7 @@ mod tests {
             radius: 32.,
             only_models: false,
             flare: false,
+            additive: false,
         };
         fixture_lights(vec![light]);
         assert_eq!(

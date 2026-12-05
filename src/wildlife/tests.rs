@@ -31,10 +31,13 @@ fn wall() -> World {
 #[test]
 fn spider_pursues_last_seen_position_but_does_not_attack_through_cover() {
     let mut g=make(Kind::Spider);
+    let eye = vec3(700., 0., 48.);
+    run(&mut g, &floor(), eye, 5);
+    assert!(g.last_seen.is_none());
+    run(&mut g, &floor(), eye, 1);
+    assert_eq!(g.last_seen, Some(eye));
     g.set(Phase::Run);
-    run(&mut g,&floor(),vec3(700.,0.,48.),1);
-    assert_eq!(g.memory,3.);
-    let cover=World::fixture(&[(vec3(-3000.,-3000.,-20.),vec3(3000.,3000.,0.)),(vec3(300.,-200.,0.),vec3(320.,200.,300.))]);
+    let cover=World::fixture(&[(vec3(-3000.,-3000.,-20.),vec3(3000.,3000.,0.)),(vec3(300.,-3000.,0.),vec3(320.,3000.,300.))]);
     let before=g.feet;
     let f=run(&mut g,&cover,vec3(700.,0.,48.),120);
     assert!(g.feet.x>before.x+50.,"Spider forgot target on losing sight");
@@ -43,10 +46,14 @@ fn spider_pursues_last_seen_position_but_does_not_attack_through_cover() {
     run(&mut g,&cover,vec3(700.,0.,48.),300);
     run(&mut r,&cover,vec3(700.,0.,48.),300);
     assert_eq!(serde_json::to_value(&g).unwrap(),serde_json::to_value(r).unwrap());
-    assert_eq!(g.memory,0.);
+    assert_eq!(g.last_seen, Some(eye));
+    for _ in 0..31 * 120 {
+        g.step(&cover, eye, &Clips, &mut Feedback::default());
+    }
+    assert_eq!(g.phase, Phase::Idle);
     g.validate().unwrap();
     let mut legacy=serde_json::to_value(g).unwrap();
-    for key in ["detour","last_seen","memory"] {legacy.as_object_mut().unwrap().remove(key);}
+    for key in ["detour","last_seen","memory","perception"] {legacy.as_object_mut().unwrap().remove(key);}
     serde_json::from_value::<Creature>(legacy).unwrap().validate().unwrap();
 }
 fn make(k: Kind) -> Creature {
@@ -145,7 +152,10 @@ fn sleeping_jabber_wakes_and_beam_is_a_bounded_pulse() {
     assert_eq!(g.clip(), "idle_sleep");
     run(&mut g, &wall(), vec3(190., 0., 48.), 100);
     assert_eq!(g.phase, Phase::Idle);
-    run(&mut g, &floor(), vec3(190., 0., 48.), 1);
+    for _ in 0..145 {
+        run(&mut g, &floor(), vec3(190., 0., 48.), 1);
+        if g.phase == Phase::Wake { break; }
+    }
     assert_eq!(g.phase, Phase::Wake);
     assert_eq!(g.clip(), "idle_sleep_2_ready");
     g.set(Phase::Ranged);
@@ -161,7 +171,10 @@ fn wall_spider_waits_for_clear_departure_and_lands_without_crossing_walls() {
     assert_eq!(g.phase, Phase::Wall);
     g.feet.z = 180.;
     let start = g.feet;
-    run(&mut g, &floor(), vec3(300., 0., 48.), 1);
+    for _ in 0..145 {
+        run(&mut g, &floor(), vec3(300., 0., 48.), 1);
+        if g.phase == Phase::WallJump { break; }
+    }
     assert_eq!(g.phase, Phase::WallJump);
     let mut peak = g.feet.z;
     for _ in 0..300 {

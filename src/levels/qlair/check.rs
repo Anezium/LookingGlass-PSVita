@@ -798,7 +798,14 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
                     ..Default::default()
                 };
                 set_camera(&cam);
-                crate::lighting::select(q.lights(), camera.eye, &world);
+                let headless = q.lights();
+                let mut with_art = headless.clone();
+                art.effect_lights(&q, &mut with_art);
+                ensure!(headless == with_art, "Queen light publication diverged with art in {name}");
+                if name == "queen2-hatter" {
+                    ensure!(!headless.is_empty(), "Queen parity fixture published no lights");
+                }
+                crate::lighting::select(with_art, camera.eye, &world);
                 crate::render_fx::begin_view(&cam, time, &scene.atmosphere, false);
                 scene.draw(camera.eye, time, false, false, &q.transforms());
                 art.draw(&q, &scene.atmosphere, camera.eye, false);

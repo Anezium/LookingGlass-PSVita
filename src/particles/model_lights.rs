@@ -229,6 +229,22 @@ mod tests {
     const BAD_STYLE: &[u8] = b"originemitter glow\n(\ndlight 1 0.5 0 200\nlightstyle gfx/bad.tga\n)\n";
 
     #[test]
+    fn retail_model_lights_keep_additive_and_regular_flags() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        for (model, expected) in [("altar_jacks", true), ("w_me_small", true),
+            ("prj_jacks", true), ("prj_jackball", false)]
+        {
+            let mut out = Vec::new();
+            ModelLights::load(&mut assets, model, "idle", true)?.append(pose, 0., &mut out);
+            assert!(!out.is_empty(), "{model} did not publish");
+            assert!(out.iter().all(|l| l.additive == expected), "{model}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_or_missing_cosmetic_lights_fall_back_to_empty() -> Result<()> {
         let (mut a, root) = fixture_assets("lights", &[
             ("models/bad_light.tik", BAD_STYLE),

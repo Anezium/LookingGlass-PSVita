@@ -2880,8 +2880,8 @@ mod tests {
             }
         });
         crate::lighting::fixture_lights(vec![
-            crate::lighting::Light { position: vec3(1., 2., 3.), color: vec3(0.6, 0.7, 0.8), radius: 9., only_models: false, flare: false },
-            crate::lighting::Light { position: vec3(-4., 5., 6.), color: vec3(0.1, 0.2, 0.3), radius: 7., only_models: true, flare: false },
+            crate::lighting::Light { position: vec3(1., 2., 3.), color: vec3(0.6, 0.7, 0.8), radius: 9., only_models: false, flare: false, additive: false },
+            crate::lighting::Light { position: vec3(-4., 5., 6.), color: vec3(0.1, 0.2, 0.3), radius: 7., only_models: true, flare: false, additive: false },
         ]);
     }
     fn clear_lights() {

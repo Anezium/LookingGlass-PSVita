@@ -174,18 +174,24 @@ impl Boojum {
         if self.health == 0. {
             self.state(State::Dead);
             Some("sound/character/boojum/death.wav")
-        } else if self.state != State::Pain
-            && combat::pain::roll(
-                self.pain_rng.get_or_insert_with(|| combat::pain::placement_seed(self.home)),
-                damage,
-                20.,
-            )
-        {
-            self.state(State::Pain);
-            Some("sound/character/boojum/pain01.wav")
         } else {
-            None
+            self.perception.pain_noise(self.target(0).center);
+            if self.state != State::Pain
+                && combat::pain::roll(
+                    self.pain_rng.get_or_insert_with(|| combat::pain::placement_seed(self.home)),
+                    damage,
+                    20.,
+                )
+            {
+                self.state(State::Pain);
+                Some("sound/character/boojum/pain01.wav")
+            } else {
+                None
+            }
         }
+    }
+    pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
+        &mut self.perception.hearing
     }
     pub fn clip(&self, timing: Timing) -> (&'static str, f32, bool) {
         if self.frozen {
@@ -253,16 +259,9 @@ impl Boojum {
             return;
         }
         let center = self.target(0).center;
-        let (eye, notarget, victim) = self.opponents.aim(
-            world,
-            center,
-            eye,
-            self.notarget,
-            self.state == State::Scream,
-        );
-        let seen = self.perception.update(dt, world, center, self.yaw,
+        let seen = self.perception.combat_update(dt, world, center, self.yaw,
             combat::perception::Vision::new(self.vision, 270.),
-            &[Target { id: victim, center: eye, half: Vec3::ZERO }][..usize::from(!notarget)], None);
+            eye, self.notarget, &mut self.opponents, false);
         let watch = seen.last_seen.unwrap_or(center);
         let delta = watch - center;
         let distance = delta.length();
@@ -272,7 +271,7 @@ impl Boojum {
             - std::f32::consts::PI;
         if seen.last_seen.is_some() {
             self.yaw += turn.clamp(-4. * dt, 4. * dt);
-        } else if notarget && self.state == State::Scream {
+        } else if self.notarget && seen.target.is_none() && self.state == State::Scream {
             self.state(State::Fly);
             self.wait = 0.35;
         }
@@ -290,16 +289,18 @@ impl Boojum {
                     && self.time >= timing.frame * (16. + 2. * self.next_shot as f32)
                 {
                     let big = self.next_shot == 5;
-                    let muzzle = center + Vec3::Z * 15.;
-                    self.waves.push(Wave {
-                        position: muzzle,
-                        direction: (seen.last_seen.unwrap_or(eye) - muzzle).normalize_or_zero(),
-                        age: 0.,
-                        speed: if big { 900. } else { 600. },
-                        damage: if big { 7. } else { 2. },
-                    });
                     self.next_shot += 1;
-                    self.shots += 1;
+                    if let Some(at) = seen.last_seen {
+                        let muzzle = center + Vec3::Z * 15.;
+                        self.waves.push(Wave {
+                            position: muzzle,
+                            direction: (at - muzzle).normalize_or_zero(),
+                            age: 0.,
+                            speed: if big { 900. } else { 600. },
+                            damage: if big { 7. } else { 2. },
+                        });
+                        self.shots += 1;
+                    }
                 }
                 if self.time >= timing.attack {
                     self.state(State::Fly);
@@ -397,7 +398,8 @@ mod tests {
             assert_eq!(f.damage, 0.);
             damage += f.summon_hits.iter().map(|h| h.damage).sum::<f32>();
         }
-        assert!(damage > 0. && b.opponents.demon);
+        assert!(damage > 0.);
+        assert!(!b.opponents.demon, "ordinary sight must not become a forced assignment");
     }
     fn timing() -> Timing {
         Timing {

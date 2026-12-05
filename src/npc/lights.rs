@@ -96,7 +96,7 @@ mod tests {
         let shot = Shot { serial: 1, position: Vec3::Z, direction: Vec3::X, age: 0., victim: 0 };
         let light = shot.light();
         assert_eq!((light.position, light.color, light.radius), (Vec3::Z, vec3(1., 0.2, 0.2), 144.));
-        assert!(!light.only_models && !light.flare);
+        assert!(!light.only_models && !light.flare && !light.additive);
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod tests {
             assert!(turned.position.distance(actor.position()
                 + Quat::from_rotation_z(actor.yaw) * start.position) < 0.0001);
             assert_eq!(turned.radius, 150.);
-            assert!(!turned.only_models);
+            assert!(!turned.only_models && turned.additive);
         }
         Ok(())
     }

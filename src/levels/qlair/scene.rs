@@ -1,69 +1,6 @@
 use super::*;
 use crate::cinematic::Camera;
 impl Queen {
-    pub(super) fn actor_lights(&self) -> Vec<crate::lighting::Light> {
-        let mut actors = Vec::new();
-        if matches!(
-            self.saved.phase,
-            Phase::Corridor | Phase::Intro | Phase::Queen1 | Phase::Birth
-        ) {
-            let (clip, at, _, _) = self.queen1_performance();
-            actors.push((
-                "c_queen1".to_owned(),
-                clip.to_owned(),
-                at,
-                self.queen1_pose(),
-            ));
-        }
-        if matches!(
-            self.saved.phase,
-            Phase::Birth | Phase::Queen2 | Phase::Death
-        ) {
-            let (clip, at, pose) = self.body_performance();
-            actors.push(("c_q2_body".into(), clip.into(), at, pose));
-            let halo = self.data.rigs["c_q2_body"].tag("tag_halo", clip, at, pose, true);
-            let (clip, at) = self.halo_performance();
-            actors.push(("c_q2_halo".into(), clip.into(), at, halo));
-            for n in 0..4 {
-                if self.saved.parts[n] > 25. {
-                    let (clip, at) = self.part_animation(n);
-                    actors.push((
-                        format!("c_q2_t0{}", n + 1),
-                        clip.into(),
-                        at,
-                        self.part_pose(n),
-                    ));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for (name, clip, at, pose) in actors {
-            let rig = &self.data.rigs[&name];
-            let animation = &rig.clips[&clip];
-            let visual =
-                rig.events
-                    .visual(&clip, at, animation.duration(), animation.frame_time, true);
-            for (emitter, tag, enabled, light) in &rig.lights {
-                if visual.emitters.get(emitter).copied().unwrap_or(*enabled) {
-                    let p = tag
-                        .as_ref()
-                        .map_or(pose, |tag| rig.tag(tag, &clip, at, pose, true));
-                    out.push(crate::lighting::Light {
-                        position: p.point(light.position),
-                        color: light.color
-                            * if name == "c_q2_t02" && !self.data.head_strobe.is_empty() {
-                                self.data.head_strobe[(self.saved.clock * 10.) as usize
-                                    % self.data.head_strobe.len()]
-                            } else {
-                                Vec3::ONE
-                            },
-                        ..*light
-                    });
-                }
-            }
-        }
-        out
-    }
     pub(super) fn brush_poses(&self) -> Vec<(usize, Vec3, Quat)> {
         self.data
             .brushes

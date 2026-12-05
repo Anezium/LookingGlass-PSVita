@@ -393,7 +393,7 @@ pub async fn check() -> Result<()> {
         color: Vec3::X * 0.4,
         radius: 10.,
         only_models: true,
-        flare: false,
+        flare: false, additive: false,
     }]);
     for model in [false, true] {
         clear_background(BLACK);

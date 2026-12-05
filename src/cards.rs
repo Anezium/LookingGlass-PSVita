@@ -155,7 +155,12 @@ pub struct Guard {
     contacts: u8,
     cooldown: f32,
     pain: f32,
+    // Legacy/script approach, independent of the authoritative sight track.
     memory: f32,
+    #[serde(default)]
+    perception: combat::perception::Perception,
+    #[serde(default)]
+    ordered: bool,
     last_seen: Vec3,
     random: u32,
     serial: u32,
@@ -188,11 +193,16 @@ impl Guard {
             cooldown: 0.,
             pain: 0.,
             memory: 0.,
+            perception: combat::perception::Perception::seeded(seed),
+            ordered: false,
             last_seen: feet,
             random: seed as u32,
             serial: 0,
             detour: Default::default(),
         }
+    }
+    pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
+        &mut self.perception.hearing
     }
     pub fn target(&self, id: usize) -> Target {
         let half = if self.kind == Kind::Heart {
@@ -225,6 +235,7 @@ impl Guard {
         }
         self.last_seen = eye;
         self.memory = 6.;
+        self.ordered = true;
         if self.phase == Phase::Idle {
             self.set(Phase::Chase);
         }
@@ -372,7 +383,9 @@ impl Guard {
         self.health = (self.health - hit.damage).max(0.);
         self.opponents.demon |= hit.kind.is_demon();
         self.recoil.hit(hit.knockback, 200.);
-        self.memory = 6.;
+        if self.health > 0. {
+            self.perception.pain_noise(self.target(0).center);
+        }
         if self.health == 0. {
             self.variant = self.random() % 12;
             self.frozen = hit.kind.means() == DamageKind::Ice;
@@ -542,53 +555,30 @@ impl Guard {
                 } else {
                     80. * self.scale
                 };
-        let (aim, notarget, victim) = self.opponents.aim(
-            world,
-            from,
-            eye,
-            self.notarget,
-            !self.loops() && self.phase != Phase::Alert,
-        );
-        crate::sim_maps::count("card_sight_requests", 1);
-        let delta = aim - from;
+        self.ordered &= self.memory > 0. && !self.notarget;
+        let fov = if self.kind == Kind::Heart { 300. } else { 280. };
+        let seen = self.perception.combat_update(STEP, world, from, self.yaw,
+            combat::perception::Vision::new(self.vision, fov),
+            eye, self.notarget, &mut self.opponents, self.ordered);
+        let visible = seen.visible;
+        let pursuing = seen.last_seen.is_some() || (self.memory > 0. && !self.notarget);
+        if let Some(at) = seen.last_seen {
+            self.last_seen = at;
+        }
+        let aim = seen.target.map_or(self.last_seen, |t| t.center);
+        let victim = seen.target.map_or(crate::dice::ALICE, |t| t.id);
+        let delta = if visible { aim } else { self.last_seen } - from;
         let distance = delta.truncate().length();
         let facing = vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero());
-        let candidate = !notarget && delta.length() < self.vision
-            && (self.memory > 0.
-                || facing > if self.kind == Kind::Heart { -0.866 } else { -0.766 });
-        let trace = if !crate::sim_maps::npc_sight_candidates() || candidate {
-            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-            let _sight = crate::frame_profile::span("card_sight_query");
-            world.npc_sight(from, aim)
-        } else {
-            crate::sim_maps::count("card_sight_deferred", 1);
-            crate::collision::Trace::default()
-        };
-        let visible = !notarget
-            && delta.length() < self.vision
-            && !trace.start_solid
-            && trace.fraction >= 1.
-            && (self.memory > 0.
-                || facing
-                    > if self.kind == Kind::Heart {
-                        -0.866
-                    } else {
-                        -0.766
-                    });
         crate::sim_maps::count("card_visible", u64::from(visible));
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-        crate::sim_maps::probe::npc_decision("card_sight", &(from, aim, notarget, victim, visible));
-        crate::sim_maps::count("card_sight_candidates", u64::from(candidate));
-        if visible {
-            self.memory = 6.;
-            self.last_seen = aim;
-        }
+        crate::sim_maps::probe::npc_decision("card_sight", &(from, aim, self.notarget, victim, visible));
         let movement = if self.phase == Phase::Flee {
             self.feet - self.last_seen
         } else {
             self.last_seen - self.feet
         };
-        if (visible || self.memory > 0.) && self.phase != Phase::Pain {
+        if (visible || pursuing) && self.phase != Phase::Pain {
             let d = if self.loops() { movement } else { delta };
             let angle = (d.y.atan2(d.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
@@ -609,7 +599,7 @@ impl Guard {
                 }
             }
             Phase::Chase | Phase::Run | Phase::Flee => {
-                if self.memory == 0. || notarget {
+                if !pursuing {
                     self.set(Phase::Idle);
                     return;
                 }
@@ -709,6 +699,7 @@ impl Guard {
                             && facing > 0.5
                             && distance < 130. * self.scale
                             && delta.z.abs() < 96. * self.scale
+                            && combat::perception::clear_shot(world, from, aim)
                         {
                             out.strike(
                                 victim,
@@ -745,6 +736,9 @@ impl Guard {
                 }
             }
             Phase::Fire | Phase::Slam => {
+                // In-flight legacy windups have no saved perception track.
+                // Do not discard a frame-zero release before their first think.
+                if !self.perception.has_thought() { return; }
                 let events: &[f32] = if self.kind == Kind::Spade {
                     &[16., 30.]
                 } else if self.phase == Phase::Slam {
@@ -757,7 +751,7 @@ impl Guard {
                         && self.time >= frame * rig.frame(self.kind.model(), self.clip())
                     {
                         self.contacts |= 1 << i;
-                        if visible {
+                        if visible && combat::perception::clear_shot(world, from, aim) {
                             self.fire(rig, aim, frame, victim);
                         }
                     }
@@ -772,7 +766,7 @@ impl Guard {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.detour.valid()
+            self.detour.valid() && self.perception.valid()
                 && self.feet.is_finite()
                 && self.yaw.is_finite()
                 && (0.01..=10.).contains(&self.scale)

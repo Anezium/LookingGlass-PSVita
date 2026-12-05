@@ -16,7 +16,6 @@ mod display_gate;
 #[cfg(target_os = "vita")]
 mod display_timing;
 mod pass_clock;
-#[cfg(test)] // The server-frame harness precedes migration of its first owner.
 mod server_clock;
 mod sim_maps;
 #[allow(dead_code)] // The viewer wires the protocol in I2.

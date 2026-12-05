@@ -95,6 +95,7 @@ impl EmitterLight {
             position, color, radius,
             only_models: self.flags.only_models(),
             flare: self.flags.flare(),
+            additive: self.flags.additive(),
         }
     }
 }

@@ -382,7 +382,11 @@ impl Encounter {
         self.saved.wave_count += 1;
     }
 }
-impl Encounter {
+fn projectile_lights(shots: &[battle::Shot]) -> impl Iterator<Item = crate::lighting::Light> + '_ {
+    shots.iter().filter(|s| s.spiral && s.ended.is_none()).take(12).map(|s| {
+        // fx_eyestaff_spiral carries this additive light; the regular breath has none.
+        crate::lighting::Light::client(s.at, vec3(1., 1., 0.), 200.).with_additive(true)
+    })
 }
 
 impl LevelController for Encounter {
@@ -505,24 +509,7 @@ impl LevelController for Encounter {
         true
     }
     fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.saved
-            .boss
-            .shots
-            .iter()
-            .filter(|s| s.ended.is_none())
-            .take(12)
-            .map(|s| crate::lighting::Light {
-                position: s.at,
-                color: if s.spiral {
-                    vec3(1., 1., 0.2)
-                } else {
-                    vec3(1., 0.3, 0.1)
-                },
-                radius: if s.spiral { 200. } else { 100. },
-                only_models: false,
-                flare: false,
-            })
-            .collect()
+        projectile_lights(&self.saved.boss.shots).collect()
     }
     fn sound_state(
         &self,
@@ -996,4 +983,37 @@ pub(crate) fn art(a: &mut Assets, o: &dyn LevelController) -> Result<Box<dyn Lev
         o.downcast_ref::<Encounter>()
             .context("Missing Jabberwock owner")?,
     )?))
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    #[test]
+    fn regular_breath_has_no_light_and_only_live_spirals_publish() -> Result<()> {
+        let breath = battle::Shot { at: Vec3::X, start: Vec3::ZERO, velocity: Vec3::X,
+            age: 0., ended: None, spiral: false, bounced: false, id: 1 };
+        assert_eq!(projectile_lights(std::slice::from_ref(&breath)).count(), 0);
+        let mut shots = vec![breath.clone(); 16];
+        shots.push(battle::Shot { spiral: true, ended: Some(0.), ..breath.clone() });
+        shots.push(battle::Shot { spiral: true, ..breath });
+        let live: Vec<_> = projectile_lights(&shots).collect();
+        assert_eq!(live.len(), 1);
+        assert!(live[0].additive);
+        if let Some(base) = std::env::var_os("ALICE_BASE_DIR") {
+            let mut assets = Assets::open(std::path::Path::new(&base))?;
+            assert!(crate::particles::declared_lights(&mut assets, "prj_jabberwock_breath")?.is_empty());
+            assert!(crate::particles::declared_lights(&mut assets, "c_jabberwock")?.is_empty());
+            // The spiral light is an init/server command rather than a client emitter.
+            let tik = assets.read("models/fx_eyestaff_spiral.tik")?;
+            let commands = crate::materials::lines(&String::from_utf8_lossy(&tik));
+            let authored = commands.iter().find(|row| row[0] == "dlight")
+                .context("missing spiral dlight command")?;
+            let rgb = vec3(authored[1].parse()?, authored[2].parse()?, authored[3].parse()?);
+            let flags = crate::lighting::ClientFlags::parse(authored.iter().skip(5).map(String::as_str));
+            assert_eq!(live[0], crate::lighting::Light::client(Vec3::X, rgb, authored[4].parse()?)
+                .with_additive(flags.additive()));
+        }
+        Ok(())
+    }
 }

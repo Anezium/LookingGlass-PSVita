@@ -23,7 +23,6 @@ pub(super) struct Rig {
     pub attacks: BTreeMap<String, Vec<(f32, Vec<String>)>>,
     pub events: crate::animation_events::Model,
     pub sounds: BTreeMap<String, &'static str>,
-    pub lights: Vec<(String, Option<String>, bool, crate::lighting::Light)>,
     scales: BTreeMap<String, Vec<(f32, usize, f32)>>,
 }
 impl Rig {
@@ -148,7 +147,6 @@ impl Rig {
             attacks,
             events,
             sounds,
-            lights: crate::particles::attached_lights(a, name)?,
             scales,
         })
     }
@@ -255,7 +253,6 @@ pub(super) struct Data {
     pub projectiles: BTreeMap<String, projectile::Spec>,
     pub popup_frame: f32,
     pub popup_duration: f32,
-    pub head_strobe: Vec<Vec3>,
 }
 impl Data {
     pub fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
@@ -263,13 +260,6 @@ impl Data {
         let popup = crate::tan::Model::parse(
             &a.read(&format!("{}/{}", popup.path, popup.animations["popup"]))?,
         )?;
-        let style = crate::texture::decode(a, "gfx/light/LS_strobe.tga")?;
-        let head_strobe = style
-            .pixels
-            .chunks_exact(4)
-            .take(style.width as usize)
-            .map(|p| vec3(p[0] as f32, p[1] as f32, p[2] as f32) / 255.)
-            .collect();
         let points = map
             .entities
             .iter()
@@ -368,7 +358,6 @@ impl Data {
             speech,
             projectiles,
             popup_frame: popup.frame_time,
-            head_strobe,
             popup_duration: popup
                 .surfaces
                 .first()

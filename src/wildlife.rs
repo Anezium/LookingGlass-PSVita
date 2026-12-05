@@ -126,6 +126,7 @@ impl Kind {
             &[
                 "idle_base",
                 "idle_sleep",
+                "alert_sleep",
                 "idle_base_2_ready",
                 "idle_sleep_2_ready",
                 "ready",
@@ -174,6 +175,7 @@ pub enum Phase {
     Settle,
     WebStart,
     Web,
+    SleepAlert,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Creature {
@@ -207,6 +209,8 @@ pub struct Creature {
     last_seen: Option<Vec3>,
     #[serde(default)]
     memory: f32,
+    #[serde(default)]
+    perception: combat::perception::Perception,
 }
 impl Creature {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -241,7 +245,11 @@ impl Creature {
             detour: Default::default(),
             last_seen: None,
             memory: 0.,
+            perception: combat::perception::Perception::seeded(seed),
         }
+    }
+    pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
+        &mut self.perception.hearing
     }
     pub fn target(&self, id: usize) -> Target {
         let half = if self.kind == Kind::Phantom {
@@ -341,6 +349,7 @@ impl Creature {
                     "idle_base"
                 }
             }
+            Phase::SleepAlert => "alert_sleep",
             Phase::Wake => {
                 if self.kind.sleeping() {
                     "idle_sleep_2_ready"
@@ -428,6 +437,9 @@ impl Creature {
         self.opponents.demon |= hit.kind.is_demon();
         self.health = (self.health - hit.damage).max(0.);
         self.recoil.hit(hit.knockback, 200.);
+        if self.health > 0. {
+            self.perception.pain_noise(self.target(0).center);
+        }
         self.variant = self.random() % 3;
         if self.health == 0. {
             self.frozen = hit.kind.means() == DamageKind::Ice;
@@ -563,45 +575,27 @@ impl Creature {
         ) {
             self.move_ground(world, recoil);
         }
-        let (aim, notarget, victim) =
-            self.opponents
-                .aim(world, b.center, eye, self.notarget, !self.loops());
-        let mut delta = aim - b.center;
+        let vision = if self.kind.jabber() { combat::perception::Vision::new(1000., 220.) }
+            else if self.kind.spider() { combat::perception::Vision::new(1200., 150.) }
+            else if self.kind.rock() { combat::perception::Vision::new(1000., 360.) }
+            else { combat::perception::Vision::new(700., 150.) };
+        let seen = self.perception.combat_update(DT, world, b.center, self.yaw, vision,
+            eye, self.notarget, &mut self.opponents, false);
+        let aim = seen.target.map_or(eye, |t| t.center);
+        let victim = seen.target.map_or(crate::dice::ALICE, |t| t.id);
+        let visible = seen.visible;
+        if let Some(at) = seen.last_seen {
+            self.last_seen = Some(at);
+        }
+        self.memory = if self.notarget { 0. } else { (self.memory - DT).max(0.) };
+        if self.notarget { self.detour.clear(); }
+        let retained = seen.last_seen.or(self.last_seen.filter(|_| self.memory > 0.));
+        let delta = if visible { aim } else { retained.unwrap_or(b.center) } - b.center;
         let distance = delta.length();
-        let candidate = !notarget && distance < if self.kind == Kind::Phantom {
-            700.
-        } else if self.kind.spider() { 1200. } else { 1000. };
-        let tr = if !crate::sim_maps::npc_sight_candidates() || candidate {
-            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-            let _sight = crate::frame_profile::span("wildlife_sight_query");
-            world.npc_sight(b.center, aim)
-        } else {
-            crate::sim_maps::count("wildlife_sight_deferred", 1);
-            crate::collision::Trace::default()
-        };
-        crate::sim_maps::count("wildlife_sight_requests", 1);
-        let visible = !notarget
-            && distance
-                < if self.kind == Kind::Phantom {
-                    700.
-                } else if self.kind.spider() {
-                    1200.
-                } else {
-                    1000.
-                }
-            && !tr.start_solid
-            && tr.fraction >= 1.;
         crate::sim_maps::count("wildlife_visible", u64::from(visible));
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-        crate::sim_maps::probe::npc_decision("wildlife_sight", &(b.center, aim, notarget, victim, visible));
-        crate::sim_maps::count("wildlife_sight_candidates", u64::from(candidate));
-        if self.kind.spider() {
-            if visible { self.last_seen = Some(aim); self.memory = 3.; }
-            else { self.memory = (self.memory - DT).max(0.); }
-            if notarget { self.memory = 0.; self.detour.clear(); }
-            if !visible && self.memory > 0. { delta = self.last_seen.unwrap_or(aim) - b.center; }
-        }
-        let pursuing = visible || (self.kind.spider() && self.memory > 0.);
+        crate::sim_maps::probe::npc_decision("wildlife_sight", &(b.center, aim, self.notarget, victim, visible));
+        let pursuing = visible || (self.kind.spider() && retained.is_some());
         if self.kind.rock() {
             self.rock_step(world, delta, visible, data);
             return;
@@ -626,6 +620,15 @@ impl Creature {
             Phase::Idle => {
                 if visible {
                     self.set(Phase::Wake);
+                } else if self.kind.sleeping() && seen.noise.is_some() {
+                    self.set(Phase::SleepAlert);
+                }
+            }
+            Phase::SleepAlert => {
+                if visible {
+                    self.set(Phase::Wake);
+                } else if self.time >= duration {
+                    self.set(Phase::Idle);
                 }
             }
             Phase::Wall => {
@@ -646,6 +649,7 @@ impl Creature {
             }
             Phase::Walk | Phase::Run => {
                 if !pursuing {
+                    if !self.perception.has_thought() { return; }
                     if self.kind.sleeping() {
                         self.time = self.time.min(duration);
                     } else {
@@ -716,6 +720,7 @@ impl Creature {
                 }
             }
             Phase::Windup => {
+                if !self.perception.has_thought() { return; }
                 if !visible || (self.kind == Kind::Phantom && self.variant == 0 && distance > 125.)
                 {
                     self.set(Phase::Recover);
@@ -799,7 +804,8 @@ impl Creature {
                         }
                     }
                 } else if self.kind == Kind::Phantom {
-                    if visible && self.time <= duration.min(0.75) {
+                    if visible && self.time <= duration.min(0.75)
+                        && combat::perception::clear_shot(world, b.center, aim) {
                         self.beam = Some(aim);
                         out.strike(
                             victim,
@@ -851,6 +857,7 @@ impl Creature {
                 }
             }
             Phase::WebStart | Phase::Web => {
+                if !self.perception.has_thought() { return; }
                 if !visible {
                     self.leap(Vec3::ZERO, false);
                 } else if self.phase == Phase::WebStart && self.time >= duration {
@@ -934,7 +941,8 @@ impl Creature {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.detour.valid()
+            self.detour.valid() && self.perception.valid()
+                && (self.kind.sleeping() || self.phase != Phase::SleepAlert)
                 && self.memory.is_finite() && (0. ..=3.).contains(&self.memory)
                 && self.last_seen.is_none_or(|p| p.is_finite() && p.abs().max_element() < 100_000.)
                 && self.feet.is_finite()
@@ -994,3 +1002,49 @@ impl Creature {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hearing_tests {
+    use super::*;
+    use crate::combat::perception::PainNoise;
+
+    struct RigFixture;
+    impl crate::ant::Timing for RigFixture {
+        fn duration(&self, _: &str, _: &str) -> f32 { 0.3 }
+        fn frame(&self, _: &str, _: &str) -> f32 { 0.05 }
+        fn speed(&self, _: &str, _: &str) -> f32 { 0. }
+    }
+    impl Rig for RigFixture {
+        fn tag(&self, _: &str, _: f32, _: &str) -> crate::skeletal::Transform {
+            crate::skeletal::Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY }
+        }
+    }
+
+    #[test]
+    fn sleeping_jabberspawn_reloads_pending_noise_and_returns_to_sleep_without_sight() {
+        let world = World::fixture(&[
+            (vec3(-800., -800., -20.), vec3(800., 800., 0.)),
+            (vec3(60., -100., 0.), vec3(65., 100., 150.)),
+        ]);
+        let mut sleeper = Creature::new(Kind::Sleeping, Vec3::ZERO, 0., 1., 19);
+        let eye = vec3(100., 0., 48.);
+        let at = sleeper.target(1).center;
+        sleeper.hearing().receive(PainNoise { source: 2, at: eye }, 1, true, at, &world);
+        let encoded = serde_json::to_value(&sleeper).unwrap();
+        let mut old = encoded.clone();
+        old.as_object_mut().unwrap().remove("perception");
+        assert!(serde_json::from_value::<Creature>(old).unwrap().validate().is_ok());
+        let mut restored: Creature = serde_json::from_value(encoded).unwrap();
+        for actor in [&mut sleeper, &mut restored] {
+            let mut out = Feedback::default();
+            for _ in 0..5 { actor.step(&world, eye, &RigFixture, &mut out); }
+            assert_eq!(actor.phase, Phase::Idle);
+            actor.step(&world, eye, &RigFixture, &mut out);
+            assert_eq!((actor.phase, actor.clip()), (Phase::SleepAlert, "alert_sleep"));
+            for _ in 0..50 { actor.step(&world, eye, &RigFixture, &mut out); }
+            assert_eq!((actor.phase, actor.clip()), (Phase::Idle, "idle_sleep"));
+            assert!(actor.last_seen.is_none() && out.damage == 0.);
+        }
+        assert_eq!(serde_json::to_value(sleeper).unwrap(), serde_json::to_value(restored).unwrap());
+    }
+}

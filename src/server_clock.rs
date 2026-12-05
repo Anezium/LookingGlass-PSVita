@@ -16,6 +16,26 @@ pub(crate) struct ServerClock {
 }
 
 impl ServerClock {
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        self.now_ms as f64 / 1000.
+    }
+
+    pub(crate) fn delivery(seconds: f32) -> Duration {
+        if !seconds.is_finite() || seconds <= 0. {
+            return Duration::ZERO;
+        }
+        let seconds = f64::from(seconds);
+        // Fixed actor updates and display updates commonly express rational
+        // frame durations as f32. Snap nominal rates before rounding to ns.
+        for hz in [120., 60., 30., 1000.] {
+            let count = (seconds * hz).round();
+            if count > 0. && (seconds - count / hz).abs() <= 0.000_000_01 {
+                return Duration::from_nanos((count * 1_000_000_000. / hz).ceil() as u64);
+            }
+        }
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    }
+
     /// Dispatch each completed boundary once, oldest first. Owners sharing a
     /// tick run in the caller's fixed order before the next boundary is issued.
     pub(crate) fn advance(&mut self, elapsed: Duration, paused: bool, mut think: impl FnMut(u64)) {
@@ -28,7 +48,7 @@ impl ServerClock {
                 break;
             }
             self.pending -= FRAME;
-            self.now_ms += FRAME_MS;
+            self.now_ms = self.now_ms.saturating_add(FRAME_MS);
             think(self.now_ms);
         }
     }
