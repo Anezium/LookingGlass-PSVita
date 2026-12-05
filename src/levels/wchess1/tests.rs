@@ -26,17 +26,19 @@ pub(super) fn run(a: &mut Assets) -> Result<()> {
         let mut r = Realm::load(a, &map)?;
         r.saved.pending = None;
         r.saved.intro = true;
-        r.saved.elevator = motion::Lift { phase: 0, time: 2.2833356, height: -135.82239 };
+        // Replay the same underside clearance with today's 64-unit standing
+        // hull. At the old lift pose the gap only admitted the 56-unit hull.
+        // This straight segment descends 112 units in 1.5 seconds.
+        let extra_height = crate::collision::PLAYER_HALF.z * 2. - 56.;
+        r.saved.elevator = motion::Lift {
+            phase: 0,
+            time: 2.2833356 - extra_height * (1.5 / 112.),
+            height: -135.82239 + extra_height,
+        };
         r.rebuild(&map)?;
+        let mut p = Player::new(vec3(-755.6678, -459.48755, 56.146362));
         let mut w = World::from_bsp(&map)?;
         w.set_dynamic(r.colliders());
-        // Derive the underside contact with the current standing hull.
-        let low = vec3(-755.6678, -459.48755, 40.);
-        let high = low.with_z(66.);
-        let contact = w.body_trace(low, high);
-        ensure!(!contact.start_solid && contact.fraction < 1. && contact.normal.z < -0.65,
-            "Lift fixture did not find the underside");
-        let mut p = Player::new(low.lerp(high, contact.fraction));
         ensure!(w.body_clear(p.feet), "Lift contact fixture starts embedded");
         let mut restored = roundtrip(a, &map, &r)?;
         let mut q = p.clone();

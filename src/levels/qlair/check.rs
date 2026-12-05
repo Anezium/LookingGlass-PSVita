@@ -185,6 +185,25 @@ fn recover_second_footing(world: &World, start: &Player, safe: Vec3, goal: Vec3)
 /// Check the live displacement on every tick so a projectile cannot turn the
 /// remainder of a planned jump into 23 more ticks of input toward the drop.
 fn navigate_second(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
+    let feet = r.player.feet;
+    // The full Hard replay leaves the southwest fighting shelf just before
+    // a live volley. Land on the broad southern pedestal before the eastward
+    // jump, instead of using the exposed northeast tip as one long crossing.
+    if r.difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics
+        && feet.x < -220. && feet.y < 4080. && goal.x > 500. && goal.y > 4400.
+    {
+        let high = vec3(-132., 3796., 996.);
+        let low = high - Vec3::Z * 140.;
+        let floor = r.world.body_trace(high, low);
+        ensure!(!floor.start_solid && floor.fraction < 1. && floor.normal.z > 0.65,
+            "Southern staging pedestal has no standing support");
+        navigate_second_leg(r, high.lerp(low, floor.fraction))
+            .context("Southern staging pedestal")?;
+    }
+    navigate_second_leg(r, goal)
+}
+
+fn navigate_second_leg(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
     let mut last_ground = r.player.grounded.then_some(r.player.feet);
     for _ in 0..18 {
         if owner(&r.interactions).saved.phase != Phase::Queen2 {
@@ -1012,7 +1031,9 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 // The western station has a narrow, exposed firing ledge. Take
                 // its essence and keep circling instead of trading homing volleys
                 // there; the southern platform provides room to finish the fight.
-                if corner % 4 == 3 {
+                let exposed_east = corner % 4 == 1
+                    && difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics;
+                if corner % 4 == 3 || exposed_east {
                     continue;
                 }
                 let axis = if corner % 2 == 0 { Vec2::X } else { Vec2::Y };
