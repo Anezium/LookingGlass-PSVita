@@ -2648,17 +2648,6 @@ impl World {
         world
     }
     #[cfg(test)]
-    pub(crate) fn stock_liquid_feet(&self, bit: i32) -> Option<Vec3> {
-        self.liquids.iter()
-            .filter(|(contents, _)| contents & bit != 0)
-            .flat_map(|(_, hull)| {
-                let center = (hull.bounds.min + hull.bounds.max) * 0.5;
-                [center, vec3(center.x, center.y, hull.bounds.min.z + 1.)]
-            })
-            .find(|&feet| self.liquid_at(feet + Vec3::Z) & bit != 0 && self.body_clear(feet))
-    }
-
-    #[cfg(test)]
     pub fn add_liquid(&mut self, min: Vec3, max: Vec3, contents: i32, slope: Option<Plane>) {
         let mut hull = Self::box_hulls(&[(min, max)]).remove(0);
         if let Some(p) = slope {

@@ -393,15 +393,16 @@ mod tests {
     fn keep_grounds_and_hatter_stock_materials_feed_world_damage() -> Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
-        for (map, bit, kind, amount, delay) in [
-            ("keep", 16, Liquid::Slime, 3., 48),
-            ("grounds2", 8, Liquid::Lava, 10., 24),
-            ("hatter1", 16, Liquid::Slime, 3., 48),
+        // A sample well below Grounds 2's thin playable lava surface can
+        // overlap the level shell. Pin verified feet, not brush AABB centers.
+        for (map, feet, kind, amount, delay) in [
+            ("keep", vec3(-56., 288., 40.), Liquid::Slime, 3., 48),
+            ("grounds2", vec3(-2240., 1280., -1057.125), Liquid::Lava, 10., 24),
+            ("hatter1", vec3(-5228., 2720., 286.875), Liquid::Slime, 3., 48),
         ] {
             let bsp = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{map}.bsp"))?)?;
             let world = World::from_bsp(&bsp)?;
-            let feet = world.stock_liquid_feet(bit)
-                .ok_or_else(|| anyhow::anyhow!("No standing probe in {map} {kind:?}"))?;
+            assert!(world.body_clear(feet), "{map} {feet:?}");
             let immersion = Immersion::sample(&world, feet);
             assert_eq!(immersion.kind, kind, "{map} {feet:?}");
             let mut dmg = HazardClock::default();
