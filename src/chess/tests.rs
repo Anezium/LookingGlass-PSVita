@@ -108,8 +108,8 @@ fn forced_duel_hit_keeps_victim_and_recoil_even_with_alice_closer() {
     assert_eq!(out.damage, 0.);
     assert_eq!(out.actor_hits.len(), 1);
     let hit = out.actor_hits[0];
-    assert_eq!((hit.id, hit.damage, hit.kind), (912, 20., DamageKind::Other));
-    assert!(hit.knockback.x > 40.);
+    assert_eq!((hit.id, hit.damage, hit.kind), (912, 20., DamageKind::Impale));
+    assert!((hit.knockback.length() - 2.).abs() < 0.001);
     white.hit(hit);
     let old = white.feet;
     tick(&mut white, &floor(), Vec3::ZERO, 1, 120);

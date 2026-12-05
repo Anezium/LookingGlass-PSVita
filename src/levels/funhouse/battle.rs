@@ -511,10 +511,10 @@ impl Boss {
                 let tr = w.sweep(body.center, body.center + delta, body.half);
                 if !tr.start_solid { self.at += delta * tr.fraction; }
                 if tr.fraction < 1. && tr.normal.z > 0.65 && self.time >= 0.2 {
-                    let victim = Target { id: crate::dice::ALICE, center: eye - Vec3::Z * 20.,
+                    let victim = Target { id: crate::dice::ALICE, center: eye - Vec3::Z * 56.,
                         half: crate::collision::PLAYER_HALF };
                     combat::splash(&combat::Context { world: w, targets: &[victim] },
-                        self.at + Vec3::Z * 16., None, 300., 50., 50., DamageKind::Other, out);
+                        self.at, None, 300., 50., 50., DamageKind::Other, out);
                     self.quake = if self.family == 0 { 3. } else { 2.5 };
                     self.attacks |= 8;
                     self.set(Action::Impact);

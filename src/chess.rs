@@ -539,8 +539,8 @@ impl Piece {
                                 Kind::Knight => 10.,
                                 _ => 15.,
                             },
-                            delta.normalize_or_zero() * 45.,
-                            DamageKind::Other,
+                            delta.normalize_or_zero() * 2.,
+                            DamageKind::Impale,
                         );
                         out.spatial_sounds.push((
                             match self.kind {
