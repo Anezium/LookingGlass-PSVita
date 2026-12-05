@@ -323,6 +323,34 @@ fn rider_landing(o: &Object, c: &Collider, carried: Vec3) -> Option<(Vec3, Vec3)
         .then_some((feet, tr.normal))
     })
 }
+const CRUSHER_OWNER: u16 = 203;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CrusherCycle {
+    half: u32,
+    elapsed: f64,
+    wait: crate::levels::timeline::MoveWait,
+}
+
+impl CrusherCycle {
+    fn new(half: u32, elapsed: f64) -> Self {
+        Self {
+            half,
+            elapsed,
+            wait: crate::levels::timeline::MoveWait::new(CRUSHER_OWNER, 1000),
+        }
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.elapsed.is_finite()
+                && (0. ..=1e8).contains(&self.elapsed)
+                && self.half <= 25_000_000,
+            "Invalid Hedge crusher phase"
+        );
+        self.wait.validate(CRUSHER_OWNER)
+    }
+}
+
 impl Labyrinth {
     fn sync(&self, w: &mut World, fixed: &[Collider]) {
         w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
@@ -334,20 +362,40 @@ impl Labyrinth {
         p: &mut Player,
         fixed: &[Collider],
     ) -> Result<()> {
+        let pair = self.objects.iter().position(|o| o.name == "pendulum01")
+            .zip(self.objects.iter().position(|o| o.name == "pendulum02"));
+        if let Some((first, second)) = pair.filter(|_| self.saved.crushers.is_none()) {
+            let time = self.saved.machines[first].time;
+            let half = (time / 4.) as u32;
+            let other = &mut self.saved.machines[second].time;
+            // Legacy saves advanced each press independently when its mate was
+            // blocked. Preserve the second press's height on the shared phase.
+            if (*other / 4.) as u32 != half {
+                let t = *other % 8.;
+                let down = if t < 4. { t.min(1.) } else { (8. - t) / 4. };
+                *other = f64::from(half) * 4. + if half % 2 == 0 { down } else { 4. * (1. - down) };
+            }
+            self.saved.crushers = Some(CrusherCycle::new(half, time % 4.));
+        }
+        let half_end = self.saved.crushers.as_ref().map(|p| (f64::from(p.half) + 1.) * 4.);
         for k in 0..self.objects.len() {
             let o = &self.objects[k];
             let before = self.saved.machines[k].clone();
             let old = o.pose;
-            let original = p.clone();
+            let original = (p.feet, p.grounded, p.ground_normal);
             let ridden = support(&o.collider, p);
             let mut after = before.clone();
             after.time = (after.time + dt as f64).min(1e8);
+            if pair.is_some_and(|(a, b)| a == k || b == k) {
+                after.time = after.time.min(half_end.unwrap());
+            }
             // On non-door crushers, the persisted hold field is the ScriptSlave
             // contact deadline, not the pose clock or an open-door timer.
             if o.crusher() {
                 after.hold = interaction::advance_block_gate(before.hold, dt);
             }
             if o.door() {
+                after.door_block_remaining = interaction::advance_block_gate(before.door_block_remaining, dt);
                 let player = o.flags & 8 == 0 && o.contact(p.feet + PLAYER_CENTER, PLAYER_HALF);
                 let monster =
                     o.flags & 16 == 0 && self.actors.iter().any(|a| o.contact(a.center, a.half));
@@ -465,20 +513,36 @@ impl Labyrinth {
                 self.objects[k].collider = c;
             }
             if blocked {
+                self.objects[k].pose = old;
+                self.objects[k].collider = self.objects[k].shape.at_for_npcs(old.translation, old.rotation);
+                (p.feet, p.grounded, p.ground_normal) = original;
                 if self.objects[k].crusher() {
-                    if interaction::accept_mover_block(&mut after.hold, interaction::SCRIPT_SLAVE_BLOCK_PERIOD) {
-                        self.saved.crush = true;
-                    }
+                    self.saved.crush |= interaction::script_slave_block(&mut after.hold, 1000., || {}) > 0.;
                     self.saved.machines[k].hold = after.hold;
                 }
                 if self.objects[k].door() {
-                    self.saved.machines[k].hold = self.objects[k].wait.max(3.);
+                    if interaction::accept_mover_block(&mut after.door_block_remaining, interaction::DOOR_BLOCK_PERIOD)
+                        && after.door < before.door {
+                        self.saved.machines[k].hold = self.objects[k].wait.max(3.);
+                    }
+                    self.saved.machines[k].door_block_remaining = after.door_block_remaining;
                 }
-                self.objects[k].pose = old;
-                self.objects[k].collider = self.objects[k].shape.at_for_npcs(old.translation, old.rotation);
-                *p = original;
             } else {
                 self.saved.machines[k] = after;
+            }
+        }
+        if let Some((first, second)) = pair {
+            let cycle = self.saved.crushers.as_mut().unwrap();
+            let end = half_end.unwrap();
+            let (lifting, falling) = if cycle.half % 2 == 0 { (first, second) } else { (second, first) };
+            cycle.elapsed += f64::from(dt);
+            let accepted = self.saved.machines[lifting].time >= end;
+            if cycle.wait.advance((cycle.elapsed * 1000.).round() as u64, accepted) {
+                // waitfor names only the four-second rising member. If the
+                // short stroke was blocked, reverse it from its accepted height.
+                let short_progress = (self.saved.machines[falling].time - (end - 4.)).clamp(0., 1.);
+                self.saved.machines[falling].time = end + 4. * (1. - short_progress);
+                *cycle = CrusherCycle::new(cycle.half + 1, 0.);
             }
         }
         // Contact checks above publish the current poses excluding the pusher.

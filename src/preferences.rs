@@ -419,6 +419,20 @@ mod tests {
         assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
     }
     #[test]
+    fn handheld_walk_modifier_survives_reload_in_both_modes() {
+        let row = BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();
+        for always_run in [false, true] {
+            let mut p = Preferences::default();
+            p.apply_vita_preset();
+            p.always_run = always_run;
+            p.bindings[row] = "H".into();
+            let saved = Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
+            assert_eq!(saved.bindings[row], "H");
+            assert_eq!(saved.run(true), !always_run);
+        }
+    }
+
+    #[test]
     fn vita_frame_limit_preserves_old_preferences_and_roundtrips_both_choices() {
         let old = Preferences::parse(br#"{"always_run":true}"#).unwrap();
         assert_eq!(old.vita_cap_30, None);

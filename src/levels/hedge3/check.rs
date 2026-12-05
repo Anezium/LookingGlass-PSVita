@@ -422,6 +422,49 @@ fn top(o: &motion::Object) -> Result<Vec3> {
     }
     anyhow::bail!("No clear rider on {}", o.name)
 }
+#[cfg(test)]
+#[test]
+fn paired_stock_crushers_restore_each_descent_and_keep_independent_block_deadlines() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/hedge3.bsp")?)?;
+    let pair = || -> Result<Labyrinth> {
+        let mut t = Labyrinth::load(&map)?;
+        t.objects.retain(|o| matches!(o.name.as_str(), "pendulum01" | "pendulum02"));
+        t.saved.machines = vec![Mechanism::default(); 2];
+        Ok(t)
+    };
+    for (time, falling) in [(0.4, "pendulum02"), (4.4, "pendulum01")] {
+        let mut t = pair()?;
+        for m in &mut t.saved.machines { m.time = time; }
+        t.rebuild();
+        let k = t.index(falling);
+        let o = &t.objects[k];
+        let feet = o.pose.translation - Vec3::Z * (151. + PLAYER_HALF.z * 2. + 0.1);
+        let mut p = Player::new(feet);
+        let mut w = World::fixture(&[(feet - vec3(80., 80., 20.), feet + vec3(80., 80., -0.04))]);
+        t.advance(FIXED_DT, &map, &mut w, &mut p, &[])?;
+        assert!(t.saved.crush);
+        assert_eq!(t.saved.machines[k].time, time);
+        assert!(t.saved.machines[1 - k].time > time);
+        assert_eq!(p.feet, feet);
+        t.saved.crush = false;
+        let mut restored = pair()?;
+        restored.restore(&t.snapshot(), &map)?;
+        let mut q = p.clone();
+        let mut other_world = World::fixture(&[(feet - vec3(80., 80., 20.), feet + vec3(80., 80., -0.04))]);
+        for tick in 1..=64 {
+            restored.advance(FIXED_DT, &map, &mut other_world, &mut q, &[])?;
+            t.advance(FIXED_DT, &map, &mut w, &mut p, &[])?;
+            assert_eq!(restored.snapshot(), t.snapshot());
+            assert_eq!(q.feet, p.feet);
+            assert_eq!(std::mem::take(&mut t.saved.crush), tick == 60);
+            restored.saved.crush = false;
+        }
+    }
+    Ok(())
+}
+
 fn contact_checks(map: &Bsp) -> Result<()> {
     for name in ["lavagear", "ridegear01", "ridegear02", "ridegear03", "sink"] {
         let mut t = isolated(map, name)?;

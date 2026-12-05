@@ -1,6 +1,6 @@
 //! Continuous movement and combat through both Fortress of Doors visits.
 use crate::{assets::Assets, interaction::Interactions, movement::Controls, route::Route};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 /// Plan and walk to `goal`, then deal with whatever woke up on the way.
 fn go(r: &mut Route, goal: Vec3) -> Result<()> {
@@ -23,19 +23,90 @@ fn enter_portal(r: &mut Route) -> Result<()> {
     ensure!(r.teleports == before + 1, "Fortress portal was not reached");
     Ok(())
 }
+/// Choose the launch point against the swinging school window. The route
+/// samples ordinary run/jump inputs with a copy of Alice at her current feet;
+/// the real trigger and moving school still decide whether the jump succeeds.
+fn school_window(r: &mut Route) -> Result<()> {
+    use crate::collision::{Collider, PLAYER_CENTER, PLAYER_HALF};
+    let entity = r
+        .map
+        .entities
+        .iter()
+        .find(|e| e.get("targetname").is_some_and(|s| s == "s1_changelevel"))
+        .ok_or_else(|| anyhow::anyhow!("Missing school window trigger"))?;
+    let base = entity
+        .get("origin")
+        .and_then(|s| crate::interaction::vector(s))
+        .context("Invalid school window origin")?;
+    let model: usize = entity
+        .get("model")
+        .and_then(|s| s.strip_prefix('*'))
+        .context("School window has no inline brush")?
+        .parse()?;
+    for _ in 0..96 {
+        let (goal, rotation) = r
+            .interactions
+            .fortress
+            .as_ref()
+            .unwrap()
+            .trigger_pose("s1_changelevel", base)
+            .unwrap();
+        let window = Collider::model(&r.map, model, goal, rotation, false)?;
+        let wish = (goal - r.player.feet).truncate().normalize_or_zero();
+        let input = |jump| Controls {
+            wish,
+            run: true,
+            jump,
+            ..Default::default()
+        };
+        let mut best = None;
+        for launch in (0..60).step_by(2) {
+            let mut probe = r.player.clone();
+            for frame in 0..150 {
+                let before = probe.feet;
+                probe.tick(&r.world, input(frame == launch));
+                if probe.feet.z < 360. {
+                    break;
+                }
+                if window.touches(
+                    before + PLAYER_CENTER,
+                    probe.feet + PLAYER_CENTER,
+                    PLAYER_HALF,
+                ) {
+                    let distance = (probe.feet + PLAYER_CENTER).distance_squared(goal);
+                    if best.is_none_or(|(_, score)| distance < score) {
+                        best = Some((launch, distance));
+                    }
+                }
+            }
+        }
+        if let Some((launch, _)) = best {
+            for frame in 0..160 {
+                r.tick(input(frame == launch))?;
+                if r.exited() {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!(
+                "School jump missed from predicted launch {launch} toward {goal:?} at {:?}",
+                r.player.feet
+            );
+        }
+        for _ in 0..15 {
+            r.tick(Controls::default())?;
+        }
+    }
+    anyhow::bail!(
+        "No swept approach to moving school window at {:?}",
+        r.player.feet
+    )
+}
+
 fn finish_exit(r: &mut Route) -> Result<()> {
     let approach = r.player.feet;
     let mut last_launch = None;
-    let mut goal = Vec3::ZERO;
+    let goal = vec3(-360., -2680., 132.);
     for t in 0..600 {
-        let f = r.interactions.fortress.as_ref().unwrap();
-        goal = if f.state.returning {
-            f.trigger_pose("s1_changelevel", vec3(-3872., 3598., 488.))
-                .unwrap()
-                .0
-        } else {
-            vec3(-360., -2680., 132.)
-        };
         let before = (r.ticks, r.player.feet, r.player.jumps);
         r.tick(Controls {
             wish: (goal - r.player.feet).truncate().normalize_or_zero(),
@@ -184,7 +255,7 @@ pub fn drive_return(r: &mut Route) -> Result<()> {
     go(r, vec3(-3810.0, 3850.0, 407.0))?;
     go(r, vec3(-3840.0, 3788.0, 452.0))?;
     r.walk_xy(vec2(-3840., 3788.))?;
-    finish_exit(r)?;
+    school_window(r)?;
     ensure!(
         r.transition == Some(("skool1".into(), Some("skool1_start1".into()))) && r.teleports == 0,
         "Fortress return did not reach school"

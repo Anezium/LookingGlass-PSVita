@@ -110,6 +110,65 @@ pub(crate) mod timeline {
         }
     }
 
+    /// A script may wait a fixed time, then waitfor a particular moving brush.
+    /// Completion is acknowledged only after the pusher commits its trial pose.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct MoveWait {
+        events: Timeline<bool>,
+        token: Token,
+        due: bool,
+        done: bool,
+    }
+
+    impl MoveWait {
+        pub(crate) fn new(owner: u16, due: u64) -> Self {
+            let mut events = Timeline::new(owner);
+            let token = events.token();
+            events.post(due, false);
+            events.wait_for(token, true);
+            Self {
+                events,
+                token,
+                due: false,
+                done: false,
+            }
+        }
+
+        pub(crate) fn advance(&mut self, now: u64, committed: bool) -> bool {
+            if committed && !self.done {
+                self.events.complete(self.token, now);
+            }
+            while let Some(completion) = self.events.pop_ready(now) {
+                if completion {
+                    self.done = true;
+                } else {
+                    self.due = true;
+                }
+            }
+            self.due && self.done
+        }
+
+        pub(crate) fn validate(&self, owner: u16) -> anyhow::Result<()> {
+            self.events.validate(owner, 2)?;
+            anyhow::ensure!(
+                self.token.owner == owner
+                    && self.token.sequence > 0
+                    && self.token.sequence <= self.events.sequence
+                    && self.events.pending.iter().filter(|e| e.event).count()
+                        == usize::from(!self.done)
+                    && self.events.pending.iter().filter(|e| !e.event).count()
+                        == usize::from(!self.due)
+                    && self.events.pending.iter().all(|e| if e.event {
+                        e.waiting == Some(self.token)
+                    } else {
+                        e.ready.is_some()
+                    }),
+                "Invalid saved move waiter"
+            );
+            Ok(())
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn stable_due_order_move_acknowledgement_cancellation_and_restore() {

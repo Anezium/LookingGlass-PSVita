@@ -33,6 +33,24 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(0.5)?;
     println!("Pandemonium normal start {:?}", r.player.feet);
     r.walk(vec3(-3400., 2190., -32.), false)?;
+    let target = vec2(-3552., 2032.);
+    let launch = if r.player.uses_retail_motion() {
+        // The narrow vine must intersect the upright body while the player is
+        // still above its lower end. Check running takeoff on the actual lip.
+        (0..100).find(|&launch| {
+            let mut probe = r.player.clone();
+            for frame in 0..200 {
+                let wish = (target - probe.feet.truncate()).normalize_or_zero();
+                if let Some(rope) = probe.swings.available(&r.world, &probe, wish, true) {
+                    if probe.swings.mount(&r.world, rope, &mut probe.feet).is_some() { return true; }
+                }
+                probe.tick(&r.world, crate::movement::Controls { wish, run: true,
+                    jump: frame == launch, ..Default::default() });
+                if probe.feet.z < -180. { break; }
+            }
+            false
+        }).ok_or_else(|| anyhow::anyhow!("No running takeoff reaches the first Pandemonium rope from {:?}", r.player.feet))?
+    } else { 0 };
     for tick in 0..400 {
         let can_grab = r
             .interactions
@@ -41,11 +59,11 @@ pub fn drive(r: &mut Route) -> Result<()> {
             .unwrap()
             .prompt(&r.world, r.player.eye())
             .is_some();
-        r.use_pressed = can_grab;
+        r.use_pressed = can_grab && !r.player.uses_retail_motion();
         r.tick(crate::movement::Controls {
-            wish: (vec2(-3552., 2032.) - r.player.feet.truncate()).normalize_or_zero(),
+            wish: (target - r.player.feet.truncate()).normalize_or_zero(),
             run: true,
-            jump: tick == 0,
+            jump: tick == launch,
             ..Default::default()
         })?;
         if r.interactions.pandemonium.as_ref().unwrap().controlled() {

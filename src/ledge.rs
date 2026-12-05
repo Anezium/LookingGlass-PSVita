@@ -10,6 +10,15 @@ use serde::{Deserialize, Serialize};
 
 pub const PULL_TIME: f32 = 2.35;
 const HAND_HEIGHT: f32 = 60.875;
+// First hanging pose of tag_weapon and tag_ball_linked, in Alice's local axes.
+const HANDS: [(f32, f32, f32); 2] = [(14.931, -8.244, 60.924), (15.160, 7.733, 60.827)];
+const PULL_FORWARD: f32 = 27.433;
+const PULL_UP: f32 = 64.378;
+
+pub(crate) fn short_climb_time(height: f32) -> Option<f32> {
+    [(31. ..=36., 1.25), (40. ..=52., 1.65), (60. ..=68., 2.25)]
+        .into_iter().find(|(band, _)| band.contains(&height)).map(|(_, time)| time)
+}
 const SHIMMY_TIME: f32 = 0.8;
 
 fn shimmy_step(side: f32) -> f32 {
@@ -26,6 +35,8 @@ pub struct Hang {
     pub pulling: bool,
     pub side: f32,
     forward_held: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retail: bool,
 }
 
 fn clear(world: &World, from: Vec3, to: Vec3) -> bool {
@@ -35,7 +46,7 @@ fn clear(world: &World, from: Vec3, to: Vec3) -> bool {
 
 /// Require both hands on a near-horizontal static lip. Dynamic bodies still
 /// participate in all clearance sweeps, but cannot become a hanging support.
-fn contact(world: &World, feet: Vec3, direction: Vec2) -> Option<f32> {
+fn hand_contacts(world: &World, feet: Vec3, direction: Vec2) -> Option<[f32; 2]> {
     let f = direction.extend(0.);
     let side = vec3(-direction.y, direction.x, 0.);
     let wall = world.body_trace(feet, feet + f * 16.);
@@ -54,7 +65,7 @@ fn contact(world: &World, feet: Vec3, direction: Vec2) -> Option<f32> {
         .truncate()
         .dot(direction.abs())
         - 15.;
-    for (i, (reach, lateral)) in [(14.931, -8.244), (15.160, 7.733)].into_iter().enumerate() {
+    for (i, (reach, lateral, _)) in HANDS.into_iter().enumerate() {
         let mut top = None;
         for extra in [0., 8., 16.] {
             let hand = feet + f * (reach + diagonal + extra) + side * lateral;
@@ -81,7 +92,11 @@ fn contact(world: &World, feet: Vec3, direction: Vec2) -> Option<f32> {
     (heights[0] - heights[1])
         .abs()
         .le(&5.)
-        .then_some(heights[0].max(heights[1]))
+        .then_some(heights)
+}
+
+fn contact(world: &World, feet: Vec3, direction: Vec2) -> Option<f32> {
+    hand_contacts(world, feet, direction).map(|[a, b]| a.max(b))
 }
 
 impl Hang {
@@ -93,6 +108,13 @@ impl Hang {
         direction: Vec2,
         input: Controls,
     ) -> Option<Self> {
+        Self::catch_profile(world, before, feet, velocity, direction, input, false, false)
+    }
+
+    pub(crate) fn catch_profile(
+        world: &World, before: Vec3, feet: Vec3, velocity: Vec3, direction: Vec2,
+        input: Controls, retail: bool, supported: bool,
+    ) -> Option<Self> {
         if velocity.z < -500. || direction.length_squared() < 0.1 {
             return None;
         }
@@ -103,10 +125,18 @@ impl Hang {
             // approach. The full-body and two-hand clearance checks still apply.
             forward = -wall.normal.truncate().normalize();
         }
-        let top = contact(world, feet, forward)?;
+        let heights = hand_contacts(world, feet, forward)?;
+        let top = heights[0].max(heights[1]);
         let low = before.z.min(feet.z) + HAND_HEIGHT - 5.;
         let high = before.z.max(feet.z) + HAND_HEIGHT + 5.;
-        if !(low..=high).contains(&top) {
+        let reachable = if supported {
+            heights.into_iter().all(|z| (z - feet.z - 128.).abs() < 1.1)
+        } else if retail {
+            heights.into_iter().zip(HANDS).all(|(z, (_, _, hand))| {
+                (before.z.min(feet.z) + hand - 5. ..=before.z.max(feet.z) + hand).contains(&z)
+            })
+        } else { (low..=high).contains(&top) };
+        if !reachable {
             return None;
         }
         let start = vec3(feet.x, feet.y, top - HAND_HEIGHT);
@@ -119,6 +149,7 @@ impl Hang {
             forward,
             elapsed: 0.,
             pulling: false,
+            retail,
             side: 0.,
             forward_held: input.wish.dot(forward) > 0.25,
         })
@@ -155,9 +186,11 @@ impl Hang {
         feet.distance(expected) < 0.1
     }
     fn destination(&self, world: &World) -> Option<(Vec3, Vec3)> {
-        let raised = vec3(self.start.x, self.start.y, self.top + 0.125);
-        let end = raised + self.forward.extend(0.) * 28.;
-        let floor = world.ledge_pull_probe(end, end - Vec3::Z * 2.);
+        let rise = if self.retail { PULL_UP } else { HAND_HEIGHT + 0.125 };
+        let reach = if self.retail { PULL_FORWARD } else { 28. };
+        let raised = self.start + Vec3::Z * rise;
+        let end = raised + self.forward.extend(0.) * reach;
+        let floor = world.ledge_pull_probe(end, end - Vec3::Z * (rise - HAND_HEIGHT + 2.));
         if clear(world, self.start, raised)
             && clear(world, raised, end)
             && !floor.start_solid
@@ -171,7 +204,7 @@ impl Hang {
         // The hands sample the lip, whereas the whole body lands farther inland.
         // Pool's rock shelves rise across that footprint. Find their actual
         // support height, then clear the entire rise and crossing before moving.
-        for reach in [28., 20.] {
+        for reach in [reach, 20.] {
             let high =
                 vec3(self.start.x, self.start.y, self.top + 24.) + self.forward.extend(0.) * reach;
             let low = high - Vec3::Z * 42.;
@@ -666,6 +699,26 @@ mod tests {
             assert!(dropped.ledge.is_none());
         }
     }
+    #[test]
+    fn supported_tag_band_short_climbs_and_signed_pull_travel() {
+        let input = Controls { use_pressed: true, wish: -Vec2::X, ..Default::default() };
+        for (height, accepted) in [(126.8, false), (127., true), (128., true), (129., true), (129.2, false)] {
+            let w = World::fixture(&[(vec3(-200., -100., -10.), vec3(-16., 100., height)),
+                (vec3(-200., -200., -20.), vec3(200., 200., -0.03))]);
+            let mut p = Player::retail(Vec3::ZERO);
+            p.tick(&w, input);
+            assert_eq!(p.ledge.is_some(), accepted, "lip at {height}");
+            if let Some(h) = p.ledge {
+                let (_, end) = h.destination(&w).unwrap();
+                assert!((end - h.start).abs_diff_eq(vec3(-27.433, 0., 64.378), 0.001));
+            }
+        }
+        for (height, time) in [(30., None), (31., Some(1.25)), (36., Some(1.25)), (37., None),
+            (40., Some(1.65)), (52., Some(1.65)), (53., None), (60., Some(2.25)), (68., Some(2.25)), (69., None)] {
+            assert_eq!(short_climb_time(height), time);
+        }
+    }
+
     #[test]
     fn rejects_one_hand_fast_fall_ceiling_and_blocked_pullup() {
         let w = world();

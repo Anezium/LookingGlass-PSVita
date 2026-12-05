@@ -80,6 +80,241 @@ pub(crate) fn nearest_available<'a>(
         .map(|(r, _)| r)
 }
 
+const GRIP_HEIGHT: f32 = 72.;
+const ANGLE_LIMIT: f32 = 1.5;
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Swing {
+    angle: Vec2,
+    rate: Vec2,
+    span: f32,
+}
+
+impl Swing {
+    fn direction(&self) -> Vec3 {
+        vec3(self.angle.x.sin(), self.angle.y.sin(), -1.).normalize()
+    }
+
+    fn advance(&mut self, feedback: Vec2, attached: bool, dt: f32) {
+        // Angular increments and damping are per 20 Hz think. Both controllers
+        // integrate the same fractions of that think on their physics slices.
+        let ticks = 20. * dt;
+        let sine = vec2(self.angle.x.sin(), self.angle.y.sin());
+        self.rate += (feedback - sine * (40. / self.span.max(1.))) * ticks;
+        self.rate *= (if attached { 0.99_f32 } else { 0.95_f32 }).powf(ticks);
+        self.angle = (self.angle + self.rate * ticks)
+            .clamp(Vec2::splat(-ANGLE_LIMIT), Vec2::splat(ANGLE_LIMIT));
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Swings {
+    held: Option<crate::entity::Id>,
+    ropes: std::collections::BTreeMap<crate::entity::Id, Swing>,
+}
+
+impl Swings {
+    pub(crate) fn empty(&self) -> bool {
+        self.ropes.is_empty()
+    }
+    pub(crate) fn owner(&self) -> Option<crate::entity::Id> {
+        self.held
+    }
+    pub(crate) fn held(&self, id: crate::entity::Id) -> bool {
+        self.held == Some(id)
+    }
+    pub(crate) fn hand(&self, feet: Vec3) -> Vec3 {
+        feet + Vec3::Z
+            * if self.held.is_some() {
+                GRIP_HEIGHT
+            } else {
+                40.
+            }
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ropes.len() <= 128
+                && self.held.is_none_or(|id| self.ropes.contains_key(&id))
+                && self.ropes.values().all(|s| s.angle.is_finite()
+                    && s.angle.abs().max_element() <= ANGLE_LIMIT
+                    && s.rate.is_finite()
+                    && (1. ..=10000.).contains(&s.span)),
+            "Invalid saved rope angles"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_world(
+        &self,
+        world: &World,
+        p: &crate::movement::Player,
+    ) -> anyhow::Result<()> {
+        for (&id, s) in &self.ropes {
+            let r = world
+                .traversal
+                .ropes
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| anyhow::anyhow!("Saved swing has no map rope"))?;
+            anyhow::ensure!(s.span <= r.length, "Saved swing exceeds rope length");
+            if self.held(id) {
+                anyhow::ensure!(
+                    p.script_motion == 1
+                        && (world.traversal.managed_ropes
+                            || p.rope
+                                .as_ref()
+                                .is_some_and(|g| g.id == id && (g.length - s.span).abs() < 0.01))
+                        && p.rope_hand().distance(r.anchor + s.direction() * s.span) < 0.1,
+                    "Saved swing disagrees with player grip"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rotation(&self, id: crate::entity::Id) -> Quat {
+        self.ropes.get(&id).map_or(Quat::IDENTITY, |s| {
+            Quat::from_rotation_arc(-Vec3::Z, s.direction())
+        })
+    }
+
+    fn direction(&self, id: crate::entity::Id) -> Vec3 {
+        self.ropes.get(&id).map_or(-Vec3::Z, Swing::direction)
+    }
+
+    pub(crate) fn available<'a>(
+        &self,
+        world: &'a World,
+        player: &crate::movement::Player,
+        facing: Vec2,
+        managed: bool,
+    ) -> Option<&'a Rope> {
+        if self.held.is_some()
+            || player.rope.is_some()
+            || player.grip_impaired
+            || world.traversal.managed_ropes != managed
+        {
+            return None;
+        }
+        world
+            .traversal
+            .ropes
+            .iter()
+            .filter(|r| r.enabled && r.length >= 32. && !player.rope_locked(r.id))
+            .filter_map(|r| {
+                let (min, max) = *world.traversal.rope_bounds.get(&r.id)?;
+                let dir = self.direction(r.id);
+                let center = player.feet + crate::collision::PLAYER_CENTER;
+                let half = crate::collision::PLAYER_HALF;
+                let bottom = r.anchor + dir * r.length;
+                if player.feet.z > r.anchor.z || center.z + half.z < bottom.z {
+                    return None;
+                }
+                let span = ((center.z - r.anchor.z) / dir.z).clamp(0., r.length);
+                let axis = r.anchor + dir * span;
+                let bearing = (axis - center).truncate();
+                let local = -bearing;
+                if !local.cmpge(min - half.truncate()).all()
+                    || !local.cmple(max + half.truncate()).all()
+                    || facing.dot(bearing.normalize_or_zero()) <= 0.6
+                {
+                    return None;
+                }
+                let trace = world.sweep(center, axis, Vec3::splat(0.5));
+                (!trace.start_solid && trace.fraction >= 1.)
+                    .then_some((r, bearing.length_squared()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(r, _)| r)
+    }
+
+    pub(crate) fn mount(&mut self, world: &World, r: &Rope, feet: &mut Vec3) -> Option<f32> {
+        let span = (r.anchor.z - (feet.z + GRIP_HEIGHT)).clamp(32., r.length);
+        let target = r.anchor + self.direction(r.id) * span - Vec3::Z * GRIP_HEIGHT;
+        let tr = world.body_trace(*feet, target);
+        if tr.start_solid || tr.fraction < 1. || !world.body_clear(target) {
+            return None;
+        }
+        self.ropes.entry(r.id).or_default().span = span;
+        self.held = Some(r.id);
+        *feet = target;
+        Some(span)
+    }
+
+    pub(crate) fn release(&mut self, id: crate::entity::Id, launch: Option<Vec2>) {
+        if self.held(id) {
+            if let Some(forward) = launch {
+                let swing = self.ropes.get_mut(&id).unwrap();
+                swing.rate -= forward * (100. / (20. * swing.span));
+            }
+            self.held = None;
+        }
+    }
+
+    pub(crate) fn free_step(&mut self, world: &World, dt: f32) {
+        self.ropes.retain(|id, swing| {
+            let Some(r) = world.traversal.ropes.iter().find(|r| r.id == *id) else {
+                return false;
+            };
+            if self.held == Some(*id) {
+                return true;
+            }
+            let old = swing.angle;
+            let from = r.anchor + swing.direction() * r.length;
+            swing.advance(Vec2::ZERO, false, dt);
+            let to = r.anchor + swing.direction() * r.length;
+            let hit = world.sweep(from, to, Vec3::splat(0.5));
+            if hit.start_solid || hit.fraction < 1. {
+                swing.angle = old;
+                swing.rate *= -0.5;
+            }
+            swing.angle.length_squared() + swing.rate.length_squared() > 1e-10
+        });
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        world: &World,
+        r: &Rope,
+        feet: &mut Vec3,
+        span: &mut f32,
+        velocity: &mut Vec3,
+        input: crate::movement::Controls,
+        dt: f32,
+    ) {
+        let swing = self
+            .ropes
+            .get_mut(&r.id)
+            .expect("held rope has saved angles");
+        let center = r.anchor - Vec3::Z * GRIP_HEIGHT;
+        let climb = if input.rise < 0. { 45.15 } else { 38.565 };
+        let next = (*span - climb * input.rise * dt).clamp(32., r.length);
+        let target = center + swing.direction() * next;
+        let tr = world.body_trace(*feet, target);
+        if !tr.start_solid && tr.fraction == 1. && world.body_clear(target) {
+            *span = next;
+            swing.span = next;
+            *feet = target;
+        }
+        let old = swing.angle;
+        let drive = velocity.truncate() + input.wish * 100.;
+        let cos = vec2(old.x.cos(), old.y.cos());
+        let feedback = (0.2 * cos * drive / *span).clamp(Vec2::splat(-0.017), Vec2::splat(0.017));
+        swing.advance(feedback, true, dt);
+        let target = center + swing.direction() * *span;
+        let hit = world.body_trace(*feet, target);
+        if hit.start_solid || hit.fraction < 1. || !world.body_clear(target) {
+            swing.angle = old;
+            swing.rate *= -0.5;
+            *velocity *= -0.5;
+        } else {
+            *velocity = (target - *feet) / dt;
+            *feet = target;
+        }
+    }
+}
+
 /// The checked Cartesian pendulum already carries tangential swing velocity.
 pub(crate) fn jump_off(velocity: &mut Vec3, facing: f32) {
     let (sin, cos) = facing.sin_cos();
@@ -341,6 +576,79 @@ impl Strand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retail_garden_vine_uses_model_touch_and_retains_grip_after_reload() -> anyhow::Result<()> {
+        use crate::movement::{Controls, Player};
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/garden1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let r = world.traversal.ropes.iter().find(|r| r.model == 50).unwrap();
+        let id = r.id;
+        let anchor = r.anchor;
+        let feet = anchor - vec3(32., 0., 300. + GRIP_HEIGHT);
+        let mut p = Player::retail(feet);
+        assert!(p.swings.available(&world, &p, vec2(0.6, 0.8), false).is_none());
+        assert_eq!(p.swings.available(&world, &p, Vec2::X, false).unwrap().id, id);
+        p.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        assert!(p.swings.held(id));
+        assert_eq!(p.rope.as_ref().unwrap().length, 300.);
+        assert_eq!(p.rope_hand().z, p.feet.z + 72.);
+        let mut saved: Player = serde_json::from_value(serde_json::to_value(&p)?)?;
+        saved.validate_save()?;
+        saved.validate_world(&world)?;
+        let roof = p.feet + Vec3::Z * 66.;
+        world.set_dynamic(vec![crate::collision::Collider::box_bounds(roof - vec3(200., 200., 0.), roof + vec3(200., 200., 8.))]);
+        for _ in 0..50 {
+            let input = Controls { rise: 1., wish: Vec2::Y, ..Default::default() };
+            p.tick(&world, input);
+            saved.tick(&world, input);
+            assert_eq!(p.feet, saved.feet);
+            assert!(world.body_clear(p.feet) && p.feet.z <= roof.z - 64.);
+        }
+        p.grip_impaired = true;
+        p.tick(&world, Controls::default());
+        assert!(p.rope.is_none() && p.rope_locked(id));
+        Ok(())
+    }
+
+    #[test]
+    fn angular_damping_and_limits_use_the_simulation_clock() {
+        for (attached, damping) in [(true, 0.99), (false, 0.95)] {
+            let mut s = Swing { angle: Vec2::ZERO, rate: vec2(2., -2.), span: 300. };
+            s.advance(Vec2::ZERO, attached, 0.05);
+            assert_eq!(s.rate, vec2(2., -2.) * damping);
+            assert_eq!(s.angle, vec2(1.5, -1.5));
+        }
+    }
+
+    #[test]
+    fn blocked_swing_rebounds_without_moving_the_grip_or_free_tip_through_the_wall() {
+        let mut world = World::fixture(&[(vec3(16., -64., -64.), vec3(30., 64., 320.))]);
+        let id = crate::entity::Id(1);
+        world.traversal.ropes.push(Rope {
+            id, model: 1, enabled: true, origin: Vec3::Z * 150.,
+            anchor: Vec3::Z * 300., length: 300.,
+        });
+        let r = &world.traversal.ropes[0];
+        let start = Vec3::Z * 100.;
+        let mut feet = start;
+        let mut swings = Swings::default();
+        let mut span = swings.mount(&world, r, &mut feet).unwrap();
+        swings.ropes.get_mut(&id).unwrap().rate = Vec2::X;
+        let mut velocity = Vec3::ZERO;
+        swings.step(&world, r, &mut feet, &mut span, &mut velocity, Default::default(), 0.05);
+        assert_eq!(feet, start);
+        assert_eq!(swings.ropes[&id].angle, Vec2::ZERO);
+        assert_eq!(swings.ropes[&id].rate, Vec2::X * (0.99 * -0.5));
+
+        swings.release(id, None);
+        swings.ropes.get_mut(&id).unwrap().rate = Vec2::X;
+        swings.free_step(&world, 0.05);
+        assert_eq!(swings.ropes[&id].angle, Vec2::ZERO);
+        assert_eq!(swings.ropes[&id].rate, Vec2::X * (0.95 * -0.5));
+    }
+
     #[test]
     fn particles_slide_along_contacts_and_keep_tangential_inertia() {
         let world = World::fixture(&[

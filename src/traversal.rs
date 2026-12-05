@@ -39,6 +39,8 @@ pub struct Traversal {
     /// Reviewed map-owned forces for live actors; empty in visits without a binding.
     pub actor_pushes: Vec<Push>,
     pub ropes: Vec<Rope>,
+    /// Authored local XY touch bounds, keyed by stable BSP entity identity.
+    pub(crate) rope_bounds: std::collections::BTreeMap<Id, (Vec2, Vec2)>,
     pub managed_ropes: bool,
 }
 /// Relative deadlines for the one simulated player. Each source is accepted
@@ -111,6 +113,7 @@ impl Traversal {
                 .and_then(|s| vector(s))
                 .unwrap_or(Vec3::ZERO);
             if class == "func_rope" {
+                out.rope_bounds.insert(Id(index), (m.min.truncate(), m.max.truncate()));
                 out.ropes.push(Rope {
                     id: Id(index),
                     model,
@@ -269,10 +272,10 @@ impl Traversal {
                 let rotation = if player.rope.as_ref().is_some_and(|g| g.id == r.id) {
                     Quat::from_rotation_arc(
                         -Vec3::Z,
-                        (player.feet + Vec3::Z * 40. - r.anchor).normalize_or_zero(),
+                        (player.rope_hand() - r.anchor).normalize_or_zero(),
                     )
                 } else {
-                    Quat::IDENTITY
+                    player.swings.rotation(r.id)
                 };
                 (
                     r.model,
