@@ -92,6 +92,63 @@ fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -
     Some(eye.lerp(end, fraction * 0.9))
 }
 
+const CROSSHAIR_MAXSCALE: f32 = 8.;
+
+fn crosshair_scale(distance: f32) -> f32 {
+    // Bounded presentation scale. F 100b0925 uses 1 / 8192 on a
+    // separate debug/player crosshair path, not on the target emitter itself.
+    (distance * (CROSSHAIR_MAXSCALE / 8192.)).min(1.)
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Marker {
+    origin: Vec3,
+    direction: Vec3,
+    scale: f32,
+    orbit: Option<(usize, f32)>,
+    red: bool,
+}
+
+impl Marker {
+    fn resolve(ctx: &combat::Context<'_>, sight: &Sight, rule: Rule) -> Option<Self> {
+        let direction = sight.direction.try_normalize()?;
+        let origin = endpoint(ctx, sight.eye, direction, rule)?;
+        // Kind 2 uses paired target markers when a candidate is available.
+        // Kind 3 first applies the tighter mallet facing test (cosine .95).
+        let orbit = match rule.kind {
+            2 | 3 => ctx.targets.iter().copied().filter_map(|t| {
+                let offset = t.center - sight.eye;
+                let distance = offset.length();
+                let alignment = direction.dot(offset.try_normalize()?);
+                let gate = if rule.kind == 3 { 0.95 } else { std::f32::consts::FRAC_1_SQRT_2 };
+                (crate::weapons::enemy_candidate(&t)
+                    && (rule.min_range..=rule.range.min(2048.)).contains(&distance)
+                    && alignment >= gate
+                    && crate::weapons::trace_candidate(ctx, sight.eye, t))
+                    .then_some((t, alignment))
+            }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.id.cmp(&a.0.id))),
+            _ => None,
+        };
+        let (origin, orbit) = orbit.map_or((origin, None), |(t, _)| {
+            (t.center, Some((t.id, t.half.x.max(t.half.y))))
+        });
+        Some(Self { origin, direction, scale: crosshair_scale(sight.eye.distance(origin)), orbit, red: rule.kind == 4 })
+    }
+
+    fn pose(self, clock: f32, opposite: bool) -> crate::skeletal::Transform {
+        let offset = self.orbit.map_or(Vec3::ZERO, |(_, radius)| {
+            let (sin, cos) = (clock * 8.).sin_cos();
+            let sign = if opposite { -1. } else { 1. };
+            vec3(sin, cos, 0.) * (radius * sign)
+        });
+        crate::skeletal::Transform {
+            translation: self.origin + offset,
+            rotation: Quat::from_rotation_arc(Vec3::X, self.direction),
+        }
+    }
+}
+
 pub struct Sight {
     pub eye: Vec3,
     pub direction: Vec3,
@@ -100,7 +157,7 @@ pub struct Sight {
     pub alternate: bool,
 }
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub(crate) struct Input { generation:u64, scene_visit:u64, point:Option<(usize,Rule,Vec3)> }
+pub(crate) struct Input { generation:u64, scene_visit:u64, point:Option<(usize,Marker)> }
 
 impl Input {
     pub(crate) fn capture(
@@ -112,17 +169,17 @@ impl Input {
     ) -> Self {
         let point = sight.weapon.and_then(|weapon| {
             let rule = rules.get(weapon)?.for_mode(sight.alternate);
-            Some((weapon, rule, endpoint(ctx, sight.eye, sight.direction, rule)?))
+            Some((weapon, Marker::resolve(ctx, &sight, rule)?))
         });
         Self { generation, scene_visit, point }
     }
 }
 pub struct Pointer {
     visit:crate::render_snapshot::RenderVisit,
-    effect: Attached,
+    effects: [Attached; 2],
     rules: Arc<[Rule]>,
     age: f32,
-    previous: Option<(usize, Vec3)>,
+    previous: Option<(usize, Marker)>,
 }
 impl Pointer {
     pub fn load(assets: &mut Assets) -> Result<Self> {
@@ -133,14 +190,11 @@ impl Pointer {
             ))?);
         }
         let materials = crate::texture::read_materials(assets)?;
-        let mut effect = Attached::load(assets, "fx_emitter_target", &materials)?
+        let effect = Attached::load(assets, "fx_emitter_target", &materials)?
             .context("Missing aim marker emitters")?;
-        // Overlapping additive births otherwise turn this sight into a large,
-        // saturated flare. Keep the local artwork as a subdued aiming point.
-        effect.attenuate(0.1);
         Ok(Self {
-            visit:Default::default(),
-            effect,
+            visit: Default::default(),
+            effects: [effect.fork(), effect],
             rules: rules.into(),
             age: 0.,
             previous: None,
@@ -166,39 +220,34 @@ impl Pointer {
         Input::capture(&self.rules, ctx, sight, self.visit.id(), scene_visit)
     }
     pub(crate) fn valid_input(&self,input:&Input,scene_visit:u64)->bool {
-        input.generation==self.visit.id() && input.scene_visit==scene_visit && input.point.as_ref().is_none_or(|(slot,_,_)|*slot<self.rules.len())
+        input.generation==self.visit.id() && input.scene_visit==scene_visit && input.point.as_ref().is_none_or(|(slot,_)|*slot<self.rules.len())
     }
     pub(crate) fn draw_input(&mut self,input:&Input,scene_visit:u64,dt:f32,camera:Vec3,atmosphere:&Atmosphere) {
         assert!(self.valid_input(input,scene_visit));
         let point=input.point;
-        let Some((weapon, rule, position)) = point else {
+        let Some((weapon, marker)) = point else {
             self.previous = None;
             self.age = 0.;
             return;
         };
-        // Do not leave a trail at the previous map, after a teleport, or when
-        // swapping to another marker type. Ordinary small aim motion keeps it.
-        if self
-            .previous
-            .is_none_or(|(w, p)| w != weapon || p.distance(position) > 256.)
-        {
-            self.effect = self.effect.fork();
+        if self.previous.is_none_or(|(w, old)| {
+            w != weapon || old.red != marker.red || old.orbit.map(|t| t.0) != marker.orbit.map(|t| t.0)
+                || old.origin.distance(marker.origin) > 256.
+        }) {
+            self.effects = self.effects.each_ref().map(Attached::fork);
             self.age = 0.;
         }
-        self.previous = Some((weapon, position));
+        self.previous = Some((weapon, marker));
         self.age += dt.clamp(0., 0.1);
-        let color = if rule.kind == 4 { "red" } else { "blue" };
-        self.effect.draw(
-            self.age,
-            0.2,
-            |_, _| crate::skeletal::Transform {
-                translation: position,
-                rotation: Quat::IDENTITY,
-            },
-            |name, _, _| name == color,
-            camera,
-            atmosphere,
-        );
+        let color = if marker.red { "red" } else { "blue" };
+        let count = if marker.orbit.is_some() { 2 } else { 1 };
+        for (i, effect) in self.effects[..count].iter_mut().enumerate() {
+            effect.draw(
+                self.age, marker.scale, |at, _| marker.pose(at, i != 0),
+                |name, _, _| name == color, camera, atmosphere,
+            );
+        }
+
     }
 }
 
@@ -350,6 +399,25 @@ mod tests {
         assert_eq!(Rule::read("").unwrap().kind, 1);
         assert!(Rule::read("maxrange NaN").is_err());
     }
+    #[test]
+    fn trace_and_paired_target_reticles_have_distinct_poses() {
+        let world = World::fixture(&[]);
+        let targets = [combat::Target { id: 2, center: vec3(400., 160., 0.), half: Vec3::splat(18.) }];
+        let ctx = combat::Context { world: &world, targets: &targets };
+        let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false };
+        let base = Rule::read("").unwrap();
+        let marker = |kind| Marker::resolve(&ctx, &sight, Rule { kind, ..base }).unwrap();
+        assert_eq!(marker(1).origin, Vec3::X * 900.);
+        assert!(marker(4).red);
+        assert!(marker(3).orbit.is_none());
+        let pair = marker(2);
+        assert_eq!(pair.orbit, Some((2, 18.)));
+        assert_eq!(pair.pose(0., false).translation, targets[0].center + Vec3::Y * 18.);
+        assert_eq!(pair.pose(0., true).translation, targets[0].center - Vec3::Y * 18.);
+        assert_eq!(crosshair_scale(512.), 0.5);
+        assert_eq!(crosshair_scale(4096.), 1.);
+    }
+
     #[test]
     fn weapon_autoaim_requires_an_active_opt_in() {
         assert!(!weapon_autoaim("//autoaim\n/*autoaim*/\nautoaim 0"));
