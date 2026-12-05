@@ -30,6 +30,33 @@ pub(super) struct Shot {
     pub start: Vec3,
     pub fragment: bool,
     pub normal: Vec3,
+    #[serde(default)]
+    pub split: bool,
+}
+impl Shot {
+    fn split(&mut self, axis: Vec3, offset: f32, fragments: &mut Vec<Shot>) {
+        if self.fragment || self.split {
+            return;
+        }
+        self.split = true;
+        let side = axis.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let up = axis.cross(side);
+        let start = self.at + axis * offset;
+        for n in 0..6 {
+            let angle = (n as f32 / 6.) * std::f32::consts::TAU;
+            let dir = (axis * 0.65 + side * angle.cos() + up * angle.sin()).normalize_or_zero();
+            fragments.push(Shot {
+                at: start,
+                start,
+                velocity: dir * 450.,
+                age: 0.,
+                ended: None,
+                fragment: true,
+                normal: Vec3::ZERO,
+                split: false,
+            });
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Battle {
@@ -261,9 +288,13 @@ impl Battle {
         if h.id != BASE
             || !self.weak(d)
             || !h.damage.is_finite()
-            || h.damage < 1.
+            || h.damage <= 0.
             || matches!(h.kind.means(), DamageKind::Fire | DamageKind::FireSword)
         {
+            return None;
+        }
+        // A qualifying pain event takes one stage-local weak-point hit.
+        if !combat::pain::roll(&mut self.random, h.damage, 1.) {
             return None;
         }
         self.pain_at = self.tag(d, "tag_target").translation;
@@ -318,6 +349,65 @@ impl Battle {
             }
         }
     }
+    fn projectile_step(&mut self, world: &World, target: Vec3, out: &mut Feedback) {
+        let mut fragments = Vec::new();
+        for s in &mut self.shots {
+            s.age += STEP;
+            if s.ended.is_some() {
+                continue;
+            }
+            if s.fragment {
+                s.velocity.z -= 80. * STEP;
+            }
+            let end = s.at + s.velocity * STEP;
+            let half = Vec3::splat(if s.fragment { 8. } else { 16. });
+            let wall = world.sweep(s.at, end, half);
+            let hit = combat::segment_box(
+                s.at,
+                end,
+                target,
+                vec3(16., 16., 32.) + half,
+            );
+            let fraction = hit.filter(|f| *f < wall.fraction && !wall.start_solid);
+            if fraction.is_some() {
+                out.damage += if s.fragment { 10. } else { 15. };
+            }
+            s.at = s.at.lerp(end, fraction.unwrap_or(wall.fraction));
+            let impact = fraction.is_some() || wall.start_solid || wall.fraction < 1.;
+            if impact || s.age >= 8. {
+                s.ended = Some(s.age);
+                let normal = if fraction.is_none() && wall.fraction < 1. {
+                    wall.normal
+                } else {
+                    -s.velocity.normalize_or_zero()
+                };
+                // Only world impacts leave a surface decal; flesh hits still scatter acid.
+                s.normal = if fraction.is_none() && !wall.start_solid && wall.fraction < 1. {
+                    normal
+                } else {
+                    Vec3::ZERO
+                };
+                out.spatial_sounds.push((
+                    if fraction.is_some() {
+                        "sound/weapon/shared/splat2.wav"
+                    } else {
+                        "sound/weapon/shared/splat_small.wav"
+                    },
+                    s.at,
+                ));
+                if impact && !wall.start_solid && s.age < 8. {
+                    s.split(normal, 18., &mut fragments);
+                }
+            } else if !s.fragment && s.age + 1e-6 >= 0.65 {
+                s.split(s.velocity.normalize_or_zero(), 0., &mut fragments);
+            }
+        }
+        self.shots
+            .retain(|s| s.ended.is_none_or(|t| s.age - t < 1.));
+        for s in fragments.into_iter().take(128 - self.shots.len()) {
+            self.shots.push(s);
+        }
+    }
     fn step(&mut self, c: &mut Combat<'_>, d: &data::Data, out: &mut Feedback) {
         let clip = self.clip();
         let old = self.time;
@@ -348,76 +438,7 @@ impl Battle {
             l.opponents.summon = None;
             l.step(c.world, c.player.feet + Vec3::Z * 32., d, out);
         }
-        let mut fragments = Vec::new();
-        for s in &mut self.shots {
-            s.age += STEP;
-            if s.ended.is_some() {
-                continue;
-            }
-            if s.fragment {
-                s.velocity.z -= 80. * STEP;
-            }
-            let end = s.at + s.velocity * STEP;
-            let half = Vec3::splat(if s.fragment { 8. } else { 16. });
-            let wall = c.world.sweep(s.at, end, half);
-            let hit = combat::segment_box(
-                s.at,
-                end,
-                c.player.feet + Vec3::Z * 32.,
-                vec3(16., 16., 32.) + half,
-            );
-            let fraction = hit.filter(|f| *f < wall.fraction && !wall.start_solid);
-            if fraction.is_some() {
-                out.damage += if s.fragment { 10. } else { 15. };
-            }
-            s.at = s.at.lerp(end, fraction.unwrap_or(wall.fraction));
-            if fraction.is_some() || wall.start_solid || wall.fraction < 1. || s.age >= 8. {
-                s.ended = Some(s.age);
-                let normal = if fraction.is_none() && wall.fraction < 1. {
-                    wall.normal
-                } else {
-                    -s.velocity.normalize_or_zero()
-                };
-                // Only world impacts leave a surface decal; flesh hits still scatter acid.
-                s.normal = if fraction.is_none() && !wall.start_solid && wall.fraction < 1. {
-                    normal
-                } else {
-                    Vec3::ZERO
-                };
-                out.spatial_sounds.push((
-                    if fraction.is_some() {
-                        "sound/weapon/shared/splat2.wav"
-                    } else {
-                        "sound/weapon/shared/splat_small.wav"
-                    },
-                    s.at,
-                ));
-                if !s.fragment && !wall.start_solid && s.age < 8. {
-                    for n in 0..6 {
-                        let angle = (n as f32 / 6.) * std::f32::consts::TAU;
-                        let axis = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-                        let up = normal.cross(axis);
-                        let dir = (normal * 0.65 + axis * angle.cos() + up * angle.sin())
-                            .normalize_or_zero();
-                        let start = s.at + normal * 18.;
-                        fragments.push(Shot {
-                            at: start,
-                            start,
-                            velocity: dir * 450.,
-                            age: 0.,
-                            ended: None,
-                            fragment: true,
-                            normal: Vec3::ZERO,
-                        });
-                    }
-                }
-            }
-        }
-        self.shots
-            .retain(|s| s.ended.is_none_or(|t| s.age - t < 1.));
-        for s in fragments.into_iter().take(128 - self.shots.len()) {
-            self.shots.push(s);
-        }
+        self.projectile_step(c.world, c.player.feet + Vec3::Z * 32., out);
         let delta = c.player.feet - self.pose.translation;
         let distance = delta.truncate().length();
         if matches!(
@@ -545,6 +566,7 @@ impl Battle {
                                 ended: None,
                                 fragment: false,
                                 normal: Vec3::ZERO,
+                                split: false,
                             });
                         }
                     }
@@ -670,4 +692,54 @@ impl Battle {
 }
 fn self_time_cross(old: f32, dt: f32, t: f32) -> bool {
     old <= t && old + dt > t
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    fn spit() -> Battle {
+        let mut b = Battle::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.shots.push(Shot {
+            at: Vec3::ZERO, start: Vec3::ZERO, velocity: Vec3::X * 550., age: 0.,
+            ended: None, fragment: false, normal: Vec3::ZERO, split: false,
+        });
+        b
+    }
+
+    #[test]
+    fn airborne_shot_splits_once_on_fixed_step_78_and_survives_restore() {
+        let mut b = spit();
+        let w = World::fixture(&[]);
+        let target = Vec3::splat(900.);
+        let mut out = Feedback::default();
+        for _ in 0..77 {
+            b.projectile_step(&w, target, &mut out);
+        }
+        assert_eq!(b.shots.len(), 1);
+        b = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        b.projectile_step(&w, target, &mut out);
+        assert_eq!(b.shots.len(), 7);
+        for s in &b.shots[1..] {
+            assert!(s.fragment && (s.velocity.length() - 450.).abs() < 0.001);
+            assert!((s.at.x - 0.65 * 550.).abs() < 0.001);
+        }
+        let vz = b.shots[1].velocity.z;
+        b.projectile_step(&w, target, &mut out);
+        assert_eq!(b.shots.len(), 7);
+        assert!((b.shots[1].velocity.z - (vz - 80. * STEP)).abs() < 0.001);
+    }
+
+    #[test]
+    fn early_contact_keeps_impact_fan_without_a_second_timed_fan() {
+        let mut b = spit();
+        let w = World::fixture(&[]);
+        let mut out = Feedback::default();
+        for _ in 0..80 {
+            b.projectile_step(&w, Vec3::X * 34., &mut out);
+        }
+        assert_eq!(b.shots.iter().filter(|s| s.fragment).count(), 6);
+        assert!(b.shots[0].ended.is_some());
+        assert!(out.damage >= 15.);
+    }
 }

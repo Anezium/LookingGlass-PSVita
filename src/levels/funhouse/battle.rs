@@ -179,16 +179,11 @@ impl Boss {
             self.grenades.clear();
             return None;
         }
-        self.pain += h.damage;
-        if self.pain >= 50.
-            && self.pain_wait == 0.
-            && !matches!(
-                self.action,
-                Action::Takeoff | Action::Fly | Action::FallReady | Action::Fall
-            )
+        if !matches!(
+            self.action,
+            Action::Pain | Action::Takeoff | Action::Fly | Action::FallReady | Action::Fall
+        ) && combat::pain::roll(&mut self.random, h.damage, if self.mini { 20. } else { 50. })
         {
-            self.pain = 0.;
-            self.pain_wait = 1.;
             self.set(Action::Pain);
         }
         None
@@ -601,5 +596,33 @@ impl Funhouse {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod pain_parity {
+    use super::*;
+
+    #[test]
+    fn miniature_threshold_differs_from_full_size_while_air_is_ineligible() {
+        for (mini, threshold) in [(true, 20.), (false, 50.)] {
+            let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+            let mut b = Boss::new(1, 0, mini, pose);
+            b.set(Action::Fly);
+            let mut h = Hit { id: b.id, damage: threshold, kind: DamageKind::Other, knockback: Vec3::ZERO };
+            b.hit(h);
+            assert_eq!(b.action, Action::Fly);
+            b.set(Action::Ready);
+            b.random = 57;
+            h.damage = threshold * 0.5;
+            b.hit(h);
+            b.hit(h);
+            assert_eq!(b.action, Action::Ready);
+            // Restore HP to exercise the nonlethal full-pain path in both forms.
+            b.health = if mini { 75. } else { 800. };
+            h.damage = threshold;
+            b.hit(h);
+            assert_eq!(b.action, Action::Pain);
+        }
     }
 }

@@ -214,15 +214,12 @@ impl Boss {
             && !matches!(self.action, Action::Descend | Action::Land)
         {
             self.set(Action::Descend);
-        } else if h.damage >= 80.
-            && self.pain_wait <= 0.
-            && !matches!(
-                self.action,
-                Action::Descend | Action::Land | Action::Jump | Action::Fall
-            )
+        } else if !matches!(
+            self.action,
+            Action::Pain | Action::Descend | Action::Land | Action::Jump | Action::Fall
+        ) && crate::combat::pain::roll(&mut self.random, h.damage, 80.)
         {
             self.set(Action::Pain);
-            self.pain_wait = 1.;
         }
         Some("sound/character/jabberwock/pain1.wav")
     }
@@ -785,6 +782,22 @@ mod tests {
         assert_eq!(b.action, Action::Descend);
         b.hit(hit(100.), Kind::Grounds);
         assert_eq!(b.action, Action::Descend);
+    }
+    #[test]
+    fn only_eligible_current_hits_interrupt_jabberwock() {
+        let mut b = boss(Kind::Grounds);
+        b.set(Action::Fire);
+        b.random = 57;
+        b.hit(hit(40.), Kind::Grounds);
+        b.hit(hit(40.), Kind::Grounds);
+        assert_eq!(b.action, Action::Fire);
+        b.set(Action::Land);
+        b.hit(hit(80.), Kind::Grounds);
+        assert_eq!(b.action, Action::Land);
+        b.set(Action::Fire);
+        b.pain_wait = 0.9; // Old checkpoint cooldown is not an immunity gate.
+        b.hit(hit(80.), Kind::Grounds);
+        assert_eq!(b.action, Action::Pain);
     }
     #[test]
     fn death_is_final_and_retires_attacks() {

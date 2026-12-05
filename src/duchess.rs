@@ -96,6 +96,8 @@ pub struct State {
     wait: f32,
     dodge_wait: f32,
     pain: f32,
+    #[serde(default)]
+    pain_rng: u32,
     accumulator: f64,
     home: Vec3,
     pub notarget: bool,
@@ -327,6 +329,7 @@ impl Duchess {
                 wait: 1.,
                 dodge_wait: 0.,
                 pain: 0.,
+                pain_rng: 0xD0C4_E55,
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
@@ -458,19 +461,19 @@ impl Duchess {
             return None;
         }
         self.state.health = (self.state.health - damage).max(0.);
-        self.state.pain += damage;
         if self.state.health == 0. {
             self.action(Action::Death);
             self.stage(Stage::Dying);
             self.state.shots.clear();
             self.state.bursts.clear();
             Some("sound/character/duchess/death.wav")
-        } else {
-            if self.state.pain >= 50. && self.state.action != Action::Pain {
-                self.state.pain = 0.;
-                self.action(Action::Pain);
-            }
+        } else if self.state.action != Action::Pain
+            && combat::pain::roll(&mut self.state.pain_rng, damage, 50.)
+        {
+            self.action(Action::Pain);
             Some("sound/character/duchess/pain1.wav")
+        } else {
+            None
         }
     }
     pub fn threatened(&mut self, incoming: bool) {
@@ -1797,6 +1800,7 @@ mod tests {
                 wait: 0.,
                 dodge_wait: 0.,
                 pain: 0.,
+                pain_rng: 0xD0C4_E55,
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
@@ -1829,9 +1833,11 @@ mod tests {
             d.step(&floor(), &mut p, &mut f);
         }
         assert!(d.target().is_some());
+        d.state.pain_rng = 57;
         d.hit(20.);
+        d.hit(30.);
         assert_ne!(d.state.action, Action::Pain);
-        d.hit(35.);
+        d.hit(50.);
         assert_eq!(d.state.action, Action::Pain);
         d.hit(1000.);
         assert_eq!(d.state.stage, Stage::Dying);
