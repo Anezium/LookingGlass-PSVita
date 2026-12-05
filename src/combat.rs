@@ -101,6 +101,9 @@ pub enum Inflictor {
 pub struct Contact {
     pub victim: usize,
     pub attacker: Attacker,
+    /// Published for the C3 consumers still to land (marks, noise, AI);
+    /// no shipping receiver reads it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub inflictor: Inflictor,
     /// Means of damage as delivered, before summon kinds collapse to means of death.
     pub kind: DamageKind,
@@ -110,7 +113,9 @@ pub struct Contact {
     /// World contact point and the surface normal facing the attacker, when known.
     pub point: Option<Vec3>,
     pub normal: Option<Vec3>,
-    /// BSP surface flags at the contact. Zero for a body contact.
+    /// BSP surface flags at the contact. Zero for a body contact, and zero
+    /// until a world-contact producer publishes them.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub surface_flags: u32,
 }
 impl Contact {
