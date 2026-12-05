@@ -373,7 +373,6 @@ impl Snark {
                 if kind == Kind::Fire {
                     out.strike(id, 25., s.direction * 30., DamageKind::FireSword);
                 } else {
-                    self.acid.retain(|a| a.victim != id);
                     self.acid.push(Acid {
                         victim: id,
                         time: 0.,
@@ -639,7 +638,7 @@ impl Snark {
                 && self.rise_to.is_finite()
                 && self.tongue.is_none_or(|p| p.is_finite())
                 && self.shots.len() <= 4
-                && self.acid.len() <= 2,
+                && self.acid.len() <= 32,
             "Invalid Snark state"
         );
         ensure!(
@@ -673,7 +672,6 @@ impl Snark {
             ensure!(
                 self.kind == Kind::Water
                     && matches!(a.victim, crate::dice::ALICE | crate::dice::SUMMON)
-                    && ids.insert(a.victim as u32)
                     && (0. ..1.).contains(&a.time)
                     && a.ticks < 3,
                 "Invalid Snark acid"
@@ -692,7 +690,7 @@ mod acid_parity {
         let w = World::fixture(&[]);
         let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
         let eye = vec3(32., 0., 20.);
-        snark.shots.push(Shot { serial: 1, position: Vec3::ZERO, direction: Vec3::X, age: 0. });
+        snark.shots.extend((1..=2).map(|serial| Shot { serial, position: Vec3::ZERO, direction: Vec3::X, age: 0. }));
         let mut out = Feedback::default();
         snark.projectiles(&w, eye, &mut out);
         assert!(snark.shots.is_empty());
@@ -700,7 +698,7 @@ mod acid_parity {
         for step in 1..=91 {
             let mut out = Feedback::default();
             snark.projectiles(&w, eye, &mut out);
-            assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 5. } else { 0. }, "step {step}");
+            assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 10. } else { 0. }, "step {step}");
         }
         assert!(snark.acid.is_empty());
     }

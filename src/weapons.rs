@@ -49,7 +49,14 @@ pub(crate) fn ice_primary(ctx: &CombatContext<'_>, origin: Vec3, aim: Vec3) -> O
 
 /// The enemy a fired card locks onto: Alice's 90-degree, 2,048-unit acquisition cone.
 pub(crate) fn acquire_target(ctx: &CombatContext<'_>, eye: Vec3, aim: Vec3) -> Option<usize> {
-    projectile::target(ctx, eye - Vec3::Z * 20., aim)
+    projectile::target(ctx, eye - Vec3::Z * crate::movement::EYE_HEIGHT, aim)
+}
+
+pub(crate) fn trace_candidate(ctx: &CombatContext<'_>, origin: Vec3, target: combat::Target) -> bool {
+    projectile::can_trace_target(ctx, origin, target)
+}
+pub(crate) fn enemy_candidate(target: &combat::Target) -> bool {
+    projectile::enemy_candidate(target)
 }
 
 pub const ACTION_CLIPS: [&str; 20] = [
@@ -126,6 +133,7 @@ pub struct Events {
     pub stops: usize,
     stop_times: Vec<f32>,
     pub blade_return: bool,
+    root_motion_local: Vec3,
 }
 #[derive(Debug)]
 struct Emission {
@@ -133,6 +141,7 @@ struct Emission {
     play: Playing,
     fire: bool,
     sound: bool,
+    charge_wall: bool,
     at: f32,
     pose: Vec<Transform>,
     anchors: Option<[Transform; 3]>,
@@ -152,11 +161,10 @@ fn weapon_loop_id(namespace: usize, id: u32) -> usize {
 }
 
 impl Events {
-    /// Authored local-space translation for committed cannon shots in this update.
+    /// Authored local-space translation over this update's attack phase.
     /// The caller rotates it with Alice's body yaw and sweeps her collision body.
     pub fn blunderbuss_recoil_local(&self) -> Vec3 {
-        let shots = self.emissions.iter().filter(|e| e.weapon == 8 && e.fire).count();
-        heavy::BUSS_RECOIL_LOCAL * shots as f32
+        self.root_motion_local
     }
     pub fn attach_contacts(&mut self, mut anchors: impl FnMut(&[Transform]) -> [Transform; 3]) {
         for e in &mut self.emissions {
@@ -165,6 +173,18 @@ impl Events {
             }
         }
     }
+}
+fn attack_root_delta(clip: &Animation, from: f32, to: f32) -> Vec3 {
+    let start = from / clip.frame_time;
+    let end = to / clip.frame_time;
+    let mut delta = Vec3::ZERO;
+    // The final SKA sample has no following segment and contributes no root delta.
+    for frame in start.floor() as usize..(end.ceil() as usize).min(clip.frames.len().saturating_sub(1)) {
+        let frame_start = frame as f32;
+        let fraction = (end.min(frame_start + 1.) - start.max(frame_start)).max(0.);
+        delta += clip.frames[frame].delta * fraction;
+    }
+    delta
 }
 impl Playing {
     pub fn frame(&self) -> f32 {
@@ -541,7 +561,7 @@ impl Actions {
                 && self.selected == 7
                 && p.stage != Stage::End
                 && (input.click != Some(p.alternate())
-                    || stats.as_deref().is_some_and(|s| !s.god && s.will() < 0.4))
+                    || stats.as_deref().is_some_and(|s| !s.god && s.will() < if p.alternate() { 1. } else { 0.4 }))
                 && (p.stage == Stage::Sustain || !p.alternate())
             {
                 let alt = p.alternate();
@@ -586,6 +606,9 @@ impl Actions {
                 }
             }
             let step = remaining.min(until.max(0.));
+            if attack && matches!((self.selected, p.clip), (8, 19) | (7, 16)) {
+                events.root_motion_local += attack_root_delta(&self.clips[p.clip], p.time, p.time + step);
+            }
             self.tick_cooldowns(step);
             remaining -= step;
             let p = self.playing.as_mut().unwrap();
@@ -598,7 +621,7 @@ impl Actions {
                     } else if self.selected == 9 {
                         s.watch().is_ok()
                     } else {
-                        r.cost == 0. || s.spend_will(r.cost)
+                        r.cost == 0. || (self.selected == 4 && p.alternate()) || s.spend_will(r.cost)
                     }
                 });
                 if !accepted {
@@ -627,6 +650,7 @@ impl Actions {
                 events.emissions.push(Emission {
                     weapon: self.selected,
                     play: p.clone(),
+                    charge_wall: paid_now,
                     at: dt.min(1.) - remaining,
                     anchors: None,
                     pose: if fire && attack {
@@ -1540,6 +1564,8 @@ pub struct Visuals {
     pub hits: Vec<Hit>,
     prop_geometry: Vec<Arc<PropGeometry>>,
     view_muzzle: Option<Vec3>,
+    selected_target: Option<usize>,
+    autoaim: [bool; 10],
 }
 pub(crate) struct VisualArt {
     heavy_art: heavy_art::Art,
@@ -1690,6 +1716,7 @@ impl Visuals {
             dice: self.dice.clone(),
             dice_count: self.dice_count,
             projectiles: self.projectiles.clone(),
+            selected_target: self.selected_target,
             shots: self.shots,
             impacts: self.impacts,
         }
@@ -1710,6 +1737,7 @@ impl Visuals {
         self.blasts = s.blasts;
         self.dice_count = s.dice_count;
         self.projectiles = s.projectiles;
+        self.selected_target = s.selected_target;
         self.shots = s.shots;
         self.impacts = s.impacts;
     }
@@ -1768,7 +1796,11 @@ impl Visuals {
         let dice_data = crate::dice::Data::load(assets)?;
         let dice_art = crate::dice::Art::load(assets, &specs)?;
         let prop_geometry = props.iter().map(|p| Arc::clone(&p.geometry)).collect();
-        let sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        let mut sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        for (i, (name, _)) in WEAPONS.iter().enumerate() {
+            let tiki = assets.read(&format!("models/w_{name}.tik"))?;
+            sim.autoaim[i] = crate::targeting::weapon_autoaim(&String::from_utf8_lossy(&tiki));
+        }
         let art = VisualArt {
             swipe_texture,
             _swipe_surface: swipe_surface,
@@ -1826,6 +1858,8 @@ impl Visuals {
             hits: Vec::new(),
             prop_geometry,
             view_muzzle: None,
+            selected_target: None,
+            autoaim: [false; 10],
         }
     }
     pub(crate) fn fresh_runtime(self) -> Self {
@@ -1836,8 +1870,11 @@ impl Visuals {
             world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
             flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
             combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+            selected_target: _, autoaim,
         } = self;
-        Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry)
+        let mut runtime = Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry);
+        runtime.autoaim = autoaim;
+        runtime
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
         self.jacks
@@ -1950,6 +1987,7 @@ impl Visuals {
         self.spatial_sounds.clear();
         self.dice = crate::dice::State::default();
         self.hits.clear();
+        self.selected_target = None;
         self.projectiles.clear();
         self.sparks.clear();
         self.trail.clear();
@@ -1991,7 +2029,19 @@ impl Visuals {
         if dt <= 0. {
             return Vec::new();
         }
+        if let Some(stats) = stats.as_deref_mut() {
+            let (held, size) = actions.equipment();
+            stats.hold_weapon(if size > 0. { held } else { UNARMED });
+            self.dice.rage = stats.powers.rage > 0.;
+        }
         self.eye = eye;
+        if self.autoaim.get(actions.selected).copied().unwrap_or(false) {
+            let candidates = projectile::aim_candidates(
+                context, eye - Vec3::Z * crate::movement::EYE_HEIGHT, self.combat_aim,
+                projectile::AimOrder::Nearest,
+            );
+            self.selected_target = projectile::retain_selection(self.selected_target, &candidates);
+        }
         // Draw the Staff from the visible first-person muzzle while retaining
         // the body-space collision ray and its resolved hit point.
         self.view_muzzle = self.first_person.then(|| {
@@ -2029,7 +2079,7 @@ impl Visuals {
         for (at, emission) in timeline {
             self.step((at - cursor).max(0.), context, stats.as_deref_mut());
             if let Some(emission) = emission {
-                self.emit(&emission, anchors, eye, context, &mut sounds);
+                self.emit(&emission, anchors, eye, context, &mut sounds, stats.as_deref_mut());
             } else {
                 self.spatial_sounds.extend(self.heavy.release());
             }
@@ -2088,6 +2138,7 @@ impl Visuals {
         eye: Vec3,
         context: &CombatContext<'_>,
         sounds: &mut Vec<&'static str>,
+        stats: Option<&mut crate::inventory::Stats>,
     ) {
         let combat_anchors = emission.anchors.unwrap_or(self.combat_anchors);
         let weapon = emission.weapon;
@@ -2139,7 +2190,12 @@ impl Visuals {
         }
         if fire {
             self.shots += 1;
-            let direction = p.aim.normalize_or_zero();
+            let direction = self.autoaim.get(weapon).copied().unwrap_or(false)
+                .then(|| context.targets.iter().find(|t| Some(t.id) == self.selected_target))
+                .flatten().and_then(|t| {
+                    trace_candidate(context, eye, *t)
+                        .then(|| (t.center - combat_anchors[0].translation).try_normalize()).flatten()
+                }).unwrap_or_else(|| p.aim.normalize_or_zero());
             if weapon == 7 || weapon == 8 {
                 let raw = self.prop_geometry[weapon].point(combat_anchors[0], "tag_barrel", 1.);
                 let (origin, aimed) = launch_from_eye(
@@ -2174,9 +2230,7 @@ impl Visuals {
                     return;
                 }
                 if p.alternate() {
-                    if self.ice.place(context, eye, origin, aimed).is_none() {
-                        self.ice_refund += 10.;
-                    }
+                    self.ice.place_funded(context, eye, raw, direction, stats.filter(|_| emission.charge_wall));
                 } else {
                     self.ice.pulse(
                         Transform {
@@ -2205,7 +2259,7 @@ impl Visuals {
                     self.first_person,
                     8.,
                 );
-                let target = projectile::target(context, eye - Vec3::Z * 20., direction);
+                let target = acquire_target(context, eye, direction);
                 self.jacks.launch(origin, aimed, target, p.alternate());
                 return;
             }
@@ -2232,7 +2286,7 @@ impl Visuals {
                     self.first_person,
                     16.,
                 );
-                let target = projectile::target(context, eye, direction)
+                let target = acquire_target(context, eye, direction)
                     .and_then(|id| context.targets.iter().find(|target| target.id == id))
                     .map(|target| target.center);
                 self.dice.throw_at(self.dice_count, origin, aimed, target);
@@ -2243,10 +2297,6 @@ impl Visuals {
                 // Attachments can reach through a wall; trace from Alice before spawning a visual.
                 let (origin, aimed) =
                     launch_from_eye(world, eye, raw, direction, self.first_person, 8.);
-                // Converge on a visible enemy under the eye ray, not the wall behind it.
-                let aimed = combat::contact(context, eye, eye + direction * 2000., 0.)
-                    .and_then(|(_, f)| (eye + direction * 2000. * f - origin).try_normalize())
-                    .unwrap_or(aimed);
                 let kind = match weapon {
                     0 => projectile::Kind::Blade,
                     1 if p.alternate() => projectile::Kind::Carrier,
@@ -2254,7 +2304,7 @@ impl Visuals {
                     _ => projectile::Kind::Ball,
                 };
                 let target = (weapon == 1)
-                    .then(|| projectile::target(context, eye - Vec3::Z * 20., direction))
+                    .then(|| acquire_target(context, eye, direction))
                     .flatten();
                 let mut projectile =
                     Projectile::new(kind, origin, aimed, target, self.shots as u32);
@@ -2430,7 +2480,7 @@ impl Visuals {
             .iter()
             .any(|p| p.kind == projectile::Kind::Carrier && p.age < 0.1)
         {
-            projectile::target(context, self.eye - Vec3::Z * 20., self.combat_aim)
+            acquire_target(context, self.eye, self.combat_aim)
         } else {
             None
         };
@@ -3048,6 +3098,8 @@ pub struct ProjectileSave {
     #[serde(default = "one")]
     dice_count: u8,
     projectiles: Vec<Projectile>,
+    #[serde(default)]
+    selected_target: Option<usize>,
     shots: u64,
     impacts: u64,
 }
@@ -3565,25 +3617,39 @@ mod tests {
         assert!(a.cooldowns[0] > 0.);
     }
     #[test]
-    fn blunderbuss_reports_local_ska_displacement_only_at_paid_release() {
+    fn blunderbuss_and_staff_report_root_motion_over_the_authored_frames() {
         for alternate in [false, true] {
             let mut a = test_actions();
             a.selected = 8;
             a.available[8] = true;
+            let clip = &mut Arc::get_mut(&mut a.clips).unwrap()[19];
+            clip.frames[0].delta = Vec3::X;
+            clip.frames[16].delta = vec3(-32.172_935, -11.666_984, 0.);
+            clip.frames.last_mut().unwrap().delta = Vec3::ONE * 1000.;
             let mut s = crate::inventory::Stats::weapon_preview();
-            let mut deltas = Vec::new();
-            for frame in 0..120 {
+            let mut delta_total = Vec3::ZERO;
+            for frame in 0..450 {
                 let events = funded(&mut a, &mut s, 1. / 120., 8, (frame == 0).then_some(alternate));
                 let delta = events.blunderbuss_recoil_local();
-                if delta != Vec3::ZERO {
-                    assert!(frame >= 89);
-                    deltas.push(delta);
+                if frame == 0 {
+                    assert!(delta.x > 0.);
                 }
+                assert!(delta.length() < 6.);
+                delta_total += delta;
                 a.finish_frame();
             }
-            assert_eq!(deltas, [vec3(-31.172_935, -11.666_984, 0.)]);
+            assert!(delta_total.distance(vec3(-31.172_935, -11.666_984, 0.)) < 0.0001);
             assert_eq!(s.will(), 1.);
         }
+        let mut a = test_actions();
+        a.selected = 7;
+        let clip = &mut Arc::get_mut(&mut a.clips).unwrap()[16];
+        clip.frames[2].delta = vec3(14.117_442, 2.795_919, 0.);
+        let mut s = crate::inventory::Stats::weapon_preview();
+        let early = funded(&mut a, &mut s, 0.05, 7, Some(true));
+        assert_eq!(early.blunderbuss_recoil_local(), Vec3::ZERO);
+        let moving = funded(&mut a, &mut s, 0.25, 7, Some(true));
+        assert!(moving.blunderbuss_recoil_local().distance(vec3(14.117_442, 2.795_919, 0.)) < 1e-5);
     }
 
     #[test]
@@ -3607,7 +3673,8 @@ mod tests {
                     a.finish_frame();
                 }
                 assert_eq!(count, 1, "toy={toy} alt={alt}");
-                assert!((s.will() - (100. - r.cost)).abs() < 0.001, "toy={toy}");
+                let paid = if toy == 4 && alt { 0. } else { r.cost };
+                assert!((s.will() - (100. - paid)).abs() < 0.001, "toy={toy}");
                 if toy == 7 {
                     assert_eq!(funded(&mut a, &mut s, 0.01, toy, None).stops, 1);
                     assert_eq!(funded(&mut a, &mut s, 0.01, toy, None).stops, 0);

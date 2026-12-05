@@ -910,14 +910,14 @@ impl Route {
                 }
             }
             for mut hit in hits {
+                hit.damage = self.stats.weapon_hit_amount(hit);
                 if hit.id == crate::dice::ALICE {
                     let damage = hit.damage;
                     self.stats.damage(damage);
-                    self.player.knockback(hit.knockback);
+                    self.player.knockback(self.stats.weapon_hit_impulse(hit));
                     self.damage += damage;
                     continue;
                 }
-                hit.damage = self.stats.attack_damage(hit.damage);
                 trace(|| format!("hit t{} id {} damage {}", self.ticks, hit.id, hit.damage));
                 if hit.damage > 0. {
                     self.fight.landed(hit.id, self.ticks);

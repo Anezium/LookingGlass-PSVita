@@ -645,7 +645,7 @@ mod tests {
             for _ in 0..fps {
                 clock.advance(1. / fps as f64, &w, &mut p, input);
             }
-            assert_eq!(p.liquid_damage, 27.);
+            assert_eq!(p.liquid_damage, 27.); // Depth 3, at native frames 1, 10 and 19.
             let before = (p.feet, p.liquid_damage);
             clock.pause();
             clock.advance(0., &w, &mut p, input);

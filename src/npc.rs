@@ -366,6 +366,7 @@ impl std::ops::Deref for ModelClip {
     }
 }
 struct ModelData {
+    mana: Option<crate::loot::Grade>,
     visual_radius: f32,
     mouth_rig: crate::facial::Rig,
     ambient_art_free: bool,
@@ -403,7 +404,8 @@ impl ModelData {
         let path = format!("models/{name}.tik");
         let def = assets.parsed_definition(&path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
-        let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
+        let tiki = assets.read(&path)?;
+        let meta = metadata(&String::from_utf8_lossy(&tiki))?;
         let gpu_ant = cfg!(feature = "vita_renderer") &&
             ((def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
             || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")));
@@ -629,6 +631,7 @@ impl ModelData {
             .map(|f| f.min.abs().max(f.max.abs()).length())
             .fold(0., f32::max) + 128.;
         Ok(Self {
+            mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
             visual_radius,
             // CPU-only checks do not animate a face. The paired model loader
             // installs the authored rig before sharing this value.
@@ -4619,6 +4622,7 @@ impl NpcSim {
                     },
                 })
             })
+            .filter_map(|s| s.with_authored_grade(self.models[self.actors[s.id].model].mana))
             .collect()
     }
     pub fn targets(&self) -> Vec<combat::Target> {

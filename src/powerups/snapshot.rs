@@ -79,7 +79,7 @@ impl Input {
                 crate::inventory::PickupKind::Essence=>{
                     if let Some(grade)=crate::loot_art::GRADES.iter().find(|g|g.model()==item.model){out.essences.push((*grade,item.origin,format!("placed:{}",item.id)));}
                 },
-                crate::inventory::PickupKind::Weapon(_)=>{},
+                crate::inventory::PickupKind::Weapon(_)|crate::inventory::PickupKind::Recharge { .. }=>{},
             }
         }
         if let Some(loot)=stats.loot.get(visit){out.essences.extend(loot.drops.iter().map(|d|(d.grade,d.origin,format!("drop:{}",d.id))));}

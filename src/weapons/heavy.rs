@@ -15,7 +15,6 @@ pub(super) const BEAM: &str = "sound/weapon/staff/beam_loop.wav";
 pub(super) const OFF: &str = "sound/weapon/staff/charge_off.wav";
 pub(super) const LIFT: &str = "sound/weapon/staff/liftoff.wav";
 pub(super) const EXPLODE: &str = "sound/weapon/staff/explode1.wav";
-pub(super) const BUSS_RECOIL_LOCAL: Vec3 = Vec3::new(-31.172_935, -11.666_984, 0.);
 pub(super) const BUSS: &str = "sound/weapon/blunderbuss/bb_fire.wav";
 pub(super) const BUSS_LOOP: &str = "sound/weapon/blunderbuss/bb_loop.wav";
 
@@ -84,6 +83,15 @@ pub(super) struct Charge {
     pub end: Vec3,
     pub trail: Trail,
     pub ground: Vec3,
+    #[serde(default)]
+    armed: Option<bool>,
+    #[serde(default)]
+    muzzle: Option<Transform>,
+}
+impl Charge {
+    fn armed(&self) -> bool {
+        self.armed.unwrap_or(!self.alternate && self.tick > 0)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Volley {
@@ -149,6 +157,8 @@ impl State {
                     2.3 + c.tick as f64 * 0.05
                 }) <= (c.age + 0.051).max(2.3)
                 && valid_pose(c.pose)
+                && c.muzzle.is_none_or(valid_pose)
+                && (!c.armed() || !c.alternate && c.age + 1e-7 >= 2.3)
                 && c.end.is_finite()
                 && c.trail.valid(c.age)),
             "Invalid Staff charge"
@@ -158,9 +168,9 @@ impl State {
                 && self
                     .volleys
                     .iter()
-                    .all(|v| (0.5..=5.1).contains(&v.duration)
-                        && (0. ..=13.).contains(&v.age)
-                        && (1..=16).contains(&v.next)
+                    .all(|v| (0.5..86400.).contains(&v.duration)
+                        && (0. ..=v.duration + 7.5).contains(&v.age)
+                        && (1..=(3. * v.duration).ceil() as u32).contains(&v.next)
                         && v.origin.is_finite()),
             "Invalid Staff volley"
         );
@@ -199,6 +209,8 @@ impl State {
             end: pose.translation,
             trail,
             ground: pose.translation,
+            armed: Some(false),
+            muzzle: None,
         });
     }
     pub fn release(&mut self) -> Vec<(&'static str, Vec3)> {
@@ -207,19 +219,22 @@ impl State {
         };
         let mut sounds = vec![(OFF, c.pose.translation)];
         if c.alternate {
-            if c.age > 0.5 + 1e-6 {
+            let frame_time = (c.age * 20.).round() / 20.;
+            let charge = if (c.age - frame_time).abs() <= 0.000001 { frame_time } else { c.age };
+            if charge > 0.5 {
                 self.volleys.push(Volley {
                     id: c.id,
                     origin: c.ground,
-                    duration: c.age.min(5.05),
+                    duration: charge,
                     age: 0.,
                     next: 1,
                     previous: None,
                 });
             }
-        } else if c.age + 1e-6 >= 2.3 {
-            self.launch(Kind::Spiral, c.pose.translation, c.pose.rotation * Vec3::X);
-            sounds.push((LIFT, c.pose.translation));
+        } else if c.armed() {
+            let muzzle = c.muzzle.unwrap_or(c.pose);
+            self.launch(Kind::Spiral, muzzle.translation, muzzle.rotation * Vec3::X);
+            sounds.push((LIFT, muzzle.translation));
         }
         sounds
     }
@@ -263,7 +278,7 @@ impl State {
                 step = step.min((next - c.age).max(0.));
             }
             for v in &self.volleys {
-                if (v.next as f64) < v.duration * 3. - 1e-6 {
+                if (v.next as f64) < v.duration * 3. {
                     step = step.min((5. + v.next as f64 * 0.333 - v.age).max(0.));
                 }
             }
@@ -354,33 +369,16 @@ impl State {
             }
             for i in 0..self.volleys.len() {
                 let v = &mut self.volleys[i];
-                if v.next as f64 >= v.duration * 3. - 1e-6
+                if v.next as f64 >= v.duration * 3.
                     || v.age + 1e-7 < 5. + v.next as f64 * 0.333
                 {
                     continue;
                 }
                 let direction = pose.rotation * Vec3::X;
-                let mut targets: Vec<_> = ctx
-                    .targets
-                    .iter()
-                    .filter(|t| {
-                        let offset = t.center - owner.center;
-                        t.id != crate::dice::ALICE
-                            && t.id != crate::dice::SUMMON
-                            && !(crate::interaction::SHOT_BASE..crate::encounters::BASE)
-                                .contains(&t.id)
-                            && t.id < super::ice::WALL_BASE
-                            && offset.length() <= 2048.
-                            && offset.normalize_or_zero().dot(direction)
-                                > std::f32::consts::FRAC_1_SQRT_2
-                            && ctx.world.sweep(owner.center, t.center, Vec3::ZERO).fraction >= 1.
-                    })
-                    .collect();
-                targets.sort_by(|a, b| {
-                    let alignment =
-                        |t: &Target| (t.center - owner.center).normalize_or_zero().dot(direction);
-                    alignment(b).total_cmp(&alignment(a)).then(a.id.cmp(&b.id))
-                });
+                let origin = owner.center - Vec3::Z * owner.half.z;
+                let targets = super::projectile::aim_candidates(
+                    ctx, origin, direction.with_z(0.), super::projectile::AimOrder::Angle,
+                );
                 let next = v
                     .previous
                     .and_then(|id| targets.iter().position(|t| t.id == id))
@@ -389,8 +387,7 @@ impl State {
                 v.previous = target.map(|t| t.id);
                 v.next += 1;
                 let random = |seed: &mut u32| {
-                    *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
-                    ((*seed >> 16) & 32767) as f32 / 16384. - 1.
+                    crate::dice::crt_draw(seed) as f32 / 16384. - 1.
                 };
                 let point = target.map_or_else(
                     || {
@@ -432,12 +429,17 @@ impl State {
                 };
                 if c.age + 1e-7 >= next {
                     let cost: f32 = if c.alternate { 1. } else { 0.4 };
-                    let accepted = wallet
-                        .as_deref_mut()
-                        .is_none_or(|s| s.will() > 0. && s.spend_will(cost.min(s.will())) || s.god);
+                    if !c.alternate {
+                        c.armed = Some(true);
+                        if c.muzzle.is_none() || c.tick % 3 == 0 {
+                            c.muzzle = Some(pose);
+                        }
+                    }
+                    let accepted = wallet.as_deref_mut().is_none_or(|s| s.spend_will(cost));
                     if accepted {
                         c.tick += 1;
                         if !c.alternate {
+                            let pose = c.muzzle.unwrap_or(pose);
                             let end = pose.translation + pose.rotation * Vec3::X * 2000.;
                             let wall = ctx.world.sweep(pose.translation, end, Vec3::ZERO);
                             let hit = combat::contact(ctx, pose.translation, end, 0.);
@@ -456,8 +458,7 @@ impl State {
                     } else {
                         release = true;
                     }
-                    if (c.alternate && c.age > 5. + 1e-7)
-                        || wallet.as_deref().is_some_and(|s| !s.god && s.will() < 0.4)
+                    if wallet.as_deref().is_some_and(|s| !s.god && s.will() < cost)
                     {
                         release = true;
                     }
@@ -485,7 +486,7 @@ mod tests {
     fn owner() -> Target {
         Target {
             id: crate::dice::ALICE,
-            center: Vec3::ZERO,
+            center: Vec3::Z * 15.1,
             half: Vec3::splat(15.),
         }
     }
@@ -580,7 +581,7 @@ mod tests {
             .is_empty());
     }
     #[test]
-    fn comets_charge_cost_delay_limit_and_saved_randomness() {
+    fn comets_charge_cost_delay_and_saved_randomness_without_local_cap() {
         let world = World::fixture(&[(vec3(-5000., -5000., -20.), vec3(5000., 5000., 0.))]);
         let targets = [Target {
             id: 1,
@@ -620,8 +621,44 @@ mod tests {
         s = State::default();
         s.start(true, pose());
         s.advance(5.1, &ctx, owner(), pose(), false, None);
+        assert!(s.charge.is_some());
+        s.release();
         assert!(s.charge.is_none());
         assert_eq!(s.volleys.len(), 1);
+        assert!(s.volleys[0].duration > 5.05);
+    }
+    #[test]
+    fn staff_arms_on_native_beat_and_keeps_muzzle_for_three_pulses() {
+        let world = World::fixture(&[]);
+        let ctx = Context { world: &world, targets: &[] };
+        let mut s = State::default();
+        s.start(false, pose());
+        s.advance(2.29, &ctx, owner(), pose(), false, None);
+        assert!(!s.charge.as_ref().unwrap().armed());
+        s = roundtrip(&s);
+        s.advance(0.010001, &ctx, owner(), pose(), false, None);
+        assert!(s.charge.as_ref().unwrap().armed());
+        let moved = Transform { translation: pose().translation + Vec3::Y * 40., ..pose() };
+        s.advance(0.10, &ctx, owner(), moved, false, None);
+        assert_eq!(s.charge.as_ref().unwrap().muzzle.unwrap().translation, pose().translation);
+        s.advance(0.05, &ctx, owner(), moved, false, None);
+        assert_eq!(s.charge.as_ref().unwrap().muzzle.unwrap().translation, moved.translation);
+        s = roundtrip(&s);
+        s.release();
+        assert_eq!(s.shots[0].position, moved.translation);
+    }
+    #[test]
+    fn staff_comet_release_uses_strict_half_second_and_integer_count() {
+        let world = World::fixture(&[]);
+        let ctx = Context { world: &world, targets: &[] };
+        for (elapsed, expected) in [(0.5, 0), (0.50001, 1), (2., 5), (2.00001, 6)] {
+            let mut s = State::default();
+            s.start(true, pose());
+            s.advance(elapsed, &ctx, owner(), pose(), false, None);
+            s.release();
+            let out = s.advance(7.5, &ctx, owner(), pose(), false, None);
+            assert_eq!(out.sounds.iter().filter(|(sound, _)| *sound == LIFT).count(), expected);
+        }
     }
     #[test]
     fn wall_blocks_beam_god_is_free_and_spiral_continues_during_watch() {
@@ -790,8 +827,8 @@ impl Clone for Shot {
 }
 
 impl Clone for Charge {
-    fn clone(&self)->Self { Self {id:self.id.clone(),alternate:self.alternate.clone(),age:self.age.clone(),tick:self.tick.clone(),pose:self.pose.clone(),end:self.end.clone(),trail:self.trail.clone(),ground:self.ground.clone()} }
-    fn clone_from(&mut self,other:&Self) {self.id.clone_from(&other.id);self.alternate.clone_from(&other.alternate);self.age.clone_from(&other.age);self.tick.clone_from(&other.tick);self.pose.clone_from(&other.pose);self.end.clone_from(&other.end);self.trail.clone_from(&other.trail);self.ground.clone_from(&other.ground);}
+    fn clone(&self)->Self { Self {id:self.id,alternate:self.alternate,age:self.age,tick:self.tick,pose:self.pose,end:self.end,trail:self.trail.clone(),ground:self.ground,armed:self.armed,muzzle:self.muzzle} }
+    fn clone_from(&mut self,other:&Self) {self.id=other.id;self.alternate=other.alternate;self.age=other.age;self.tick=other.tick;self.pose=other.pose;self.end=other.end;self.trail.clone_from(&other.trail);self.ground=other.ground;self.armed=other.armed;self.muzzle=other.muzzle;}
 }
 
 impl Clone for Impact {

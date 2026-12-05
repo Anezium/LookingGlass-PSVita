@@ -31,7 +31,7 @@ pub struct Catalog {
 }
 
 /// Read command lines inside init/server, ignoring comments, macros and client scripts.
-fn server_commands(text: &str) -> Result<Vec<Vec<String>>> {
+pub(crate) fn server_commands(text: &str) -> Result<Vec<Vec<String>>> {
     let t = tokens(text)?;
     let Some(init) = t.iter().position(|s| s.eq_ignore_ascii_case("init")) else {
         return Ok(Vec::new());
@@ -57,7 +57,7 @@ fn server_commands(text: &str) -> Result<Vec<Vec<String>>> {
                 let alternate = t[i].eq_ignore_ascii_case("alternate");
                 let key = i + usize::from(alternate);
                 if t.get(key).is_some_and(|s| {
-                    ["ammorequired", "amount"].contains(&s.to_ascii_lowercase().as_str())
+                    ["ammorequired", "amount", "manatype"].contains(&s.to_ascii_lowercase().as_str())
                 }) {
                     let value = t.get(key + 1).context("Truncated item command")?;
                     result.push(vec![
@@ -160,6 +160,17 @@ pub struct Stats {
     selected: usize,
     /// Legacy save field. Original Will recovery has no post-attack delay.
     regen_delay: f32,
+    #[serde(default)]
+    recovery_clock: f64,
+    #[serde(default)]
+    recovery_map: String,
+    #[serde(default)]
+    field_clock: f64,
+    #[serde(default)]
+    recharge_fields: std::collections::BTreeMap<String, ManaRecharge>,
+    /// Runtime equipment at contact time, independent of the requested slot.
+    #[serde(skip)]
+    held_weapon: Option<usize>,
     pub collected: BTreeSet<String>,
     pub school_items: crate::school2_quest::Items,
 }
@@ -182,6 +193,11 @@ impl Default for Stats {
             owned: [1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
             selected: 0,
             regen_delay: 0.,
+            recovery_clock: 0.,
+            recovery_map: String::new(),
+            field_clock: 0.,
+            recharge_fields: Default::default(),
+            held_weapon: None,
             collected: BTreeSet::new(),
             school_items: Default::default(),
         }
@@ -199,6 +215,8 @@ impl Stats {
             notarget: self.notarget, invisible: self.invisible,
             sanity: self.sanity, will: self.will, owned: self.owned,
             selected: self.selected, regen_delay: self.regen_delay,
+            recovery_clock: 0., recovery_map: String::new(), held_weapon: None,
+            field_clock: 0., recharge_fields: Default::default(),
             collected: Default::default(), school_items: self.school_items.clone(),
         }
     }
@@ -206,6 +224,14 @@ impl Stats {
     pub fn validate_save(&self) -> Result<()> {
         ensure!((0. ..=2.).contains(&self.scripted_immunity), "Invalid scripted protection");
         self.powers.validate(self.invisible)?;
+        ensure!(self.recovery_clock.is_finite() && self.recovery_clock >= 0.
+            && self.recovery_map.len() <= 128, "Invalid saved recovery clock");
+        ensure!(self.field_clock.is_finite() && self.field_clock >= 0.
+            && self.recharge_fields.len() <= 4096
+            && self.recharge_fields.iter().all(|(id, field)| id.len() <= 128
+                && (0.0..=100.).contains(&field.remaining)
+                && (0.0..=self.field_clock + 0.2).contains(&field.next)),
+            "Invalid saved Mana Recharge Field");
         ensure!(self.loot.len() <= 72, "Too many saved drop visits");
         for (visit, loot) in &self.loot {
             ensure!(visit.len() <= 128, "Invalid drop visit");
@@ -356,7 +382,7 @@ impl Stats {
         }
     }
     pub fn ignores_alice(&self) -> bool {
-        self.notarget || self.invisible > 0.
+        self.notarget || (self.invisible > 0. && self.powers.stealth_pending == 0.)
     }
     pub fn fall(&mut self, speed: f32) -> f32 {
         // Route callers pass the dry-equivalent landing speed.
@@ -400,13 +426,52 @@ impl Stats {
             return;
         }
         self.scripted_immunity = (self.scripted_immunity - dt).max(0.);
-        self.invisible = (self.invisible - dt).max(0.);
+        self.invisible = self.powers.update_glass(self.invisible, dt);
         self.powers.update(dt);
         self.regen_delay = 0.;
-        let (rate, cap) = self.difficulty.regen();
-        if self.will < cap {
-            self.will = (self.will + dt * rate).min(cap);
+        // Use the visit's server clock rather than elapsed time after a cast.
+        // The small tolerance absorbs f32 timestep rounding at exact seconds.
+        let before = (self.recovery_clock + 0.000001).floor();
+        self.recovery_clock += f64::from(dt);
+        self.field_clock += f64::from(dt);
+        let ticks = ((self.recovery_clock + 0.000001).floor() - before) as usize;
+        let (grant, threshold) = self.difficulty.regen();
+        for _ in 0..ticks.min(334) {
+            if self.will >= threshold {
+                break;
+            }
+            self.will = (self.will + grant).min(100.);
         }
+    }
+    pub(crate) fn update_for_visit(&mut self, dt: f32, visit: &str) {
+        if self.recovery_map != visit {
+            self.recovery_clock = 0.;
+            self.recovery_map.clear();
+            self.recovery_map.push_str(visit);
+        }
+        self.update(dt);
+    }
+    fn touch_recharge_field(&mut self, id: &str) {
+        use crate::powerups::Difficulty::*;
+        if self.god || !self.alive() {
+            return;
+        }
+        let field = self.recharge_fields.entry(id.into()).or_insert(ManaRecharge {
+            remaining: match self.difficulty {
+                Easy | Normal => 100.,
+                Hard | Nightmare => 50.,
+            },
+            next: 0.,
+        });
+        if self.field_clock + 0.000001 < field.next {
+            return;
+        }
+        let grant = if self.difficulty == Easy { 5. } else { field.remaining.min(5.) };
+        if self.difficulty != Easy {
+            field.remaining -= grant;
+        }
+        self.will = (self.will + grant).min(100.);
+        field.next = self.field_clock + 0.2;
     }
     pub fn restore(&mut self) {
         self.invisible = 0.;
@@ -441,11 +506,14 @@ impl Stats {
         if !self.alive() || self.active_power().is_some() {
             return false;
         }
-        let t = self.difficulty.duration(kind.duration());
+        let t = self.difficulty.power_countdown(kind);
         match kind {
-            crate::powerups::Kind::Rage => self.powers.rage = t,
+            crate::powerups::Kind::Rage => self.powers.start_rage(self.difficulty),
             crate::powerups::Kind::Tea => self.powers.tea = t,
-            crate::powerups::Kind::Glass => self.invisible = t,
+            crate::powerups::Kind::Glass => {
+                self.invisible = t;
+                self.powers.start_glass(t);
+            }
         }
         true
     }
@@ -463,9 +531,19 @@ impl Stats {
         self.powers.recharge = 360.;
         Ok(())
     }
+    pub(crate) fn hold_weapon(&mut self, weapon: usize) {
+        self.held_weapon = Some(weapon);
+    }
+    pub(crate) fn weapon_hit_amount(&self, hit: crate::combat::Hit) -> f32 {
+        if hit.kind.is_demon() { hit.damage } else { self.attack_damage(hit.damage) }
+    }
+    pub(crate) fn weapon_hit_impulse(&self, hit: crate::combat::Hit) -> Vec3 {
+        let mass_scale = 500. / 200.;
+        hit.knockback * mass_scale * if hit.kind.is_demon() { 1. } else { 0.25 }
+    }
     pub fn attack_damage(&self, base: f32) -> f32 {
         let rage = if self.powers.rage > 0. {
-            match self.selected {
+            match self.held_weapon.unwrap_or(self.selected) {
                 0 => 4.,
                 2 => 3.,
                 _ => 2.,
@@ -522,6 +600,12 @@ impl Stats {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ManaRecharge {
+    remaining: f32,
+    next: f64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum PickupKind {
     Sanity,
@@ -529,6 +613,7 @@ pub enum PickupKind {
     Essence,
     Weapon(usize),
     Power(crate::powerups::Kind),
+    Recharge { half: Vec3 },
 }
 #[derive(Clone)]
 pub struct Pickup {
@@ -553,6 +638,7 @@ impl Pickup {
             PickupKind::Will => "Vial of Will",
             PickupKind::Essence => "Meta-essence",
             PickupKind::Weapon(i) => WEAPONS[i].1,
+            PickupKind::Recharge { .. } => "Mana Recharge Field",
         }
     }
 }
@@ -601,6 +687,22 @@ pub fn pickups(map: &Bsp, name: &str, catalog: &Catalog) -> Vec<Pickup> {
                 return None;
             }
             let class = e.get("classname")?.to_ascii_lowercase();
+            if class == "trigger_mana_recharge" {
+                let model = e.get("model")?;
+                let brush = map.models.get(model.strip_prefix('*')?.parse::<usize>().ok()?)?;
+                let origin = e.get("origin").and_then(|s| {
+                    let mut xyz = s.split_whitespace().map(str::parse::<f32>);
+                    let point = vec3(xyz.next()?.ok()?, xyz.next()?.ok()?, xyz.next()?.ok()?);
+                    (xyz.next().is_none() && point.is_finite()).then_some(point)
+                }).unwrap_or(Vec3::ZERO);
+                return Some(Pickup {
+                    id: format!("{name}:{index}"),
+                    model: model.clone(),
+                    origin: origin + (brush.min + brush.max) * 0.5,
+                    kind: PickupKind::Recharge { half: (brush.max - brush.min) * 0.5 },
+                    amount: 5.,
+                });
+            }
             // This reviewed spawner is activated by fortress2's initial setup.
             // Keep its BSP identity; other delayed spawners need their own gates.
             let rage_spawn = name == "fortress2"
@@ -673,7 +775,14 @@ pub fn collect_with(
 ) -> Vec<String> {
     let mut messages = Vec::new();
     for p in items {
-        if stats.collected.contains(&p.id) || !touches_pickup(feet, p.origin, world) {
+        if let PickupKind::Recharge { half } = p.kind {
+            let body = crate::collision::PLAYER_HALF;
+            if (feet + Vec3::Z * body.z - p.origin).abs().cmple(half + body).all() {
+                stats.touch_recharge_field(&p.id);
+            }
+            continue;
+        }
+        if stats.collected.contains(&p.id) || !touches_pickup(feet, p.origin, world, p.kind) {
             continue;
         }
         let changed = stats.apply(p.kind, p.amount);
@@ -692,7 +801,7 @@ pub fn collect_with(
     messages
 }
 
-fn touches_pickup(feet: Vec3, origin: Vec3, world: &World) -> bool {
+fn touches_pickup(feet: Vec3, origin: Vec3, world: &World, kind: PickupKind) -> bool {
     // The original item box is (-16,-16,0)..(16,16,64). Test it against
     // Alice's body, including the corners, rather than a smaller centre radius.
     let reach = crate::collision::PLAYER_HALF.truncate() + Vec2::splat(16.);
@@ -700,6 +809,9 @@ fn touches_pickup(feet: Vec3, origin: Vec3, world: &World) -> bool {
     let high = (feet.z + crate::collision::PLAYER_HALF.z * 2.).min(origin.z + 64.);
     if (feet - origin).truncate().abs().cmpgt(reach).any() || low > high {
         return false;
+    }
+    if matches!(kind, PickupKind::Essence) {
+        return true;
     }
     // Trace through the overlapping part of both boxes. Fixed-height endpoints
     // could put the item end inside a step even while Alice touched its top.
@@ -748,7 +860,7 @@ impl PickupFeedback {
                 }
                 _ => return None,
             };
-            touches_pickup(feet, origin, world).then_some(message)
+            touches_pickup(feet, origin, world, kind).then_some(message)
         });
         let notice = full.filter(|_| self.full != full);
         self.full = full;
@@ -869,8 +981,8 @@ mod tests {
         let wall = World::fixture(&[(vec3(8., -100., -100.), vec3(12., 100., 100.))]);
         let mut feedback = PickupFeedback::default();
         assert_eq!(
-            feedback.update(&Stats::default(), &items, "test", Vec3::X * 20., &wall),
-            None
+            feedback.update(&Stats::default(), &items, "test", Vec3::X * 29., &wall),
+            Some("Sanity and Will full")
         );
     }
     #[test]
@@ -1089,6 +1201,81 @@ mod tests {
         assert!(loaded.spend_will(0.));
         loaded.update(1.);
         assert!((loaded.will() - 0.2).abs() < 0.001);
+    }
+    #[test]
+    fn will_ticks_at_a_visit_second_and_normal_can_cross_ten() {
+        let mut s = Stats::default();
+        s.spend_will(90.05);
+        s.update_for_visit(0.7, "a");
+        s = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        let before = s.will();
+        s.update_for_visit(0.299, "a");
+        assert_eq!(s.will(), before);
+        s.update_for_visit(0.001, "a");
+        assert!((s.will() - 10.05).abs() < 0.00001);
+        s.update_for_visit(3., "a");
+        let held = s.will();
+        s.spend_will(0.2);
+        s.update_for_visit(0.5, "b");
+        assert_eq!(s.will(), held - 0.2);
+    }
+    #[test]
+    fn alice_hit_composes_skill_by_side_and_rage_by_the_held_toy() {
+        use crate::{combat::{DamageKind, Hit}, powerups::{Difficulty, Kind}};
+        let hit = Hit { id: crate::dice::ALICE, damage: 20., kind: DamageKind::Fire, knockback: Vec3::X * 100. };
+        for (skill, product) in Difficulty::ALL.into_iter().zip([0.9375, 1., 0.98, 0.9625]) {
+            let mut stats = Stats::weapon_preview();
+            stats.difficulty = skill;
+            stats.damage(stats.weapon_hit_amount(hit));
+            assert!((stats.sanity() - (100. - 20. * product)).abs() < 0.00001);
+            assert_eq!(stats.weapon_hit_impulse(hit), Vec3::X * 62.5);
+            let demon = Hit { kind: DamageKind::DemonFire, ..hit };
+            assert_eq!(stats.weapon_hit_amount(demon), 20.);
+            assert_eq!(stats.weapon_hit_impulse(demon), Vec3::X * 250.);
+            stats.powerup(Kind::Rage);
+            stats.select(0);
+            stats.hold_weapon(2);
+            assert_eq!(stats.weapon_hit_amount(hit), 20. * skill.outgoing() * 3.);
+            assert_eq!(stats.weapon_hit_amount(demon), 20.);
+        }
+    }
+    #[test]
+    fn recharge_fields_are_independent_saveable_and_do_not_consume_a_pickup() {
+        use crate::powerups::Difficulty;
+        let world = World::fixture(&[]);
+        let field = Pickup {
+            id: "fixture:1".into(), model: "*1".into(), origin: Vec3::ZERO,
+            kind: PickupKind::Recharge { half: Vec3::splat(60.) }, amount: 5.,
+        };
+        for (difficulty, budget) in Difficulty::ALL.into_iter().zip([125., 100., 50., 50.]) {
+            let mut s = Stats { difficulty, ..Stats::default() };
+            let mut granted = 0.;
+            for _ in 0..25 {
+                s.spend_will(s.will());
+                assert!(collect(&mut s, std::slice::from_ref(&field), Vec3::ZERO, &world).is_empty());
+                granted += s.will();
+                let expected = s.will();
+                collect(&mut s, std::slice::from_ref(&field), Vec3::ZERO, &world);
+                assert_eq!(s.will(), expected);
+                s.update(0.2);
+                s = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+                s.validate_save().unwrap();
+            }
+            assert_eq!(granted, budget);
+            assert!(s.collected.is_empty());
+            let other = Pickup { id: "fixture:2".into(), ..field.clone() };
+            let before = s.will();
+            collect(&mut s, &[other], Vec3::ZERO, &world);
+            assert_eq!(s.will(), before + 5.);
+            s.god = true;
+            let before = s.will();
+            collect(&mut s, std::slice::from_ref(&field), Vec3::ZERO, &world);
+            assert_eq!(s.will(), before);
+        }
+        let mut full = Stats { difficulty: Difficulty::Hard, ..Stats::default() };
+        collect(&mut full, std::slice::from_ref(&field), Vec3::ZERO, &world);
+        assert_eq!(full.will(), 100.);
+        assert_eq!(full.recharge_fields[&field.id].remaining, 45.);
     }
     #[test]
     fn recovery_preserves_resources_above_the_difficulty_cap_and_normal_jumps_are_safe() {

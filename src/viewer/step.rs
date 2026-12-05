@@ -1246,7 +1246,7 @@ pub(super) fn step_b_in_place(
         && sim.stats.alive();
     if active && simulate {
         *sim.played = true;
-        sim.stats.update(dt);
+        sim.stats.update_for_visit(dt, loot_visit);
         *sim.pickup_clock += dt;
     }
     // Keep conversation participants safe while listening. Exploration continues;
@@ -1511,6 +1511,7 @@ pub(super) fn step_b_in_place(
             hud_ops.push(HudOp::Announce(message.into()));
         }
         for mut hit in sim.alice.take_hits() {
+            hit.damage = sim.stats.weapon_hit_amount(hit);
             if sim.alice.hit_ice(hit) {
                 continue;
             }
@@ -1520,7 +1521,7 @@ pub(super) fn step_b_in_place(
                 .map_or(sim.player.eye(), |t| t.center);
             if hit.id == crate::dice::ALICE {
                 sim.stats.damage(hit.damage);
-                sim.player.apply_authored_damage_kick(hit.knockback, true, 0);
+                sim.player.apply_authored_damage_kick(sim.stats.weapon_hit_impulse(hit), true, 0);
                 continue;
             }
             if hit.id == crate::dice::SUMMON {
@@ -1542,8 +1543,6 @@ pub(super) fn step_b_in_place(
                     }
                 }
                 hit.kind = hit.kind.means();
-            } else {
-                hit.damage = sim.stats.attack_damage(hit.damage);
             }
             if hit.id == crate::duchess::ID {
                 // A projectile still in flight after Alice dies must not lock retry in a defeat cinematic.

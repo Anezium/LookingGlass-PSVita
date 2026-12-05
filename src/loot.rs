@@ -16,6 +16,19 @@ pub enum Grade {
     Super,
 }
 impl Grade {
+    pub(crate) fn authored(text: &str) -> Result<Option<Self>> {
+        Ok(crate::inventory::server_commands(text)?
+            .into_iter()
+            .filter(|command| command[0] == "primary" && command[1] == "manatype")
+            .last()
+            .and_then(|command| match command[2].to_ascii_lowercase().as_str() {
+                "small" => Some(Self::Small),
+                "medium" => Some(Self::Medium),
+                "large" => Some(Self::Large),
+                "super" => Some(Self::Super),
+                _ => None,
+            }))
+    }
     pub fn amount(self) -> f32 {
         match self {
             Self::Small => 15.,
@@ -55,6 +68,12 @@ pub struct Source {
     pub feet: Vec3,
     pub grade: Grade,
     pub dead: bool,
+}
+impl Source {
+    pub(crate) fn with_authored_grade(mut self, grade: Option<Grade>) -> Option<Self> {
+        self.grade = grade?;
+        Some(self)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drop {
@@ -112,12 +131,11 @@ impl Loot {
                 continue;
             }
             let start = s.feet + Vec3::Z * 12.;
-            let floor = world.sweep(start, start - Vec3::Z * 4096., Vec3::splat(3.));
-            let origin = if floor.start_solid || floor.fraction == 1. {
-                start
-            } else {
-                start.lerp(start - Vec3::Z * 4096., floor.fraction)
-            };
+            let origin = [128., 512.].into_iter().find_map(|distance| {
+                let end = start - Vec3::Z * distance;
+                let floor = world.sweep(start, end, Vec3::splat(3.));
+                (!floor.start_solid && floor.fraction < 1.).then(|| start.lerp(end, floor.fraction))
+            }).unwrap_or(start);
             self.drops.push(Drop {
                 id: s.id,
                 origin,
@@ -329,7 +347,7 @@ mod tests {
         }
     }
     #[test]
-    fn enemy_death_collection_occlusion_and_no_duplicate_after_reload() {
+    fn enemy_death_collection_trigger_and_no_duplicate_after_reload() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
             (vec3(8., -100., 0.), vec3(12., 100., 100.)),
@@ -353,7 +371,7 @@ mod tests {
             0.1,
             &before,
             &after,
-            vec3(0., 0., 0.1),
+            vec3(-12., 0., 0.1),
             &world
         )
         .is_empty());
@@ -409,5 +427,18 @@ mod tests {
         b.update(40.);
         assert!(b.drops.is_empty());
         assert!(b.awarded.contains(&7));
+    }
+    #[test]
+    fn authored_mana_excludes_a_commented_model_and_uses_an_independent_drop_probe() {
+        assert_eq!(Grade::authored("init { server { //manatype small\n } }").unwrap(), None);
+        assert_eq!(Grade::authored("init { server { manatype medium } client { manatype super } }").unwrap(), Some(Grade::Medium));
+        let body = Source { id: 8, feet: Vec3::Z * 260., grade: Grade::Small, dead: false };
+        assert!(body.with_authored_grade(None).is_none());
+        let reward = body.with_authored_grade(Some(Grade::Medium)).unwrap();
+        let world = World::fixture(&[(vec3(-100., -100., -10.), vec3(100., 100., 0.))]);
+        let mut loot = Loot::default();
+        loot.defeated(&[reward], &[Source { dead: true, ..reward }], &world);
+        assert_eq!(loot.drops[0].grade, Grade::Medium);
+        assert!((loot.drops[0].origin.z - 3.).abs() < 0.2);
     }
 }
