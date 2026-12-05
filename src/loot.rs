@@ -87,6 +87,30 @@ pub struct Loot {
     pub awarded: BTreeSet<usize>,
     pub drops: Vec<Drop>,
 }
+fn corpse_drop_origin(world: &World, feet: Vec3) -> Vec3 {
+    let point = feet + Vec3::Z * 12.;
+    let hull = Vec3::splat(3.);
+    let down = |start: Vec3, distance: f32| {
+        let end = start - Vec3::Z * distance;
+        let floor = world.sweep(start, end, hull);
+        (!floor.start_solid && !floor.all_solid && floor.fraction < 1. && floor.normal.z > 0.)
+            .then(|| start.lerp(end, floor.fraction))
+    };
+    if let Some(at) = down(point, 128.) {
+        return at;
+    }
+    // A fallen/retracted mover can leave the corpse sample inside a solid.
+    // Probe nearby clearance before trying the independent long floor path.
+    // We only have saved feet here, not the native dying actor's bones/hull.
+    for offset in [Vec3::ZERO, Vec3::X * 16., -Vec3::X * 16., Vec3::Y * 16., -Vec3::Y * 16.] {
+        let sample = point + offset;
+        if let Some(at) = down(sample, 512.) {
+            return at;
+        }
+    }
+    point
+}
+
 impl Loot {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -130,12 +154,7 @@ impl Loot {
             if !before.iter().any(|b| b.id == s.id && !b.dead) || !self.awarded.insert(s.id) {
                 continue;
             }
-            let start = s.feet + Vec3::Z * 12.;
-            let origin = [128., 512.].into_iter().find_map(|distance| {
-                let end = start - Vec3::Z * distance;
-                let floor = world.sweep(start, end, Vec3::splat(3.));
-                (!floor.start_solid && floor.fraction < 1.).then(|| start.lerp(end, floor.fraction))
-            }).unwrap_or(start);
+            let origin = corpse_drop_origin(world, s.feet);
             self.drops.push(Drop {
                 id: s.id,
                 origin,
@@ -428,6 +447,17 @@ mod tests {
         assert!(b.drops.is_empty());
         assert!(b.awarded.contains(&7));
     }
+    #[test]
+    fn corpse_placement_can_escape_a_stranded_drop_probe() {
+        let world = World::fixture(&[
+            (vec3(-110., -110., -20.), vec3(110., 110., 0.)),
+            (vec3(-4., -4., 1.), vec3(4., 4., 20.)),
+        ]);
+        let at = corpse_drop_origin(&world, Vec3::ZERO);
+        assert!((at.z - 3.).abs() < 0.2 && at.x == 16.);
+        assert!(!world.sweep(at, at, Vec3::splat(3.)).start_solid);
+    }
+
     #[test]
     fn authored_mana_excludes_a_commented_model_and_uses_an_independent_drop_probe() {
         assert_eq!(Grade::authored("init { server { //manatype small\n } }").unwrap(), None);
