@@ -1601,6 +1601,9 @@ pub(super) fn step_b_in_place(
                 continue;
             }
             if let Some((message, sound)) = sim.npcs.hit(hit) {
+                if message != "Shield blocked the hit" {
+                    audio_step.alice_inflicted_pain(hit);
+                }
                 hud_ops.push(HudOp::Announce(message.into()));
                 audio_step.effect(sound, Some(hit_origin));
             }

@@ -1703,6 +1703,17 @@ pub struct LoopCue {
     pub path: &'static str,
     pub origin: Vec3,
 }
+fn authored_loop_mix(cue: &LoopCue) -> Option<(f32, spatial::Range)> {
+    let (volume, minimum) = match cue.path {
+        // Both king ball variants declare the same loop parameters.
+        "sound/character/chess_piece/king/king_ball_loop.wav" => (0.6, 64.),
+        // Queen blaster carries a projectile-age clock, unlike the Alice mallet
+        // projectile using the same sample. Its three clips all specify this mix.
+        "sound/weapon/mallet/mallet_ball_loop.wav" if cue.clock.is_some() => (0.3, 512.),
+        _ => return None,
+    };
+    Some((volume, spatial::Range::from_min(minimum)))
+}
 struct Loop {
     clock: Option<f32>,
     path: &'static str,
@@ -2527,7 +2538,10 @@ impl Audio {
             return;
         };
         for cue in cues.into_iter().take(32) {
-            let volume = if cue.path == "sound/weapon/staff/beam_loop.wav" {
+            let authored = authored_loop_mix(&cue);
+            let volume = if let Some((volume, _)) = authored {
+                volume
+            } else if cue.path == "sound/weapon/staff/beam_loop.wav" {
                 0.8
             } else if matches!(
                 cue.path,
@@ -2579,7 +2593,7 @@ impl Audio {
                             acoustics,
                             origin: Some(cue.origin),
                             volume,
-                            distance: self.sound_defaults.cue(cue.path).0,
+                            distance: authored.map_or_else(|| self.sound_defaults.cue(cue.path).0, |(_, range)| range),
                             obstruction: 0.,
                         },
                     },
@@ -4038,6 +4052,34 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn owned_controller_loop_ranges_override_only_the_authored_call() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        for (model, path, volume, minimum, declarations) in [
+            ("prj_kingball", "sound/character/chess_piece/king/king_ball_loop.wav", 0.6, 64., 1),
+            ("prj_kingballseek", "sound/character/chess_piece/king/king_ball_loop.wav", 0.6, 64., 1),
+            ("prj_queen1_blaster1", "sound/weapon/mallet/mallet_ball_loop.wav", 0.3, 512., 3),
+        ] {
+            let source = assets.read(&format!("models/{model}.tik"))?;
+            let rows = crate::materials::lines(std::str::from_utf8(&source)?);
+            let cue = LoopCue { clock: Some(0.), id: 0, path, origin: Vec3::ZERO };
+            let authored = authored_loop_mix(&cue).unwrap();
+            assert_eq!(authored, (volume, spatial::Range::from_min(minimum)));
+            let authored_rows = rows.iter().filter(|row| row.get(1).is_some_and(|s| s == "loopsound"));
+            assert_eq!(authored_rows.clone().count(), declarations);
+            for row in authored_rows {
+                assert_eq!(row[2], path);
+                assert_eq!(row[3].parse::<f32>()?, volume);
+                assert_eq!(row[4].parse::<f32>()?, minimum);
+            }
+            if model == "prj_queen1_blaster1" {
+                assert!(authored_loop_mix(&LoopCue { clock: None, ..cue }).is_none());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn speaker_speech_is_never_ranked_as_ambience() {
         #[cfg(feature="native_timing")]

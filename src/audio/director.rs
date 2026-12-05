@@ -80,6 +80,8 @@ pub(crate) struct SavedMusic {
     configured: Pair,
     published: Pair,
     action: f32,
+    #[serde(skip)]
+    pending_action: f32,
     gain: Gain,
 }
 
@@ -91,6 +93,7 @@ impl SavedMusic {
     pub(super) fn restore(mut self) -> Self {
         // Retail reapplies the stored configured pair through the mood setter.
         self.action = 0.;
+        self.pending_action = 0.;
         self.published = self.configured;
         self
     }
@@ -101,15 +104,19 @@ impl SavedMusic {
             self.configured = pair;
             self.published = pair;
             self.action = 0.;
+            self.pending_action = 0.;
         }
     }
     pub(super) fn scene(&mut self, active: bool) { self.gain.scene(active); }
     pub(super) fn get_smart(&mut self) { self.gain.get_smart(); }
     pub(super) fn score(&mut self, value: f32) {
-        if value.is_finite() && value > 0. { self.action = (self.action + value).min(80.); }
+        if value.is_finite() && value > 0. {
+            self.pending_action = (self.pending_action + value).min(f32::MAX);
+        }
     }
     pub(super) fn advance(&mut self, dt: f32, mood_override: bool) -> Pair {
         if dt > 0. {
+            self.action = (self.action + std::mem::take(&mut self.pending_action)).min(f32::MAX);
             if mood_override || self.action < 15. {
                 self.published = self.configured;
             } else if self.action > 30. {
@@ -138,9 +145,9 @@ mod tests {
         assert_eq!(d.advance(0.25, false), Pair::ACTION);
         assert_eq!(d.advance(0.25, false), Pair::SUSPENSE);
         d.score(100.);
-        assert_eq!(d.action, 80.);
         assert_eq!(d.advance(0., false), Pair::SUSPENSE);
         assert_eq!(d.advance(0.25, true), Pair::SUSPENSE);
+        assert_eq!(d.action, 80., "The retail upper clamp follows decay, not score admission");
     }
 
     #[test]

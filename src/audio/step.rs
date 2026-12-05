@@ -84,9 +84,6 @@ impl AudioStep {
     }
 
     pub fn feedback(&mut self, feedback: Feedback) {
-        if feedback.damage > 0. {
-            self.ops.push(AudioOp::CombatScore(feedback.damage * 0.25));
-        }
         for (path, origin) in feedback.cue_sounds {
             self.effect(path, Some(origin));
         }
@@ -95,6 +92,15 @@ impl AudioStep {
         }
         for (path, origin) in feedback.spatial_sounds {
             self.effect(path, Some(origin));
+        }
+    }
+
+    pub fn alice_inflicted_pain(&mut self, hit: crate::combat::Hit) {
+        // fgame's Actor pain handler adds 1/4 of positive damage to the
+        // Player attacker. Summon damage and the receiver's aggregate damage
+        // are not Player-inflicted Actor pain.
+        if !hit.kind.is_demon() && hit.damage.is_finite() && hit.damage > 0. {
+            self.ops.push(AudioOp::CombatScore(hit.damage * 0.25));
         }
     }
 
@@ -212,6 +218,20 @@ mod tests {
     use crate::audio::{output, Playback};
     use crate::collision::World;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn actor_pain_scores_the_player_attacker_not_aggregate_feedback() {
+        use crate::combat::{DamageKind, Hit};
+        let hit = Hit { id: 2, kind: DamageKind::Knife, damage: 60., knockback: Vec3::ZERO };
+        let mut step = AudioStep::default();
+        step.feedback(Feedback { damage: 100., ..Default::default() });
+        step.alice_inflicted_pain(Hit { kind: DamageKind::DemonFire, ..hit });
+        step.alice_inflicted_pain(Hit { damage: f32::NAN, ..hit });
+        assert!(step.ops.is_empty());
+        step.alice_inflicted_pain(hit);
+        step.alice_inflicted_pain(hit);
+        assert!(matches!(step.ops.as_slice(), [AudioOp::CombatScore(15.), AudioOp::CombatScore(15.)]));
+    }
 
     #[test]
     fn owned_get_smart_binds_start_gain_and_trigger_only_bsp_notes() -> anyhow::Result<()> {
