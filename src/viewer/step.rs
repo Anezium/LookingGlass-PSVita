@@ -1498,6 +1498,13 @@ pub(super) fn step_b_in_place(
             },
             Some(sim.stats),
         );
+        let recoil = sim.alice.take_blunderbuss_recoil();
+        if recoil != Vec3::ZERO {
+            let hit = sim.world.body_trace(sim.player.feet, sim.player.feet + recoil);
+            if !hit.start_solid {
+                sim.player.feet += recoil * hit.fraction;
+            }
+        }
         if let Some(message) = sim.alice.take_weapon_notice() {
             hud_ops.push(HudOp::Announce(message.into()));
         }

@@ -571,6 +571,7 @@ pub(crate) struct AliceSim {
     body_arena: BodyInput,
     body_scratch: Vec<Transform>,
     weapon_notice: Option<&'static str>,
+    pending_recoil: Vec3,
     foot_rig: crate::footing::Rig,
     foot_state: crate::footing::State,
     acting: crate::acting::Acting,
@@ -632,6 +633,10 @@ const _: fn() = || {
 impl AliceSim {
     pub(crate) fn take_weapon_notice(&mut self) -> Option<&'static str> {
         self.weapon_notice.take()
+    }
+
+    pub(crate) fn take_blunderbuss_recoil(&mut self) -> Vec3 {
+        std::mem::take(&mut self.pending_recoil)
     }
 
     pub(crate) fn recycle_body_input(&mut self, input: BodyInput) {
@@ -769,6 +774,7 @@ impl AliceSim {
         self.actions.reset(&self.animator.pose);
         self.visuals.cancel_staff();
         self.weapon_notice = None;
+        self.pending_recoil = Vec3::ZERO;
     }
 
     pub fn update_funded(
@@ -958,6 +964,12 @@ impl AliceSim {
         }
         self.visuals.set_view(first_person, view_scale);
         self.visuals.owner_velocity = player.velocity;
+        let recoil_local = events.blunderbuss_recoil_local();
+        self.pending_recoil = if recoil_local != Vec3::ZERO {
+            rotation * recoil_local
+        } else {
+            Vec3::ZERO
+        };
         let sounds = self.visuals.update_funded(
             dt,
             &self.actions,
@@ -1470,7 +1482,7 @@ impl Character {
         let AliceSim {
             foot_rig, mut acting, face, sound_events, mut power_pose, skeleton, mut animator,
             scale, mut actions, visuals, upper, tags,
-            body_arena: _, body_scratch: _, weapon_notice: _, foot_state: _,
+            body_arena: _, body_scratch: _, weapon_notice: _, pending_recoil: _, foot_state: _,
             mouth: _, face_time: _, power_remaining: _, facing: _, anchors: _, viewmodel: _, water: _,
         } = sim;
         actions.time_stopped = false;
@@ -1485,6 +1497,7 @@ impl Character {
             body_arena: Default::default(),
             body_scratch: Vec::new(),
             weapon_notice: None,
+            pending_recoil: Vec3::ZERO,
             foot_rig,
             foot_state: snapshot.feet.clone(),
             acting,
@@ -1640,6 +1653,7 @@ impl Character {
             body_arena: Default::default(),
             body_scratch: Vec::new(),
             weapon_notice: None,
+            pending_recoil: Vec3::ZERO,
             foot_rig,
             foot_state: Default::default(),
             acting,
@@ -1857,6 +1871,10 @@ impl Character {
 
     pub(crate) fn take_weapon_notice(&mut self) -> Option<&'static str> {
         self.sim.take_weapon_notice()
+    }
+
+    pub(crate) fn take_blunderbuss_recoil(&mut self) -> Vec3 {
+        self.sim.take_blunderbuss_recoil()
     }
 
     #[cfg(any(debug_assertions, not(target_os = "vita")))]
