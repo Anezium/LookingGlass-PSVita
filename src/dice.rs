@@ -1069,8 +1069,14 @@ impl Strike {
 
     fn hits(self, d: &Demon, data: &Data, ctx: &Context<'_>, enemy: Target) -> Vec<Hit> {
         let forward = vec3(d.yaw.cos(), d.yaw.sin(), 0.);
-        let origin = self.tag.filter(|tag| data.skeletons.get(d.kind).is_some_and(|s| s.bones.iter().any(|b| b.name == *tag)))
-            .map_or_else(|| d.center() + forward * d.target().half.x, |tag| data.muzzle(d, tag));
+        let tag = self.tag.filter(|tag| data.skeletons.get(d.kind)
+            .is_some_and(|s| s.bones.iter().any(|b| b.name == *tag)));
+        // A body-origin sweep includes the attacker's footprint in its reach.
+        // Starting outside that footprint skips a receiver crowded against it.
+        let (origin, reach) = tag.map_or_else(
+            || (d.center(), self.length + d.target().half.x),
+            |tag| (data.muzzle(d, tag), self.length),
+        );
         let towards = enemy.center - origin;
         let aim = (forward * towards.truncate().length()).with_z(towards.z)
             .try_normalize().unwrap_or(forward);
@@ -1078,7 +1084,7 @@ impl Strike {
         if trace.start_solid || trace.fraction < 1. {
             return Vec::new();
         }
-        let end = origin + aim * self.length;
+        let end = origin + aim * reach;
         let wall = ctx.world.sweep(origin, end, Vec3::ZERO);
         if wall.start_solid { return Vec::new(); }
         let end = origin.lerp(end, wall.fraction);

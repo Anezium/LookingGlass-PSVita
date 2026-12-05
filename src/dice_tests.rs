@@ -11,6 +11,10 @@ fn authored_tier_melee_distinguishes_reach_and_uses_one_contact_per_actor() {
     let hits = Strike::for_phase(2, Phase::Melee).unwrap().hits(&d, &data(), &ctx, target);
     assert_eq!(hits.len(), 1);
     assert_eq!((hits[0].id, hits[0].damage), (8, 20.));
+    d.kind = 0;
+    let close = Target { center: d.center() + Vec3::X * 8., ..target };
+    let ctx = Context { world: &world, targets: std::slice::from_ref(&close) };
+    assert_eq!(Strike::for_phase(0, Phase::Melee).unwrap().hits(&d, &data(), &ctx, close).len(), 1);
 }
 
 #[test]
