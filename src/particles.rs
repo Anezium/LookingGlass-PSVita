@@ -442,17 +442,18 @@ impl ModelBurst {
             return;
         }
         for i in 0..count.min(128) {
-                let mut seed = seed.wrapping_add(i.wrapping_mul(2654435761));
-                let life = s.emission.life.sample(&mut seed);
-                if age >= life {
-                    continue;
-                }
-                let offset = sampled(s.emission.offset, &mut seed) + sampled(s.emission.axis_offset, &mut seed);
-                let velocity = sampled(s.emission.velocity, &mut seed) + Vec3::X * s.emission.forward;
-                let accel = sampled(s.emission.accel, &mut seed);
-                let scale = (s.emission.size.sample(&mut seed) + s.visual.growth * age).max(0.);
-                let alpha = s.visual.alpha * if s.visual.fade { (1. - age / life).max(0.) } else { 1. };
-                sample(age, offset, scale, alpha);
+            let mut seed = seed.wrapping_add(i.wrapping_mul(2654435761));
+            let life = s.emission.life.sample(&mut seed);
+            if age >= life {
+                continue;
+            }
+            let offset = sampled(s.emission.offset, &mut seed) + sampled(s.emission.axis_offset, &mut seed);
+            let velocity = sampled(s.emission.velocity, &mut seed) + Vec3::X * s.emission.forward;
+            let accel = sampled(s.emission.accel, &mut seed);
+            let position = offset + velocity * age + accel * (0.5 * age * age);
+            let scale = (s.emission.size.sample(&mut seed) + s.visual.growth * age).max(0.);
+            let alpha = s.visual.alpha * if s.visual.fade { (1. - age / life).max(0.) } else { 1. };
+            sample(age, position, scale, alpha);
         }
     }
 }
