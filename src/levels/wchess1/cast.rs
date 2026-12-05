@@ -366,6 +366,8 @@ impl Realm {
                 )
             })
             .collect();
+        let rook_hit = self.actor("rook_guard1")
+            .is_some_and(|a| a.piece.health < Kind::Rook.health());
         let mut hits = Vec::new();
         for a in &mut self.saved.cast {
             if a.walk.is_some() {
@@ -410,6 +412,26 @@ impl Realm {
                 .foe
                 .as_ref()
                 .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
+            // The Bishop's authored pathnode targets t94 across a one-way drop.
+            // A direct ground chase rejects the 192-unit seam in either direction.
+            if let Some((_, _, _, target, _)) = forced.filter(|f| f.0 == "rook_guard1") {
+                if a.name == "red_bishop2" && a.piece.active && a.piece.health > 0.
+                    && self.data.points.get("red_bishop2_dest1").is_some_and(|node|
+                        a.piece.feet.truncate().distance(node.translation.truncate()) < 192.)
+                {
+                    if let Some(landing) = self.data.points.get("t94").map(|n| n.translation)
+                        .filter(|&p| target.center.z < p.z + 128.)
+                    {
+                        let sight = c.world.npc_sight(a.piece.target(a.id()).center, target.center);
+                        if (rook_hit || sight.start_solid || sight.fraction < 1.)
+                            && a.piece.follow_drop(c.world, landing, dt,
+                                self.data.speed(Kind::Bishop.model(), "walk_1") * a.piece.scale)
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
             let candidates: Vec<_> = roster.iter()
                 .filter(|r| r.1 != a.white && r.2 && r.4)
                 .map(|r| r.3)
@@ -502,5 +524,48 @@ impl Realm {
                 dead: a.piece.health == 0.,
             })
             .collect()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movement::FIXED_DT;
+
+    #[test]
+    fn stock_bishop_and_rook_finish_the_assigned_duel() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/wchess1.bsp")?)?;
+        let mut realm = Realm::load(&mut a, &map)?;
+        realm.saved.pending = None;
+        realm.saved.intro = true;
+        realm.saved.bishop_done = true;
+        realm.warp_actor("rook_guard1", "rook_guard1_dest2");
+        realm.event("rook_guard1_attacked_thread");
+        let mut world = World::from_bsp(&map)?;
+        let mut player = Player::new(vec3(-2496., 128., -128.));
+        let mut stats = Stats::for_level("wchess1", None);
+        let mut story = Story::load(&mut a, "wchess1");
+        for _ in 0..24000 {
+            realm.advance(FIXED_DT, &map, &mut world, &mut player, &[])?;
+            let out = realm.fight(&mut crate::level::Combat {
+                dt: FIXED_DT, world: &world, player: &mut player, stats: &mut stats,
+                story: &mut story, notarget: true, summon: None, threatens: &|_| false,
+            });
+            assert_eq!(out.damage, 0.);
+            let bishop = &realm.actor("red_bishop2").unwrap().piece;
+            let rook = &realm.actor("rook_guard1").unwrap().piece;
+            if bishop.health <= 0. {
+                assert!((180. ..200.).contains(&rook.health),
+                    "Bishop did not deliver typed damage to Rook: {}", rook.health);
+                return Ok(());
+            }
+        }
+        let b = &realm.actor("red_bishop2").unwrap().piece;
+        let r = &realm.actor("rook_guard1").unwrap().piece;
+        anyhow::bail!("Duel stalled: Bishop {:?} {:?} {}, Rook {:?} {:?} {}",
+            b.feet, b.phase, b.health, r.feet, r.phase, r.health);
     }
 }
