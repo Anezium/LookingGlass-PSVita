@@ -1,5 +1,6 @@
 use super::*;
 use crate::{npc::Puppet, particles::Attached, weapons::Prop};
+use crate::particles::{model_lights::SkeletalLights, ModelBurst};
 use std::collections::BTreeMap;
 pub(super) struct Art {
     beams: std::rc::Rc<crate::npc::attack_fx::Art>,
@@ -11,6 +12,7 @@ pub(super) struct Art {
     ball_fx: Option<Attached>,
     diamond_fx: Option<Attached>,
     blast: Option<Attached>,
+    king_lights: KingLights,
     appear: Option<Attached>,
     shots: BTreeMap<u32, (Option<Attached>, Option<Attached>)>,
     fires: BTreeMap<String, Attached>,
@@ -65,6 +67,7 @@ impl Art {
             ball_fx: Attached::load(a, "prj_kingball", &specs)?,
             diamond_fx: Attached::load(a, "prj_diamond", &specs)?,
             blast: Attached::load_clip_bursts(a, "fx_kingball_exp", Some("idle"), 0.05, &specs)?,
+            king_lights: KingLights::load(a, o.data.boss())?,
             appear,
             shots: BTreeMap::new(),
             fires: BTreeMap::new(),
@@ -75,10 +78,8 @@ impl Art {
 }
 impl LevelArt for Art {
     fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
-        let king = &level.downcast_ref::<Encounter>().unwrap().saved.boss;
-        for shot in king.shots.iter().filter(|shot| shot.ended.is_none()) {
-            out.push(red_king_flight_light(shot.kind, shot.at));
-        }
+        let encounter = level.downcast_ref::<Encounter>().unwrap();
+        self.king_lights.append(&encounter.saved.boss, encounter.data.boss(), out);
     }
 
     fn draw(
@@ -260,6 +261,43 @@ impl LevelArt for Art {
     }
 }
 
+struct KingLights {
+    charge: SkeletalLights,
+    blast: Vec<ModelBurst>,
+}
+
+impl KingLights {
+    fn load(assets: &mut Assets, rig: &data::Rig) -> Result<Self> {
+        let model = "c_chess_red_king";
+        let events = crate::animation_events::Model::load(assets, &format!("models/{model}.tik"))?;
+        let clip = "attack_4";
+        let charge = SkeletalLights::load(assets, model, &events,
+            [(clip, rig.duration(clip), rig.frame(clip), false)])?;
+        let text = assets.read("models/fx_kingball_exp.tik")?;
+        // Light carriers contribute declared births without loading a draw mesh.
+        let blast = ModelBurst::parse(&String::from_utf8_lossy(&text), 0.05);
+        Ok(Self { charge, blast })
+    }
+
+    fn append(&self, king: &battle::Boss, rig: &data::Rig, out: &mut Vec<crate::lighting::Light>) {
+        let clip = king.clip();
+        let pose = king.pose();
+        self.charge.append(clip, king.time, king.time, pose, rig.def.scale,
+            |tag| rig.tag(tag, clip, king.time, pose, false), out);
+        for shot in &king.shots {
+            if let Some(end) = shot.ended {
+                if shot.kind != battle::Kind::Diamond {
+                    for burst in &self.blast {
+                        burst.add_lights(shot.at, shot.age - end, shot.id, out);
+                    }
+                }
+            } else {
+                out.push(red_king_flight_light(shot.kind, shot.at));
+            }
+        }
+    }
+}
+
 fn capture_hud(
     l: &dyn LevelController,
     view: crate::level::HudCaptureView,
@@ -296,4 +334,44 @@ fn red_king_ball_uses_client_radius_and_color() {
     // All non-Diamond ball variants use the exact same declaration.
     let ball = red_king_flight_light(battle::Kind::Ball, Vec3::Z);
     assert_eq!((ball.position, ball.color, ball.radius), (Vec3::Z, vec3(1., 0.5, 0.), 150.));
+}
+
+#[cfg(test)]
+#[test]
+fn owned_red_king_charge_and_saved_ball_blast_are_distinct() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let rig = data::Rig::load(&mut assets, "c_chess_red_king", &["attack_4"])?;
+    let lights = KingLights::load(&mut assets, &rig)?;
+    let mut king = battle::Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+    king.set(battle::Action::Beam);
+    let dt = rig.frame("attack_4");
+    let mut out = Vec::new();
+    lights.append(&king, &rig, &mut out);
+    assert!(out.is_empty());
+    king.time = 2. * dt;
+    lights.append(&king, &rig, &mut out);
+    assert_eq!(out.len(), 1);
+    let tag = rig.tag("tag_ball", "attack_4", king.time, king.pose(), false);
+    assert_eq!((out[0].position, out[0].color, out[0].radius), (tag.translation, vec3(0.75, 0., 0.), 100.));
+    out.clear();
+    king.time = 30. * dt;
+    lights.append(&king, &rig, &mut out);
+    assert!(out.is_empty());
+    king.shots = [battle::Kind::Ball, battle::Kind::Seeker, battle::Kind::Diamond]
+        .into_iter().enumerate().map(|(i, kind)| battle::Shot {
+            id: i as u32, kind, at: Vec3::X * i as f32, velocity: Vec3::ZERO,
+            age: 1., ended: Some(1.),
+        }).collect();
+    let restored = serde_json::from_slice(&serde_json::to_vec(&king)?)?;
+    lights.append(&restored, &rig, &mut out);
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(|l| l.color == Vec3::ONE && l.radius == 150.));
+    assert_eq!(out[0].position, Vec3::ZERO);
+    assert_eq!(out[2].position, Vec3::X);
+    out.clear();
+    for shot in &mut king.shots { shot.age = 2.5; }
+    lights.append(&king, &rig, &mut out);
+    assert!(out.is_empty());
+    Ok(())
 }

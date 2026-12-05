@@ -1,5 +1,6 @@
 use super::*;
 use crate::{npc::Puppet, weapons::Prop};
+use crate::particles::model_lights::SkeletalLights;
 use std::collections::BTreeMap;
 pub(super) struct Art {
     ui: std::rc::Rc<crate::ui::Ui>,
@@ -11,6 +12,7 @@ pub(super) struct Art {
     effects: effects::Art,
     impact_lights: crate::particles::model_lights::ModelLights,
     magic_lights: crate::particles::model_lights::ModelLights,
+    actor_lights: QueenLights,
 }
 impl Art {
     pub fn load(a: &mut Assets, o: &Queen) -> Result<Self> {
@@ -102,6 +104,7 @@ impl Art {
             effects: effects::Art::load(a, o)?,
             impact_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queen1blaster_splode", "idle", false)?,
             magic_lights: crate::particles::model_lights::ModelLights::load(a, "fx_queenlight", "rise", false)?,
+            actor_lights: QueenLights::load(a, &o.data)?,
             puppets,
             props,
             essence: crate::loot_art::Art::load(a, &specs)?,
@@ -136,6 +139,49 @@ impl Art {
         }
     }
 }
+const LIGHT_RIGS: [&str; 3] = ["c_q2_body", "c_q2_halo", "c_q2_t02"];
+
+struct QueenLights([SkeletalLights; 3]);
+
+impl QueenLights {
+    fn load(assets: &mut Assets, data: &data::Data) -> Result<Self> {
+        let load = |assets: &mut Assets, model: &str| {
+            let rig = &data.rigs[model];
+            SkeletalLights::load(assets, model, &rig.events,
+                rig.clips.iter().map(|(key, anim)| {
+                    // Body attack windows (including exit) must not restart an
+                    // emitter while the final pose is still being held.
+                    (key.as_str(), anim.duration(), anim.frame_time, model != "c_q2_body")
+                }))
+        };
+        Ok(Self([
+            load(assets, LIGHT_RIGS[0])?,
+            load(assets, LIGHT_RIGS[1])?,
+            load(assets, LIGHT_RIGS[2])?,
+        ]))
+    }
+
+    fn append(&self, queen: &Queen, out: &mut Vec<crate::lighting::Light>) {
+        let s = &queen.saved;
+        if !matches!(s.phase, Phase::Birth | Phase::Queen2 | Phase::Death) { return; }
+        let [body, halo, head] = LIGHT_RIGS.map(|name| &queen.data.rigs[name]);
+        let (clip, clock, pose) = queen.body_performance();
+        let body_loops = s.phase != Phase::Death;
+        self.0[0].append(clip, clock, s.clock, pose, body.def.scale,
+            |tag| body.tag(tag, clip, clock, pose, body_loops), out);
+        let pose = body.tag("tag_halo", clip, clock, pose, true);
+        let (clip, clock) = queen.halo_performance();
+        self.0[1].append(clip, clock, s.clock, pose, halo.def.scale,
+            |tag| halo.tag(tag, clip, clock, pose, s.phase != Phase::Death), out);
+        if s.parts[1] > 25. && (s.phase != Phase::Birth || s.time >= queen.data.reveal()) {
+            let pose = queen.part_pose(1);
+            let (clip, clock) = queen.part_animation(1);
+            self.0[2].append(clip, clock, s.clock, pose, head.def.scale,
+                |tag| head.tag_watched(tag, clip, clock, pose, true, &s.head_watch), out);
+        }
+    }
+}
+
 fn is_blaster_impact(model: &str, age: f32) -> bool {
     model == "fx_queen1blaster_splode" && (0. ..0.5).contains(&age)
 }
@@ -143,6 +189,10 @@ impl LevelArt for Art {
     fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
         let q = level.downcast_ref::<Queen>().unwrap();
         let s = &q.saved;
+        // This is the Queen controller's private list. Replace its old head
+        // strobe multiplier with the exact light styles and posed attachments.
+        out.clear();
+        self.actor_lights.append(q, out);
         for impact in s.impacts.iter().filter(|i| is_blaster_impact(&i.model, i.age)) {
             self.impact_lights.append(Transform { translation: impact.at, rotation: Quat::IDENTITY }, impact.age, out);
         }
@@ -643,4 +693,70 @@ fn queen_impact_light_matches_only_the_blaster_explosion_lifetime() {
     assert!(is_blaster_impact("fx_queen1blaster_splode", 0.));
     assert!(!is_blaster_impact("prj_queen1_blaster1", 0.25));
     assert!(!is_blaster_impact("fx_queen1blaster_splode", 0.5));
+}
+
+#[cfg(test)]
+#[test]
+fn owned_queen_strobes_follow_visit_time_and_body_clip_gates() -> Result<()> {
+    use crate::particles::light_style::{End, Style};
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/qlair.bsp")?)?;
+    let mut queen = Queen::load(&mut assets, &map)?;
+    let lights = QueenLights::load(&mut assets, &queen.data)?;
+    let style = Style::load(&mut assets, "gfx/light/ls_strobe.tga")?.unwrap();
+    let mut out = Vec::new();
+    lights.append(&queen, &mut out);
+    assert!(out.is_empty());
+    queen.saved.phase = Phase::Queen2;
+    queen.saved.attack = battle::Attack::Spore;
+    let opened = queen.data.rigs["c_q2_body"].duration("attack_slit_spore_open");
+    queen.saved.attack_time = opened;
+    for time in [0.125, 0.3, 0.525] {
+        queen.saved.clock = time;
+        out.clear();
+        lights.append(&queen, &mut out);
+        let rgba = style.rgba(time, End::Wrap);
+        let (clip, clock, pose) = queen.body_performance();
+        assert_eq!(clip, "attack_slit_spore_fire1");
+        let slit = queen.data.rigs["c_q2_body"].tag("tag_slit_spore", clip, clock, pose, true);
+        assert!(out.iter().any(|light| light.position == slit.translation
+            && light.color == rgba.truncate() && light.radius == 300. * rgba.w && !light.only_models));
+        assert!(out.iter().any(|light| light.color == rgba.truncate()
+            && light.radius == 3000. * rgba.w && light.only_models));
+    }
+    queen.saved.attack = battle::Attack::Idle;
+    out.clear();
+    lights.append(&queen, &mut out);
+    assert!(out.iter().all(|light| light.only_models));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn owned_queen_magic_and_blaster_impact_use_separate_authored_emitters() -> Result<()> {
+    use crate::particles::model_lights::ModelLights;
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let pose = Transform { translation: Vec3::Z, rotation: Quat::IDENTITY };
+    let mut out = Vec::new();
+    for clip in ["idle", "light", "nolight"] {
+        let flight = ModelLights::load(&mut assets, "prj_queen1_blaster1", clip, false)?;
+        flight.append(pose, 0., &mut out);
+        assert!(out.is_empty(), "The flight {clip} clip does not enable its light");
+    }
+    let impact = ModelLights::load(&mut assets, "fx_queen1blaster_splode", "idle", false)?;
+    impact.append(pose, 0., &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].position, out[0].radius), (pose.translation, 125.));
+    out.clear();
+    let magic = ModelLights::load(&mut assets, "fx_queenlight", "rise", false)?;
+    magic.append(pose, 0., &mut out);
+    assert_eq!(out.len(), 2);
+    assert_ne!(out[0].position, out[1].position);
+    assert_eq!((out[0].color, out[1].color), (vec3(0.7, 1., 0.9), vec3(0.7, 0.7, 1.)));
+    out.clear();
+    magic.append(pose, 30., &mut out);
+    assert!(out.is_empty());
+    Ok(())
 }

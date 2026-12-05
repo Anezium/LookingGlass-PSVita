@@ -15,6 +15,77 @@ struct Binding {
     style: Option<Style>,
 }
 
+fn bindings(a: &mut Assets, text: &str) -> Result<Vec<Binding>> {
+    let mut bindings = Vec::new();
+    for s in parse(text).into_iter().map(|s| s.emission) {
+        if let Some(light) = s.light {
+            bindings.push(Binding {
+                name: s.name, initially_on: !s.start_off, light,
+                offset: sampled(s.offset, &mut 1), axis_offset: sampled(s.axis_offset, &mut 1),
+                tag: s.tag, style: Style::load(a, &s.light_style)?,
+            });
+        }
+    }
+    Ok(bindings)
+}
+
+impl Binding {
+    fn sample(&self, position: Vec3, time: f32) -> Light {
+        let rgba = self.style.as_ref().map_or_else(
+            || self.light.color.extend(1.),
+            |style| style.rgba(time, End::Wrap),
+        );
+        self.light.at(position, rgba.truncate(), self.light.radius * rgba.w)
+    }
+}
+
+/// Skeletal producers already own their rig and clip clock. Compile only the
+/// emitter timelines and sample the matching posed tags from that rig.
+pub(crate) struct SkeletalLights {
+    bindings: Vec<Binding>,
+    clips: BTreeMap<String, EmitterTimeline>,
+}
+
+impl SkeletalLights {
+    pub(crate) fn load<'a>(
+        assets: &mut Assets,
+        model: &str,
+        events: &Model,
+        clips: impl IntoIterator<Item = (&'a str, f32, f32, bool)>,
+    ) -> Result<Self> {
+        let text = assets.read(&format!("models/{model}.tik"))?;
+        let bindings = bindings(assets, &String::from_utf8_lossy(&text))?;
+        let clips = if bindings.is_empty() {
+            BTreeMap::new()
+        } else {
+            clips.into_iter().map(|(clip, duration, frame, loops)| {
+                (clip.to_owned(), events.emitter_timeline(clip, duration, frame, loops))
+            }).collect()
+        };
+        Ok(Self { bindings, clips })
+    }
+
+    pub(crate) fn append(
+        &self,
+        clip: &str,
+        time: f32,
+        style_time: f32,
+        pose: Transform,
+        scale: f32,
+        tag_pose: impl Fn(&str) -> Transform,
+        out: &mut Vec<Light>,
+    ) {
+        let Some(timeline) = self.clips.get(clip) else { return; };
+        for binding in &self.bindings {
+            if timeline.enabled(&binding.name, time, binding.initially_on) {
+                let at = binding.tag.as_deref().map_or(pose, &tag_pose);
+                let position = at.point(binding.axis_offset * scale) + binding.offset * scale;
+                out.push(binding.sample(position, style_time));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ModelLights {
     bindings: Vec<Binding>,
@@ -29,16 +100,7 @@ impl ModelLights {
     pub(crate) fn load(a: &mut Assets, name: &str, clip: &str, looping: bool) -> Result<Self> {
         let path = format!("models/{name}.tik");
         let text = String::from_utf8_lossy(&a.read(&path)?).into_owned();
-        let mut bindings = Vec::new();
-        for s in parse(&text).into_iter().map(|s| s.emission) {
-            if let Some(light) = s.light {
-                bindings.push(Binding {
-                    name: s.name, initially_on: !s.start_off, light,
-                    offset: sampled(s.offset, &mut 1), axis_offset: sampled(s.axis_offset, &mut 1),
-                    tag: s.tag, style: Style::load(a, &s.light_style)?,
-                });
-            }
-        }
+        let bindings = bindings(a, &text)?;
         let mut out = Self { bindings, looping, scale: 1., frame: 0.05, duration: 1., ..Self::default() };
         if out.bindings.is_empty() { return Ok(out); }
         if let Ok((def, tan)) = crate::weapons::read_model_clip(a, name, Some(clip)) {
@@ -84,11 +146,10 @@ impl ModelLights {
                 let Some(at) = self.tag_at(tag, time) else { continue; };
                 local = at;
             }
+            // Model scale transforms the attachment, not the declared client light radius.
             let position = pose.point((local.translation + local.rotation * b.axis_offset) * self.scale)
                 + b.offset * self.scale;
-            let rgba = b.style.as_ref().map_or(b.light.color.extend(1.), |style| style.rgba(time, End::Wrap));
-            // Model scale transforms the attachment, not the declared client light radius.
-            out.push(b.light.at(position, rgba.truncate(), b.light.radius * rgba.w));
+            out.push(b.sample(position, time));
         }
     }
 }
@@ -210,4 +271,22 @@ fn owned_grenade_light_separates_flight_from_explosion() {
     out.clear();
     grenade.append(Vec3::Z, 2.75, Some(0.75), 1, &mut out);
     assert!(out.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn owned_jabberwock_breath_projectile_is_not_the_commented_attachment() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let actor = assets.read("models/c_jabberwock.tik")?;
+    let commands = crate::materials::lines(std::str::from_utf8(&actor)?);
+    assert!(commands.iter().any(|row| row.get(1..4).is_some_and(|tokens| {
+        tokens == ["proj", "tag_breath", "prj_jabberwock_breath.tik"]
+    })));
+    assert!(!commands.iter().flatten().any(|token| token == "fx_jabberwock_breath.tik"));
+    assert!(super::declared_lights(&mut assets, "prj_jabberwock_breath")?.is_empty());
+    let fx = super::declared_lights(&mut assets, "fx_jabberwock_breath")?;
+    assert_eq!(fx.len(), 1);
+    assert_eq!((fx[0].color, fx[0].radius), (vec3(1., 1., 0.), 100.));
+    Ok(())
 }

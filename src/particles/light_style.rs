@@ -27,6 +27,7 @@ impl Style {
                 .collect(),
         )
     }
+    #[cfg(test)]
     pub(super) fn sample(&self, clock: f32) -> Vec3 {
         self.rgba(clock, End::Wrap).truncate()
     }
