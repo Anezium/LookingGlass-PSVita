@@ -310,7 +310,13 @@ pub fn drive(r: &mut Route) -> Result<()> {
         vec3(-2640., -2560., 512.),
         vec3(-2780., -2560., 512.),
     ] {
+        let sanity = r.stats.sanity();
         r.walk(goal, false)?;
+        // The greenhouse approach is under fire well before the growth trigger.
+        // Engage from the broad classroom floor before the route narrows.
+        if goal.x >= -2320. && r.stats.sanity() < sanity {
+            r.clear(1000.)?;
+        }
     }
     r.navigate(vec3(-3010., -2550., 488.))?;
     r.wait(7.)?;
