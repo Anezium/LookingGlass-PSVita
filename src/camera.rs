@@ -101,8 +101,12 @@ impl Follow {
         };
         let desired = target + offset;
         let hull = sweep(target, desired, FOLLOW_HALF);
-        let point = sweep(target, desired, Vec3::ZERO);
-        let hit = if point.fraction < hull.fraction { point } else { hull };
+        let hit = if !hull.start_solid && hull.fraction >= 1. {
+            hull
+        } else {
+            let point = sweep(target, desired, Vec3::ZERO);
+            if point.fraction < hull.fraction { point } else { hull }
+        };
         let length = offset.length();
         let limit = length * if hit.start_solid { 0. } else { hit.fraction };
         #[cfg(not(target_os = "vita"))]

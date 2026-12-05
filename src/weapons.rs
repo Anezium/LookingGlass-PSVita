@@ -1870,7 +1870,10 @@ impl Visuals {
         let dice_art = crate::dice::Art::load(assets, &specs)?;
         let prop_geometry = props.iter().map(|p| Arc::clone(&p.geometry)).collect();
         let mut sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
-        sim.light_data = lights::Data::load(assets)?;
+        sim.light_data = lights::Data::load(assets).unwrap_or_else(|e| {
+            eprintln!("[lg/weapons] weapon lights fallback: {e:#}");
+            lights::Data::default()
+        });
         for (i, (name, _)) in WEAPONS.iter().enumerate() {
             let tiki = assets.read(&format!("models/w_{name}.tik"))?;
             sim.autoaim[i] = crate::targeting::weapon_autoaim(&String::from_utf8_lossy(&tiki));

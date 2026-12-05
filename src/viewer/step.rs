@@ -1596,6 +1596,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|d| d.hit(hit.damage))
                 {
+                    audio_step.alice_inflicted_pain(pain_for_music);
                     audio_step.effect(sound, Some(hit_origin));
                 }
                 continue;
@@ -1604,6 +1605,7 @@ pub(super) fn step_b_in_place(
             // catch-all below, which would otherwise swallow every registry id.
             if let Some(sound) = sim.interactions.hit_level(hit) {
                 if let Some(sound) = sound {
+                    audio_step.alice_inflicted_pain(pain_for_music);
                     audio_step.effect(sound, Some(hit_origin));
                 }
                 continue;
@@ -1615,6 +1617,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit(hit))
                 {
+                    audio_step.alice_inflicted_pain(pain_for_music);
                     audio_step.effect(sound, Some(hit_origin));
                 }
                 continue;
@@ -1637,6 +1640,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit_attack(hit))
                 {
+                    audio_step.alice_inflicted_pain(pain_for_music);
                     audio_step.effect(sound, Some(hit_origin));
                 }
                 continue;
