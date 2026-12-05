@@ -53,4 +53,33 @@ mod tests {
         assert_eq!(dialogue.first_free(STORY_CHANNEL), Some(1));
         assert_eq!(dialogue.sinks().count(), 3);
     }
+    fn live(dialogue: &mut Dialogue, slot: usize, channel: u8, queues: &mut Vec<crate::audio::sink::Output>) {
+        let (sink, queue) = Sink::new_idle();
+        sink.append(rodio::buffer::SamplesBuffer::new(1, 22050, vec![0.1; 16]));
+        dialogue.set(slot, channel, sink);
+        queues.push(queue);
+    }
+    #[test]
+    fn story_lines_interrupt_only_the_story_channel() {
+        let mut dialogue = Dialogue::default();
+        let mut queues = Vec::new();
+        let mut live = |d: &mut Dialogue, slot, channel| live(d, slot, channel, &mut queues);
+        live(&mut dialogue, 0, 2);
+        live(&mut dialogue, 1, STORY_CHANNEL);
+        live(&mut dialogue, 2, 3);
+        // A new story line takes the story slot back; the other voices stay.
+        assert_eq!(dialogue.first_free(STORY_CHANNEL), Some(1));
+        let channels = |d: &Dialogue| d.0.iter().map(|s| s.as_ref().map(|(c, _)| *c)).collect::<Vec<_>>();
+        assert_eq!(channels(&dialogue), [Some(2), None, Some(3), None]);
+        live(&mut dialogue, 1, STORY_CHANNEL);
+        // Non-story voices never displace the story or each other.
+        assert_eq!(dialogue.first_free(4), Some(3));
+        live(&mut dialogue, 3, 4);
+        assert_eq!(dialogue.first_free(5), None);
+        assert!(dialogue.story().is_some(), "a rejected voice must not stop the story");
+        // Stopping the story leaves the other three slots running.
+        dialogue.stop(STORY_CHANNEL);
+        assert_eq!(channels(&dialogue), [Some(2), None, Some(3), Some(4)]);
+        assert_eq!(dialogue.first_free(5), Some(1));
+    }
 }

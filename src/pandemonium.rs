@@ -65,6 +65,15 @@ pub struct Snapshot {
     board_from: Vec3,
     grip: Option<Grip>,
     pub rides: u32,
+    /// Count of `trigger("$minecar")` calls. The six `minecar` speakers are
+    /// ambient and start off (spawnflags 38), so each trigger toggles their
+    /// loop; an odd count means on. Older saves default to zero, which is the
+    /// correct off state outside the ride.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) minecar_triggers: u8,
+}
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -85,6 +94,7 @@ impl Default for Snapshot {
             board_from: Vec3::ZERO,
             grip: None,
             rides: 0,
+            minecar_triggers: 0,
         }
     }
 }
@@ -393,12 +403,14 @@ impl Pandemonium {
                 player.feet = vec3(-3600., 800., -264.);
             }
             if matches!(phase, "pand-rail" | "pand-rail-start") {
+                self.state.minecar_triggers = 1;
                 self.state.cart = Cart::Rail;
                 self.state.time = if phase == "pand-rail" { 10. } else { 0. };
                 self.state.rides = 0;
                 self.state.key = false;
             }
             if phase == "pand-landing" {
+                self.state.minecar_triggers = 2;
                 self.state.cart = Cart::Rail;
                 self.state.rides = 0;
                 self.state.key = false;
@@ -840,6 +852,8 @@ impl Pandemonium {
                     self.state.cart = Cart::Rail;
                     self.state.time = 0.;
                     player.feet = self.rail_pose().0 + Vec3::Z * 16.;
+                    // pandemonium.scr:1592, after the lift and the 80-unit push.
+                    self.trigger_minecar();
                 }
             }
             Cart::Rail if self.state.cinema.beat != Some(Beat::Landing) => {
@@ -853,6 +867,8 @@ impl Pandemonium {
                     player.grounded = true;
                     self.state.time = self.rail_times[90];
                     self.state.cinema.start(Beat::Landing);
+                    // pandemonium.scr:1618, as the cart leaves the spline.
+                    self.trigger_minecar();
                 }
             }
             _ => {}
@@ -1031,6 +1047,18 @@ impl Pandemonium {
             o.solid = solid;
         }
         Ok(())
+    }
+    /// One `trigger("$minecar")`. `t138` and `t139` share the asset and flags
+    /// but nothing in pandemonium.scr or the BSP targets them, so they stay off.
+    pub(crate) fn trigger_minecar(&mut self) {
+        self.state.minecar_triggers = self.state.minecar_triggers.wrapping_add(1);
+    }
+    /// Toggled map speakers that are on. Depends only on saved state, so
+    /// Watch time, pause and reload cannot change it.
+    pub fn speakers_on(&self, out: &mut Vec<&'static str>) {
+        if self.state.minecar_triggers % 2 == 1 {
+            out.push("minecar");
+        }
     }
     pub fn sound_state(
         &self,
@@ -1851,6 +1879,73 @@ fn check_ship_yaw(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Watched ride: off, on at the rail start, off at the landing. Skips add
+    /// one trigger. Saves carry the count; Watch and pause cannot change it.
+    #[test]
+    fn minecar_speakers_toggle_with_the_ride_skip_and_save() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let on = |p: &Pandemonium| {
+            let mut out = Vec::new();
+            p.speakers_on(&mut out);
+            out == ["minecar"]
+        };
+        let mut pan = Pandemonium::load(&mut assets, &map)?;
+        let mut player = Player::new(vec3(-5024., 1368., 32.));
+        assert!(!on(&pan), "flag-38 speakers start off");
+        pan.state.cart = Cart::Boarding;
+        let dt = 0.05;
+        let mut seen_on = None;
+        let mut mid_ride = None;
+        for tick in 0..20_000 {
+            pan.advance(dt, &map, &mut world, &mut player, &[])?;
+            if on(&pan) && seen_on.is_none() {
+                assert_eq!(pan.state.cart, Cart::Rail);
+                seen_on = Some(tick);
+            }
+            if seen_on.is_some_and(|t| tick == t + 40) {
+                mid_ride = Some(pan.snapshot());
+            }
+            if pan.state.cinema.beat == Some(cinema::Beat::Landing) {
+                break;
+            }
+        }
+        assert!(seen_on.is_some(), "ride never turned the speakers on");
+        assert!(!on(&pan), "the landing trigger turns them off");
+        assert_eq!(pan.state.minecar_triggers, 2);
+
+        // Reload mid-ride keeps them on, old saves without the field are off.
+        let saved = mid_ride.unwrap();
+        let mut resumed = Pandemonium::load(&mut assets, &map)?;
+        resumed.restore(&serde_json::from_value(serde_json::to_value(&saved)?)?, &map)?;
+        assert!(on(&resumed));
+        let mut legacy = serde_json::to_value(&saved)?;
+        legacy.as_object_mut().unwrap().remove("minecar_triggers");
+        resumed.restore(&serde_json::from_value(legacy)?, &map)?;
+        assert!(!on(&resumed));
+        assert!(serde_json::to_value(Snapshot::default())?.get("minecar_triggers").is_none());
+
+        // Skipping mid-ride triggers once: off, same as watching to the end.
+        let mut skipped = Pandemonium::load(&mut assets, &map)?;
+        skipped.restore(&saved, &map)?;
+        let mut story = crate::story::Story::default();
+        let mut p = player.clone();
+        assert!(skipped.skip(&map, &world, &mut p, &mut story)?);
+        assert!(!on(&skipped));
+        assert_eq!(skipped.state.minecar_triggers % 2, pan.state.minecar_triggers % 2);
+
+        // Retail Minecart_Skipthread also triggers when the ride has not
+        // started; the toggle then leaves the loops on, as pandemonium.scr does.
+        let mut early = Pandemonium::load(&mut assets, &map)?;
+        early.state.cart = Cart::Lift;
+        let mut p = player.clone();
+        assert!(early.skip(&map, &world, &mut p, &mut story)?);
+        assert!(on(&early));
+        Ok(())
+    }
 
     #[test]
     fn both_stock_managed_grips_require_touch_and_facing_and_restore_mid_swing() -> Result<()> {

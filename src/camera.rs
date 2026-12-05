@@ -3,6 +3,7 @@ use crate::collision::World;
 use macroquad::prelude::*;
 
 mod handoff;
+pub(crate) mod scene;
 pub use handoff::Handoff;
 
 const HALF: Vec3 = Vec3::splat(4.);
@@ -15,6 +16,11 @@ pub(crate) fn gameplay_up(eye: Vec3, target: Vec3, yaw: f32) -> Vec3 {
     let dir = (target - eye).normalize_or_zero();
     if dir.z.abs() < 0.9999 { Vec3::Z }
     else { vec3(-yaw.cos(), -yaw.sin(), 0.) * dir.z.signum() }
+}
+
+/// cgame `0x30026710`: vertical FOV from horizontal FOV and the aspect.
+pub(crate) fn horizontal_to_fovy(horizontal_degrees: f32, aspect: f32) -> f32 {
+    2. * ((horizontal_degrees.to_radians() * 0.5).tan() / aspect.max(0.1)).atan()
 }
 
 pub(crate) fn gameplay_fovy(aspect: f32, submerged: bool, time: f32) -> f32 {
@@ -249,15 +255,17 @@ pub fn log_step(
     target: Vec3,
     gameplay_alice: bool,
     show_alice: bool,
-    scripted: bool,
+    c4: &scene::Scene,
 ) {
     static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let s = follow.last;
     let v = |v: Vec3| format!("{:.3},{:.3},{:.3}", v.x, v.y, v.z);
+    let [r, g, b, a] = c4.fade;
     println!(
-        "[lg/camera] step={step} map={map} feet={} dir={} eye={} target={} arm={:.3} length={:.3} limit={:.3} normal={} start_solid={} gameplay_alice={gameplay_alice} show_alice={show_alice} scripted={scripted}",
-        v(feet), v(direction), v(eye), v(target), follow.arm, s.length, s.limit, v(s.normal), s.start_solid
+        "[lg/camera] step={step} map={map} feet={} dir={} eye={} target={} arm={:.3} length={:.3} limit={:.3} normal={} start_solid={} gameplay_alice={gameplay_alice} show_alice={show_alice} scripted={} letterbox={:.4} lens={:?} fade={r:.3},{g:.3},{b:.3},{a:.3} shake={} cut_epoch={}",
+        v(feet), v(direction), v(eye), v(target), follow.arm, s.length, s.limit, v(s.normal), s.start_solid,
+        c4.scripted(), c4.letterbox.fraction(), c4.lens, v(Vec3::from_array(c4.shake)), c4.cut_epoch
     );
 }
 

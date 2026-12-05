@@ -71,4 +71,22 @@ mod tests {
         assert_eq!(spike.gain(400.), 0.25);
         assert_eq!(spike.gain(8000.), 1. / 64.);
     }
+    /// EXE `0x469bed-0x469c4b`: Miles receives `d/52.49` and `64d/52.49`.
+    fn miles_nominal(range: Range) -> (f32, f32) {
+        (range.min / 52.49, range.max / 52.49)
+    }
+    #[test]
+    fn gain_curve_at_retail_reference_distances() {
+        for d in [160., 100.] {
+            let range = Range::from_min(d);
+            let curve = [0.5, 1., 2., 8., 64., 65., 1000.].map(|k| range.gain(k * d));
+            assert_eq!(curve, [1., 1., 0.5, 0.125, 1. / 64., 1. / 64., 1. / 64.], "d={d}");
+            let (min, max) = miles_nominal(range);
+            assert!((min - d / 52.49).abs() < 1e-4 && (max - 64. * d / 52.49).abs() < 1e-3);
+        }
+        assert!((miles_nominal(Range::from_min(160.)).0 - 3.0482).abs() < 1e-3);
+        // Beyond the nominal maximum the model holds the far-tail gain; it is
+        // not a hard mute (no provider curve has been measured).
+        assert!(Range::from_min(160.).gain(1e7) > 0.);
+    }
 }

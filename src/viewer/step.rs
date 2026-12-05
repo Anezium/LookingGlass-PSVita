@@ -782,16 +782,33 @@ pub(super) fn step_a_in_place(
                 }
                 drop(control_hooks);
                 *sim.pos = sim.player.eye();
-                audio_step.ops.push(AudioOp::Movement {
-                    distance: (sim.player.feet - before_feet).truncate().length(),
-                    grounded: sim.player.grounded
-                        && before_grounded
-                        && sim.player.immersion.level == 0
-                        && !sim.input.running(preferences, held!(KeyCode::LeftShift)),
-                    jumped: sim.player.jumps > before_jumps && !sim.player.running_launch,
-                    landed: !sim.player.uses_retail_motion()
-                        && sim.player.landings > before_landings && before_fall < -90.,
-                });
+                let jumped = sim.player.jumps > before_jumps && !sim.player.running_launch;
+                let landed = !sim.player.uses_retail_motion()
+                    && sim.player.landings > before_landings && before_fall < -90.;
+                // A run clip, whoever selected it, owns the feet through its
+                // TIKI frame sounds; the distance fallback only covers walks.
+                let fallback_feet = sim.player.grounded
+                    && before_grounded
+                    && sim.player.immersion.level == 0
+                    && !crate::audio::footstep::clip_owns_feet(
+                        sim.player.gait_pose().map(|(clip, _)| clip),
+                        sim.input.running(preferences, held!(KeyCode::LeftShift)),
+                    );
+                let step = audio_step
+                    .feet
+                    .advance(
+                        (sim.player.feet - before_feet).truncate().length(),
+                        fallback_feet,
+                        jumped || landed,
+                    )
+                    .map(|foot| crate::audio::footstep::Step {
+                        foot,
+                        surface: crate::audio::footstep::select(footstep_floor(
+                            &sim.world,
+                            sim.player.feet,
+                        )),
+                    });
+                audio_step.ops.push(AudioOp::Movement { step, jumped, landed });
                 audio_step.ops.push(AudioOp::Water {
                     dt,
                     before: before_water.level,
@@ -1925,6 +1942,16 @@ pub(super) fn step_b_in_place(
             .iter()
             .map(|s| s.ctl.quake_offset())
             .sum::<Vec3>();
+    // C4: publish the scene state the renderer will draw from in Phase 2.
+    // Nothing below reads it for the picture yet.
+    sim.camera_handoff.scene.publish(crate::camera::scene::Step {
+        cinematic: sim.interactions.scripted(),
+        scripted_camera: scripted_camera.is_some(),
+        lens: sim.interactions.beyond.as_ref().and_then(|b| b.scene_lens()),
+        fade: [fade.r, fade.g, fade.b, fade.a],
+        shake: quake,
+        dt: if active { dt } else { 0. },
+    });
     let (camera, target) = (view.eye + quake, view.target + quake);
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     let (camera, target) = crate::sim_maps::probe::moving_view(frame, camera, target);
@@ -1949,7 +1976,7 @@ pub(super) fn step_b_in_place(
             target,
             gameplay_alice,
             show_alice,
-            scripted_camera.is_some(),
+            &sim.camera_handoff.scene,
         );
     }
     let liquid_contents = if simulate {
@@ -2043,6 +2070,27 @@ pub(super) fn step_b_in_place(
 fn sync_water(sim: &mut StepState<'_>, art_ops: &mut Vec<ArtOp>) {
     if sim.alice.water_appearance(&sim.player) {
         art_ops.push(ArtOp::ResetWaterEmitter);
+    }
+}
+
+/// The cgame footstep trace (`0x300220f0`): a point trace 32 units down from
+/// the feet, liquid contents at its end and 16 units above, and the shader
+/// surface flags of the static face it hit. Only run on a due footstep.
+fn footstep_floor(world: &crate::collision::World, feet: Vec3) -> crate::audio::footstep::Floor {
+    use crate::audio::footstep::{Floor, TRACE_DEPTH, WADE_PROBE};
+    let end = feet - Vec3::Z * TRACE_DEPTH;
+    let trace = world.sweep(feet, end, Vec3::ZERO);
+    if trace.start_solid || trace.fraction >= 1. {
+        return Floor::default();
+    }
+    let at = feet.lerp(end, trace.fraction);
+    Floor {
+        hit: true,
+        contents: world.liquid_at(at),
+        contents_above: world.liquid_at(at + Vec3::Z * WADE_PROBE),
+        surface_flags: world
+            .static_surface(feet, end, Vec3::ZERO, trace)
+            .map_or(0, |material| material.flags),
     }
 }
 

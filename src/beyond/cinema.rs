@@ -75,6 +75,8 @@ pub struct Data {
     demonstration: Spline,
     solved: Spline,
     arches: Spline,
+    /// `fortress2_archroom.cam` node 0 declares `fov 120.0`.
+    arches_lens: Option<f32>,
     reset: Camera,
 }
 impl Data {
@@ -88,7 +90,9 @@ impl Data {
         };
         let demonstration = load("path_getsmart")?;
         let solved = load("getsmart_complete")?;
-        let arches = load("fortress2_archroom")?;
+        let archroom = crate::cinematic::Track::load(assets, "fortress2_archroom")?;
+        let arches_lens = archroom.lens_at(0.);
+        let arches = Spline::camera_track(archroom.controls().collect());
         let marker = map
             .entities
             .iter()
@@ -107,6 +111,7 @@ impl Data {
             demonstration,
             solved,
             arches,
+            arches_lens,
             reset: Camera {
                 eye,
                 target: eye + q * Vec3::X * 100.,
@@ -168,11 +173,18 @@ impl Beyond {
         }
         Some(camera)
     }
-    pub fn scene_fovy(&self, aspect: f32) -> Option<f32> {
+    /// Authored horizontal FOV of the active shot, published to C4. Only the
+    /// Arches track declares one; other shots keep the port lens. Without
+    /// loaded camera data the Arches shot keeps the same 120 degrees.
+    pub fn scene_lens(&self) -> Option<f32> {
         let s = self.state.cinema.as_ref().filter(|s| !s.finished)?;
-        // This track declares horizontal FOV 120. Other shots retain the port lens.
-        (s.beat == Beat::Arches)
-            .then(|| 2. * ((60_f32.to_radians()).tan() / aspect.max(0.1)).atan())
+        if s.beat != Beat::Arches {
+            return None;
+        }
+        self.cinema_data.as_ref().map_or(Some(120.), |data| data.arches_lens)
+    }
+    pub fn scene_fovy(&self, aspect: f32) -> Option<f32> {
+        self.scene_lens().map(|lens| crate::camera::horizontal_to_fovy(lens, aspect))
     }
     pub fn scene_fade(&self) -> (Color, f32) {
         let Some(s) = &self.state.cinema else {

@@ -12,8 +12,7 @@ pub(crate) enum VoiceRequest {
 
 pub(crate) enum AudioOp {
     Movement {
-        distance: f32,
-        grounded: bool,
+        step: Option<super::footstep::Step>,
         jumped: bool,
         landed: bool,
     },
@@ -36,6 +35,8 @@ pub(crate) enum AudioOp {
         clocks: Vec<world::Clock>,
         mood: Option<&'static str>,
         loops: Vec<LoopCue>,
+        /// Targetnames of toggled map speakers that are currently on.
+        speakers: Vec<&'static str>,
     },
     Player {
         sanity: f32,
@@ -58,6 +59,9 @@ pub(crate) enum AudioOp {
 pub(crate) struct AudioStep {
     pub frame: u64,
     pub ops: Vec<AudioOp>,
+    /// Walk-fallback stride, advanced on the simulation side so the floor is
+    /// only traced on the tick a footstep actually falls due.
+    pub(crate) feet: super::footstep::Stride,
 }
 
 const _: fn() = || {
@@ -119,10 +123,15 @@ impl AudioStep {
             }),
             get_smart: interactions.beyond.as_ref().is_some_and(|b| b.state.puzzle_started),
         });
+        let mut speakers = Vec::new();
+        if let Some(p) = &interactions.pandemonium {
+            p.speakers_on(&mut speakers);
+        }
         self.ops.push(AudioOp::World {
             clocks,
             mood,
             loops,
+            speakers,
         });
     }
 
@@ -152,13 +161,8 @@ impl AudioStep {
         let _lazy_profile = crate::collision::lazy_profile::enter(crate::collision::lazy_profile::Lane::Audio);
         for op in self.ops.drain(..) {
             match op {
-                AudioOp::Movement {
-                    distance,
-                    grounded,
-                    jumped,
-                    landed,
-                } => {
-                    audio.movement(distance, grounded, jumped, landed);
+                AudioOp::Movement { step, jumped, landed } => {
+                    audio.movement(step, jumped, landed);
                 }
                 AudioOp::Water {
                     dt,
@@ -190,7 +194,8 @@ impl AudioStep {
                     clocks,
                     mood,
                     loops,
-                } => audio.world(assets, clocks, mood, loops),
+                    speakers,
+                } => audio.world(assets, clocks, mood, loops, &speakers),
                 AudioOp::Player {
                     sanity,
                     swimming,
@@ -361,11 +366,12 @@ mod tests {
                 })
                 .collect()
         };
-        direct.world(&mut assets, Vec::new(), None, loops());
+        direct.world(&mut assets, Vec::new(), None, loops(), &[]);
         step.ops.push(AudioOp::World {
             clocks: Vec::new(),
             mood: None,
             loops: loops(),
+            speakers: Vec::new(),
         });
         direct.stop_voice();
         step.ops.push(AudioOp::Voice(VoiceRequest::Stop));

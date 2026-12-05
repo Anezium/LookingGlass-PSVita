@@ -7,6 +7,7 @@ mod static_cache;
 mod director;
 mod dialogue;
 mod spatial;
+pub(crate) mod footstep;
 pub(crate) use director::SavedMusic;
 use director::{Mood, Pair};
 
@@ -1097,6 +1098,8 @@ struct Speaker {
     path: String,
     origin: Vec3,
     volume: f32,
+    /// Authored `min_dist`, or 0 when the entity leaves it to the sound
+    /// record (`global/sound0.txt`), as the EXE's sample start does.
     radius: f32,
     random: bool,
     delay: (f32, f32),
@@ -1107,6 +1110,9 @@ struct LevelAudio {
     music: BTreeMap<String, Music>,
     speakers: Vec<Speaker>,
     triggered: BTreeMap<String, Vec<Speaker>>,
+    /// Ambient speakers that start off (spawnflags bit 32, fgame tests
+    /// `spawnflags & 0x21` at `0x10063f6f`). Each `trigger` toggles the loop.
+    toggled: BTreeMap<String, Vec<Speaker>>,
 }
 const GET_SMART_SPEAKERS: [&str; 3] = ["gs_sound3a", "gs_sound4a", "gs_sound5a"];
 
@@ -1264,11 +1270,17 @@ fn read_speaker(
         path: path.replace('\\', "/").to_lowercase(),
         origin: vec3(origin[0], origin[1], origin[2]),
         volume: number(p, "volume", 1.)?.clamp(0., 1.),
-        radius: number(p, "min_dist", 256.)?.clamp(1., 16384.),
+        radius: match number(p, "min_dist", 0.)? {
+            r if r > 0. => r.clamp(1., 16384.),
+            _ => 0.,
+        },
         random,
         delay: (min, max),
         chance: number(p, "chance", 1.)?.clamp(0., 1.),
     }))
+}
+fn ambient_off(p: &BTreeMap<String, String>) -> bool {
+    p.get("spawnflags").and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f & 0x21 == 0x20)
 }
 fn sound_specs(text: &str) -> Result<Vec<Speaker>> {
     let mut result = Vec::new();
@@ -1350,6 +1362,13 @@ fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> 
             if let Some(mut s) = speaker_spec(p, class == "sound_randomspeaker", "noise")? {
                 let relocated = relocate_speaker(assets, &mut s);
                 add_map_speaker(&mut level.speakers, s, relocated);
+            } else if class == "sound_speaker" && ambient_off(p) {
+                if let Some(target) = p.get("targetname").filter(|n| !n.is_empty()) {
+                    if let Some(mut spec) = read_speaker(p, false, "noise")? {
+                        relocate_speaker(assets, &mut spec);
+                        level.toggled.entry(target.clone()).or_default().push(spec);
+                    }
+                }
             } else if class == "sound_speaker"
                 && p.get("spawnflags").is_none_or(|f| f == "0")
             {
@@ -1680,6 +1699,7 @@ impl Playback {
 }
 struct Emitter {
     spec: Speaker,
+    range: spatial::Range,
     clip: Clip,
     pan: Arc<Pan>,
     sink: Sink,
@@ -1714,6 +1734,24 @@ fn authored_loop_mix(cue: &LoopCue) -> Option<(f32, spatial::Range)> {
     };
     Some((volume, spatial::Range::from_min(minimum)))
 }
+/// A start-off ambient speaker; `trigger` toggles it (see `LevelAudio::toggled`).
+struct ToggledSpeaker {
+    path: &'static str,
+    origin: Vec3,
+    volume: f32,
+    range: spatial::Range,
+}
+const TOGGLED_LOOP_ID: usize = 900_000;
+/// Loop cues carry static paths. Map speaker paths are interned once per
+/// distinct path in this owner's set, so repeated level loads do not grow it.
+fn intern(paths: &mut BTreeSet<&'static str>, path: &str) -> &'static str {
+    if let Some(&known) = paths.get(path) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(path.to_owned().into_boxed_str());
+    paths.insert(leaked);
+    leaked
+}
 struct Loop {
     clock: Option<f32>,
     path: &'static str,
@@ -1745,6 +1783,10 @@ pub struct Audio {
     mood_override: bool,
     emitters: Vec<Emitter>,
     triggered: BTreeMap<String, Vec<Speaker>>,
+    toggled: BTreeMap<String, Vec<ToggledSpeaker>>,
+    toggled_mix: BTreeMap<usize, (f32, spatial::Range)>,
+    /// Kept across level loads; see `intern`.
+    interned: BTreeSet<&'static str>,
     effects: Vec<Effect>,
     pending: Vec<Request>,
     missing: BTreeSet<String>,
@@ -1772,8 +1814,7 @@ pub struct Audio {
     pub settings: Settings,
     pub status: String,
     fade_elapsed: f32,
-    stride: f32,
-    foot: usize,
+    footstep_aliases: footstep::Aliases,
     swim_clock: f32,
     rng: u32,
     monitor: Arc<MonitorData>,
@@ -1916,6 +1957,9 @@ impl Audio {
             mood_override: false,
             emitters: Vec::new(),
             triggered: BTreeMap::new(),
+            toggled: BTreeMap::new(),
+            toggled_mix: BTreeMap::new(),
+            interned: BTreeSet::new(),
             effects: Vec::new(),
             pending: Vec::new(),
             missing: BTreeSet::new(),
@@ -1945,8 +1989,7 @@ impl Audio {
                 .unwrap_or_default(),
             status,
             fade_elapsed: 0.,
-            stride: 0.,
-            foot: 0,
+            footstep_aliases: footstep::Aliases::default(),
             swim_clock: 0.,
             rng: 0x137bc459,
             monitor,
@@ -2004,20 +2047,33 @@ impl Audio {
         self.room = 0.;
         self.emitters.clear();
         self.triggered.clear();
+        self.toggled.clear();
+        self.toggled_mix.clear();
         self.effects.clear();
         self.clips = vec![None; 4];
         self.world_clips.clear();
         // Keep self.player_cache resident across map loads.
-        self.stride = 0.;
         self.fade_elapsed = 0.;
         self.swim_clock = 0.;
     }
     fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) -> Result<()> {
         let spec = level_spec(assets, name, map)?;
         self.triggered = spec.triggered;
+        // Player TIKI aliases are global; stock data registers no footstep_* alias.
+        self.footstep_aliases = assets.read("models/alice.tik")
+            .map(|b| footstep::Aliases::parse(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
         if assets.contains("global/sound0.txt") {
             self.sound_defaults = spatial::Defaults::parse(&String::from_utf8_lossy(&assets.read("global/sound0.txt")?))?;
         }
+        let mut toggled = BTreeMap::new();
+        for (target, speakers) in spec.toggled {
+            let speakers = speakers.iter().map(|s| ToggledSpeaker {
+                path: intern(&mut self.interned, &s.path), origin: s.origin, volume: s.volume, range: self.speaker_range(s),
+            }).collect();
+            toggled.insert(target, speakers);
+        }
+        self.toggled = toggled;
         let mut failures = 0;
         self.cues = spec.music;
         self.play_pair(assets, Pair::default(), false)?;
@@ -2127,6 +2183,14 @@ impl Audio {
         );
         Ok(())
     }
+    /// Positive authored minimum distance, else the per-sound record.
+    fn speaker_range(&self, speaker: &Speaker) -> spatial::Range {
+        if speaker.radius > 0. {
+            spatial::Range::from_min(speaker.radius)
+        } else {
+            self.sound_defaults.cue(&speaker.path).0
+        }
+    }
     /// One paused sink per map speaker; character speech is never ambience.
     fn add_speakers(&mut self, speakers: Vec<Speaker>, cache: &BTreeMap<String, Option<Clip>>) {
         for speaker in speakers {
@@ -2150,7 +2214,9 @@ impl Audio {
                 }
                 let remaining =
                     speaker.delay.0 + random(&mut self.rng) * (speaker.delay.1 - speaker.delay.0);
+                let range = self.speaker_range(&speaker);
                 self.emitters.push(Emitter {
+                    range,
                     spec: speaker,
                     clip,
                     pan,
@@ -2220,7 +2286,9 @@ impl Audio {
             set_paused(sink, paused || voice_paused);
         }
         for e in &mut self.emitters {
-            let (left, right, attenuation) = spatial(e.spec.origin - listener, yaw, e.spec.radius);
+            let delta = e.spec.origin - listener;
+            let (left, right) = stereo_pan(delta, yaw);
+            let attenuation = e.range.gain(delta.length());
             e.pan.set(left, right);
             e.sink.set_volume(
                 master
@@ -2279,28 +2347,26 @@ impl Audio {
             set_paused(&e.sink, paused);
         }
     }
-    pub fn movement(&mut self, distance: f32, grounded: bool, jumped: bool, landed: bool) {
+    /// Jump and landing cues plus at most one fallback footstep. The stride
+    /// and the floor query belong to the simulation step (`AudioStep::feet`).
+    pub fn movement(&mut self, step: Option<footstep::Step>, jumped: bool, landed: bool) {
         if jumped {
             self.play_effect(2);
             self.jumps += 1;
-            self.stride = 0.;
         }
         if landed {
             self.play_effect(3);
             self.landings += 1;
-            self.stride = 0.;
         }
-        // Distance is actual accepted movement, not a held key; walls/flying/teleports stay quiet.
-        if grounded && distance < 32. {
-            self.stride += distance;
-            if self.stride >= 72. {
-                self.stride %= 72.;
-                self.play_effect(self.foot);
-                self.foot ^= 1;
-                self.steps += 1;
+        if let Some(step) = step {
+            match step.surface.and_then(|s| self.footstep_aliases.resolve(s, step.foot)) {
+                Some(path) => {
+                    let path = path.to_owned();
+                    self.world_effect(&path);
+                }
+                None => self.play_effect((step.foot & 1) as usize),
             }
-        } else {
-            self.stride = 0.;
+            self.steps += 1;
         }
     }
     pub fn water(&mut self, _dt: f32, before: u8, now: u8, _speed: f32) {
@@ -2331,7 +2397,7 @@ impl Audio {
                 path: speaker.path.clone(),
                 origin: Some(speaker.origin),
                 volume: speaker.volume,
-                distance: spatial::Range::from_min(speaker.radius),
+                distance: self.speaker_range(speaker),
             });
         }
     }
@@ -2441,7 +2507,7 @@ impl Audio {
             if self.acoustic_clock - dt <= 0. {
                 acoustics::room_with(listener, |a,b| c.query(a,b));
                 for e in &self.emitters {
-                    if e.spec.origin.distance(listener) < e.spec.radius * 4. {
+                    if e.spec.origin.distance(listener) < e.range.min * 4. {
                         acoustics::obstruction_with(listener,e.spec.origin,|a,b| c.query(a,b));
                     }
                 }
@@ -2478,7 +2544,8 @@ impl Audio {
             self.acoustic_clock = 0.1;
             self.room = acoustics::room_with(listener, |a,b| { crate::phase_census::query(0,a,b); sweep(a,b) });
             for e in &mut self.emitters {
-                let target = if e.spec.origin.distance(listener) < e.spec.radius * 4. {
+                // Obstruction rays stay bounded at four minimum distances.
+                let target = if e.spec.origin.distance(listener) < e.range.min * 4. {
                     acoustics::obstruction_with(listener, e.spec.origin, |a,b| { crate::phase_census::query(1,a,b); sweep(a,b) })
                 } else {
                     0.
@@ -2507,8 +2574,10 @@ impl Audio {
         assets: &mut Assets,
         clocks: Vec<world::Clock>,
         mood: Option<&str>,
-        loops: Vec<LoopCue>,
+        mut loops: Vec<LoopCue>,
+        speakers_on: &[&str],
     ) {
+        self.toggled_loops(speakers_on, &mut loops);
         if let Some(pair) = match mood {
             Some("suspense") => Some(Pair::SUSPENSE),
             Some("normal") => Some(Pair::default()),
@@ -2531,6 +2600,22 @@ impl Audio {
         }
         self.loops(assets, loops);
     }
+    /// Loops for toggled speakers that are on, with their authored volume and
+    /// minimum distance. The on/off state is owned and saved by the level.
+    fn toggled_loops(&mut self, on: &[&str], loops: &mut Vec<LoopCue>) {
+        self.toggled_mix.clear();
+        let mut id = TOGGLED_LOOP_ID;
+        for (target, speakers) in &self.toggled {
+            let lit = on.contains(&target.as_str());
+            for speaker in speakers {
+                if lit {
+                    loops.push(LoopCue { clock: None, id, path: speaker.path, origin: speaker.origin });
+                    self.toggled_mix.insert(id, (speaker.volume, speaker.range));
+                }
+                id += 1;
+            }
+        }
+    }
     pub fn loops(&mut self, assets: &mut Assets, cues: Vec<LoopCue>) {
         self.loops
             .retain(|id, l| cues.iter().any(|c| c.id == *id && c.path == l.path));
@@ -2538,7 +2623,7 @@ impl Audio {
             return;
         };
         for cue in cues.into_iter().take(32) {
-            let authored = authored_loop_mix(&cue);
+            let authored = self.toggled_mix.get(&cue.id).copied().or_else(|| authored_loop_mix(&cue));
             let volume = if let Some((volume, _)) = authored {
                 volume
             } else if cue.path == "sound/weapon/staff/beam_loop.wav" {
@@ -2795,8 +2880,14 @@ impl Audio {
         let _ = (assets, map);
     }
 
+    /// Story lines use channel 9: a new line stops the previous one, while
+    /// voices on other channels keep their slots.
     pub fn speak_from(&mut self, assets: &mut Assets, path: &str, seconds: f32) {
-        let channel = dialogue::STORY_CHANNEL;
+        self.speak_on(dialogue::STORY_CHANNEL, assets, path, seconds);
+    }
+    /// EXE `0x4698b0`: four dialogue records, first free wins; a fifth live
+    /// voice is rejected. The story subtitle clock is separate and keeps going.
+    pub(crate) fn speak_on(&mut self, channel: u8, assets: &mut Assets, path: &str, seconds: f32) {
         let Some(slot) = self.dialogue.first_free(channel) else { return; };
         let Some(playback) = &self.playback else { return; };
         let started = crate::spike_log::on().then(std::time::Instant::now);
@@ -2938,12 +3029,6 @@ fn random(state: &mut u32) -> f32 {
     *state ^= *state >> 17;
     *state ^= *state << 5;
     (*state >> 8) as f32 / 16777216.
-}
-fn spatial(delta: Vec3, yaw: f32, radius: f32) -> (f32, f32, f32) {
-    let distance = delta.length();
-    let attenuation = (1. - (distance - radius) / (radius * 3.)).clamp(0., 1.);
-    let (left, right) = stereo_pan(delta, yaw);
-    (left, right, attenuation)
 }
 fn stereo_pan(delta: Vec3, yaw: f32) -> (f32, f32) {
     let distance = delta.length();
@@ -3163,14 +3248,14 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
             }
         }
 
-        if (20..40).contains(&tick) {
-            audio.movement(8., true, false, false);
+        if (20..40).contains(&tick) && tick % 9 == 8 {
+            audio.movement(Some(footstep::Step { foot: tick as u32 & 1, surface: None }), false, false);
         }
         if tick == 40 {
-            audio.movement(0., false, true, false);
+            audio.movement(None, true, false);
         }
         if tick == 52 {
-            audio.movement(0., true, false, true);
+            audio.movement(None, false, true);
         }
         if tick == 80 || tick == 100 {
             audio.settings.muted = tick == 80;
@@ -3350,7 +3435,7 @@ mod tests {
                 let start=Instant::now();
                 audio.prepare(&mut assets,&world,eye,false,1./30.);
                 audio.update_clocks(1./30.,1./30.,eye,0.,paused,false);
-                if !paused && frame%15==0 {audio.movement(8.,true,false,false);}
+                if !paused && frame%15==0 {audio.movement(None,false,false);}
                 frame_times.push(start.elapsed().as_secs_f64()*1000.);
                 std::thread::sleep(Duration::from_secs_f64(1./30.));
             }
@@ -3393,7 +3478,7 @@ mod tests {
             if block%3==0 {
                 audio.prepare(&mut assets,&world,eye,false,512.*3./44100.);
                 audio.update(512.*3./44100.,eye,0.,false,false);
-                if block%45==0 {audio.movement(80.,true,false,false);}
+                if block%45==0 {audio.movement(None,false,false);}
             }
             let start=Instant::now();
             for _ in 0..1024 { std::hint::black_box(monitor.next()); }
@@ -4128,6 +4213,7 @@ mod tests {
             vec![0.2f32; 22050],
         ));
         audio.emitters.push(Emitter {
+            range: spatial::Range::from_min(500.),
             spec: Speaker {
                 path: "fixture.wav".into(),
                 origin: Vec3::ZERO,
@@ -4339,16 +4425,60 @@ mod tests {
         assert!(output.by_ref().take(4000).all(|s| s > 0.));
     }
     #[test]
+    fn stock_toggled_and_triggered_speakers_bind_with_authored_ranges() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let spec = level_spec(&mut assets, "pandemonium", &map)?;
+        let counts = spec.toggled.iter().map(|(k, v)| (k.as_str(), v.len())).collect::<Vec<_>>();
+        assert_eq!(counts, [("minecar", 6), ("t138", 1), ("t139", 1)]);
+        assert!(spec.toggled.values().flatten().all(|s| s.radius == 10000.
+            && s.path == "sound/world/machine/mine_lift3.wav" && !s.random));
+        assert!(!spec.speakers.iter().any(|s| s.path.ends_with("mine_lift3.wav")),
+            "start-off speakers must not join the always-on emitters");
+        let mut audio = Audio::new(true, None);
+        audio.sound_defaults = spatial::Defaults::parse(&String::from_utf8_lossy(&assets.read("global/sound0.txt")?))?;
+        let mut interned = BTreeSet::new();
+        audio.toggled = spec.toggled.iter().map(|(target, speakers)| (target.clone(), speakers.iter().map(|s| ToggledSpeaker {
+            path: intern(&mut interned, &s.path), origin: s.origin, volume: s.volume, range: audio.speaker_range(s),
+        }).collect())).collect();
+        let mut loops = Vec::new();
+        audio.toggled_loops(&[], &mut loops);
+        assert!(loops.is_empty() && audio.toggled_mix.is_empty());
+        audio.toggled_loops(&["minecar"], &mut loops);
+        assert_eq!(loops.len(), 6);
+        assert!(loops.iter().all(|c| c.clock.is_none() && c.id >= TOGGLED_LOOP_ID));
+        assert!(audio.toggled_mix.values().all(|&(v, r)| v == 1. && r == spatial::Range::from_min(10000.)));
+        let ids = loops.iter().map(|c| c.id).collect::<Vec<_>>();
+        loops.clear();
+        audio.toggled_loops(&["minecar"], &mut loops);
+        assert_eq!(loops.iter().map(|c| c.id).collect::<Vec<_>>(), ids, "stable loop ids across frames");
+        assert!(std::ptr::eq(intern(&mut interned, "sound/world/machine/mine_lift3.wav"), loops[0].path));
+        assert_eq!(interned.len(), 1);
+
+        let map = Bsp::parse(&assets.read("maps/fortress2.bsp")?)?;
+        let spec = level_spec(&mut assets, "fortress2", &map)?;
+        for target in GET_SMART_SPEAKERS {
+            assert_eq!(spec.triggered.get(target).map(Vec::len), Some(1), "{target}");
+        }
+        // An entity without min_dist takes the sound record's 160.
+        let bare = Speaker { path: "sound/x.wav".into(), origin: Vec3::ZERO, volume: 1., radius: 0., random: false, delay: (5., 15.), chance: 1. };
+        assert_eq!(audio.speaker_range(&bare), spatial::Range::from_min(160.));
+        Ok(())
+    }
+    #[test]
     fn panning_rotates_and_falls_off_with_distance() {
         #[cfg(feature="native_timing")]
         let _music_serial=output::native_music_test_guard();
-        let (l, r, a) = spatial(vec3(0., -10., 0.), 0., 100.);
+        let (l, r) = stereo_pan(vec3(0., -10., 0.), 0.);
         assert_eq!(l, 0.);
         assert_eq!(r, 1.);
-        assert_eq!(a, 1.);
-        let (l, r, _) = spatial(vec3(0., -10., 0.), std::f32::consts::PI, 100.);
+        let range = spatial::Range::from_min(100.);
+        assert_eq!(range.gain(10.), 1.);
+        let (l, r) = stereo_pan(vec3(0., -10., 0.), std::f32::consts::PI);
         assert!(l > 0.99 && r < 0.01);
-        assert_eq!(spatial(vec3(500., 0., 0.), 0., 100.).2, 0.);
+        assert_eq!(range.gain(500.), 0.2);
+        assert_eq!(range.gain(1e6), 1. / 64.);
     }
     #[test]
     fn pcm_loops_and_preserves_stereo_pairing() {

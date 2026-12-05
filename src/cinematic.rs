@@ -64,12 +64,24 @@ struct Node {
     rotation: Quat,
     time: f32,
     speed: f32,
+    /// Explicit horizontal `fov` on this SplinePath node (19 stock nodes).
+    fov: Option<f32>,
 }
 pub struct Track(Vec<Node>);
 impl Track {
     /// Validated control points, for scene owners opting into spline playback.
     pub fn controls(&self) -> impl Iterator<Item = (Vec3, Quat, f32)> + '_ {
         self.0.iter().map(|n| (n.position, n.rotation, n.speed))
+    }
+    /// The authored horizontal FOV in effect at `time`: the latest node at or
+    /// before it that declares one. How retail blends between nodes is not
+    /// recovered, so this is a step, published to C4 rather than drawn.
+    pub fn lens_at(&self, time: f32) -> Option<f32> {
+        self.0.iter().take_while(|n| n.time <= time.max(0.)).filter_map(|n| n.fov).last()
+    }
+    #[cfg(test)]
+    pub(crate) fn authored_fov_nodes(&self) -> usize {
+        self.0.iter().filter(|n| n.fov.is_some()).count()
     }
     pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
         Self::parse(&String::from_utf8(
@@ -110,6 +122,11 @@ impl Track {
                 .get("speed")
                 .context("Missing camera speed")?
                 .parse()?;
+            let fov = fields.get("fov").map(|s| s.parse::<f32>()).transpose()?;
+            ensure!(
+                fov.is_none_or(|f| f.is_finite() && (1. ..=160.).contains(&f)),
+                "Invalid camera fov"
+            );
             ensure!(
                 position.is_finite()
                     && position.abs().max_element() < 100_000.
@@ -128,6 +145,7 @@ impl Track {
                 rotation,
                 time,
                 speed,
+                fov,
             });
             time += 1. / speed;
             expected = fields.get("target").map(|s| s.to_string());
@@ -339,6 +357,19 @@ mod tests {
         assert!((c.target - c.eye).normalize().dot(Vec3::X) > 0.999);
         assert_eq!(t.sample(50.).eye, vec3(10., 0., 0.));
         assert!(Track::parse("exec something").is_err());
+    }
+    #[test]
+    fn cam_node_fov_is_parsed_and_steps_at_its_node() {
+        let t = Track::parse("spawn SplinePath targetname a target b origin \"0 0 0\" angles \"0 0 0\" fov 90.0 fadetime 3.0 speed 0.5\n\
+            spawn SplinePath targetname b target c origin \"10 0 0\" angles \"0 0 0\" speed 0.5\n\
+            spawn SplinePath targetname c origin \"20 0 0\" angles \"0 0 0\" fov 120.0 speed 0.5\nend\0").unwrap();
+        assert_eq!(t.authored_fov_nodes(), 2);
+        assert_eq!(t.lens_at(0.), Some(90.));
+        assert_eq!(t.lens_at(3.9), Some(90.), "an unlensed node keeps the previous lens");
+        assert_eq!(t.lens_at(4.), Some(120.));
+        let plain = Track::parse("spawn SplinePath targetname a origin \"0 0 0\" angles \"0 0 0\" speed 1\nend").unwrap();
+        assert_eq!(plain.lens_at(0.), None);
+        assert!(Track::parse("spawn SplinePath targetname a origin \"0 0 0\" angles \"0 0 0\" fov 0 speed 1\nend").is_err());
     }
     #[test]
     fn skip_uses_wall_time_at_one_five_and_ten_fps_and_requires_release() {
