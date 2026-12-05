@@ -1,6 +1,22 @@
 //! Saved physical pads, bound clips and the optional collapsing bridge.
 use super::*;
-use crate::fortress::spline::Spline;
+use crate::{fortress::spline::Spline, levels::timeline::{Timeline, Token}};
+
+const BRIDGE_OWNER: u16 = 61;
+const BRIDGE_TRAVEL_END_MS: u64 = 8600;
+const BRIDGE_RETIRE_DELAY_MS: u64 = 8000;
+
+#[derive(Clone, Serialize, Deserialize)]
+enum BridgeEvent {
+    MovesFinished(Token),
+    AllowRetire,
+    Retire,
+}
+
+fn milliseconds(t: f32) -> u64 {
+    (f64::from(t) * 1000.).round() as u64
+}
+
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
@@ -8,16 +24,62 @@ pub(super) struct State {
     pub bridge: Option<f32>,
     pub rabbit: Option<f32>,
     pub rock_seen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_events: Option<Timeline<BridgeEvent>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge_retired: bool,
 }
 impl State {
+    fn process_bridge(&mut self) {
+        let Some(start) = self.bridge else { return };
+        let start = milliseconds(start);
+        let now = milliseconds(self.time);
+        let events = self.bridge_events.get_or_insert_with(|| {
+            let mut events = Timeline::new(BRIDGE_OWNER);
+            let completion = events.token();
+            events.wait_for(completion, BridgeEvent::AllowRetire);
+            events.post(start + BRIDGE_TRAVEL_END_MS, BridgeEvent::MovesFinished(completion));
+            events
+        });
+        while let Some(event) = events.pop_ready(now) {
+            match event {
+                BridgeEvent::MovesFinished(token) => events.complete(token, start + BRIDGE_TRAVEL_END_MS),
+                BridgeEvent::AllowRetire => events.post(
+                    start + BRIDGE_TRAVEL_END_MS + BRIDGE_RETIRE_DELAY_MS, BridgeEvent::Retire,
+                ),
+                BridgeEvent::Retire => self.bridge_retired = true,
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         state::clock("garden world", self.time, 1e7)?;
         for t in [self.bridge, self.rabbit].into_iter().flatten() {
             state::clock("garden activation", t, self.time)?;
         }
+        if let Some(timeline) = &self.bridge_events {
+            ensure!(self.bridge.is_some(), "Unstarted garden bridge has scheduled events");
+            timeline.validate(BRIDGE_OWNER, 2)?;
+        }
         Ok(())
     }
 }
+#[cfg(test)]
+#[test]
+fn collapse_timeline_resumes_between_motion_and_retirement() {
+    let mut state = State { bridge: Some(12.), time: 20.6, ..Default::default() };
+    state.process_bridge();
+    assert!(!state.bridge_retired);
+    let mut state: State = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    state.validate().unwrap();
+    state.time = 28.599;
+    state.process_bridge();
+    assert!(!state.bridge_retired);
+    state.time = 28.6;
+    state.process_bridge();
+    assert!(state.bridge_retired);
+}
+
 pub(super) struct Pad {
     pub name: &'static str,
     pub base: Transform,
@@ -132,7 +194,7 @@ impl WorldData {
                 if b.id == 61 {
                     continue;
                 }
-                if t >= 16.6 {
+                if s.bridge_retired || (s.bridge_events.is_none() && t >= 16.6) {
                     b.pose = None;
                     continue;
                 }
@@ -224,7 +286,14 @@ impl WorldData {
                 ))
         });
         s.time = (s.time + dt).min(1e7);
+        // Sample the motion before releasing its waiter. Loading an older
+        // save reconstructs the pending continuations from the start time.
         self.rebuild(map, s)?;
+        let retired = s.bridge_retired;
+        s.process_bridge();
+        if !retired && s.bridge_retired {
+            self.rebuild(map, s)?;
+        }
         w.set_dynamic(
             fixed
                 .iter()

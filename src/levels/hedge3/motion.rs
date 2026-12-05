@@ -342,6 +342,11 @@ impl Labyrinth {
             let ridden = support(&o.collider, p);
             let mut after = before.clone();
             after.time = (after.time + dt as f64).min(1e8);
+            // On non-door crushers, the persisted hold field is the ScriptSlave
+            // contact deadline, not the pose clock or an open-door timer.
+            if o.crusher() {
+                after.hold = interaction::advance_block_gate(before.hold, dt);
+            }
             if o.door() {
                 let player = o.flags & 8 == 0 && o.contact(p.feet + PLAYER_CENTER, PLAYER_HALF);
                 let monster =
@@ -461,7 +466,10 @@ impl Labyrinth {
             }
             if blocked {
                 if self.objects[k].crusher() {
-                    self.saved.crush = true;
+                    if interaction::accept_mover_block(&mut after.hold, interaction::SCRIPT_SLAVE_BLOCK_PERIOD) {
+                        self.saved.crush = true;
+                    }
+                    self.saved.machines[k].hold = after.hold;
                 }
                 if self.objects[k].door() {
                     self.saved.machines[k].hold = self.objects[k].wait.max(3.);
