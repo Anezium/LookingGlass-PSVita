@@ -583,7 +583,7 @@ impl Piece {
             Phase::Idle | Phase::Chase if pursuing => {
                 if self.phase == Phase::Idle && self.kind == Kind::Knight {
                     self.set(Phase::Ready);
-                } else if visible && facing && delta.length() < reach
+                } else if visible && (self.kind == Kind::Pawn || facing) && delta.length() < reach
                 {
                     self.set(Phase::Melee);
                 } else if visible

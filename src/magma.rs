@@ -272,6 +272,17 @@ impl Magma {
             }
         }
     }
+    fn lava_footing(&self, world: &World) -> bool {
+        // The hull can straddle the lava bank even with its origin on dry ground.
+        let half = self.target(0).half;
+        let sole = self.feet + Vec3::Z;
+        let x = Vec3::X * (half.x - 1.);
+        let y = Vec3::Y * (half.y - 1.);
+        !world.liquid_box_clear(sole - x - y, sole + x + y)
+            && [sole, sole - x - y, sole - x + y, sole + x - y, sole + x + y]
+                .into_iter().any(|point| world.liquid_at(point) & 8 != 0)
+    }
+
     fn advance_thermal(&mut self, in_lava: bool) {
         let clock = &mut self.thermal;
         clock.step = (clock.step + 1) % 120;
@@ -315,9 +326,7 @@ impl Magma {
         }
         self.cooldown = (self.cooldown - DT).max(0.);
         self.pain = (self.pain - DT).max(0.);
-        let body = self.target(0);
-        let liquid = world.liquid_at(body.center - Vec3::Z * (body.half.z - 1.));
-        self.advance_thermal(liquid & 8 != 0);
+        self.advance_thermal(self.lava_footing(world));
         let recoil = self.recoil.step(DT, world, self.target(0));
         self.feet = combat::walk_body_liquids(world, self.feet, recoil, self.target(0).half, 8);
         let b = self.target(0);
@@ -563,3 +572,16 @@ impl Magma {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn heat_follows_scaled_feet_at_a_lava_bank() {
+    let mut world = World::fixture(&[]);
+    let mut actor = Magma::new(Vec3::ZERO, 0., 1., 7);
+    world.add_liquid(vec3(40., 40., 0.), vec3(60., 60., 8.), 8, None);
+    assert!(actor.lava_footing(&world));
+    actor.scale = 0.5;
+    assert!(!actor.lava_footing(&world));
+    world.add_liquid(Vec3::splat(-5.), Vec3::splat(5.), 32, None);
+    assert!(!actor.lava_footing(&world));
+}

@@ -10,6 +10,15 @@ fn owner(r: &crate::route::Route) -> &Encounter {
 pub(super) fn check(a: &mut Assets) -> Result<()> {
     let map = Bsp::parse(&a.read("maps/rchess1.bsp")?)?;
     let mut o = Encounter::load(a, &map)?;
+    let mut pawn = crate::chess::Piece::new(crate::chess::Kind::Pawn, Vec3::ZERO, 0., 1., 11);
+    let angle = 70_f32.to_radians();
+    let target = pawn.target(0).center + vec3(angle.cos(), angle.sin(), 0.) * 64.;
+    let empty = World::fixture(&[]);
+    for _ in 0..120 {
+        pawn.update(battle::STEP, &empty, target, &o.data, &mut Feedback::default());
+        if pawn.yaw != 0. { break; } // First perception sample that sees the target.
+    }
+    ensure!(pawn.phase == crate::chess::Phase::Melee, "Visible pawn target rejected inside 80");
     let mut w = World::from_bsp(&map)?;
     w.set_dynamic(o.colliders());
     println!(
@@ -35,15 +44,18 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     o.event(KILLED);
     ensure!(initial == o.snapshot(), "Killed callback bypassed combat");
     o.event(BEHEAD);
+    ensure!(o.targets().iter().all(|t| t.id != BASE), "Execution King became a combat target");
     o.skip(&map, &mut w, &mut p, &mut story)?;
     ensure!(
         o.saved.beheaded && w.body_clear(p.feet),
         "Beheading skip blocked"
     );
     o.event(INTRO);
+    ensure!(o.targets().iter().all(|t| t.id != BASE), "Intro armed the King before the handoff");
     o.skip(&map, &mut w, &mut p, &mut story)?;
     ensure!(
-        o.saved.phase == Phase::Fight && o.dismiss_summons() && w.body_clear(p.feet),
+        o.saved.phase == Phase::Fight && o.dismiss_summons() && w.body_clear(p.feet)
+            && o.targets().iter().filter(|t| t.id == BASE).count() == 1,
         "Intro did not arm arena"
     );
     let start = o.snapshot();

@@ -13,6 +13,24 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     physics(&mut q, &map)?;
     let mut stats = Stats::for_level("qlair", None);
     let mut story = Story::load(a, "qlair");
+    // Let the body finish its slit animation while the head is still growing.
+    // Its next idle tick must continue the head's own clock and cue mask.
+    q.saved.phase = Phase::Queen2;
+    q.saved.time = 10.;
+    q.saved.attack = Attack::Spore;
+    q.saved.attack_time = q.sequence("c_q2_body").iter().map(|(_, time)| time).sum::<f32>() - 0.001;
+    q.saved.part_attack[1] = Some(Attack::Centipede);
+    q.saved.part_time[1] = 0.25;
+    let mut player = Player::new(q.data.points["alice_fight_queen"].translation);
+    for expected in [0.30, 0.35] {
+        q.battle(&mut Combat { dt: 0.05, world: &world, player: &mut player,
+            stats: &mut stats, story: &mut story, notarget: false, summon: None,
+            threatens: &|_| false });
+        ensure!(q.saved.attack == Attack::Idle && q.saved.part_attack[1] == Some(Attack::Centipede)
+            && (q.saved.part_time[1] - expected).abs() < 0.00001
+            && q.part_animation(1).0 == "grow_centipede", "Body completion reset the head schedule");
+    }
+    println!("PASS Queen II body completion preserves the active head schedule");
     for hz in [30, 60, 144] {
         for escape in [false, true] {
             q.saved = base.clone();
