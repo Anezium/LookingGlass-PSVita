@@ -2892,6 +2892,15 @@ pub(crate) mod tests {
             world_brushes: 0..1,
             world_min: boxes[0].0,
             world_max: boxes[0].1,
+            light_grid: None,
+            sphere_lights: vec![],
+            leaf_lights: Default::default(),
+            light_nodes: vec![],
+            leaf_solid: vec![],
+            sky_planes: vec![],
+            ambient_light: Vec3::ZERO,
+            sun_color: None,
+            sun_direction: None,
         }
     }
     #[test]

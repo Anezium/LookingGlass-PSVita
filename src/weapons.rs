@@ -1060,6 +1060,9 @@ fn surface_frame(s: &tan::Surface, frame_time: f32, time: f32, looping: bool) ->
 fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Transform,
     scale: f32, fullbright: bool, time: f32, looping: bool) {
     let model = &geometry.model;
+    // Retail grid path (DR-08): props and pickups are non-Sentient models, so one
+    // lump 16 light-grid sample at the model origin lights the whole model.
+    let grid = if fullbright { None } else { Some(crate::lighting::grid_sample(attachment.translation)) };
     for (i, (s, m)) in model.surfaces.iter().zip(meshes).enumerate() {
         let m = &mut **m;
         let (frame, a, b) = surface_frame(s, model.frame_time, time, looping);
@@ -1088,22 +1091,16 @@ fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Tran
         }
         for (v, &uv) in m.vertices.iter_mut().zip(&s.uv) {
             v.uv = uv;
-            let light = if fullbright {
-                1.
+            // Retail per-vertex colour on the grid path (0x498db0); fullbright
+            // draws the identity byte.
+            let rgb = if fullbright {
+                [255; 3]
             } else {
-                0.65 + 0.35
-                    * v.normal
-                        .truncate()
-                        .normalize_or_zero()
-                        .dot(vec3(0.3, -0.5, 1.).normalize())
-                        .max(0.)
+                grid.unwrap_or(crate::lighting::fallback_grid()).shade(
+                    v.normal.truncate().normalize_or_zero(),
+                )
             };
-            v.color = [
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                255,
-            ];
+            v.color = [rgb[0], rgb[1], rgb[2], 255];
         }
     }
 }

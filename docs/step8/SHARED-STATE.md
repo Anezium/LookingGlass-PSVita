@@ -269,11 +269,16 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/light_profile.rs:94` | `HOST` | cache | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 95. |
 | `src/light_profile.rs:247` | `RING` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 249. |
 | `src/light_profile.rs:247` | `thread_local!` | diagnostic | TLS block. Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. |
-| `src/lighting.rs:16` | `thread_local!` | state | TLS block. Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. |
-| `src/lighting.rs:17` | `LIGHTS` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 99. |
-| `src/lighting.rs:18` | `SHADOW` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 194. |
-| `src/lighting.rs:19` | `FLARE` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 212. |
-| `src/lighting.rs:20` | `CROQUET` | state | Croquet projectile update reads authored lights in weapons.rs. Carry immutable visit lights into sim. See line 198. |
+| `src/lighting.rs:159` | `thread_local!` | state | TLS block. Scene install publishes the visit's BSP light data for the retail actor samplers. Install on the scene owner; clear on scene release. |
+| `src/lighting.rs:160` | `LEVEL` | state | Retail actor lighting (DR-08) reads the installed map's grid, sphere lights and leaf lists. Written once per visit by `install_level`, cleared by `release_scene`; samplers only clone the Arc. See line 163. |
+| `src/lighting.rs:175` | `SINE` | cache | Immutable 1,024-entry retail direction table, built once per process; the grid sampler only reads it. See line 174. |
+| `src/lighting.rs:439` | `thread_local!` | state | TLS block. Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. |
+| `src/lighting.rs:440` | `LIGHTS` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 99. |
+| `src/lighting.rs:441` | `SHADOW` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 194. |
+| `src/lighting.rs:442` | `FLARE` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 212. |
+| `src/lighting.rs:443` | `CROQUET` | state | Croquet projectile update reads authored lights in weapons.rs. Carry immutable visit lights into sim. See line 198. |
+| `src/lighting.rs:683` | `thread_local!` | state | TLS block. The Alice draw path publishes the model-derived shadow radius; the shadow resolver reads it on the same thread. |
+| `src/lighting.rs:683` | `PLAYER_SHADOW_RADIUS` | state | Retail Alice shadow radius (DR-12), published per Alice draw and consumed by the shadow trace on the draw thread. Reset to zero falls back to the caller's value. See line 685. |
 | `src/loading_screen.rs:28` | `thread_local!` | state | TLS block. Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. |
 | `src/loading_screen.rs:29` | `ACTIVE` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 57. |
 | `src/loading_screen.rs:30` | `SUPPRESS` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 95. |

@@ -57,6 +57,57 @@ pub struct FarPlane {
     pub color: Option<Vec3>,
     pub cull: Option<bool>,
 }
+/// Retail light grid (BSP lump 16): 8 bytes per cell, cell size 192 x 192 x 320.
+/// A length mismatch against the model-0 bounds keeps the grid disabled for the
+/// whole map, exactly as the retail loader's warning does.
+#[derive(Debug)]
+pub struct LightGrid {
+    pub origin: Vec3,
+    pub bounds: [usize; 3],
+    pub cells: Vec<[u8; 8]>,
+}
+/// Retail sphere light (BSP lump 17, 60-byte record).
+#[derive(Clone, Copy, Debug)]
+pub struct SphereLight {
+    pub origin: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    /// The retail record's home leaf and spot fields are part of the recovered
+    /// layout and the stock census; the port's sampler treats spot lights as
+    /// point lights until the spot branch (`0x4a43e0`) is recovered.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub leaf: usize,
+    pub needs_trace: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub spot: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub spot_dir: Vec3,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub spot_param: f32,
+    /// Intensity cap; zero means uncapped.
+    pub cap: f32,
+}
+/// Sphere-light lists per leaf (BSP lump 18), one flattened list per leaf in leaf order.
+#[derive(Debug, Default)]
+pub struct LeafLights {
+    /// Length is leaf count plus one; list `l` spans `offsets[l]..offsets[l + 1]`.
+    pub offsets: Vec<u32>,
+    pub indexes: Vec<u32>,
+}
+impl LeafLights {
+    pub fn list(&self, leaf: usize) -> &[u32] {
+        self.offsets
+            .get(leaf)
+            .zip(self.offsets.get(leaf + 1))
+            .map_or(&[], |(a, b)| &self.indexes[*a as usize..*b as usize])
+    }
+}
+/// One BSP tree node for the light-origin leaf walk (lump 9 layout).
+#[derive(Clone, Copy, Debug)]
+pub struct LightNode {
+    pub plane: usize,
+    pub children: [i32; 2],
+}
 
 #[derive(Debug)]
 pub struct Bsp {
@@ -78,6 +129,19 @@ pub struct Bsp {
     pub world_brushes: std::ops::Range<usize>,
     pub world_min: Vec3,
     pub world_max: Vec3,
+    /// Retail actor lighting data: lump 16 grid, lump 17 sphere lights, lump 18
+    /// per-leaf lists, plus the leaf-walk tree and sky-plane mask the samplers need.
+    pub light_grid: Option<LightGrid>,
+    pub sphere_lights: Vec<SphereLight>,
+    pub leaf_lights: LeafLights,
+    pub light_nodes: Vec<LightNode>,
+    pub leaf_solid: Vec<bool>,
+    pub sky_planes: Vec<bool>,
+    /// Worldspawn `ambientlight` in byte scale; zero when the key is absent.
+    pub ambient_light: Vec3,
+    /// Worldspawn sun keys, normalized direction and byte-scale colour.
+    pub sun_color: Option<Vec3>,
+    pub sun_direction: Option<Vec3>,
 }
 
 const _: fn() = || {
@@ -124,6 +188,155 @@ fn bounded(first: usize, size: usize, total: usize) -> Result<std::ops::Range<us
     let end = first.checked_add(size).context("BSP range overflow")?;
     ensure!(end <= total, "BSP range {first}..{end} exceeds {total}");
     Ok(first..end)
+}
+
+/// Retail grid geometry (loader `0x493f10`): `origin[i] = size[i] * ceil(mins[i] /
+/// size[i])`, `bounds[i] = trunc((size[i] * floor(maxs[i] / size[i]) - origin[i]) /
+/// size[i] + 1)`, and the lump must hold exactly `cells * 8` bytes. Anything else
+/// leaves the grid null for the whole map, which is the retail warning path.
+fn parse_light_grid(lump: &[u8], min: Vec3, max: Vec3) -> Option<LightGrid> {
+    const SIZE: [f32; 3] = [192., 192., 320.];
+    let mut origin = Vec3::ZERO;
+    let mut bounds = [0usize; 3];
+    for i in 0..3 {
+        origin[i] = SIZE[i] * (min[i] / SIZE[i]).ceil();
+        let top = SIZE[i] * (max[i] / SIZE[i]).floor();
+        let cells = (top - origin[i]) / SIZE[i] + 1.;
+        if !cells.is_finite() || cells < 1. || cells > 4096. {
+            return None;
+        }
+        bounds[i] = cells as usize;
+    }
+    let cells = bounds[0].checked_mul(bounds[1])?.checked_mul(bounds[2])?;
+    if lump.len() != cells * 8 {
+        return None;
+    }
+    Some(LightGrid {
+        origin,
+        bounds,
+        cells: lump.chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
+    })
+}
+/// Retail sphere lights (lump 17, 60 bytes) and the per-leaf lists (lump 18, int
+/// indexes, one `-1` terminator per leaf). The retail loaders skip a malformed
+/// lump and continue; the port keeps the same leniency so synthetic maps parse.
+fn parse_sphere_lights(light_lump: &[u8], list_lump: &[u8], leaf_count: usize) -> (Vec<SphereLight>, LeafLights) {
+    let mut lights = Vec::new();
+    if !light_lump.is_empty() {
+        if light_lump.len() % 60 != 0 || light_lump.len() / 60 > 1532 {
+            eprintln!("[lg/bsp] WARNING: sphere-light lump length {}", light_lump.len());
+            return (lights, LeafLights::default());
+        }
+        for record in light_lump.chunks_exact(60) {
+            let origin = vec_at(record, 0).ok();
+            let color = vec_at(record, 12).ok();
+            let intensity = f32_at(record, 24).ok();
+            let leaf = i32_at(record, 28).ok();
+            let needs_trace = i32_at(record, 32).ok();
+            let spot = i32_at(record, 36).ok();
+            let spot_dir = vec_at(record, 40).ok();
+            let spot_param = f32_at(record, 52).ok();
+            let cap = f32_at(record, 56).ok();
+            let Some((origin, color, intensity, leaf, spot_dir, spot_param, cap)) =
+                origin.zip(color).zip(intensity).zip(leaf).zip(spot_dir).zip(spot_param).zip(cap)
+                    .map(|((((((o, c), i), l), d), p), cap)| (o, c, i, l, d, p, cap))
+            else { break };
+            let Some(leaf) = usize::try_from(leaf).ok().filter(|&l| l < leaf_count) else { break };
+            lights.push(SphereLight {
+                origin,
+                color,
+                intensity,
+                leaf,
+                needs_trace: needs_trace.is_some_and(|t| t != 0),
+                spot: spot.is_some_and(|s| s != 0),
+                spot_dir,
+                spot_param,
+                cap,
+            });
+        }
+    }
+    let mut lists = LeafLights::default();
+    if list_lump.is_empty() && leaf_count == 0 {
+        return (lights, lists);
+    }
+    if list_lump.len() % 4 != 0 {
+        eprintln!("[lg/bsp] WARNING: sphere-light list lump length {}", list_lump.len());
+        return (lights, lists);
+    }
+    let words = list_lump.chunks_exact(4).map(|w| i32::from_le_bytes(w.try_into().unwrap()));
+    let mut offsets = Vec::with_capacity(leaf_count + 1);
+    let mut indexes = Vec::new();
+    let mut terminators = 0;
+    offsets.push(0);
+    for word in words {
+        match word {
+            -1 => {
+                terminators += 1;
+                if terminators > leaf_count {
+                    break;
+                }
+                offsets.push(indexes.len() as u32);
+            }
+            index if usize::try_from(index).is_ok_and(|i| i < lights.len()) => {
+                indexes.push(index as u32);
+            }
+            _ => {
+                eprintln!("[lg/bsp] WARNING: sphere-light list index out of range");
+                return (lights, LeafLights::default());
+            }
+        }
+    }
+    if terminators == leaf_count && offsets.len() == leaf_count + 1 {
+        lists.offsets = offsets;
+        lists.indexes = indexes;
+    } else {
+        eprintln!("[lg/bsp] WARNING: sphere-light lists cover {terminators} of {leaf_count} leafs");
+    }
+    (lights, lists)
+}
+/// The leaf walk needs the node table and a solid flag per leaf. The port's
+/// visibility parser owns its copy; the light samplers keep this one so no
+/// runtime borrow crosses the two.
+fn parse_light_tree(nodes: &[u8], leaves: &[u8], plane_count: usize) -> Result<(Vec<LightNode>, Vec<bool>)> {
+    ensure!(nodes.len() % 36 == 0 && leaves.len() % 48 == 0, "Invalid light tree record size");
+    let node_count = nodes.len() / 36;
+    let leaf_count = leaves.len() / 48;
+    let light_nodes = collect_exact(nodes.chunks_exact(36).map(|n| {
+        let plane = count(n, 0)?;
+        ensure!(plane < plane_count, "Invalid BSP node plane");
+        let children = [i32_at(n, 4)?, i32_at(n, 8)?];
+        for &child in &children {
+            ensure!(
+                if child >= 0 {
+                    (child as usize) < node_count
+                } else {
+                    (-1_i64 - child as i64) < leaf_count as i64
+                },
+                "Invalid BSP child"
+            );
+        }
+        Ok(LightNode { plane, children })
+    }))?;
+    let leaf_solid = collect_exact(leaves.chunks_exact(48).map(|l| Ok(i32_at(l, 0)? == -1)))?;
+    Ok((light_nodes, leaf_solid))
+}
+/// A plane is treated as sky when any brush side on it uses a sky-flagged shader
+/// (surface flag 4). The retail sun trace checks the hit surface's own flag; the
+/// compiled tree carries no surfaces, so the plane mask is the port's proxy.
+fn sky_plane_mask(planes: usize, side_planes: &[usize], side_shaders: &[usize], shaders: &[Shader]) -> Vec<bool> {
+    let mut sky = vec![false; planes];
+    for (plane, shader) in side_planes.iter().zip(side_shaders) {
+        if shaders[*shader].flags & 0x4 != 0 {
+            sky[*plane] = true;
+        }
+    }
+    sky
+}
+fn worldspawn_vector(entity: &BTreeMap<String, String>, key: &str) -> Result<Option<Vec3>> {
+    entity
+        .get(key)
+        .map(|s| crate::interaction::vector(s).with_context(|| format!("Invalid worldspawn {key}")))
+        .transpose()
 }
 
 impl Bsp {
@@ -316,6 +529,28 @@ impl Bsp {
             planes.len(),
             surfaces.len(),
         )?;
+        // Retail actor lighting (DR-08): lump 16 grid, lumps 17 and 18 sphere lights.
+        let light_grid = parse_light_grid(lumps[16], world_min, world_max);
+        let leaf_count = lumps[8].len() / 48;
+        let (sphere_lights, leaf_lights) = parse_sphere_lights(lumps[17], lumps[18], leaf_count);
+        let (light_nodes, leaf_solid) = parse_light_tree(lumps[9], lumps[8], planes.len())?;
+        let sky_planes = sky_plane_mask(planes.len(), &side_planes, &side_shaders, &shaders);
+        let worldspawn = entities.iter().find(|e| e.get("classname").is_some_and(|c| c == "worldspawn"));
+        let ambient_light = worldspawn
+            .and_then(|e| e.get("ambientlight"))
+            .and_then(|s| crate::interaction::vector(s))
+            .unwrap_or(Vec3::ZERO);
+        ensure!(ambient_light.cmpge(Vec3::ZERO).all() && ambient_light.cmple(Vec3::splat(255.)).all(),
+            "Invalid worldspawn ambientlight");
+        let (sun_color, sun_direction) = match worldspawn {
+            Some(e) => (
+                worldspawn_vector(e, "suncolor")?.filter(|c| c.cmple(Vec3::splat(255.)).all()),
+                worldspawn_vector(e, "sundirection")?
+                    .map(|d| d.normalize_or_zero())
+                    .filter(|d| *d != Vec3::ZERO),
+            ),
+            None => (None, None),
+        };
         Ok(Self {
             visibility,
             difficulty: Default::default(),
@@ -335,6 +570,15 @@ impl Bsp {
             world_brushes,
             world_min,
             world_max,
+            light_grid,
+            sphere_lights,
+            leaf_lights,
+            light_nodes,
+            leaf_solid,
+            sky_planes,
+            ambient_light,
+            sun_color,
+            sun_direction,
         })
     }
 
@@ -684,5 +928,97 @@ mod tests {
         for t in [0., 0.25, 0.5, 0.75, 1.] {
             assert!((bernstein(t).iter().sum::<f32>() - 1.).abs() < 1e-6);
         }
+    }
+
+    fn add_lump(b: &mut Vec<u8>, lump: usize, bytes: &[u8]) {
+        let at = 12 + lump * 8;
+        let start = b.len();
+        b[at..at + 4].copy_from_slice(&(start as i32).to_le_bytes());
+        b[at + 4..at + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+        b.extend_from_slice(bytes);
+    }
+    #[test]
+    fn actor_light_lumps_parse_leniently_on_synthetic_maps() {
+        // An empty map has no leafs, so all actor-light structures stay empty.
+        let bsp = Bsp::parse(&empty_map()).unwrap();
+        assert!(bsp.light_grid.is_none());
+        assert!(bsp.sphere_lights.is_empty() && bsp.leaf_lights.offsets.is_empty());
+        assert!(bsp.light_nodes.is_empty() && bsp.leaf_solid.is_empty());
+        assert_eq!(bsp.ambient_light, Vec3::ZERO);
+        assert!(bsp.sun_color.is_none() && bsp.sun_direction.is_none());
+        // A malformed sphere-light lump is skipped with a warning, never a panic.
+        let mut b = empty_map();
+        add_lump(&mut b, 17, &[0; 61]);
+        assert!(Bsp::parse(&b).unwrap().sphere_lights.is_empty());
+        // A matching grid installs with the retail origin and cell index math.
+        let mut b = empty_map();
+        add_lump(&mut b, 16, &[8; 8]);
+        let bsp = Bsp::parse(&b).unwrap();
+        let grid = bsp.light_grid.expect("1x1x1 grid");
+        assert_eq!((grid.bounds.as_slice(), grid.cells.len()), ([1, 1, 1].as_ref(), 1));
+        assert_eq!(grid.origin, Vec3::ZERO);
+    }
+    /// Retail loader invariants for lumps 16, 17 and 18 on every stock BSP:
+    /// the grid byte count is exact, sphere-light records are whole, and each
+    /// leaf owns exactly one list terminator. Expected counts come from the
+    /// G02-R0 stock census: 10,184 lights, 1,442 spots, 74 traced, 2,459 capped.
+    #[test]
+    fn retail_actor_light_lumps_parse_on_all_stock_maps() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let expected: &[(&str, usize, [usize; 3])] = &[
+            ("centipede1", 104, [25, 56, 13]), ("centipede2", 255, [42, 33, 13]),
+            ("facade", 300, [40, 41, 36]), ("fortress1", 269, [75, 54, 13]),
+            ("fortress2", 290, [46, 49, 11]), ("funhouse", 361, [39, 47, 10]),
+            ("garden1", 111, [46, 48, 18]), ("garden2", 487, [41, 47, 20]),
+            ("garden3", 123, [42, 30, 24]), ("garden4", 135, [50, 53, 22]),
+            ("grounds1", 259, [62, 54, 15]), ("grounds2", 202, [75, 71, 16]),
+            ("gvillage", 176, [16, 22, 9]), ("hatter1", 386, [42, 33, 6]),
+            ("hatter2", 119, [49, 29, 6]), ("hedge1", 322, [31, 37, 7]),
+            ("hedge2", 331, [25, 50, 9]), ("hedge3", 637, [50, 72, 11]),
+            ("jlair1", 377, [45, 73, 19]), ("jlair2", 23, [32, 19, 8]),
+            ("keep", 252, [46, 50, 18]), ("pandemonium", 307, [18, 33, 14]),
+            ("potears1", 183, [42, 51, 19]), ("potears2", 37, [50, 30, 15]),
+            ("potears3", 15, [21, 16, 6]), ("qlair", 33, [25, 43, 16]),
+            ("rchess1", 715, [45, 29, 10]), ("skool1", 356, [31, 26, 11]),
+            ("skool2", 245, [32, 19, 10]), ("tower1", 218, [14, 34, 11]),
+            ("tower2", 319, [26, 16, 14]), ("tower3", 341, [15, 15, 10]),
+            ("utemple", 125, [25, 61, 9]), ("wchess1", 927, [41, 25, 9]),
+            ("wchess2", 439, [24, 46, 13]), ("wforest", 405, [55, 43, 12]),
+        ];
+        let (mut lights, mut spots, mut traced, mut capped) = (0, 0, 0, 0);
+        for (name, count, bounds) in expected {
+            let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let grid = map.light_grid.as_ref().unwrap_or_else(|| panic!("{name} has no light grid"));
+            assert_eq!(grid.bounds.as_slice(), bounds.as_ref(), "{name} grid bounds");
+            assert_eq!(map.sphere_lights.len(), *count, "{name} sphere lights");
+            let leaves = map.leaf_solid.len();
+            assert_eq!(map.leaf_lights.offsets.len(), leaves + 1, "{name} leaf lists");
+            assert!(map.sphere_lights.iter().all(|l| l.leaf < leaves), "{name} light leaf");
+            for light in &map.sphere_lights {
+                spots += usize::from(light.spot);
+                traced += usize::from(light.needs_trace);
+                capped += usize::from(light.cap != 0.);
+                if light.spot {
+                    assert!(light.spot_dir.is_finite() && light.spot_param.is_finite(),
+                        "{name} spot parameters");
+                }
+            }
+            lights += map.sphere_lights.len();
+            match *name {
+                "centipede1" => assert_eq!(grid.origin, vec3(-1920., -2496., -1600.)),
+                "wchess1" => {
+                    assert_eq!(map.ambient_light, vec3(6., 6., 6.));
+                    assert_eq!(map.sun_color, Some(vec3(223., 223., 223.)));
+                    let dir = map.sun_direction.expect("wchess1 sun");
+                    assert!((dir - vec3(-60., 200., 0.).normalize()).length() < 1e-5);
+                }
+                "grounds2" => assert_eq!(map.ambient_light, vec3(32., 8., 8.)),
+                "hatter2" => assert!(map.sun_color.is_none() && map.ambient_light == Vec3::ZERO),
+                _ => {}
+            }
+        }
+        assert_eq!((lights, spots, traced, capped), (10_184, 1_442, 74, 2_459));
+        Ok(())
     }
 }

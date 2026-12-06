@@ -125,7 +125,7 @@ mod tests {
         let surface=std::sync::Arc::new(crate::skeletal::SkinSurface {#[cfg(feature="vita_renderer")] gpu_ant:false,#[cfg(feature="vita_renderer")] stored_normals:vec![],vertices:vec![],indices:vec![],bind_vertices:vec![],
             #[cfg(feature="vita_renderer")] used_bones:vec![]});
         let pose=[Transform {translation:Vec3::ZERO,rotation:Quat::IDENTITY}];
-        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.};
+        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.,light:crate::lighting::CubeLight::IDENTITY};
         let actor=Some(super::super::identity::ActorId::default());
         let mut output=[Vertex {position:Vec3::ZERO,normal:Vec4::ZERO,color:[0;4],uv:Vec2::ONE}];
         let fill=|v:&mut [Vertex]|{v[0].position=Vec3::X;v[0].normal=Vec4::Y;v[0].color=[3;4];};
