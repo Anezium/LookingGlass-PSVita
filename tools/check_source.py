@@ -173,8 +173,8 @@ PINNED_FILES = {
     "configs/PL-v12-ship.json": "a655527cf753cf3618eaf62f06881b0f27e9f2e124c12c0e5ad9899a0feb6ade",
     "configs/PL-v12-ship-cap30.json": "85c296aca90bd599b7a7b08793fb17109bb66dae0e0ab90a642fc6eaf3b56815",
     # Tooling, licence texts and test fixtures.
-    "configs/PL-v13-ship.json": "0f626950e7e7957fd3a37aad9833b06bf207035b84e473e101a437b99057ad9c",
-    "configs/PL-v13-ship-cap30.json": "c6c3102bd889708bc65d2c1114df26adbf94f2f021c9221e12447581e4206bc1",
+    "configs/PL-v13-ship.json": "c0b7d0c26503b9bd06f3535a325f56b116938155198653763bc8161335b9df16",
+    "configs/PL-v13-ship-cap30.json": "d8f6a13f8579eae71212658a771da7db91cf3f9fccb5d6c3145c761a9b18da3e",
     "tools/config_record/fixtures/host-bad.json": "0baa0c4b95907662865e70a9946f546c486fca6e3808dc64bab650a16b2b5912",
     "tools/config_record/fixtures/host-bad.txt": "9744a970a2ce54da3cfc3de774339a1989d6b1e4207fafe0b5686329089d0da5",
     "tools/config_record/fixtures/host-omitted.json": "20d99e4607c3551380fcba54dc663f047d8f62548e0cc0a85db6eb5a1e6c573a",

@@ -160,6 +160,10 @@ struct Layer {
     textures: Vec<Texture2D>,
     material: usize,
     lit: bool,
+    /// The shader draws its first `detail` stage before its `$lightmap` stage (base, detail, then
+    /// lightmap), so a lit base folding that detail computes `clamp(2 b D) L`, not `clamp(2 b L D)`.
+    /// Set on the lit first layer only (R3, DR-03).
+    detail_before_lightmap: bool,
 }
 struct Batch {
     #[cfg(target_os = "vita")]
@@ -825,6 +829,7 @@ fn load_layers(
         let lit = index == 0 && !spec.is_some_and(|s| s.unlit) && (lightmapped || !stage.identity);
         stage.fog = fog(&stage);
         layers.push(Layer {
+            detail_before_lightmap: lit && detail_before_lightmap(spec),
             material: blend_index(stage.blend)
                 + if stage.depth_equal && index > 0 {
                     BLEND_COUNT
@@ -855,6 +860,18 @@ fn stage_fog(spec: Option<&texture::MaterialSpec>) -> impl Fn(&Stage) -> crate::
         _ => StageFog::Blend,
     }
 }
+/// Whether the authored stage order puts the first `detail` stage before the `$lightmap` stage.
+/// 231 of the 145,851 stock detail surfaces do (base, detail, lightmap: `rib_cage01`,
+/// `ropebridge01sh`, `bed_headbrd1`, `chess/wall_picture*`); the canonical order is lightmap,
+/// base, detail.
+pub(crate) fn detail_before_lightmap(spec: Option<&texture::MaterialSpec>) -> bool {
+    let Some(spec) = spec else { return false };
+    let position = |test: &dyn Fn(&Stage) -> bool| spec.stages.iter().position(|s| !s.unsupported && test(s));
+    match (position(&|s| s.detail), position(&|s| s.images.iter().any(|i| i == "$lightmap"))) {
+        (Some(detail), Some(lightmap)) => detail < lightmap,
+        _ => false,
+    }
+}
 fn world_layer_stages(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     let mut stages = world_stages(spec);
     if stages.is_empty() {
@@ -875,7 +892,7 @@ fn world_layer_path(
 fn portal_layers(white: &Texture2D) -> Vec<Layer> {
     vec![Layer {
         spec: Stage { blend: Blend::Invisible, ..Default::default() },
-        textures: vec![white.clone()], material: 7, lit: false,
+        textures: vec![white.clone()], material: 7, lit: false, detail_before_lightmap: false,
     }]
 }
 
@@ -2205,6 +2222,7 @@ impl Scene {
                     textures: vec![image],
                     material: 0,
                     lit: true,
+                    detail_before_lightmap: false,
                 }],
                 center: Vec3::ZERO,
                 model: Some(rope.model),
@@ -2443,7 +2461,9 @@ impl Scene {
             let release = authored_sky::kept(c.authored_sky || cube, c.sky, has_origin,
                 &scene.batches, &scene.sky_props, |b| (b.sky, b.model.is_none()))
                 .into_iter().map(|kept| !kept).collect::<Vec<_>>();
-            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release));
+            // R4: the retail projected dynamic-light lobe, read from the game data at load.
+            let lobe = (c.world_dlight && c.world_dlight_retail).then(|| vita_renderer::dlight_lobe(assets)).flatten();
+            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release, lobe));
             match retained {
                 Ok(renderer) => scene.retained = Some(Box::new(renderer)),
                 Err(error) => {
@@ -3140,6 +3160,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
                     ..Default::default()
                 },
                 lit: false,
+                detail_before_lightmap: false,
                 material: blend_index(blend_mode),
             }],
         };

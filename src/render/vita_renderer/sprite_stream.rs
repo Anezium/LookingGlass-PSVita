@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn opaque_and_depth_writing_cutout_stages_keep_the_batch_immutable() {
         let mut batch = quad_batch([Vec3::ZERO; 4], &[]);
-        let layer = |spec| crate::render::Layer { spec, textures: Vec::new(), material: 0, lit: false };
+        let layer = |spec| crate::render::Layer { spec, textures: Vec::new(), material: 0, lit: false, detail_before_lightmap: false };
         batch.layers.push(layer(Stage { blend: Blend::Add, ..Stage::default() }));
         assert_eq!(world_sprite_lock(&batch, false), Some(false));
 
