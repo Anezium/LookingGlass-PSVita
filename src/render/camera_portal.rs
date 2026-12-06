@@ -214,19 +214,23 @@ fn aperture_flip(flip_u: bool, invert_v: bool) -> Vec2 {
     vec2(f32::from(u8::from(flip_u)), f32::from(u8::from(invert_v)))
 }
 
+/// Aperture target parameters. On Vita the target matches the sky cube and sky room:
+/// `sample_count: 0` gives one colour texture and no resolve framebuffer, so miniquad's
+/// `delete_render_pass` frees everything on map unload and no blit runs at each pass end.
+/// The Vita main 3D target takes vitaGL's own depth buffer (`scale.rs`); the aperture does
+/// the same instead of a 16-bit depth texture.
+fn target_params(vita: bool) -> RenderTargetParams {
+    if vita {
+        RenderTargetParams { sample_count: 0, depth: false }
+    } else {
+        RenderTargetParams { depth: true, ..Default::default() }
+    }
+}
+
 /// Allocate one offscreen aperture target and check that its framebuffer is complete
 /// (DR-18). An incomplete target is dropped, so the aperture stays undrawn.
 fn allocate(width: u32, height: u32) -> Option<RenderTarget> {
-    let target = render_target_ex(
-        width,
-        height,
-        RenderTargetParams {
-            // The Vita main 3D target takes vitaGL's own depth buffer (`scale.rs`); the
-            // aperture does the same instead of a 16-bit depth texture.
-            depth: !cfg!(target_os = "vita"),
-            ..Default::default()
-        },
-    );
+    let target = render_target_ex(width, height, target_params(cfg!(target_os = "vita")));
     let status = unsafe {
         let mut gl = get_internal_gl();
         gl.flush();
@@ -615,6 +619,8 @@ varying highp vec4 screenPosition;
 void main() { gl_Position=Projection*Model*vec4(position,1.0); screenPosition=gl_Position; }
 "#;
 // `Flip.x` mirrors U (retained mirror), `Flip.y` inverts V (Vita target rows top first).
+// Plain arithmetic instead of `mix` with a vector weight, which has no device precedent
+// on the Vita shader compiler. Each component of `Flip` is 0.0 or 1.0.
 const FRAGMENT: &str = r#"#version 100
 precision mediump float;
 uniform sampler2D Texture;
@@ -622,7 +628,7 @@ uniform vec2 Flip;
 varying highp vec4 screenPosition;
 void main() {
     highp vec2 uv = screenPosition.xy / screenPosition.w * 0.5 + 0.5;
-    uv = mix(uv, vec2(1.0) - uv, Flip);
+    uv = uv + Flip * (1.0 - 2.0 * uv);
     gl_FragColor = vec4(texture2D(Texture, uv).rgb, 1.0);
 }
 "#;
@@ -869,6 +875,32 @@ mod tests {
         assert_eq!(aperture_flip(false, false), vec2(0., 0.));
         assert_eq!(aperture_flip(false, true), vec2(0., 1.));
         assert_eq!(aperture_flip(true, true), vec2(1., 1.));
+    }
+    #[test]
+    fn vita_aperture_target_owns_one_colour_texture() {
+        // Same parameters as the sky cube and sky room targets on Vita: no resolve
+        // framebuffer to leak on unload, no blit at each pass end.
+        let vita = target_params(true);
+        assert_eq!(vita.sample_count, 0);
+        assert!(!vita.depth);
+        let host = target_params(false);
+        assert_eq!(host.sample_count, RenderTargetParams::default().sample_count);
+        assert!(host.depth);
+    }
+    #[test]
+    fn aperture_flip_arithmetic_matches_one_minus_uv() {
+        // Mirror of the fragment shader line, evaluated per component.
+        fn flipped(uv: Vec2, flip: Vec2) -> Vec2 { uv + flip * (Vec2::ONE - 2. * uv) }
+        assert!(FRAGMENT.contains("uv = uv + Flip * (1.0 - 2.0 * uv);"));
+        assert!(!FRAGMENT.contains("mix("));
+        for uv in [vec2(0., 0.), vec2(1., 1.), vec2(0.25, 0.75), vec2(0.5, 0.1), vec2(0.9, 0.3)] {
+            assert_eq!(flipped(uv, aperture_flip(false, false)), uv);
+            assert!((flipped(uv, aperture_flip(true, true)) - (Vec2::ONE - uv)).abs().max_element() < 1e-6);
+            let u = flipped(uv, aperture_flip(true, false));
+            assert!((u.x - (1. - uv.x)).abs() < 1e-6 && u.y == uv.y);
+            let v = flipped(uv, aperture_flip(false, true));
+            assert!(v.x == uv.x && (v.y - (1. - uv.y)).abs() < 1e-6);
+        }
     }
     #[test]
     fn retained_mirror_u_flip_reads_the_host_mirror_picture() {
