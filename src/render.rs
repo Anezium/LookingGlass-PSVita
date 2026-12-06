@@ -82,7 +82,7 @@ void main(){
  float alpha=diffuse.a*Gain.a*color.a;
  if((Cutout>0.5&&Cutout<1.5&&alpha<=0.0)||(Cutout>1.5&&Cutout<2.5&&alpha<0.5)||(Cutout>2.5&&Cutout<3.5&&alpha>=0.5)||(Cutout>3.5&&Cutout<4.5&&alpha<0.35))discard;
  if((Cutout>4.5&&Cutout<5.5&&alpha<CutoutReference)||(Cutout>5.5&&Cutout<6.5&&alpha<=CutoutReference)||(Cutout>6.5&&Cutout<7.5&&alpha>=CutoutReference)||(Cutout>7.5&&alpha>CutoutReference))discard;
- vec3 lighting=max(color.rgb,vec3(0.18));
+ vec3 lighting=FxModel>0.5?color.rgb:max(color.rgb,vec3(0.18));
  if(lm.z>0.5&&FxModel<0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));vec2 sampleUV=(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid;lighting=min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0);}
  vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;
  if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;
@@ -213,6 +213,9 @@ pub struct Scene {
     /// and the box keeps those moves one pointer wide.
     #[cfg(feature = "vita_renderer")]
     retained: Option<Box<vita_renderer::Renderer>>,
+    /// The map whose per-map render scale (DR-25) this scene binds while it is current.
+    #[cfg(feature = "vita_renderer")]
+    scale_map: String,
     #[cfg(feature = "vita_renderer")]
     authored_sky: bool,
     #[cfg(feature = "vita_renderer")]
@@ -1948,6 +1951,7 @@ impl Scene {
         crate::character::skinning::overlap::reset_publications();
         let mut timing = crate::startup::Phase::new("scene_build");
         crate::lighting::load_art(assets)?;
+        crate::world_marks::load_art(assets)?;
         // The retail actor samplers read the map's light grid, sphere lights and
         // leaf lists for this visit (DR-08).
         crate::lighting::install_level(&map);
@@ -2025,7 +2029,14 @@ impl Scene {
         println!("[lg/vita-renderer] selected map={name} renderer={} reason={}",
             if retained_world { "vita" } else { "legacy" },
             selection_rule);
-        let camera_portals = if retained_world { Vec::new() } else { camera_portal::load(assets, name, &map, &world, &specs)? };
+        // DR-18: the retained world loads its apertures only with `vita_camera_portals`;
+        // otherwise their surfaces stay ordinary world surfaces.
+        #[cfg(feature = "vita_renderer")]
+        let retained_portals = retained_world && vita_renderer::config().vita_camera_portals;
+        #[cfg(not(feature = "vita_renderer"))]
+        let retained_portals = false;
+        let camera_portals = if retained_world && !retained_portals { Vec::new() }
+            else { camera_portal::load(assets, name, &map, &world, &specs, retained_portals)? };
         let mut groups = BTreeMap::<(usize, usize), usize>::new();
         let sky_origin = crate::sky::origin(assets, name, &map)?;
         #[cfg(feature = "vita_renderer")]
@@ -2425,6 +2436,8 @@ impl Scene {
             #[cfg(feature = "vita_renderer")]
             retained: None,
             #[cfg(feature = "vita_renderer")]
+            scale_map: name.to_owned(),
+            #[cfg(feature = "vita_renderer")]
             authored_sky: false,
             #[cfg(feature = "vita_renderer")]
             sky_cube: None,
@@ -2453,6 +2466,9 @@ impl Scene {
             sky_backdrop: (name == "fortress1")
                 .then(|| crate::texture::upload_rgba8(1, 1, &[0, 0, 0, 255])),
         };
+        // DR-25: size the 3D target for this map before the renderer prewarms it.
+        #[cfg(feature = "vita_renderer")]
+        scene.bind_render_scale();
         #[cfg(feature = "vita_renderer")]
         if retained_world {
             let c = vita_renderer::config();
@@ -2712,6 +2728,12 @@ impl Scene {
         }
     }
 
+    /// Bind this scene's map for the per-map render scale (DR-25). Loading binds it; a
+    /// transition that keeps the outgoing scene binds it again when it takes the scene back.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn bind_render_scale(&self) {
+        vita_renderer::bind_render_scale_map(Some(&self.scale_map));
+    }
     pub fn update_ropes(
         &mut self,
         world: &World,
@@ -2823,6 +2845,16 @@ impl Scene {
                 sky_stats::end(probe, "legacy", &format!("batches={} culled={} layer_triangles={}{}", stats.batches, stats.culled, stats.triangles, sky_stats::phases()));
                 stats
             } else { DrawStats::default() };
+            // DR-18: the apertures go in before the opaque world. They write depth, so the
+            // world in front of them still covers them, and the flush keeps their Macroquad
+            // draws out of the pass the retained world may leave open for its effects.
+            if !transparent && !self.camera_portals.is_empty() {
+                for portal in &mut self.camera_portals {
+                    portal.draw(camera, transforms);
+                }
+                gl_use_default_material();
+                unsafe { get_internal_gl().flush(); }
+            }
             let stats = renderer.draw(self, camera, time, fullbright, transparent, transforms);
             self.retained = Some(renderer);
             if !transparent { self.stats = DrawStats::default(); }

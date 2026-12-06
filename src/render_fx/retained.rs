@@ -12,7 +12,6 @@ mod fill_cuts;
 mod add_program;
 mod actor_lean;
 pub(crate) mod gpu_gate;
-pub(super) use actor_lean::FogCache;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
 use state_cache::{vertices_equal, UploadPlan, UniformCache, SubmitCache};

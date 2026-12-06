@@ -12,9 +12,8 @@ static MAP: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 /// per-frame lock and `String` clone inside `prepare`.
 static EFFECTIVE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Bind the current map for per-map render-scale resolution (DR-25). Called by
-/// the retained renderer when it selects a map, before the first prewarm.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Bind the current map for per-map render-scale resolution (DR-25). The scene
+/// binds its map when it is built and unbinds it when it is released.
 pub(super) fn set_map(map: Option<&str>) {
     let clean = map.filter(|name| !name.is_empty());
     let mut bound = MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -22,7 +21,6 @@ pub(super) fn set_map(map: Option<&str>) {
     EFFECTIVE_SCALE.store(resolve(clean).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn current_map() -> Option<String> {
     MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
@@ -48,6 +46,10 @@ fn tier(map: &str) -> Option<f32> {
 fn pinned_from(bytes: &[u8]) -> Option<f32> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     value.get("render_scale")?;
+    // A profile that turns the tier list on names `render_scale` as its floor, not a pin.
+    if value.get("per_map_render_scale").and_then(serde_json::Value::as_bool) == Some(true) {
+        return None;
+    }
     let (config, _) = super::parse_runtime_config(bytes).ok()?;
     Some(config.render_scale)
 }
@@ -64,6 +66,15 @@ fn pinned_scale() -> Option<f32> {
 /// Resolve the 3D-target scale for one map (DR-25). Precedence: an explicit
 /// config pin, then the per-map tier list, then the shipped config floor.
 pub(super) fn resolve_with(map: Option<&str>, pinned: Option<f32>) -> f32 {
+    resolve_keyed(config().per_map_render_scale, map, pinned)
+}
+
+/// `resolve_with` for an explicit `per_map_render_scale` value. Off keeps the
+/// config scale on every map, the behavior before DR-25.
+fn resolve_keyed(per_map: bool, map: Option<&str>, pinned: Option<f32>) -> f32 {
+    if !per_map {
+        return config().render_scale;
+    }
     if let Some(pinned) = pinned {
         return pinned;
     }
@@ -78,7 +89,7 @@ fn resolve(map: Option<&str>) -> f32 {
 }
 
 /// The effective scale driving the scaled 3D target this frame.
-fn effective() -> f32 {
+pub(super) fn effective() -> f32 {
     let bits = EFFECTIVE_SCALE.load(std::sync::atomic::Ordering::Relaxed);
     if bits != 0 {
         f32::from_bits(bits)
@@ -111,6 +122,16 @@ struct Target {
 // share that process lifetime. Replacing **slot below still drops an old target
 // during a live frame (including its separately owned host depth attachment).
 thread_local! {static TARGET:RefCell<ManuallyDrop<Option<Target>>>=const{RefCell::new(ManuallyDrop::new(None))};}
+// DR-18: while a camera aperture renders its remote view through the retained
+// world renderer, the 3D pass binds the aperture's target instead of this one.
+thread_local! {static REDIRECT:std::cell::Cell<Option<macroquad::miniquad::RenderPass>>=const{std::cell::Cell::new(None)};}
+/// Point the retained 3D pass at an offscreen aperture target, or back with None.
+pub(super) fn redirect(pass: Option<macroquad::miniquad::RenderPass>) {
+    REDIRECT.with(|r| r.set(pass));
+}
+pub(super) fn redirected() -> bool {
+    REDIRECT.with(|r| r.get().is_some())
+}
 impl Drop for Target {
     fn drop(&mut self) {
         if let Some(depth) = self.depth {
@@ -121,6 +142,9 @@ impl Drop for Target {
     }
 }
 pub(super) fn pass() -> Option<macroquad::miniquad::RenderPass> {
+    if let Some(pass) = REDIRECT.with(std::cell::Cell::get) {
+        return Some(pass);
+    }
     TARGET.with(|t| {
         t.borrow()
             .as_ref()
@@ -346,7 +370,7 @@ fn log_framebuffer() {
     ONCE.get_or_init(||{
         let values=unsafe{let mut result=Vec::new();for (label,param) in [("red_bits",0x0D52),("green_bits",0x0D53),("blue_bits",0x0D54),("alpha_bits",0x0D55),("depth_bits",0x0D56),("stencil_bits",0x0D57)]{
             let mut value=0;macroquad::miniquad::gl::glGetIntegerv(param,&mut value);let error=macroquad::miniquad::gl::glGetError();result.push(serde_json::json!({"name":label,"value":value,"gl_error":error}));}result};
-        crate::spike_log::play_line(crate::spike_log::Stream::Out, format_args!("[lg/vita-renderer] framebuffer sample_count={} gxm_msaa={} default_queries={} extra_fullscreen_pass={}",config().msaa_samples,match config().msaa_samples{1=>"NONE",2=>"2X",_=>"4X"},serde_json::to_string(&values).unwrap(),if config().render_scale<1.{"one upscale"}else{"none"}));
+        crate::spike_log::play_line(crate::spike_log::Stream::Out, format_args!("[lg/vita-renderer] framebuffer sample_count={} gxm_msaa={} default_queries={} extra_fullscreen_pass={}",config().msaa_samples,match config().msaa_samples{1=>"NONE",2=>"2X",_=>"4X"},serde_json::to_string(&values).unwrap(),if effective()<1.{"one upscale"}else{"none"}));
     });
 }
 
@@ -410,19 +434,22 @@ mod tests {
 
     #[test]
     fn explicit_override_pins_every_map() {
-        // The A/B sweep pin beats the tier list, including pinning the floor
-        // back onto a raised map.
-        assert_eq!(resolve_with(Some("grounds2"), Some(0.75)), 0.75);
-        assert_eq!(resolve_with(Some("grounds2"), Some(0.80)), 0.80);
-        assert_eq!(resolve_with(Some("grounds2"), Some(0.85)), 0.85);
-        assert_eq!(resolve_with(Some("grounds2"), Some(1.0)), 1.0);
-        assert_eq!(resolve_with(Some("jlair2"), Some(0.85)), 0.85);
-        // Without a pin the tier list applies, and unlisted maps (and no map
-        // at all) fall back to the shipped config floor.
-        assert_eq!(resolve_with(Some("grounds2"), None), 0.85);
-        assert_eq!(resolve_with(Some("jlair2"), None), 0.75);
-        assert_eq!(resolve_with(None, None), config().render_scale);
-        assert_eq!(config().render_scale, 0.75);
+        // The tier list is the DR-25 path, behind `per_map_render_scale`.
+        super::super::with_config(|c| c.per_map_render_scale = true, || {
+            // The A/B sweep pin beats the tier list, including pinning the floor
+            // back onto a raised map.
+            assert_eq!(resolve_with(Some("grounds2"), Some(0.75)), 0.75);
+            assert_eq!(resolve_with(Some("grounds2"), Some(0.80)), 0.80);
+            assert_eq!(resolve_with(Some("grounds2"), Some(0.85)), 0.85);
+            assert_eq!(resolve_with(Some("grounds2"), Some(1.0)), 1.0);
+            assert_eq!(resolve_with(Some("jlair2"), Some(0.85)), 0.85);
+            // Without a pin the tier list applies, and unlisted maps (and no map
+            // at all) fall back to the shipped config floor.
+            assert_eq!(resolve_with(Some("grounds2"), None), 0.85);
+            assert_eq!(resolve_with(Some("jlair2"), None), 0.75);
+            assert_eq!(resolve_with(None, None), config().render_scale);
+            assert_eq!(config().render_scale, 0.75);
+        });
     }
 
     #[test]
@@ -437,24 +464,54 @@ mod tests {
 
     #[test]
     fn bound_map_drives_the_resolved_scale() {
-        set_map(Some("grounds2"));
-        assert_eq!(current_map().as_deref(), Some("grounds2"));
-        assert_eq!(resolve_with(current_map().as_deref(), None), 0.85);
-        assert_eq!(
-            aligned_target(resolve_with(current_map().as_deref(), None), 960., 544.),
-            (816, 464)
-        );
-        set_map(Some("hatter2"));
-        assert_eq!(
-            aligned_target(resolve_with(current_map().as_deref(), None), 960., 544.),
-            (768, 436)
-        );
-        set_map(None);
-        assert_eq!(current_map(), None);
-        assert_eq!(
-            resolve_with(current_map().as_deref(), None),
-            config().render_scale
-        );
+        // The tier list is the DR-25 path, behind `per_map_render_scale`.
+        super::super::with_config(|c| c.per_map_render_scale = true, || {
+            set_map(Some("grounds2"));
+            assert_eq!(current_map().as_deref(), Some("grounds2"));
+            assert_eq!(resolve_with(current_map().as_deref(), None), 0.85);
+            assert_eq!(
+                aligned_target(resolve_with(current_map().as_deref(), None), 960., 544.),
+                (816, 464)
+            );
+            set_map(Some("hatter2"));
+            assert_eq!(
+                aligned_target(resolve_with(current_map().as_deref(), None), 960., 544.),
+                (768, 436)
+            );
+            set_map(None);
+            assert_eq!(current_map(), None);
+            assert_eq!(
+                resolve_with(current_map().as_deref(), None),
+                config().render_scale
+            );
+        });
+    }
+
+    #[test]
+    fn tiers_apply_only_with_the_per_map_key() {
+        let floor = config().render_scale;
+        assert_eq!(resolve_keyed(false, Some("grounds2"), None), floor);
+        assert_eq!(resolve_keyed(false, Some("grounds2"), Some(0.85)), floor);
+        assert_eq!(resolve_keyed(true, Some("grounds2"), None), 0.85);
+        assert_eq!(resolve_keyed(true, Some("hatter2"), None), 0.80);
+        assert_eq!(resolve_keyed(true, Some("fortress1"), None), floor);
+        assert_eq!(resolve_keyed(true, Some("grounds2"), Some(0.75)), 0.75);
+    }
+
+    #[test]
+    fn ship_profiles_use_render_scale_as_the_tier_floor() {
+        for bytes in [
+            &include_bytes!("../../../configs/PL-v13-ship.json")[..],
+            &include_bytes!("../../../configs/PL-v13-ship-cap30.json")[..],
+        ] {
+            let (config, rejected) = super::super::parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(config.per_map_render_scale);
+            assert_eq!(config.render_scale, 0.75);
+            // Installed as the operator file, a ship profile does not pin every map.
+            assert_eq!(pinned_from(bytes), None);
+        }
+        assert_eq!(pinned_from(b"{\"render_scale\":0.8,\"per_map_render_scale\":false}"), Some(0.8));
     }
 
     #[test]

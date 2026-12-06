@@ -1577,6 +1577,12 @@ fn append_swing(vertices: &mut Vec<Vertex>, trail: &[Trail], electric: bool) {
         }
     }
 }
+/// Retail `impactmarkshader` / `impactmarkradius` of the port's projectile models
+/// (`w_playingcard.tik`: `card_impact_decal`, 12). The thrown blade and the croquet ball
+/// declare no mark.
+fn projectile_mark(model: usize) -> Option<(&'static str, f32)> {
+    (model == 10).then_some(("card_impact_decal", 12.))
+}
 fn projectile_impact_sound(model: usize, flesh: bool) -> &'static str {
     match (model, flesh) {
         (0, true) => "sound/weapon/knife/knife_phit_flesh1.wav",
@@ -1657,6 +1663,8 @@ pub struct Visuals {
     pub impacts: u64,
     /// Typed contacts in production order (C3). `take_hits` flattens them for older callers.
     pub hits: Vec<combat::Contact>,
+    /// World impacts that leave a retail mark (DR-19), bounded until the renderer drains them.
+    marks: Vec<crate::world_marks::Mark>,
     prop_geometry: Vec<Arc<PropGeometry>>,
     view_muzzle: Option<Vec3>,
     selected_target: Option<usize>,
@@ -1681,6 +1689,10 @@ const _: fn() = || {
     send::<Visuals>();
 };
 impl Visuals {
+    /// Hand the queued world marks to the renderer.
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        for mark in self.marks.drain(..) { crate::world_marks::queue(into, mark); }
+    }
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
     }
@@ -1956,6 +1968,7 @@ impl Visuals {
             impacts: 0,
             spatial_sounds: Vec::new(),
             hits: Vec::new(),
+            marks: Vec::with_capacity(crate::world_marks::PENDING),
             prop_geometry,
             view_muzzle: None,
             selected_target: None,
@@ -1969,7 +1982,7 @@ impl Visuals {
             bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
             world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
             flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
-            combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, marks: _, view_muzzle: _,
             selected_target: _, autoaim,
         } = self;
         let mut runtime = Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry);
@@ -2028,6 +2041,7 @@ impl Visuals {
         self.spatial_sounds.clear();
         self.dice = crate::dice::State::default();
         self.hits.clear();
+        self.marks.clear();
         self.selected_target = None;
         self.projectiles.clear();
         self.sparks.clear();
@@ -2577,6 +2591,14 @@ impl Visuals {
                     projectile_impact_sound(impact.model, impact.hit.is_some()),
                     impact.position,
                 ));
+            }
+            // A world hit (no actor) leaves the projectile's retail impact mark.
+            if impact.hit.is_none() && !impact.blast {
+                if let Some((image, radius)) = projectile_mark(impact.model) {
+                    crate::world_marks::queue(&mut self.marks, crate::world_marks::Mark {
+                        point: impact.position, normal: impact.normal, radius, image,
+                    });
+                }
             }
             self.burst(
                 impact.position,

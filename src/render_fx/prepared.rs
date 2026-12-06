@@ -12,7 +12,6 @@ pub(crate) struct Geometry {
     pub mesh: Mesh,
     pub version: Version,
     pub valid: bool,
-    pub(super) fog: super::retained::FogCache,
 }
 impl std::ops::Deref for Geometry { type Target = Mesh; fn deref(&self) -> &Mesh { &self.mesh } }
 pub(super) fn valid(mesh: &Mesh) -> bool {
@@ -26,7 +25,7 @@ impl Geometry {
         // Rebuilding animated vertices must not rescan unchanged merged topology.
         mesh.surface = None;
         debug_assert!(valid(&mesh));
-        let mut g=Self {mesh, valid:true, fog: Default::default(), version:Version {
+        let mut g=Self {mesh, valid:true, version:Version {
             identity:generation(), vertices:generation(), topology:generation() }};
         if let Some(old)=previous {
             g.version.identity=old.identity;
@@ -38,6 +37,14 @@ impl Geometry {
         self.version.vertices=generation();
         if topology {self.version.topology=generation();self.valid=valid(&self.mesh);}
     }
+    /// Refill a reused publication in place: the arrays keep their capacity, so a warm
+    /// producer of bounded size allocates nothing. Topology revalidates only on change.
+    pub(crate) fn update_from(&mut self, vertices: &[Vertex], indices: &[u16]) {
+        self.mesh.vertices.clear(); self.mesh.vertices.extend_from_slice(vertices);
+        let topology = self.mesh.indices.as_slice() != indices;
+        if topology { self.mesh.indices.clear(); self.mesh.indices.extend_from_slice(indices); }
+        self.advance_owned(topology);
+    }
     pub(crate) fn update_quad(&mut self, vertices: &[Vertex; 4]) {
         if vertices_equal(&self.mesh.vertices, vertices) { return; }
         self.mesh.vertices.clear(); self.mesh.vertices.extend_from_slice(vertices);
@@ -47,7 +54,7 @@ impl Geometry {
     pub(crate) fn new(mut mesh: Mesh) -> Self {
         // Recipes own geometry caches; cached geometry must not own its recipe.
         mesh.surface = None;
-        Self { valid: valid(&mesh), mesh, fog: Default::default(), version: Version {
+        Self { valid: valid(&mesh), mesh, version: Version {
             identity: generation(), vertices: generation(), topology: generation() } }
     }
 }

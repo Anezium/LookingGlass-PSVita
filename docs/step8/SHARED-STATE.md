@@ -360,6 +360,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render/vita_renderer/scale.rs:208` | `ONCE` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 209. |
 | `src/render/vita_renderer/scale.rs:232` | `OPAQUE` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 234. |
 | `src/render/vita_renderer/scale.rs:233` | `ALPHA` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 234. |
+| `src/render/vita_renderer/scale.rs:127` | `REDIRECT` | state | DR-18 camera aperture pass override. Set and cleared on the graphics owner around one remote view; `None` outside it. |
+| `src/render/vita_renderer/scale.rs:127` | `thread_local!` | state | TLS block. DR-18 camera aperture pass override, graphics owner only. |
 | `src/render/vita_renderer/water_probe.rs:60` | `ON` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 61. |
 | `src/render/vita_renderer/water_probe.rs:65` | `FIRST` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 67. |
 | `src/render/vita_renderer/water_probe.rs:66` | `LAST` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 68. |
@@ -753,6 +755,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/vita_sim.rs:74` | `CONFIG` | cache | Step and renderer read configured simulation levers. Share initialized configuration. See line 76. |
 | `src/weapons.rs:891` | `PROP_REUSE_TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 3969. |
 | `src/weapons.rs:891` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
+| `src/world_marks.rs:58` | `ART` | cache | World impact-mark textures uploaded once, on the first scene load, and read by the draw on the graphics owner. Never written during a frame. |
+| `src/world_marks.rs:57` | `thread_local!` | state | TLS block. World impact-mark textures, graphics owner only. |
 | `src/viewer/sim_audit.rs:147` | `thread_local!` | diagnostic | The worker owns stack-depth samples. The owner never reads or changes this thread's sampler. |
 | `src/viewer/sim_audit.rs:148` | `STACK` | diagnostic | Caches this worker's OS stack bounds and deepest sampled marker. Only scalar measurements leave the thread. |
 | `src/viewer/sim_audit.rs:199` | `STACK_ARMED` | diagnostic | Set once when a worker arms stack sampling; unarmed builds return before the thread-local lookup. No simulation state. |

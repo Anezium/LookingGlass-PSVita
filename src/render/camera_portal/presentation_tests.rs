@@ -79,6 +79,8 @@ fn scene_fixture() -> Scene {
             target: None,
             material: None,
             ready: false,
+            age: 0,
+            shown: false,
             pupil: None,
             mirror,
             cat: None,

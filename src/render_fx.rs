@@ -133,6 +133,9 @@ pub(crate) fn release_scene() {
     }
     FRAME.with(|f| *f.borrow_mut() = Frame::default());
     crate::lighting::clear_level();
+    // The retiring map no longer sizes the 3D target; the next load binds its own.
+    #[cfg(feature="vita_renderer")]
+    crate::render::vita_renderer::bind_render_scale_map(None);
 
 }
 const MAX_VERTICES: usize = 1_000_000;

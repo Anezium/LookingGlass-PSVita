@@ -98,6 +98,7 @@ mod model_detail;
 mod movement;
 mod movie;
 mod npc;
+mod npc_shadow;
 mod pandemonium;
 mod pandemonium_render;
 mod pandemonium_route;
@@ -179,6 +180,7 @@ mod water_art;
 mod weapon_rules;
 mod weapons;
 mod wildlife;
+mod world_marks;
 
 use anyhow::{bail, Context, Result};
 use assets::Assets;

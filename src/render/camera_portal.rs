@@ -29,6 +29,10 @@ pub(super) struct Portal {
     #[cfg(test)]
     material: Option<Material>,
     ready: bool,
+    /// Frames this aperture was planned without a refreshed remote view (DR-18 budget).
+    age: u32,
+    /// The target holds a remote view drawn since load.
+    shown: bool,
     pupil: Option<Pupil>,
     mirror: bool,
     cat: Option<crate::npc::Puppet>,
@@ -178,15 +182,52 @@ impl Camera for View {
     }
 }
 
+/// Allocate one offscreen aperture target and check that its framebuffer is complete
+/// (DR-18). An incomplete target is dropped, so the aperture stays undrawn.
+fn allocate(width: u32, height: u32) -> Option<RenderTarget> {
+    let target = render_target_ex(
+        width,
+        height,
+        RenderTargetParams {
+            depth: true,
+            ..Default::default()
+        },
+    );
+    let status = unsafe {
+        let mut gl = get_internal_gl();
+        gl.flush();
+        gl.quad_context
+            .begin_pass(Some(target.render_pass.raw_miniquad_id()), macroquad::miniquad::PassAction::Nothing);
+        let status = macroquad::miniquad::gl::glCheckFramebufferStatus(0x8D40);
+        gl.quad_context.end_render_pass();
+        status
+    };
+    if status != 0x8CD5 {
+        eprintln!(
+            "[lg/camera-portal] warning: {width}x{height} offscreen target incomplete status={status:#x}; skipping this view"
+        );
+        return None;
+    }
+    target.texture.set_filter(FilterMode::Linear);
+    Some(target)
+}
+
+/// Load the map's camera apertures. `retained` is the Vita retained world (DR-18): each
+/// aperture gets its budget target here, at load, and mirrors are left out because the
+/// retained world pipelines fix their face culling, which a mirrored view would invert.
 pub(super) fn load(
     assets: &mut Assets,
     name: &str,
     map: &Bsp,
     world: &World,
     specs: &BTreeMap<String, texture::MaterialSpec>,
+    retained: bool,
 ) -> Result<Vec<Portal>> {
     let mut portals = Vec::new();
     for aperture in plan::discover(name, map, specs)? {
+        if retained && aperture.mirror {
+            continue;
+        }
         let material = crate::frame_profile::load_material(
             ShaderSource::Glsl {
                 vertex: VERTEX,
@@ -225,12 +266,19 @@ pub(super) fn load(
                 indices: aperture.indices,
                 texture: None,
             }),
-            target: None,
+            target: if retained {
+                let (width, height) = plan::budget_target(screen_width() / screen_height());
+                allocate(width, height)
+            } else {
+                None
+            },
             #[cfg(not(test))]
             material,
             #[cfg(test)]
             material: Some(material),
             ready: false,
+            age: 0,
+            shown: false,
             pupil, mirror: aperture.mirror, extra: vec![], hide: vec![],
         });
     }
@@ -379,35 +427,45 @@ impl Scene {
         for portal in &mut portals {
             portal.ready = false;
         }
+        // On the retained world the remote view goes through the retained renderer, which
+        // binds its 3D pass to the aperture target while the redirect is set.
+        #[cfg(feature = "vita_renderer")]
+        let mut retained = self.retained.take();
+        #[cfg(feature = "vita_renderer")]
+        let budget = retained.is_some();
+        #[cfg(not(feature = "vita_renderer"))]
+        let budget = false;
+        // DR-18 per-frame budget: one remote view a frame, the oldest first. The other
+        // visible apertures keep showing the last view their target holds.
+        let chosen = if budget {
+            for planned in &plans {
+                let portal = &mut portals[planned.aperture];
+                portal.age = portal.age.saturating_add(1);
+                portal.ready = portal.shown && portal.target.is_some();
+            }
+            plans
+                .iter()
+                .filter(|p| portals[p.aperture].target.is_some())
+                .max_by_key(|p| portals[p.aperture].age)
+                .map(|p| p.aperture)
+        } else {
+            None
+        };
         for planned in plans {
+            if budget && Some(planned.aperture) != chosen {
+                continue;
+            }
             let portal = &mut portals[planned.aperture];
             let (width, height) = planned.target;
-            if portal.target.as_ref().is_none_or(|t| {
+            // The retained path keeps the target it allocated at load, whatever its size.
+            if !budget && portal.target.as_ref().is_none_or(|t| {
                 t.texture.width() as u32 != width || t.texture.height() as u32 != height
             }) {
-                // A refused or exhausted offscreen allocation leaves this aperture
-                // undrawn instead of ending the frame; the remaining set continues.
-                match std::panic::catch_unwind(|| {
-                    render_target_ex(
-                        width,
-                        height,
-                        RenderTargetParams {
-                            depth: true,
-                            ..Default::default()
-                        },
-                    )
-                }) {
-                    Ok(target) => {
-                        target.texture.set_filter(FilterMode::Linear);
-                        portal.target = Some(target);
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "[lg/camera-portal] warning: {width}x{height} offscreen target refused; skipping this view"
-                        );
-                        portal.target = None;
-                        continue;
-                    }
+                // A refused offscreen allocation leaves this aperture undrawn instead of
+                // ending the frame; the remaining set continues.
+                portal.target = allocate(width, height);
+                if portal.target.is_none() {
+                    continue;
                 }
             }
             let eye = planned.eye;
@@ -425,40 +483,49 @@ impl Scene {
             crate::lighting::select(Vec::new(), eye, world);
             crate::render_fx::begin(eye, direction, time, &atmosphere, fullbright);
             crate::render_fx::set_projection(view.matrix);
-            self.bind_atlas();
-            for m in &self.bound_materials {
-                atmosphere.apply(m, eye);
-                m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-                m.set_uniform("SkyFade", 0_f32);
-            }
-            let cluster = self
-                .map
-                .visibility
-                .cluster(planned.pvs, &self.map.planes);
-            let mut context = DrawContext {
-                enabled: self.optimize,
-                required_pvs: true,
-                faces: self.face_mask_cache.faces(&self.map.visibility, cluster),
-                cluster,
-                visibility: &self.map.visibility,
-                stats: DrawStats::default(),
-            };
             let reflected:Vec<_> = transforms.iter().filter(|t| !planned.mirror || !portal.hide.contains(&t.0)).cloned().chain(portal.extra.iter().cloned()).collect();
-            for b in self.batches.iter_mut().filter(|b| !b.sky) {
-                let t = b.model.and_then(|model| reflected.iter().find(|t| t.0 == model));
-                if b.model.is_some() && t.is_none() {
-                    continue;
+            #[cfg(feature = "vita_renderer")]
+            if let Some(renderer) = retained.as_mut() {
+                crate::sim_maps::count("vita_camera_portal_views", 1);
+                vita_renderer::redirect_3d_pass(Some(view.target.render_pass.raw_miniquad_id()));
+                renderer.draw(self, eye, time, fullbright, false, &reflected);
+                vita_renderer::redirect_3d_pass(None);
+            }
+            if !budget {
+                self.bind_atlas();
+                for m in &self.bound_materials {
+                    atmosphere.apply(m, eye);
+                    m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
+                    m.set_uniform("SkyFade", 0_f32);
                 }
-                draw_batch(
-                    b,
-                    &self.materials,
-                    eye,
-                    time,
-                    t,
-                    Vec3::ZERO,
-                    false,
-                    &mut context,
-                );
+                let cluster = self
+                    .map
+                    .visibility
+                    .cluster(planned.pvs, &self.map.planes);
+                let mut context = DrawContext {
+                    enabled: self.optimize,
+                    required_pvs: true,
+                    faces: self.face_mask_cache.faces(&self.map.visibility, cluster),
+                    cluster,
+                    visibility: &self.map.visibility,
+                    stats: DrawStats::default(),
+                };
+                for b in self.batches.iter_mut().filter(|b| !b.sky) {
+                    let t = b.model.and_then(|model| reflected.iter().find(|t| t.0 == model));
+                    if b.model.is_some() && t.is_none() {
+                        continue;
+                    }
+                    draw_batch(
+                        b,
+                        &self.materials,
+                        eye,
+                        time,
+                        t,
+                        Vec3::ZERO,
+                        false,
+                        &mut context,
+                    );
+                }
             }
             if let Some(pupil) = &mut portal.pupil {
                 pupil
@@ -471,9 +538,18 @@ impl Scene {
             }
             crate::render_fx::finish();
             gl_use_default_material();
-            set_camera(camera);
             portal.ready = true;
+            portal.age = 0;
+            portal.shown = true;
         }
+        // The main view draws into the scaled 3D target again, as the frame set it up.
+        #[cfg(feature = "vita_renderer")]
+        {
+            self.retained = retained;
+            vita_renderer::set_3d_camera(camera);
+        }
+        #[cfg(not(feature = "vita_renderer"))]
+        set_camera(camera);
         self.camera_portals = portals;
     }
 }

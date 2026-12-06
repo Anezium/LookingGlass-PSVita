@@ -1154,6 +1154,10 @@ impl AliceSim {
         std::mem::take(&mut self.visuals.hits)
     }
 
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        self.visuals.drain_marks(into)
+    }
+
     pub fn world_time(&mut self, dt: f32, world_dt: f32) {
         let frozen = world_dt == 0. && dt > 0.;
         self.visuals.time_stopped = frozen;
@@ -1912,6 +1916,11 @@ impl Character {
 
     pub fn take_contacts(&mut self) -> Vec<crate::combat::Contact> {
         self.sim.take_contacts()
+    }
+
+    /// World marks Alice's projectiles left since the last drain (DR-19).
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        self.sim.drain_marks(into)
     }
 
     pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {

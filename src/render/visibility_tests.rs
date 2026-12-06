@@ -651,6 +651,8 @@ pub(super) fn scene_fixture() -> Scene {
         #[cfg(feature = "vita_renderer")]
         retained: None,
         #[cfg(feature = "vita_renderer")]
+        scale_map: String::new(),
+        #[cfg(feature = "vita_renderer")]
         authored_sky: false,
         #[cfg(feature = "vita_renderer")]
         sky_cube: None,

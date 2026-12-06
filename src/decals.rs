@@ -4,9 +4,6 @@
 //! evicted deterministically from a fixed ring when the pool is full. The pool
 //! never allocates in steady state: fragments and image names reuse their
 //! storage, and a full ring overwrites the oldest slot in place.
-// The pool is ingested by the Phase 2 merge's viewer hooks; until then only
-// the tests construct it, so the API is dead code in shipped builds.
-#![cfg_attr(not(test), allow(dead_code))]
 use macroquad::prelude::*;
 
 /// Retail default capacity of the mark pool, host side.
@@ -182,14 +179,17 @@ impl DecalPool {
         }
     }
     /// Retail `cg_marks`: a disabled pool releases every contact.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
     /// Whether the pool accepts new marks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enabled(&self) -> bool {
         self.enabled
     }
     /// Number of live fragments in the pool.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.alive
     }
@@ -202,7 +202,6 @@ impl DecalPool {
         ActiveIter { entries: &self.entries, cur: self.head }
     }
     /// Expire every fragment immediately.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&mut self) {
         let n = self.entries.len();
         for (i, d) in self.entries.iter_mut().enumerate() {

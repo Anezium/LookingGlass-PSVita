@@ -18,7 +18,10 @@ frame_total_only = ["vita_renderer"]
 # Passive bounded phase1 timing evidence; also requires private config opt-in.
 native_timing = []
 vita_renderer = ["dep:once_cell"]
-# Select the embedded 30 fps release renderer profile.
+# Select the embedded uncapped release renderer profile. The 30 fps profile is
+# the default (owner decision #2, 2026-12).
+release_uncapped = ["vita_renderer"]
+# Kept so older build commands still resolve: the 30 fps profile is the default.
 release_cap30 = ["vita_renderer"]
 # Optional actor publication counters; no calls or argument work in regular builds.
 actor_diagnostics = ["vita_renderer"]

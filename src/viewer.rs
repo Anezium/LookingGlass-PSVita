@@ -1761,6 +1761,9 @@ pub async fn run(
     let mut interactions: Interactions;
     let mut entry_spawn: Option<String>;
     let mut npcs: crate::npc::Npcs;
+    // World impact marks (DR-19): the pool follows `scene.map`, the queue Alice's weapons.
+    let mut world_marks = crate::world_marks::WorldMarks::new();
+    let mut pending_marks: Vec<crate::world_marks::Mark> = Vec::with_capacity(crate::world_marks::PENDING);
     let catalog: Catalog;
     let mut stats: Stats;
     let mut hud: Hud;
@@ -2275,6 +2278,8 @@ pub async fn run(
             let character = if let Some((art, cast, particles, level)) = $outgoing.take() {
                 level_art = art; npcs = cast; steam = particles;
                 Loaded { scene, world } = level;
+                #[cfg(feature = "vita_renderer")]
+                scene.bind_render_scale();
                 None
             } else {
                 // This is a live resource checkpoint, not an external saved game.
@@ -5230,6 +5235,11 @@ interactions
             }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherNpcs);
             npcs.draw(camera, (target-camera).normalize_or_zero(), &scene.atmosphere, fullbright, snapshot_world_free);
+            if draw_world { npcs.draw_shadows(&world, camera); }
+            if !crate::character::skinning::overlap::gather_only() {
+                alice.drain_marks(&mut pending_marks);
+                world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
+            }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherLevelArt);
             level_art.draw_dispatch(&interactions, level_dispatch.as_ref(), &hints, &scene.atmosphere, camera, fullbright);
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherDispatch);
@@ -5314,6 +5324,9 @@ interactions
                 fullbright,
                 snapshot_world_free,
             );
+            if draw_world { npcs.draw_shadows(&world, camera); }
+            alice.drain_marks(&mut pending_marks);
+            world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
         }
         {
             let _characters_profile = crate::frame_profile::span("characters_level_art");

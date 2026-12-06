@@ -122,7 +122,7 @@ pub(super) fn finish() {
         let pass = errors.iter().all(|&e| e == 0) && visible.iter().all(|&v| v);
         p.last = Some(pass); p.frame += 1;
         println!("[lg/depth-sentinel] frame={} scale={} fix={} rear_visible={} front_visible={} alpha_read_only={} rgba={pixels:?} read_errors={errors:?} pass={pass}",
-            p.frame, config().render_scale, config().scaled_depth_fix, pixels[0][0] > 4, visible[1], visible[2]);
+            p.frame, super::scale::effective(), config().scaled_depth_fix, pixels[0][0] > 4, visible[1], visible[2]);
         // State is re-applied by the next production draw; caller restores mask.
     });
 }

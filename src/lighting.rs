@@ -127,7 +127,6 @@ impl CubeLight {
         [bytes.x as u8, bytes.y as u8, bytes.z as u8]
     }
     /// The six cube faces in axis order (`+X,-X,+Y,-Y,+Z,-Z`) for cache keys.
-    #[cfg(feature = "vita_renderer")]
     pub(crate) fn faces(&self) -> [Vec3; 6] {
         self.faces
     }
@@ -740,7 +739,10 @@ fn player_shadow_radius(fallback: f32) -> f32 {
 #[derive(Clone,Copy)]
 pub(crate) struct ShadowInput {center:Vec3,tangent:Vec3,bitangent:Vec3,radius:f32,alpha:[u8;26]}
 impl ShadowInput {
-    fn position(&self,index:usize)->(Vec3,Vec2) {
+    /// Fan vertex count: the centre plus 25 rim points (the last closes the fan).
+    pub(crate) const VERTICES: usize = 26;
+    pub(crate) fn alpha(&self, index: usize) -> u8 { self.alpha[index] }
+    pub(crate) fn position(&self,index:usize)->(Vec3,Vec2) {
         if index==0 {return (self.center,Vec2::splat(0.5));}
         let a=(index-1) as f32*std::f32::consts::TAU/24.;
         (self.center+(self.tangent*a.cos()+self.bitangent*a.sin())*self.radius,vec2(a.cos(),a.sin())*0.5+Vec2::splat(0.5))
@@ -748,11 +750,15 @@ impl ShadowInput {
 }
 /// The retail darken blend `dst * (1 - src)`: source factor zero, destination
 /// factor one minus source alpha, with the vertex alpha `(1 - fraction) * 0.7`.
-fn shadow_blend() -> crate::materials::Blend {
+pub(crate) fn shadow_blend() -> crate::materials::Blend {
     crate::materials::Blend::Factors(0, 7)
 }
 fn shadow_geometry(world:&World,feet:Vec3,radius:f32)->(Option<ShadowInput>,u32) {
-    let radius = player_shadow_radius(radius);
+    contact_shadow(world,feet,player_shadow_radius(radius))
+}
+/// The DR-12 contact rule for any caster with an explicit radius (Alice and NPCs, DR-13).
+/// Returns the shadow, or `None` past the 130-unit trace, and the number of world sweeps.
+pub(crate) fn contact_shadow(world:&World,feet:Vec3,radius:f32)->(Option<ShadowInput>,u32) {
     let start=feet+Vec3::Z*5.;
     let hit=world.sweep(start,start-Vec3::Z*SHADOW_TRACE,Vec3::ZERO);
     if hit.fraction>=1. || hit.normal.z<0.4 {return (None,1);}
@@ -771,6 +777,8 @@ pub(crate) fn resolve_shadow(world:&World,feet:Vec3,radius:f32)->(Option<ShadowI
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) {return (None,0);}
     shadow_geometry(world,feet,radius)
 }
+/// The shared contact-shadow image (`markshadow`), once `load_art` found it.
+pub(crate) fn shadow_texture() -> Option<Texture2D> { SHADOW.with(|s| s.borrow().clone()) }
 pub(crate) fn draw_shadow_input(input:&Option<ShadowInput>) {
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) {return;}
     let Some(input)=input else{return;};

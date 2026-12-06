@@ -268,6 +268,16 @@ pub struct Config {
     /// detail before its lightmap. It adds no world draw: the detail stage takes no rank. Default off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub world_detail_single_pass: bool,
+    /// DR-25: size the scaled 3D target per map from the device-measured tier list in
+    /// `scale::tier`; unlisted maps keep `render_scale`. Off pins `render_scale` on every map.
+    /// The tiers never reach 1.0, so the scaled single-sample target stays in use. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub per_map_render_scale: bool,
+    /// DR-18: on retained maps, draw linked camera apertures and mirrors through one
+    /// preallocated low-resolution target and one remote view per frame. Off keeps the
+    /// apertures drawn as ordinary world surfaces, as before. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vita_camera_portals: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -977,6 +987,8 @@ impl Default for Config {
             world_dlight: false,
             world_dlight_retail: false,
             world_detail_single_pass: false,
+            per_map_render_scale: false,
+            vita_camera_portals: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -1319,6 +1331,7 @@ impl Config {
         ensure!(self.render_scale.is_finite()&&(0.25..=1.).contains(&self.render_scale),"invalid render_scale");
         ensure!(matches!(self.msaa_samples,1|2|4),"msaa_samples must be 1, 2 or 4");
         ensure!(self.render_scale==1. || self.msaa_samples==1,"scaled target requires msaa_samples=1");
+        ensure!(!self.per_map_render_scale || self.msaa_samples==1,"per_map_render_scale requires msaa_samples=1");
         ensure!(!self.actor_glow_subset || self.msaa_samples==1,"actor_glow_subset requires msaa_samples=1");
         ensure!(!self.actor_glow_subset || self.actor_glow_subset_maps.is_some(),"actor_glow_subset requires actor_glow_subset_maps");
         ensure!(matches!(self.scaled_target.as_str(),"resolve"|"direct"|"direct_flip"),"scaled_target must be resolve, direct or direct_flip");
@@ -1439,10 +1452,12 @@ fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
     config.validate()?;
     Ok((config, rejected))
 }
-#[cfg(not(feature = "release_cap30"))]
-const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship.json");
-#[cfg(feature = "release_cap30")]
+// Owner decision #2: with no saved Frame Limit preference, the release runs capped at
+// 30 fps. The uncapped profile stays selectable in Video Settings and by `release_uncapped`.
+#[cfg(not(feature = "release_uncapped"))]
 const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship-cap30.json");
+#[cfg(feature = "release_uncapped")]
+const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship.json");
 
 /// Read a private renderer config, recovering rejected files with the release profile.
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
@@ -1652,31 +1667,39 @@ fn mask_in_mode(requested: bool, mode: crate::frame_profile::Mode) -> bool {
 pub(crate) fn world_gxm_summary(map: &str) -> Option<String> { gxm::summary_line(map) }
 pub(crate) fn world_viewport() -> Option<(i32,i32,i32,i32)> {
     if !world_only() || config().world_viewport_scale==1. { return None; }
-    Some((0,0,(screen_width()*config().render_scale*config().world_viewport_scale).round() as i32,
-              (screen_height()*config().render_scale*config().world_viewport_scale).round() as i32))
+    let scale = scale::effective();
+    Some((0,0,(screen_width()*scale*config().world_viewport_scale).round() as i32,
+              (screen_height()*scale*config().world_viewport_scale).round() as i32))
 }
 pub(crate) fn apply_world_viewport() {
     if let Some((x,y,w,h))=world_viewport() { unsafe { get_internal_gl().quad_context.apply_viewport(x,y,w,h); } }
 }
 pub(crate) fn prepare_3d(bg:Color){scale::prepare(bg);}
+/// Bind the map whose per-map render scale (DR-25) sizes the 3D target; None unbinds it.
+pub(crate) fn bind_render_scale_map(map: Option<&str>) { scale::set_map(map); }
+/// The scale of the 3D target this frame: the bound map's tier, or `render_scale`.
+pub(crate) fn effective_render_scale() -> f32 { scale::effective() }
 pub(super) fn prewarm_3d() { scale::prewarm(); }
 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
 pub(crate) use scale::probe_depth as probe_first_frame_depth;
-pub(crate) fn display_clear_skipped() -> bool { config().display_clear_skip && config().render_scale < 1. }
+pub(crate) fn display_clear_skipped() -> bool { config().display_clear_skip && scale::effective() < 1. }
 pub(crate) fn begin_3d_pass(action:PassAction){scale::begin(action);}
 pub(crate) fn set_3d_camera(camera:&Camera3D){scale::camera(camera);}
+/// DR-18: bind the retained 3D pass to a camera aperture's target while it draws its
+/// remote view; None returns the pass to the scaled target.
+pub(crate) fn redirect_3d_pass(pass: Option<macroquad::miniquad::RenderPass>) { scale::redirect(pass); }
 pub(crate) fn present_3d() { scale::present(1.); }
 pub(crate) fn present_3d_with_gamma(gamma: f32) { scale::present(gamma); }
 
 pub(crate) fn prepare_gamma(gamma: f32) { scale::prepare_gamma(gamma); }
 
 pub(crate) fn gamma_available() -> bool {
-    config().gamma_option && config().render_scale < 1.
+    config().gamma_option && scale::effective() < 1.
 }
 pub(crate) fn diagnostic_target() -> Option<[u32; 2]> { scale::diagnostic_size() }
 pub(crate) fn end_world_pass() {
     depth_sentinel::opaque();
-    if !(config().scaled_depth_fix && config().render_scale < 1. && crate::render_fx::retained_active()) {
+    if scale::redirected() || !(config().scaled_depth_fix && scale::effective() < 1. && crate::render_fx::retained_active()) {
         unsafe { get_internal_gl().quad_context.end_render_pass(); }
     }
 }
@@ -3211,7 +3234,7 @@ impl Renderer {
             "cpu_cluster_list_payload_including_unknown_bytes":pvs_with_unknown_bytes,
             "vita_cluster_list_payload_including_unknown_bytes":pvs_with_unknown_bytes / std::mem::size_of::<usize>() * 4,
             "skipped_sky_batches":scene.batches.iter().filter(|b| b.sky).count() + scene.sky_props.len(),
-            "portals_disabled":true,"frozen_ropes":scene.rope_shapes.len(),
+            "portals_disabled":scene.camera_portals.is_empty(),"camera_portals":scene.camera_portals.len(),"frozen_ropes":scene.rope_shapes.len(),
             "parameter_recipes": parameter_recipes.len(),
             "world_cache_fixed_payload_bytes": groups.len() * (std::mem::size_of::<(u64,Option<(f32,Mat4)>)>() + std::mem::size_of::<Option<Mat4>>()) + parameter_recipes.len() * std::mem::size_of::<Parameter>(),
             "clusters":pvs.clusters.len(),"unique_cluster_lists":unique,"pipelines":16+low_pipelines.len(),"uniform_staging_capacity_bytes":groups.len()*std::mem::size_of::<Prepared>(),"dropped_layers":dropped_layers,
@@ -5258,6 +5281,11 @@ mod tests {
                 assert!(expected.get(key).is_none(), "{key}");
                 expected[key] = true.into();
             }
+            // Wave 4b integration (DR-25): the per-map render-scale tiers. Host-qualified;
+            // device qualification is pending. The camera portals (DR-18) stay off.
+            assert!(expected.get("per_map_render_scale").is_none());
+            expected["per_map_render_scale"] = true.into();
+            assert!(!new.vita_camera_portals);
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
         }
     }

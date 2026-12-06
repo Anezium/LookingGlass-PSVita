@@ -205,8 +205,15 @@ startup and play on Vita still require separate hardware qualification.
 v1.2 profiles with `retry_collision_reuse`, `collision_sah_prefix`,
 `mover_sprites`, `sprite_lite`, `sprite_lite_fogfree`, `world_alpha_lean`,
 `actor_cpu_fast`, `load_art_read_cache`, `load_audio_summary_only`, `load_fast_r2`
-and `load_fast_r3`. No other field changes. The release builder selects the uncapped profile by default and the
-30 fps profile with `--cap30`.
+and `load_fast_r3`. No other field changes. The release builder selects the
+30 fps profile by default (owner decision #2) and the uncapped profile with
+`--uncapped`; `--cap30` is still accepted and changes nothing. A saved Frame
+Limit preference overrides the embedded choice at startup, and Video Settings
+keeps both settings selectable.
+
+The Wave 4 integration adds `per_map_render_scale` to both profiles: the
+per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
+`vita_camera_portals` (DR-18) stays off in both.
 
 On Vita, the selected embedded profile is used when the private renderer
 file is missing, rejected, or unreadable. Host missing-file defaults,

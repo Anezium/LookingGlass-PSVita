@@ -487,7 +487,7 @@ pub async fn scale_check()->Result<()> {
         next_frame().await;
     }
     println!("PASS separate retained world-to-FX depth boundary: 120 frames scale={} fix={} sentinel={}",
-        config().render_scale, config().scaled_depth_fix, config().depth_sentinel);
+        super::scale::effective(), config().scaled_depth_fix, config().depth_sentinel);
     for frame in 0..120 {
         crate::frame_profile::begin_creation_frame();
         clear_background(BLACK);prepare_3d(BLACK);set_3d_camera(&camera);
