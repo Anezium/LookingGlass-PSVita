@@ -12,6 +12,7 @@ use macroquad::camera::Camera;
 
 #[cfg(test)]
 mod presentation_tests;
+pub(crate) mod plan;
 
 pub(super) struct Portal {
     pub surface: usize,
@@ -185,150 +186,72 @@ pub(super) fn load(
     specs: &BTreeMap<String, texture::MaterialSpec>,
 ) -> Result<Vec<Portal>> {
     let mut portals = Vec::new();
-    for (model, m) in map.models.iter().enumerate() {
-        let owner = map
-            .entities
-            .iter()
-            .find(|e| e.get("model").is_some_and(|s| s == &format!("*{model}")));
-        let base = owner
-            .and_then(|e| e.get("origin"))
-            .and_then(|s| vector(s))
-            .unwrap_or(Vec3::ZERO);
-        for surface in m.surfaces.clone() {
-            let s = &map.surfaces[surface];
-            if !specs
-                .get(&map.shaders[s.shader].name.to_lowercase())
-                .is_some_and(|s| s.camera_portal)
-            {
-                continue;
-            }
-            let (vertices, indices) = map.triangulate(s);
-            if vertices.is_empty() || indices.is_empty() {
-                continue;
-            }
-            let center = vertices.iter().map(|v| v.position).sum::<Vec3>() / vertices.len() as f32;
-            let normal = vertices[0].normal.normalize_or_zero();
-            let marker = map
-                .entities
-                .iter()
-                .filter(|e| e.get("classname").is_some_and(|s| s == "portal_surface"))
-                .filter_map(|e| Some((e, vector(e.get("origin")?)?.distance(center + base))))
-                .filter(|(_, d)| *d < 64.)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|p| p.0);
-            let mirror = (name == "keep" && owner.and_then(|e| e.get("targetname")).is_some_and(|n| n == "mirror"))
-                || (name == "hatter1" && marker.is_some_and(|e| !e.contains_key("target")));
-            let (destination, forward) = if mirror { (Vec3::ZERO, normal) } else {
-            let Some(link) = marker.and_then(|e| e.get("target")) else {
-                continue;
-            };
-            let Some(camera) = map.entities.iter().find(|e| {
-                e.get("classname").is_some_and(|s| s == "portal_camera")
-                    && e.get("targetname") == Some(link)
-            }) else {
-                continue;
-            };
-            let Some(destination) = camera.get("origin").and_then(|s| vector(s)) else {
-                continue;
-            };
-            let Some(aim) = map
-                .entities
-                .iter()
-                .find(|e| {
-                    e.get("targetname")
-                        .is_some_and(|s| Some(s) == camera.get("target"))
-                })
-                .and_then(|e| e.get("origin"))
-                .and_then(|s| vector(s))
-            else {
-                continue;
-            };
-            let forward = (aim - destination).normalize_or_zero();
-            (destination, forward) };
-            if normal.length_squared() < 0.9 || forward.length_squared() < 0.9 {
-                continue;
-            }
-            let material = crate::frame_profile::load_material(
-                ShaderSource::Glsl {
-                    vertex: VERTEX,
-                    fragment: FRAGMENT,
-                },
-                MaterialParams {
-                    pipeline_params: PipelineParams {
-                        depth_test: Comparison::LessOrEqual,
-                        depth_write: true,
-                        ..Default::default()
-                    },
+    for aperture in plan::discover(name, map, specs)? {
+        let material = crate::frame_profile::load_material(
+            ShaderSource::Glsl {
+                vertex: VERTEX,
+                fragment: FRAGMENT,
+            },
+            MaterialParams {
+                pipeline_params: PipelineParams {
+                    depth_test: Comparison::LessOrEqual,
+                    depth_write: true,
                     ..Default::default()
                 },
-            )?;
-            let pupil = if name == "fortress1"
-                && owner
-                    .and_then(|e| e.get("targetname"))
-                    .is_some_and(|s| s == "window_portal")
-            {
-                Some(Pupil::load(assets, map, world, specs)?)
-            } else {
-                None
-            };
-            let cat = if name == "hatter1" && mirror { Some(crate::npc::Puppet::load(assets,"c_cheshire", &["sit_talk1"],specs)?) } else {None};
-            portals.push(Portal {
-                cat, actor: None,
-                surface,
-                model,
-                center,
-                normal,
-                destination,
-                forward,
-                local: vertices.iter().map(|v| v.position).collect(),
-                mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
-                    vertices: vertices
-                        .iter()
-                        .map(|v| {
-                            Vertex::new(v.position.x, v.position.y, v.position.z, 0., 0., WHITE)
-                        })
-                        .collect(),
-                    indices,
-                    texture: None,
-                }),
-                target: None,
-                #[cfg(not(test))]
-                material,
-                #[cfg(test)]
-                material: Some(material),
-                ready: false,
-                pupil, mirror, extra: vec![], hide: vec![],
-            });
-        }
+                ..Default::default()
+            },
+        )?;
+        let pupil = if aperture.pupil {
+            Some(Pupil::load(assets, map, world, specs)?)
+        } else {
+            None
+        };
+        let cat = if aperture.cat { Some(crate::npc::Puppet::load(assets,"c_cheshire", &["sit_talk1"],specs)?) } else {None};
+        portals.push(Portal {
+            cat, actor: None,
+            surface: aperture.surface,
+            model: aperture.model,
+            center: aperture.center,
+            normal: aperture.normal,
+            destination: aperture.destination,
+            forward: aperture.forward,
+            local: aperture.local.clone(),
+            mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+                vertices: aperture
+                    .local
+                    .iter()
+                    .map(|v| Vertex::new(v.x, v.y, v.z, 0., 0., WHITE))
+                    .collect(),
+                indices: aperture.indices,
+                texture: None,
+            }),
+            target: None,
+            #[cfg(not(test))]
+            material,
+            #[cfg(test)]
+            material: Some(material),
+            ready: false,
+            pupil, mirror: aperture.mirror, extra: vec![], hide: vec![],
+        });
     }
     Ok(portals)
 }
 
 impl Portal {
     fn transform(&self, transforms: &[(usize, Vec3, Quat)]) -> Option<(Vec3, Quat)> {
-        if self.model == 0 {
-            Some((Vec3::ZERO, Quat::IDENTITY))
-        } else {
-            transforms
-                .iter()
-                .find(|t| t.0 == self.model)
-                .map(|t| (t.1, t.2))
-        }
+        plan::transform(self.model, transforms)
     }
-    fn visible(&self, camera: &Camera3D, origin: Vec3, rotation: Quat) -> bool {
-        let center = origin + rotation * self.center;
-        if (camera.position - center).dot(rotation * self.normal) <= 0.5 {
-            return false;
+    pub(super) fn view(&self) -> plan::ApertureView<'_> {
+        plan::ApertureView {
+            surface: self.surface,
+            model: self.model,
+            center: self.center,
+            normal: self.normal,
+            destination: self.destination,
+            forward: self.forward,
+            mirror: self.mirror,
+            local: &self.local,
         }
-        let matrix = camera.matrix();
-        let points: Vec<_> = self
-            .local
-            .iter()
-            .map(|p| matrix * (origin + rotation * *p).extend(1.))
-            .collect();
-        !(0..3).any(|axis| {
-            points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w)
-        })
     }
     pub(super) fn draw(&mut self, camera: Vec3, transforms: &[(usize, Vec3, Quat)]) {
         if !self.ready {
@@ -439,52 +362,61 @@ impl Scene {
         }
         let cluster = self.map.visibility.cluster(camera.position, &self.map.planes);
         let faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
+        let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
+        // The Vita budget target (DR-18) holds one low-resolution remote view;
+        // the host path keeps its historical screen-sized view.
+        let target = if cfg!(target_os = "vita") {
+            plan::budget_target(aspect)
+        } else {
+            let width = screen_width().min(1024.) as u32;
+            (width, (width as f32 / aspect).round().max(1.) as u32)
+        };
         let mut portals = std::mem::take(&mut self.camera_portals);
+        let plans = {
+            let views: Vec<_> = portals.iter().map(Portal::view).collect();
+            plan::plan(&views, camera, transforms, faces.as_deref(), aspect, target, 0)
+        };
         for portal in &mut portals {
             portal.ready = false;
-            // Only stationary world apertures have reliable leaf membership.
-            // Moving mirrors keep their transformed visibility checks; absent
-            // PVS data and viewpoints outside the map deliberately fail open.
-            if portal.model == 0 && faces.as_ref().is_some_and(|f| !f[portal.surface]) {
-                continue;
-            }
-            let Some((origin, rotation)) = portal.transform(transforms) else {
-                continue;
-            };
-            if !portal.visible(camera, origin, rotation) {
-                continue;
-            }
-            let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
-            let width = screen_width().min(1024.) as u32;
-            let height = (width as f32 / aspect).round().max(1.) as u32;
+        }
+        for planned in plans {
+            let portal = &mut portals[planned.aperture];
+            let (width, height) = planned.target;
             if portal.target.as_ref().is_none_or(|t| {
                 t.texture.width() as u32 != width || t.texture.height() as u32 != height
             }) {
-                let target = render_target_ex(
-                    width,
-                    height,
-                    RenderTargetParams {
-                        depth: true,
-                        ..Default::default()
-                    },
-                );
-                target.texture.set_filter(FilterMode::Linear);
-                portal.target = Some(target);
+                // A refused or exhausted offscreen allocation leaves this aperture
+                // undrawn instead of ending the frame; the remaining set continues.
+                match std::panic::catch_unwind(|| {
+                    render_target_ex(
+                        width,
+                        height,
+                        RenderTargetParams {
+                            depth: true,
+                            ..Default::default()
+                        },
+                    )
+                }) {
+                    Ok(target) => {
+                        target.texture.set_filter(FilterMode::Linear);
+                        portal.target = Some(target);
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[lg/camera-portal] warning: {width}x{height} offscreen target refused; skipping this view"
+                        );
+                        portal.target = None;
+                        continue;
+                    }
+                }
             }
-            let source = origin + rotation * portal.center;
-            let (eye, direction, up, plane, pvs) = if portal.mirror {
-                let normal = rotation * portal.normal;
-                let reflect = |v: Vec3| v - 2. * normal * v.dot(normal);
-                (source + reflect(camera.position-source), reflect(camera.target-camera.position), reflect(camera.up), normal.extend(-normal.dot(source)), source+normal*2.)
-            } else {
-                let mapping=frame(portal.forward)*(rotation*frame(-portal.normal)).inverse();
-                (portal.destination+mapping*(camera.position-source),mapping*(camera.target-camera.position),mapping*camera.up,portal.forward.extend(-portal.forward.dot(portal.destination)),portal.destination+portal.forward)
-            };
-            let view=Mat4::look_at_rh(eye,eye+direction,up);
+            let eye = planned.eye;
+            let direction = planned.direction;
+            let view = Mat4::look_at_rh(eye, eye + direction, planned.up);
             let mut projection=Mat4::perspective_rh_gl(camera.fovy,aspect,0.1,super::draw_distance_far(camera.z_far));
-            if portal.mirror { projection.x_axis.x = -projection.x_axis.x; }
+            if planned.mirror { projection.x_axis.x = -projection.x_axis.x; }
             let view = View {
-                matrix: clipped_projection(projection, view, plane) * view,
+                matrix: clipped_projection(projection, view, planned.plane) * view,
                 target: portal.target.as_ref().unwrap().clone(),
             };
             set_camera(&view);
@@ -502,7 +434,7 @@ impl Scene {
             let cluster = self
                 .map
                 .visibility
-                .cluster(pvs, &self.map.planes);
+                .cluster(planned.pvs, &self.map.planes);
             let mut context = DrawContext {
                 enabled: self.optimize,
                 required_pvs: true,
@@ -511,7 +443,7 @@ impl Scene {
                 visibility: &self.map.visibility,
                 stats: DrawStats::default(),
             };
-            let reflected:Vec<_> = transforms.iter().filter(|t| !portal.mirror || !portal.hide.contains(&t.0)).cloned().chain(portal.extra.iter().cloned()).collect();
+            let reflected:Vec<_> = transforms.iter().filter(|t| !planned.mirror || !portal.hide.contains(&t.0)).cloned().chain(portal.extra.iter().cloned()).collect();
             for b in self.batches.iter_mut().filter(|b| !b.sky) {
                 let t = b.model.and_then(|model| reflected.iter().find(|t| t.0 == model));
                 if b.model.is_some() && t.is_none() {
