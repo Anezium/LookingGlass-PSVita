@@ -132,6 +132,7 @@ pub(crate) fn release_scene() {
         actor_cache::release_storage();
     }
     FRAME.with(|f| *f.borrow_mut() = Frame::default());
+    crate::lighting::clear_level();
 
 }
 const MAX_VERTICES: usize = 1_000_000;
@@ -1938,10 +1939,10 @@ pub(crate) type GpuSkinShare = retained::gpu_skin::Share;
 /// `gpu_skin_ants` admits the army-ant pair; a visit can admit every skinned model.
 #[cfg(feature="vita_renderer")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32)->bool {
+pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32,light:crate::lighting::CubeLight)->bool {
     let c=crate::render::vita_renderer::config();
     if !(c.gpu_skin_ants && source.gpu_ant || FRAME.with(|f| f.borrow().gpu_skin_actors)) {return false;}
-    let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha);
+    let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha,light);
     retained::gpu_skin::census::note(verdict.as_ref().err().copied().unwrap_or(retained::gpu_skin::Reason::Gpu),mesh.vertices.len());
     let Ok((surface,payload))=verdict else {return false;};
     let (time,appearance)=FRAME.with(|f|{let f=f.borrow();(f.time,f.appearance)});
@@ -1960,7 +1961,7 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
 }
 #[cfg(feature="vita_renderer")]
 #[allow(clippy::too_many_arguments)]
-fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32)
+fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32,light:crate::lighting::CubeLight)
     ->Result<(Rc<Surface>,Rc<retained::gpu_skin::Occurrence>),retained::gpu_skin::Reason> {
     use retained::gpu_skin::Reason;
     if c.actor_opaque_shader || c.flat_actor_light || c.packet_min_pixels>0. || !retained_active() || !c.actor_fast_path
@@ -1976,7 +1977,7 @@ fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skele
     let input=retained::gpu_skin::input(source.cpu())?;
     gpu_skin_topology(source, mesh, c.actor_cpu_fast)?;
     let eye=FRAME.with(|f|f.borrow().camera);
-    let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye)?;
+    let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye,light)?;
     Ok((surface.clone(),payload))
 }
 

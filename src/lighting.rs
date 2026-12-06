@@ -51,6 +51,412 @@ impl Light {
         self
     }
 }
+/// Retail actor lighting (DR-08): the lump 16 light grid for non-Sentient models and
+/// the lumps 17-18 sphere-light cube (`betterlighting`) for Sentient actors.
+/// Grid geometry, cell layout, sampling and path selection follow the G02-R0 spec
+/// (retail loader `0x493f10`, sampler `0x4a6180`, path select `0x4a5ce0`).
+use std::sync::Arc;
+
+/// Face axes in the retail cube order: +X, -X, +Y, -Y, +Z, -Z (table `0x53e1d0`).
+const CUBE_AXES: [Vec3; 6] = [
+    vec3(1., 0., 0.), vec3(-1., 0., 0.), vec3(0., 1., 0.),
+    vec3(0., -1., 0.), vec3(0., 0., 1.), vec3(0., 0., -1.),
+];
+/// Retail sampling radius is `frameRadius * entityScale * tikiScale * 0.5`
+/// (`0x4a3c40`). The port reads the frame reach from the pose and the per-bone
+/// skin clouds; the half factor is the retail one.
+/// Retail actor light origin (`0x4a3c40`): the world-space centre of the posed
+/// frame bounds, so the lower cube sample points do not clip below the floor.
+pub(crate) fn light_origin(
+    skin_bounds: &[(Vec3, Vec3)],
+    pose: &[crate::skeletal::Transform],
+    transform: crate::skeletal::Transform,
+    scale: f32,
+) -> Vec3 {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (bone, (b_lo, b_hi)) in skin_bounds.iter().enumerate() {
+        if b_lo.x > b_hi.x || b_lo.y > b_hi.y || b_lo.z > b_hi.z {
+            continue;
+        }
+        if let Some(t) = pose.get(bone) {
+            let center = t.point((*b_lo + *b_hi) * 0.5);
+            let half = (*b_hi - *b_lo).abs() * 0.5;
+            lo = lo.min(center - half);
+            hi = hi.max(center + half);
+        }
+    }
+    if lo.x.is_finite() && hi.x.is_finite() {
+        transform.point((lo + hi) * 0.5 * scale)
+    } else {
+        transform.translation
+    }
+}
+
+/// Retail actor radius (`frameRadius * entityScale * tikiScale * 0.5`).
+pub(crate) fn frame_radius(
+    skin_bounds: &[(Vec3, Vec3)], pose: &[crate::skeletal::Transform], scale: f32,
+) -> f32 {
+    let mut reach = 0_f32;
+    for (bone, (lo, hi)) in skin_bounds.iter().enumerate() {
+        if let Some(transform) = pose.get(bone) {
+            reach = reach.max(transform.translation.length() + (*hi - *lo).length() * 0.5);
+        }
+    }
+    (reach * scale * 0.5).max(1.)
+}
+
+/// One sphere-light cube sample for a Sentient actor, six faces in cube-axis
+/// order, each face holding byte-scale colour (`betterlighting` path, 1.9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CubeLight {
+    faces: [Vec3; 6],
+}
+impl CubeLight {
+    /// Retail fallback when the map has no sphere lights or no leaf was found:
+    /// every face is the identity-light byte and the path ends there.
+    pub(crate) const IDENTITY: Self = Self { faces: [Vec3::splat(255.); 6] };
+    /// Retail per-vertex colour (`0x4a5400`): the sum of `|n[axis]|` times the face
+    /// the axis sign selects, clamped to the byte range.
+    pub(crate) fn shade(&self, normal: Vec3) -> [u8; 3] {
+        let mut color = Vec3::ZERO;
+        for (axis, n) in normal.to_array().iter().enumerate() {
+            color += self.faces[axis * 2 + usize::from(*n < 0.)] * n.abs();
+        }
+        let bytes = color.clamp(Vec3::ZERO, Vec3::splat(255.));
+        [bytes.x as u8, bytes.y as u8, bytes.z as u8]
+    }
+    /// The six cube faces in axis order (`+X,-X,+Y,-Y,+Z,-Z`) for cache keys.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn faces(&self) -> [Vec3; 6] {
+        self.faces
+    }
+    /// Six byte faces packed three bytes per float for the GPU skin vertex program.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn packed(&self) -> [f32; 8] {
+        let mut out = [0.; 8];
+        for (face, word) in self.faces.iter().zip(out.iter_mut()) {
+            let bytes = face.clamp(Vec3::ZERO, Vec3::splat(255.));
+            *word = bytes.x.trunc() + bytes.y.trunc() * 256. + bytes.z.trunc() * 65536.;
+        }
+        out
+    }
+    /// Retail step 9: overbright is zero at the retail default, and any channel
+    /// past 255 renormalizes the whole cube.
+    fn finish(&mut self) {
+        let max = self.faces.iter().fold(0_f32, |m, f| m.max(f.max_element()));
+        if max > 255. {
+            for face in &mut self.faces {
+                *face *= 255. / max;
+            }
+        }
+        for face in &mut self.faces {
+            *face = face.clamp(Vec3::ZERO, Vec3::splat(255.));
+        }
+    }
+    /// One light's contribution to the six faces: `v = normalize(radius * axis +
+    /// delta)`, `cube[face] += max(0, dot(v, axis)) * intensity * colour`. C1
+    /// `additive` lights never attenuate a face, matching the additive receiver
+    /// blend that only ever adds light.
+    fn accumulate(&mut self, delta: Vec3, radius: f32, intensity: f32, color: Vec3, additive: bool) {
+        for (face, axis) in CUBE_AXES.iter().enumerate() {
+            let weight = if additive {
+                1.
+            } else {
+                axis.dot((radius * *axis + delta).normalize_or_zero()).max(0.)
+            };
+            self.faces[face] += color * (weight * intensity);
+        }
+    }
+}
+
+/// One light-grid sample for a non-Sentient model (lump 16 path, 1.4-1.6):
+/// ambient already scaled by `r_ambientScale 0.5`, directed by 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridLight {
+    ambient: Vec3,
+    directed: Vec3,
+    dir: Vec3,
+}
+impl GridLight {
+    /// Retail per-vertex colour (`0x498db0`): `d = dot(normal, lightDir)`;
+    /// `d <= 0` keeps the ambient bytes, otherwise `min(255, ambient + d * directed)`.
+    pub(crate) fn shade(&self, normal: Vec3) -> [u8; 3] {
+        let d = normal.dot(self.dir);
+        let color = if d <= 0. { self.ambient } else {
+            (self.ambient + self.directed * d).min(Vec3::splat(255.))
+        };
+        [color.x as u8, color.y as u8, color.z as u8]
+    }
+}
+
+thread_local! {
+    static LEVEL: RefCell<Option<Arc<crate::bsp::Bsp>>> = const { RefCell::new(None) };
+}
+/// The scene installs the map's light data once per visit; every sampler reads it.
+pub(crate) fn install_level(map: &Arc<crate::bsp::Bsp>) {
+    LEVEL.with(|level| *level.borrow_mut() = Some(map.clone()));
+}
+pub(crate) fn clear_level() {
+    LEVEL.with(|level| *level.borrow_mut() = None);
+}
+fn level() -> Option<Arc<crate::bsp::Bsp>> {
+    LEVEL.with(|level| level.borrow().clone())
+}
+fn has_level_lighting() -> bool {
+    LEVEL.with(|level| {
+        level.borrow().as_ref().is_some_and(|m| m.light_grid.is_some() || !m.sphere_lights.is_empty())
+    })
+}
+/// The retail direction decode uses a 1,024-entry sine table with a
+/// `360 / 1023` degree step (table `0x1bffef8`).
+fn sine() -> &'static [f32; 1024] {
+    static SINE: std::sync::OnceLock<Box<[f32; 1024]>> = std::sync::OnceLock::new();
+    SINE.get_or_init(|| {
+        let step = std::f64::consts::PI * 2. / 1023.;
+        let table: Vec<f32> = (0..1024).map(|i| ((i as f64) * step).sin() as f32).collect();
+        table.into_boxed_slice().try_into().unwrap()
+    })
+}
+/// Retail cell direction (1.3): `x = S[(b7*4 + 256) & 1023] * S[b6*4]`,
+/// `y = S[b7*4] * S[b6*4]`, `z = S[(b6*4 + 256) & 1023]`.
+fn cell_direction(b6: u8, b7: u8) -> Vec3 {
+    let (i6, i7) = ((b6 as usize & 255) * 4 & 1023, (b7 as usize & 255) * 4 & 1023);
+    let s = sine();
+    vec3(s[(i7 + 256) & 1023] * s[i6], s[i7] * s[i6], s[(i6 + 256) & 1023])
+}
+
+/// Leaf for a point, walking the compiled node tree. `None` outside or unclassified.
+fn leaf_at(map: &crate::bsp::Bsp, point: Vec3) -> Option<usize> {
+    if map.light_nodes.is_empty() || !point.is_finite() {
+        return None;
+    }
+    let mut index = 0;
+    for _ in 0..=map.light_nodes.len() {
+        let node = &map.light_nodes[index];
+        let plane = &map.planes[node.plane];
+        let child = node.children[usize::from(point.dot(plane.normal) < plane.distance)];
+        if child < 0 {
+            let leaf = (-1_i64 - child as i64) as usize;
+            return (leaf < map.leaf_solid.len()).then_some(leaf);
+        }
+        index = usize::try_from(child).ok()?;
+    }
+    None
+}
+/// Outcome of a point trace through the compiled tree. `Solid.sky` marks a solid
+/// leaf entered through a plane that carries a sky-flagged brush side.
+#[derive(Clone, Copy, PartialEq)]
+enum Walk {
+    Clear,
+    Solid { sky: bool },
+}
+fn walk_child(map: &crate::bsp::Bsp, child: i32, start: Vec3, end: Vec3, entry_plane: usize) -> Walk {
+    if child < 0 {
+        let leaf = (-1_i64 - child as i64) as usize;
+        return if map.leaf_solid.get(leaf).copied().unwrap_or(false) {
+            Walk::Solid { sky: map.sky_planes.get(entry_plane).copied().unwrap_or(false) }
+        } else {
+            Walk::Clear
+        };
+    }
+    walk(map, child as usize, start, end)
+}
+fn walk(map: &crate::bsp::Bsp, node: usize, start: Vec3, end: Vec3) -> Walk {
+    let current = &map.light_nodes[node];
+    let plane = &map.planes[current.plane];
+    let (sd, ed) = (start.dot(plane.normal) - plane.distance, end.dot(plane.normal) - plane.distance);
+    if sd >= 0. && ed >= 0. {
+        return walk_child(map, current.children[0], start, end, current.plane);
+    }
+    if sd < 0. && ed < 0. {
+        return walk_child(map, current.children[1], start, end, current.plane);
+    }
+    let mid = start.lerp(end, sd / (sd - ed));
+    if sd >= 0. {
+        match walk_child(map, current.children[0], start, mid, current.plane) {
+            Walk::Clear => walk_child(map, current.children[1], mid, end, current.plane),
+            hit => hit,
+        }
+    } else {
+        match walk_child(map, current.children[1], start, mid, current.plane) {
+            Walk::Clear => walk_child(map, current.children[0], mid, end, current.plane),
+            hit => hit,
+        }
+    }
+}
+fn starts_solid(map: &crate::bsp::Bsp, start: Vec3) -> bool {
+    leaf_at(map, start).is_some_and(|l| map.leaf_solid.get(l).copied().unwrap_or(false))
+}
+/// Unobstructed point trace, as the "needs a clear trace" light flag requires.
+fn blocked(map: &crate::bsp::Bsp, start: Vec3, end: Vec3) -> bool {
+    if map.light_nodes.is_empty() {
+        return false;
+    }
+    starts_solid(map, start) || walk(map, 0, start, end) != Walk::Clear
+}
+/// Retail traces 16,384 units toward the sun and requires a sky surface at the
+/// hit (`0x4a37a0`). The compiled tree has no surfaces, so a solid leaf entered
+/// through a sky-flagged plane is the port's sky test; an unobstructed escape or
+/// any other blocker is not sky.
+fn sun_visible(map: &crate::bsp::Bsp, origin: Vec3, direction: Vec3) -> bool {
+    if map.light_nodes.is_empty() || starts_solid(map, origin) {
+        return false;
+    }
+    walk(map, 0, origin, origin + direction * 16384.) == Walk::Solid { sky: true }
+}
+
+/// The retail no-grid fallback: `identityLight * 150` in a world view (1.5 step 2).
+pub(crate) fn fallback_grid() -> GridLight {
+    GridLight { ambient: Vec3::splat(150.), directed: Vec3::splat(150.), dir: Vec3::ZERO }
+}
+/// Retail grid sampling (1.4-1.5) for a non-Sentient model light origin.
+pub(crate) fn grid_sample(origin: Vec3) -> GridLight {
+    let fallback = fallback_grid();
+    let Some(map) = level() else { return fallback };
+    let Some(grid) = map.light_grid.as_ref() else { return fallback };
+    let size = vec3(192., 192., 320.);
+    let v = (origin - grid.origin) / size;
+    let mut pos = [0usize; 3];
+    let mut frac = [0f32; 3];
+    for axis in 0..3 {
+        let floor = v[axis].floor();
+        frac[axis] = v[axis] - floor;
+        pos[axis] = (floor.max(0.) as usize).min(grid.bounds[axis].saturating_sub(1));
+    }
+    let (bx, by) = (grid.bounds[0], grid.bounds[1]);
+    let mut light = GridLight { ambient: Vec3::ZERO, directed: Vec3::ZERO, dir: Vec3::ZERO };
+    let mut total = 0.;
+    for corner in 0..8 {
+        let (x, y, z) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+        let weight = if x == 0 { 1. - frac[0] } else { frac[0] }
+            * if y == 0 { 1. - frac[1] } else { frac[1] }
+            * if z == 0 { 1. - frac[2] } else { frac[2] };
+        if weight == 0. {
+            continue;
+        }
+        let cell = &grid.cells[(pos[0] + x).min(bx - 1) + ((pos[1] + y).min(by - 1)) * bx
+            + ((pos[2] + z).min(grid.bounds[2] - 1)) * bx * by];
+        // The "inside a wall" rule: a corner whose ambient sums to zero is skipped.
+        if cell[0] as u32 + cell[1] as u32 + cell[2] as u32 == 0 {
+            continue;
+        }
+        total += weight;
+        light.ambient += weight * vec3(cell[0] as f32, cell[1] as f32, cell[2] as f32);
+        light.directed += weight * vec3(cell[3] as f32, cell[4] as f32, cell[5] as f32);
+        light.dir += weight * cell_direction(cell[6], cell[7]);
+    }
+    if total > 0. && total < 0.99 {
+        let scale = 1. / total;
+        light.ambient *= scale;
+        light.directed *= scale;
+        light.dir *= scale;
+    }
+    light.ambient *= 0.5; // r_ambientScale; directed keeps r_directedScale 1.
+    light.dir = light.dir.normalize_or_zero();
+    // Dynamic lights from the published model stream (1.5 step 4): the C1 flags
+    // already routed `onlylightents` lights to the models-only stream.
+    LIGHTS.with(|lights| {
+        for published in lights.borrow().models.iter().take(32) {
+            let d = (published.position - origin).length().max(1.);
+            if d <= published.radius {
+                light.directed += published.color * (published.radius * 30000. / (d * d));
+            }
+        }
+    });
+    // 1.5 step 5-7: renormalize past 255, then clamp ambient to the byte range.
+    let peak = light.directed.max_element();
+    if peak > 255. {
+        light.ambient *= 255. / peak;
+        light.directed *= 255. / peak;
+    }
+    light.ambient = light.ambient.min(Vec3::splat(255.));
+    light
+}
+
+/// Retail sphere-light cube sampling (1.9) for a Sentient actor light origin.
+pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
+    let Some(map) = level() else { return CubeLight::IDENTITY };
+    if map.sphere_lights.is_empty() {
+        return CubeLight::IDENTITY;
+    }
+    // Step 2: up to four leafs from nine sample points around the origin.
+    let mut leaves = [usize::MAX; 4];
+    let mut found = 0;
+    for (dx, dy, dz) in [(0., 0., 0.), (-1., -1., -1.), (1., -1., -1.), (-1., 1., -1.),
+        (1., 1., -1.), (-1., -1., 1.), (1., -1., 1.), (-1., 1., 1.), (1., 1., 1.)] {
+        let Some(leaf) = leaf_at(&map, origin + vec3(dx, dy, dz) * radius * 0.5) else { continue };
+        if !leaves.contains(&leaf) {
+            if found == leaves.len() {
+                break;
+            }
+            leaves[found] = leaf;
+            found += 1;
+        }
+    }
+    // Step 3: no leaf means the identity-light byte and the path ends there.
+    if found == 0 {
+        return CubeLight::IDENTITY;
+    }
+    let mut cube = CubeLight { faces: [map.ambient_light; 6] };
+    // Step 4: the sun reaches a face as `suncolor * max(0, dot(sunDir, axis))`.
+    if let (Some(color), Some(direction)) = (map.sun_color, map.sun_direction) {
+        if sun_visible(&map, origin, direction) {
+            for (face, axis) in CUBE_AXES.iter().enumerate() {
+                cube.faces[face] += color * axis.dot(direction).max(0.);
+            }
+        }
+    }
+    // Step 5: static lights from the leaf lists, duplicate-guarded per sample
+    // with an exact 1,536-bit bitset covering the 1,532 retail sphere-light cap.
+    // The spot branch (`0x4a43e0`) is not recovered; spot lights use the point form.
+    let mut visited = [0u64; 24];
+    for leaf in &leaves[..found] {
+        for &index in map.leaf_lights.list(*leaf) {
+            let index = index as usize;
+            if index >= map.sphere_lights.len() {
+                continue;
+            }
+            let word = index >> 6;
+            let bit = 1u64 << (index & 63);
+            if word < visited.len() {
+                if visited[word] & bit != 0 {
+                    continue;
+                }
+                visited[word] |= bit;
+            }
+            let light = &map.sphere_lights[index];
+            let delta = light.origin - origin;
+            let d = delta.length().max(1.);
+            let mut intensity = light.intensity * 30000. / (d * d);
+            if intensity < 1. {
+                continue;
+            }
+            if light.cap != 0. {
+                intensity = intensity.min(light.cap);
+            }
+            if light.needs_trace && blocked(&map, light.origin, origin) {
+                continue;
+            }
+            cube.accumulate(delta, radius, intensity, light.color, false);
+        }
+    }
+    // Step 6: dynamic lights from the published model stream (C1 Light flags:
+    // `onlylightents` lights are models-only and `additive` lights add to every face).
+    LIGHTS.with(|lights| {
+        for published in lights.borrow().models.iter().take(32) {
+            let delta = published.position - origin;
+            let d = delta.length().max(1.);
+            if d <= published.radius {
+                cube.accumulate(delta, radius, published.radius * 30000. / (d * d),
+                    published.color, published.additive);
+            }
+        }
+    });
+    cube.finish();
+    cube
+}
+
 /// CPU reference for the retail projection. The Vita single-pass shader remains bounded.
 #[cfg(test)]
 fn projected_vertex(delta: Vec3, normal: Vec3, radius: f32) -> (Vec2, u8) {
@@ -235,6 +641,10 @@ pub(crate) fn fragment_slots(source: &str, slots: usize) -> String {
     source.replace("// LIGHTS", &s)
 }
 pub fn apply(material: &Material, model: bool, enabled: bool) {
+    // When retail actor/prop vertex lighting is active, model-stream dynamic
+    // lights are already integrated into `cube_sample`/`grid_sample`; avoid
+    // adding them a second time per pixel in the fragment shader.
+    let enabled = enabled && !(model && has_level_lighting());
     LIGHTS.with(|lights| {
         let selected = lights.borrow();
         let lights = if model { &selected.models } else { &selected.world };
@@ -248,7 +658,7 @@ pub fn apply(material: &Material, model: bool, enabled: bool) {
             );
             material.set_uniform(
                 &format!("FxColor{i}"),
-                light.map_or(Vec4::ZERO, |l| l.color.extend(1.)),
+                light.map_or(Vec4::ZERO, |l| l.color.extend(if l.additive { 2. } else { 1. })),
             );
         }
     });
@@ -256,6 +666,7 @@ pub fn apply(material: &Material, model: bool, enabled: bool) {
 /// The direct actor shader receives the same selected lights and models-only mask.
 #[cfg(feature = "vita_renderer")]
 pub(crate) fn packed(model: bool, enabled: bool) -> [[f32; 4]; 16] {
+    let enabled = enabled && !(model && has_level_lighting());
     LIGHTS.with(|lights| {
         let selected = lights.borrow();
         let lights = if model { &selected.models } else { &selected.world };
@@ -266,7 +677,7 @@ pub(crate) fn packed(model: bool, enabled: bool) -> [[f32; 4]; 16] {
                 .filter(|l| enabled && (model || !l.only_models))
             {
                 result[i * 2] = l.position.extend(l.radius).to_array();
-                result[i * 2 + 1] = l.color.extend(1.).to_array();
+                result[i * 2 + 1] = l.color.extend(if l.additive { 2. } else { 1. }).to_array();
             }
         }
         result
@@ -312,6 +723,19 @@ pub fn croquet(position: Vec3) -> Vec<Light> {
             .collect()
     })
 }
+/// Retail Alice shadow (DR-12, cgame `0x3001eb60`): a 130-unit downward trace from
+/// `origin + 5`, a model-derived radius, alpha `(1 - fraction) * 0.7`, and a
+/// multiplicative darken blend (`dst * (1 - src)`).
+const SHADOW_TRACE: f32 = 130.;
+const SHADOW_ALPHA: f32 = 0.7;
+thread_local! { static PLAYER_SHADOW_RADIUS: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) }; }
+/// The player's model-derived shadow radius, published by the Alice draw path.
+pub fn set_player_shadow_radius(radius: f32) {
+    PLAYER_SHADOW_RADIUS.with(|r| r.set(radius.max(0.)));
+}
+fn player_shadow_radius(fallback: f32) -> f32 {
+    PLAYER_SHADOW_RADIUS.with(|r| { let radius = r.get(); if radius > 0. { radius } else { fallback } })
+}
 /// Fixed-size collision results; texture and generated vertices remain renderer-owned.
 #[derive(Clone,Copy)]
 pub(crate) struct ShadowInput {center:Vec3,tangent:Vec3,bitangent:Vec3,radius:f32,alpha:[u8;26]}
@@ -322,11 +746,18 @@ impl ShadowInput {
         (self.center+(self.tangent*a.cos()+self.bitangent*a.sin())*self.radius,vec2(a.cos(),a.sin())*0.5+Vec2::splat(0.5))
     }
 }
+/// The retail darken blend `dst * (1 - src)`: source factor zero, destination
+/// factor one minus source alpha, with the vertex alpha `(1 - fraction) * 0.7`.
+fn shadow_blend() -> crate::materials::Blend {
+    crate::materials::Blend::Factors(0, 7)
+}
 fn shadow_geometry(world:&World,feet:Vec3,radius:f32)->(Option<ShadowInput>,u32) {
-    let hit=world.sweep(feet+Vec3::Z*4.,feet-Vec3::Z*160.,Vec3::ZERO);
+    let radius = player_shadow_radius(radius);
+    let start=feet+Vec3::Z*5.;
+    let hit=world.sweep(start,start-Vec3::Z*SHADOW_TRACE,Vec3::ZERO);
     if hit.fraction>=1. || hit.normal.z<0.4 {return (None,1);}
-    let center=(feet+Vec3::Z*4.).lerp(feet-Vec3::Z*160.,hit.fraction)+hit.normal*0.3;
-    let strength=(0.55*(1.-feet.distance(center)/160.)).clamp(0.,0.55);
+    let center=start.lerp(start-Vec3::Z*SHADOW_TRACE,hit.fraction)+hit.normal*0.3;
+    let strength=(1.-hit.fraction)*SHADOW_ALPHA;
     let tangent=hit.normal.cross(Vec3::X).normalize_or_zero();let bitangent=hit.normal.cross(tangent);
     let mut input=ShadowInput{center,tangent,bitangent,radius,alpha:[0;26]};
     for i in 0..26 {
@@ -347,19 +778,21 @@ pub(crate) fn draw_shadow_input(input:&Option<ShadowInput>) {
     let mut vertices=Vec::new();let mut indices=Vec::new();
     for i in 0..26 {let (position,uv)=input.position(i);vertices.push(Vertex{position,uv,normal:Vec4::ZERO,color:[0,0,0,input.alpha[i]]});}
     for i in 1..=24 {indices.extend([0,i,i+1]);}
-    crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData {upload_identity:None,surface:None,vertices,indices,texture:Some(texture)}),crate::materials::Blend::Alpha);
+    crate::render_fx::effect(&Mesh::new(crate::mesh::MeshData {upload_identity:None,surface:None,vertices,indices,texture:Some(texture)}),shadow_blend());
 }
 pub fn shadow(world: &World, feet: Vec3, radius: f32) {
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) { return; }
     let Some(texture) = SHADOW.with(|s| s.borrow().clone()) else {
         return;
     };
-    let hit = world.sweep(feet + Vec3::Z * 4., feet - Vec3::Z * 160., Vec3::ZERO);
+    let radius = player_shadow_radius(radius);
+    let start = feet + Vec3::Z * 5.;
+    let hit = world.sweep(start, start - Vec3::Z * SHADOW_TRACE, Vec3::ZERO);
     if hit.fraction >= 1. || hit.normal.z < 0.4 {
         return;
     }
-    let center = (feet + Vec3::Z * 4.).lerp(feet - Vec3::Z * 160., hit.fraction) + hit.normal * 0.3;
-    let strength = (0.55 * (1. - feet.distance(center) / 160.)).clamp(0., 0.55);
+    let center = start.lerp(start - Vec3::Z * SHADOW_TRACE, hit.fraction) + hit.normal * 0.3;
+    let strength = (1. - hit.fraction) * SHADOW_ALPHA;
     let tangent = hit.normal.cross(Vec3::X).normalize_or_zero();
     let bitangent = hit.normal.cross(tangent);
     let mut vertices = Vec::new();
@@ -405,7 +838,7 @@ pub fn shadow(world: &World, feet: Vec3, radius: f32) {
             indices,
             texture: Some(texture),
         }),
-        crate::materials::Blend::Alpha,
+        shadow_blend(),
     );
 }
 pub fn flares(eye: Vec3, direction: Vec3) {
@@ -632,5 +1065,258 @@ mod snapshot_shadow_tests {
         world=World::fixture(&[]);assert!(shadow_geometry(&world,Vec3::ZERO,22.).0.is_none());
         assert_eq!(input.position(0).0.to_array().map(f32::to_bits),original);
         assert!((0..26).all(|i|input.position(i).0.is_finite()));
+    }
+}
+
+/// Retail actor lighting and the DR-12 Alice shadow (track P2-4a-2).
+#[cfg(test)]
+mod retail_actor_lighting_tests {
+    use super::*;
+    use crate::bsp::Bsp;
+    use std::sync::Arc;
+
+    /// A synthetic map with one plane, two leafs (one solid), a 1x1x1 grid cell and
+    /// the given sphere lights in leaf 0. `ambientlight` is absent, so the cube base
+    /// is black, which makes every contribution measurable.
+    fn synthetic_map(lights: &[(Vec3, Vec3, f32)]) -> Arc<Bsp> {
+        let mut b = vec![0u8; 212];
+        b[..4].copy_from_slice(b"FAKK");
+        b[4..8].copy_from_slice(&42i32.to_le_bytes());
+        let mut add = |lump: usize, bytes: &[u8]| {
+            let at = 12 + lump * 8;
+            let start = b.len();
+            b[at..at + 4].copy_from_slice(&(start as i32).to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+        let mut plane = [0u8; 16];
+        plane[8..12].copy_from_slice(&1f32.to_le_bytes()); // normal (0, 0, 1), distance 0
+        add(1, &plane);
+        let mut leafs = [0u8; 96];
+        leafs[48..52].copy_from_slice(&(-1i32).to_le_bytes()); // leaf 1 is solid
+        add(8, &leafs);
+        let mut node = [0u8; 36];
+        node[4..8].copy_from_slice(&(-1i32).to_le_bytes()); // front child: leaf 0
+        node[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // behind child: leaf 1
+        add(9, &node);
+        // World model 0: zero bounds, so the grid is one cell at the origin.
+        add(13, &[0; 40]);
+        add(16, &[10, 20, 30, 100, 50, 200, 64, 64]);
+        let mut lump17 = Vec::new();
+        for (origin, color, intensity) in lights {
+            lump17.extend(origin.to_array().into_iter().flat_map(f32::to_le_bytes));
+            lump17.extend(color.to_array().into_iter().flat_map(f32::to_le_bytes));
+            lump17.extend(intensity.to_le_bytes());
+            lump17.extend(0i32.to_le_bytes()); // leaf 0
+            lump17.extend(0i32.to_le_bytes()); // no trace
+            lump17.extend(0i32.to_le_bytes()); // not a spot
+            lump17.extend([0f32; 4].into_iter().flat_map(f32::to_le_bytes)); // direction and parameter
+            lump17.extend(0f32.to_le_bytes()); // no cap
+        }
+        add(17, &lump17);
+        let mut lump18 = Vec::new();
+        for index in 0..lights.len() {
+            lump18.extend((index as i32).to_le_bytes());
+        }
+        lump18.extend((-1i32).to_le_bytes()); // leaf 0 list
+        lump18.extend((-1i32).to_le_bytes()); // leaf 1 list
+        add(18, &lump18);
+        Arc::new(Bsp::parse(&b).expect("synthetic map"))
+    }
+
+    #[test]
+    fn grid_sampling_matches_the_retail_formulas() {
+        install_level(&synthetic_map(&[]));
+        let light = grid_sample(Vec3::ZERO);
+        // Trilinear over one cell: ambient x 0.5, directed x 1, direction decoded
+        // from the 1024-entry sine table with a 360/1023 degree step.
+        assert_eq!(light.ambient, vec3(5., 10., 15.));
+        assert_eq!(light.directed, vec3(100., 50., 200.));
+        assert!(light.dir.length() > 0.99 && (light.dir - vec3(0., 1., 0.)).length() < 0.01);
+        // 0x498db0: facing the light adds `d * directed`, facing away keeps ambient.
+        let facing = light.shade(vec3(0., 1., 0.));
+        assert_eq!(facing, [(5. + 100. * light.dir.y) as u8, (10. + 50. * light.dir.y) as u8,
+            (15. + 200. * light.dir.y) as u8]);
+        assert_eq!(light.shade(vec3(0., -1., 0.)), [5, 10, 15]);
+        // Outside the grid the position clamps to the edge cell and never panics.
+        let clamped = grid_sample(vec3(1e6, -1e6, 1e6));
+        assert_eq!(clamped.ambient, vec3(5., 10., 15.));
+        // Without an installed level the retail fallback is identityLight * 150.
+        clear_level();
+        assert_eq!(grid_sample(Vec3::ZERO).ambient, Vec3::splat(150.));
+        clear_level();
+    }
+
+    #[test]
+    fn cube_base_sun_and_identity_follow_the_retail_paths() {
+        // A map without sphere lights ends the path at the identity-light byte.
+        install_level(&synthetic_map(&[]));
+        assert_eq!(cube_sample(Vec3::ZERO, 16.), CubeLight::IDENTITY);
+        assert_eq!(CubeLight::IDENTITY.shade(vec3(0., 0., -1.)), [255; 3]);
+        // One static light: base 0 plus `max(0, dot(v, axis)) * I * colour` per face.
+        let map = synthetic_map(&[(vec3(192., 0., 0.), Vec3::splat(1.), 30.)]);
+        install_level(&map);
+        let cube = cube_sample(Vec3::ZERO, 16.);
+        // Deep behind the plane every sample point lands in the solid leaf, whose
+        // list is empty, so the cube keeps only the black ambient base.
+        assert_eq!(cube_sample(vec3(0., 0., -100.), 16.).shade(Vec3::Y), [0; 3]);
+        let intensity = 30. * 30000. / (192. * 192.);
+        let face = cube.shade(Vec3::X)[0] as f32;
+        assert!((face - intensity).abs() < 1.5, "plus-X face {face} vs {intensity}");
+        // The opposite face sees the light edge-on: zero contribution, and a
+        // side face only gains the small tilt `radius` gives the vector.
+        assert_eq!(cube.shade(-Vec3::X), [0; 3]);
+        let side = cube.shade(Vec3::Y)[0];
+        assert!(side > 0 && side <= 3, "side face {side}");
+        clear_level();
+    }
+
+    #[test]
+    fn dynamic_c1_flags_reach_both_actor_samplers() {
+        // One distant static light keeps the cube off the identity path.
+        let map = synthetic_map(&[(vec3(2048., 0., 0.), Vec3::splat(1.), 1.)]);
+        install_level(&map);
+        fixture_lights(vec![]);
+        let base = cube_sample(Vec3::ZERO, 16.);
+        let plain = grid_sample(Vec3::ZERO);
+        // A regular `onlylightents` light in the models stream lights the actor
+        // directionally: the face the light sits on gains, the opposite does not.
+        fixture_lights(vec![Light {
+            position: vec3(32., 0., 0.), color: Vec3::splat(0.01), radius: 32.,
+            only_models: true, flare: false, additive: false,
+        }]);
+        let lit = cube_sample(Vec3::ZERO, 16.);
+        let gain = 0.01 * 32. * 30000. / (32. * 32.);
+        assert!((lit.shade(Vec3::X)[0] as f32 - base.shade(Vec3::X)[0] as f32 - gain).abs() < 0.5);
+        assert_eq!(lit.shade(-Vec3::X), base.shade(-Vec3::X));
+        // The grid path takes the same light as `directed += colour * radius * 30000 / d^2`.
+        let lit_grid = grid_sample(Vec3::ZERO);
+        assert_eq!(lit_grid.directed, plain.directed + Vec3::splat(gain));
+        // A light beyond its radius reaches neither sampler.
+        fixture_lights(vec![Light {
+            position: vec3(64., 0., 0.), color: Vec3::splat(0.01), radius: 32.,
+            only_models: true, flare: false, additive: false,
+        }]);
+        assert_eq!(grid_sample(Vec3::ZERO).directed, plain.directed);
+        assert_eq!(cube_sample(Vec3::ZERO, 16.).shade(Vec3::X), base.shade(Vec3::X));
+        // An additive light never attenuates a face: every face gains equally.
+        fixture_lights(vec![Light {
+            position: vec3(0., 32., 0.), color: Vec3::splat(0.01), radius: 32.,
+            only_models: true, flare: false, additive: true,
+        }]);
+        let additive = cube_sample(Vec3::ZERO, 16.);
+        let before = base.shade(Vec3::X)[0] as f32;
+        assert!((additive.shade(Vec3::X)[0] as f32 - before - gain).abs() < 0.5);
+        assert_eq!(additive.shade(-Vec3::X)[0] as f32, additive.shade(Vec3::Z)[0] as f32);
+        fixture_lights(vec![]);
+        clear_level();
+    }
+
+    /// The retail Alice shadow (DR-12): 130-unit trace from `origin + 5`,
+    /// alpha `(1 - fraction) * 0.7`, model-derived radius, and no shadow past 130.
+    #[test]
+    fn alice_shadow_follows_the_retail_rule() {
+        set_player_shadow_radius(0.);
+        let floor = |top: f32| World::fixture(&[(vec3(-4., -4., top - 10.), vec3(4., 4., top))]);
+        // Ground contact: the trace starts five units above the origin.
+        let (input, queries) = shadow_geometry(&floor(-10.), Vec3::ZERO, 22.);
+        assert_eq!(queries, 27);
+        let input = input.expect("ground contact shadow");
+        assert_eq!(input.alpha[0], ((1. - 15. / 130.) * 0.7 * 255.) as u8);
+        assert!(input.alpha[0] > 150, "contact alpha {}", input.alpha[0]);
+        // Elevated fade-out: one unit short of the trace the shadow nearly vanishes.
+        let (fade, _) = shadow_geometry(&floor(-124.), Vec3::ZERO, 22.);
+        assert!(fade.unwrap().alpha[0] <= 2);
+        // Beyond the 130-unit trace there is no shadow, at any depth.
+        assert!(shadow_geometry(&floor(-126.), Vec3::ZERO, 22.).0.is_none());
+        assert!(shadow_geometry(&floor(-300.), Vec3::ZERO, 22.).0.is_none());
+        // The model-derived radius replaces the caller's fallback once published.
+        set_player_shadow_radius(40.);
+        let (input, _) = shadow_geometry(&floor(-10.), Vec3::ZERO, 22.);
+        let input = input.unwrap();
+        let center = input.position(0).0;
+        assert_eq!(input.position(1).0.distance(center), 40.);
+        set_player_shadow_radius(0.);
+        let (input, _) = shadow_geometry(&floor(-10.), Vec3::ZERO, 22.);
+        assert_eq!(input.unwrap().position(1).0.distance(center), 22.);
+        set_player_shadow_radius(0.);
+    }
+
+    fn retail_map(assets: &mut crate::assets::Assets, name: &str) -> Arc<Bsp> {
+        let map = Arc::new(Bsp::parse(&assets.read(&format!("maps/{name}.bsp")).unwrap()).unwrap());
+        install_level(&map);
+        map
+    }
+    fn average(cube: CubeLight) -> f32 {
+        cube.faces.iter().map(|f| (f.x + f.y + f.z) / 3.).sum::<f32>() / 6.
+    }
+
+    /// Actors follow the local room brightness on four retail maps instead of the
+    /// old fixed grey: near a strong sphere light the cube is bright, in the void
+    /// it falls back to the worldspawn ambient, and the grid tracks its own cell.
+    #[test]
+    fn retail_actors_match_local_room_brightness() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).unwrap();
+        for name in ["wchess1", "hatter2", "centipede1", "grounds2"] {
+            let map = retail_map(&mut assets, name);
+            let grid = map.light_grid.as_ref().expect("grid");
+            let cell = |index: usize| -> (f32, Vec3) {
+                let cell = &grid.cells[index];
+                let ambient = cell[0] as f32 + cell[1] as f32 + cell[2] as f32;
+                let (bx, by) = (grid.bounds[0], grid.bounds[1]);
+                let (x, y, z) = (index % bx, index / bx % by, index / (bx * by));
+                (ambient, grid.origin + vec3((x as f32 + 0.5) * 192., (y as f32 + 0.5) * 192.,
+                    (z as f32 + 0.5) * 320.))
+            };
+            let mut cells = (0..grid.cells.len()).map(cell).collect::<Vec<_>>();
+            cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (dark, bright) = (cells.first().unwrap(), cells.last().unwrap());
+            assert!(bright.0 > dark.0 + 200., "{name} grid cells {bright:?} {dark:?}");
+            assert!(grid_sample(bright.1).ambient.element_sum() > grid_sample(dark.1).ambient.element_sum() + 100.,
+                "{name} grid sampling must track the cell");
+            // Outside the map the cube keeps only the worldspawn ambient base.
+            let outside = map.world_min + vec3(-50000., 0., 0.);
+            let void = cube_sample(outside, 16.);
+            let expected = map.ambient_light;
+            assert!(void.faces.iter().all(|f| (*f - expected).length() < 0.5),
+                "{name} void cube {:?} vs ambient {expected:?}", void.faces);
+            // Near the strongest lights actors are bright; the brightest cube on
+            // the map far exceeds the void, so no fixed grey can stand in.
+            let mut best = 0_f32;
+            for light in &map.sphere_lights {
+                best = best.max(average(cube_sample(light.origin, 16.)));
+            }
+            assert!(best > 150., "{name} brightest cube {best}");
+            assert!(best > average(void) + 100., "{name} bright {best} vs void");
+            clear_level();
+        }
+        clear_level();
+    }
+
+    /// Steady-state sampling allocates nothing: no TLS growth, no table rebuilds.
+    #[test]
+    fn retail_actor_sampling_is_allocation_free() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).unwrap();
+        for name in ["wchess1", "grounds2"] {
+            let map = retail_map(&mut assets, name);
+            fixture_lights(vec![]);
+            // Warm every lazily built table (sine, TLS) before measuring.
+            for light in map.sphere_lights.iter().take(4) {
+                cube_sample(light.origin, 16.);
+                grid_sample(light.origin);
+            }
+            let scope = crate::kernel_alloc::Scope::begin();
+            for light in map.sphere_lights.iter().take(64) {
+                cube_sample(light.origin, 16.);
+                cube_sample(light.origin + Vec3::Z * 33., 24.);
+                grid_sample(light.origin);
+            }
+            let allocations = scope.finish();
+            assert_eq!(allocations, 0, "{name} steady-state sampler allocations");
+            clear_level();
+        }
+        clear_level();
     }
 }

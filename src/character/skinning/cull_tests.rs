@@ -68,7 +68,7 @@ fn mesh(body: &Body) -> Option<Mesh> {
 
 fn params(body: &Body, at: Transform) -> Params<'_> {
     Params { pose: &body.pose, scales: &[], palette: &[], transform: at, scale: 1.,
-        flat: false, fullbright: false, alpha: 1. }
+        flat: false, fullbright: false, alpha: 1., light: crate::lighting::CubeLight::IDENTITY }
 }
 
 fn offscreen() -> Transform { Transform { rotation: Quat::IDENTITY, translation: vec3(4000., 0., -5.) } }

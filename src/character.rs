@@ -1981,6 +1981,13 @@ impl Character {
 
     pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
+        // Retail Alice shadow radius (DR-12): model-derived from the posed frame,
+        // published for the shadow resolution that follows the draw. Skip the
+        // origin fullbright visibility self-check so it cannot clobber gameplay state.
+        if !fullbright || feet != Vec3::ZERO {
+            crate::lighting::set_player_shadow_radius(crate::lighting::frame_radius(
+                &self.sim.skeleton.skin_bounds, &self.sim.actions.pose, self.sim.scale));
+        }
         let material = self.art.material.clone();
         material.draw(Appearance { ghost, ..Default::default() }, || {
             let input = self.art.body_input.take();
@@ -2814,11 +2821,18 @@ fn draw_skin_deformed(
         println!("[lg/skin-census] identity={:?} bones={} visible={visible} cull={cull} allowed={} preserved_materials={} palette={use_palette} mutable={} surfaces={} triangles={} gathering={}",
             skinning::identity::current(),pose.len(),skinning::culling_allowed(),meshes.iter().flatten().filter(|m|crate::render_fx::skin_requires_preservation(m)).count(),skinning::mutable_reasons(),meshes.iter().flatten().count(),meshes.iter().flatten().map(|m|m.indices.len()/3).sum::<usize>(),skinning::overlap::gather_only());
     }
+    // Retail `betterlighting`: one sphere-light cube sample per actor per frame
+    // (DR-08) at the posed frame-bounds centre (`0x4a3c40`).
+    let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
+        crate::lighting::cube_sample(
+            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
+            crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
+    };
     skinning::with_palette(use_palette, pose, bone_scales, |palette| {
         drop(character_setup_profile);
         drop(setup_profile);
         let params = skinning::Params { pose, scales: bone_scales, palette, transform,
-            scale, flat, fullbright, alpha };
+            scale, flat, fullbright, alpha, light };
         if let Some(visible) = skinning::overlap::handle(skeleton, meshes, params, visible) {
             if !skinning::overlap::gathering() {
                 crate::frame_profile::skinned_draw(!visible);
@@ -2865,7 +2879,7 @@ fn draw_skin_deformed(
             for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
                 let Some(mesh) = mesh else { continue; };
                 #[cfg(feature="vita_renderer")]
-                if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha) { continue; }
+                if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha, light) { continue; }
                 let _skin = crate::frame_profile::span("skinning");
                 let positions = crate::frame_profile::characters_span("characters_skinning_positions");
                 {
@@ -2874,7 +2888,7 @@ fn draw_skin_deformed(
                         vertices: &mut data.vertices, indices: &data.indices }, params);
                 }
                 drop(positions);
-                skinning::shade(mesh, flat, fullbright, alpha);
+                skinning::shade(mesh, flat, fullbright, alpha, light);
                 drop(_skin);
                 crate::render_fx::skin(mesh);
             }

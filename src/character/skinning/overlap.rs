@@ -110,6 +110,7 @@ pub(crate) fn restore_serial_live(skeleton: &Skeleton, meshes: &mut [Option<Mesh
             flat: draw.flat,
             fullbright: draw.fullbright,
             alpha: draw.alpha,
+            light: draw.light,
         };
         let surfaces = draw.surfaces.clone();
         let mut restored = false;
@@ -148,10 +149,15 @@ pub(crate) fn serial_skin_current(
     #[cfg(not(feature = "vita_renderer"))]
     let flat_cfg = false;
     let (_cull, flat) = super::visual_options(false, flat_cfg, meshes);
+    let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
+        crate::lighting::cube_sample(
+            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
+            crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
+    };
     let mut wrote = false;
     super::with_palette(use_palette, pose, scales, |palette| {
         let params = super::Params {
-            pose, scales, palette, transform, scale, flat, fullbright, alpha,
+            pose, scales, palette, transform, scale, flat, fullbright, alpha, light,
         };
         for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
             let Some(mesh) = mesh else { continue };
@@ -211,6 +217,7 @@ struct Draw {
     flat: bool,
     fullbright: bool,
     alpha: f32,
+    light: crate::lighting::CubeLight,
     visible: bool,
 }
 struct Inputs {
@@ -354,7 +361,7 @@ unsafe fn skin_draw(draw: &Draw, pose: &[Transform], scales: &[f32], palette: &[
                 );
                 if surface.output == 0 && (super::experiment::flags().1 || super::experiment::flags().2) {output.copy_from_slice(&surface.cpu.bind_vertices);}
                 let p=Params {pose,scales,palette,transform:draw.transform,scale:draw.scale,
-                    flat:draw.flat,fullbright:draw.fullbright,alpha:draw.alpha};
+                    flat:draw.flat,fullbright:draw.fullbright,alpha:draw.alpha,light:draw.light};
                 let hit=super::experiment::cached(&surface.cpu,draw.actor,output,p,|output| {
                 for ((src, bind), dst) in surface.cpu.vertices
                     .iter().zip(&surface.cpu.bind_vertices)
@@ -400,6 +407,7 @@ unsafe fn skin_draw(draw: &Draw, pose: &[Transform], scales: &[f32], palette: &[
                     draw.flat,
                     draw.fullbright,
                     draw.alpha,
+                    draw.light,
                 );
                 });
                 super::timing::skin(timing,draw.timing_kind,pose.len(),output.len(),hit);
@@ -579,6 +587,7 @@ impl Store {
             flat: p.flat,
             fullbright: p.fullbright,
             alpha: p.alpha,
+            light: p.light,
             visible,
         };
         i.pose.extend_from_slice(p.pose);
@@ -637,7 +646,7 @@ impl Store {
         let mut share = crate::render_fx::GpuSkinShare::default();
         for (mesh_id, (surface, mesh)) in skeleton.surfaces.iter().zip(meshes).enumerate() {
             let Some(mesh) = mesh else { continue; };
-            if crate::render_fx::gpu_skin_ant(surface,mesh,&mut share,p.pose,p.scales,p.transform,p.scale,p.fullbright,p.alpha) {
+            if crate::render_fx::gpu_skin_ant(surface,mesh,&mut share,p.pose,p.scales,p.transform,p.scale,p.fullbright,p.alpha,p.light) {
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 crate::sim_maps::probe::gpu_skin_occurrence(actor,mesh_id);
                 continue;
@@ -702,7 +711,7 @@ impl Store {
             let d = Draw { timing_kind: super::timing::current(), instance, actor, key:skeleton as *const Skeleton as usize,
                 pose:i.pose.len()..i.pose.len()+p.pose.len(), scales:i.scales.len()..i.scales.len()+p.scales.len(),
                 palette:i.palette.len()..i.palette.len()+p.palette.len(), surfaces:start..i.surfaces.len(),
-                transform:p.transform,scale:p.scale,flat:p.flat,fullbright:p.fullbright,alpha:p.alpha,visible };
+                transform:p.transform,scale:p.scale,flat:p.flat,fullbright:p.fullbright,alpha:p.alpha,light:p.light,visible };
             i.pose.extend_from_slice(p.pose); i.scales.extend_from_slice(p.scales); i.palette.extend_from_slice(p.palette);
 
             i.draws.push(d);
@@ -1233,6 +1242,7 @@ pub(crate) fn check_skeleton(
                             flat,
                             fullbright: false,
                             alpha: 0.731,
+                            light: crate::lighting::CubeLight::IDENTITY,
                         };
                         store.reset();
                         store.capture(skeleton, &meshes, p, true);
@@ -1313,7 +1323,8 @@ pub(crate) fn check_direct(skeleton:&Skeleton,poses:&[Vec<Transform>])->anyhow::
         let mut expected:Vec<_>=meshes.iter().flatten().map(crate::render_fx::copy_mesh).collect();
         let palette=super::palette(pose,&[]);
         let p=Params {pose,scales:&[],palette:&palette,transform:Transform {
-            translation:vec3(10.,20.,30.),rotation:Quat::from_rotation_z(0.731)},scale:-0.75,flat:false,fullbright,alpha:0.731};
+            translation:vec3(10.,20.,30.),rotation:Quat::from_rotation_z(0.731)},scale:-0.75,flat:false,fullbright,alpha:0.731,
+            light:crate::lighting::CubeLight::IDENTITY};
         for (surface,mesh) in skeleton.surfaces.iter().zip(&mut expected) {
             let mesh = &mut **mesh;
             super::kernel(&mut super::Job {input:&surface.vertices,vertices:&mut mesh.vertices,indices:&mesh.indices},p);
@@ -1385,6 +1396,7 @@ mod tests {
             flat: false,
             fullbright: false,
             alpha: 0.731,
+            light: crate::lighting::CubeLight::IDENTITY,
         }
     }
     #[test]
@@ -2000,7 +2012,7 @@ mod tests {
                         let mut frame = Frame::begin();
                         fn exec(step: &Step, fixtures: &[Fixture], meshes: &mut [Vec<Vec<Option<Mesh>>>], actors: &[ActorId], poses: &[Transform], held: &mut Vec<std::rc::Rc<crate::render_fx::prepared::Geometry>>) {
                             let p = |alpha: f32, flat: bool, fullbright: bool| Params { pose: poses, scales: &[], palette: &[], transform: Transform { rotation: Quat::from_rotation_y(0.1), translation: vec3(0., 5., 0.) },
-                                scale: 1.25, flat, fullbright, alpha };
+                                scale: 1.25, flat, fullbright, alpha, light: crate::lighting::CubeLight::IDENTITY };
                             match step {
                                 Step::Draw(m, a, alpha) => { let _s = actors[*a].scope(); assert_eq!(handle(&fixtures[*m].skeleton, &mut meshes[*m][*a], p(*alpha, false, false), true), Some(true)); }
                                 Step::DrawShaded(m, a, alpha, flat, fullbright) => { let _s = actors[*a].scope(); assert_eq!(handle(&fixtures[*m].skeleton, &mut meshes[*m][*a], p(*alpha, *flat, *fullbright), true), Some(true)); }
@@ -2204,7 +2216,7 @@ mod tests {
                                 }
                                 let _s = actors[actor].scope();
                                 let params = Params { pose: &pose, scales: &[], palette: &[], transform: Transform { rotation: Quat::from_rotation_y(0.1), translation: vec3(0., 5., 0.) },
-                                    scale: 1.25, flat: false, fullbright: false, alpha: 1. };
+                                    scale: 1.25, flat: false, fullbright: false, alpha: 1., light: crate::lighting::CubeLight::IDENTITY };
                                 assert_eq!(handle(&fixtures[model].skeleton, &mut meshes[model][actor], params, true), Some(true));
                             }
                             if index > 0 {
@@ -2291,7 +2303,7 @@ mod tests {
             let mut mesh = vec![Some(crate::render_fx::copy_mesh(&fixture.mesh))];
             let pose = pose(1);
             let params = Params { pose: &pose, scales: &[], palette: &[], transform: Transform { rotation: Quat::from_rotation_y(0.1), translation: vec3(0., 5., 0.) },
-                scale: 1.25, flat: false, fullbright: false, alpha: 1. };
+                scale: 1.25, flat: false, fullbright: false, alpha: 1., light: crate::lighting::CubeLight::IDENTITY };
             let draw = |mesh: &mut [Option<Mesh>], cap: usize| {
                 ts::set_actor_max_layers(Some(cap));
                 ts::begin_direct(vec3(0., -60., 15.), Vec3::Y, 4.5, crate::render_fx::Appearance { dissolve: 0.2, ghost: false, power: 0.5 });
@@ -2373,7 +2385,7 @@ mod tests {
                         let pose = pose(1);
                         { let _s = actor.scope();
                             assert_eq!(handle(&fixture.skeleton, &mut mesh, Params { pose: &pose, scales: &[], palette: &[],
-                                transform: Transform { rotation: Quat::IDENTITY, translation: Vec3::ZERO }, scale: 1., flat: false, fullbright: false, alpha: 1. }, true), Some(true)); }
+                                transform: Transform { rotation: Quat::IDENTITY, translation: Vec3::ZERO }, scale: 1., flat: false, fullbright: false, alpha: 1., light: crate::lighting::CubeLight::IDENTITY }, true), Some(true)); }
                         model += 1;
                     }
                     frame.dispatch();

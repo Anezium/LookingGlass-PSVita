@@ -57,7 +57,11 @@ fn key(p: Params<'_>) -> Vec<u32> {
     for (r,t) in p.palette {k.extend(r.to_cols_array().map(f32::to_bits));k.extend(t.to_array().map(f32::to_bits));}
     k.extend(p.transform.translation.to_array().map(f32::to_bits));
     k.extend(p.transform.rotation.to_array().map(f32::to_bits));
-    k.extend([p.scale.to_bits(),p.alpha.to_bits(),p.flat as u32,p.fullbright as u32]); k
+    k.extend([p.scale.to_bits(),p.alpha.to_bits(),p.flat as u32,p.fullbright as u32]);
+    for face in p.light.faces() {
+        k.extend(face.to_array().map(f32::to_bits));
+    }
+    k
 }
 /// Cache only the fields the numeric kernel writes. UVs and caller-owned fields stay live.
 pub(super) fn cached(surface: &std::sync::Arc<crate::skeletal::SkinSurface>, actor: Option<super::identity::ActorId>,
@@ -125,7 +129,7 @@ mod tests {
         let surface=std::sync::Arc::new(crate::skeletal::SkinSurface {#[cfg(feature="vita_renderer")] gpu_ant:false,#[cfg(feature="vita_renderer")] stored_normals:vec![],vertices:vec![],indices:vec![],bind_vertices:vec![],
             #[cfg(feature="vita_renderer")] used_bones:vec![]});
         let pose=[Transform {translation:Vec3::ZERO,rotation:Quat::IDENTITY}];
-        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.};
+        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.,light:crate::lighting::CubeLight::IDENTITY};
         let actor=Some(super::super::identity::ActorId::default());
         let mut output=[Vertex {position:Vec3::ZERO,normal:Vec4::ZERO,color:[0;4],uv:Vec2::ONE}];
         let fill=|v:&mut [Vertex]|{v[0].position=Vec3::X;v[0].normal=Vec4::Y;v[0].color=[3;4];};

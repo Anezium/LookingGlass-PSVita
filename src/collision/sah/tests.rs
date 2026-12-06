@@ -512,6 +512,15 @@ fn fast_collision_matches_curved_patch() -> anyhow::Result<()> {
         side_shaders: vec![],
         brushes: vec![],
         world_brushes: 0..0,
+        light_grid: None,
+        sphere_lights: vec![],
+        leaf_lights: Default::default(),
+        light_nodes: vec![],
+        leaf_solid: vec![],
+        sky_planes: vec![],
+        ambient_light: Vec3::ZERO,
+        sun_color: None,
+        sun_direction: None,
     };
     let surface = &map.surfaces[0];
     let (vertices, indices) = map.triangulate(surface);

@@ -1948,6 +1948,9 @@ impl Scene {
         crate::character::skinning::overlap::reset_publications();
         let mut timing = crate::startup::Phase::new("scene_build");
         crate::lighting::load_art(assets)?;
+        // The retail actor samplers read the map's light grid, sphere lights and
+        // leaf lists for this visit (DR-08).
+        crate::lighting::install_level(&map);
         let specs = texture::read_materials(assets)?;
         let atmosphere = Atmosphere::load(assets, name, &map, &specs)?;
         timing.mark("lighting_material_specs_atmosphere");
