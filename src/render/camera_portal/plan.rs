@@ -113,27 +113,26 @@ pub(crate) fn discover(
                 continue;
             };
             // A portal camera aims at a target entity, or holds a Quake yaw
-            // `angle` on its own (the skool2 windows have no aim target).
-            let forward = camera
-                .get("target")
-                .and_then(|target| {
-                    map.entities
-                        .iter()
-                        .find(|e| e.get("targetname").is_some_and(|s| s == target))
-                })
-                .and_then(|e| e.get("origin"))
-                .and_then(|s| vector(s))
-                .map_or_else(
-                    || {
-                        let yaw = camera
-                            .get("angle")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(0.)
-                            .to_radians();
-                        vec3(yaw.cos(), yaw.sin(), 0.)
-                    },
-                    |aim| (aim - destination).normalize_or_zero(),
-                );
+            // `angle` when no `target` key is present (the skool2 windows have
+            // no aim target). An unresolved `target` skips the portal.
+            let forward = if let Some(target) = camera.get("target") {
+                let Some(aim) = map.entities
+                    .iter()
+                    .find(|e| e.get("targetname").is_some_and(|s| s == target))
+                    .and_then(|e| e.get("origin"))
+                    .and_then(|s| vector(s))
+                else {
+                    continue;
+                };
+                (aim - destination).normalize_or_zero()
+            } else {
+                let yaw = camera
+                    .get("angle")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.)
+                    .to_radians();
+                vec3(yaw.cos(), yaw.sin(), 0.)
+            };
             (destination, forward) };
             if normal.length_squared() < 0.9 || forward.length_squared() < 0.9 {
                 continue;

@@ -8,17 +8,23 @@ mod gamma;
 /// The map whose 3D target is currently sized. The retained renderer binds this
 /// at map selection; until then the target stays on the config scale.
 static MAP: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+/// Cached effective scale for the bound map (f32 bits, 0 = unset), avoiding a
+/// per-frame lock and `String` clone inside `prepare`.
+static EFFECTIVE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Bind the current map for per-map render-scale resolution (DR-25). Called by
 /// the retained renderer when it selects a map, before the first prewarm.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn set_map(map: Option<&str>) {
-    let mut bound = MAP.write().unwrap();
-    *bound = map.filter(|name| !name.is_empty()).map(str::to_owned);
+    let clean = map.filter(|name| !name.is_empty());
+    let mut bound = MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *bound = clean.map(str::to_owned);
+    EFFECTIVE_SCALE.store(resolve(clean).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn current_map() -> Option<String> {
-    MAP.read().unwrap().clone()
+    MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// The per-map tier list (DR-25): raise the render scale above the shipped
@@ -73,7 +79,12 @@ fn resolve(map: Option<&str>) -> f32 {
 
 /// The effective scale driving the scaled 3D target this frame.
 fn effective() -> f32 {
-    resolve(current_map().as_deref())
+    let bits = EFFECTIVE_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != 0 {
+        f32::from_bits(bits)
+    } else {
+        resolve(None)
+    }
 }
 
 /// The scaled target dimensions for one panel size: the scaled axis rounded,
