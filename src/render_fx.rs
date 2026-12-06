@@ -62,7 +62,7 @@ pub struct Pass {
     pub appearance: Appearance,
     pub filter_fade: f32,
     /// A model layer drawn without the actor light in its vertex colour (`Stage::model_unlit`):
-    /// the programs read `FxModel = 2` and skip the vertex colour product.
+    /// its payload words (`lighting_words`) make the programs skip the vertex light.
     pub unlit_white: bool,
 }
 #[cfg(feature="vita_renderer")]
@@ -172,9 +172,16 @@ pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 7] = [
 fn actor_layer_cap(c: &crate::render::vita_renderer::Config, surface: &Surface) -> usize {
     actor_max_layers(c) + usize::from(surface.extra_actor_layer)
 }
-/// The `FxModel` word: 0 world, 1 model, 2 model layer that ignores the vertex light.
-pub(crate) fn fx_model(p: &Pass) -> f32 {
-    if !p.model { 0. } else if p.unlit_white { 2. } else { 1. }
+/// The `Fullbright`, `Lit` and `FxModel` words of pass `p` when the frame's fullbright flag is
+/// `fullbright`. A model layer that ignores the vertex light (`unlit_white`) sends `Lit = 1` and
+/// `Fullbright = 1`: the lighting factor `Lit*(1.0-Fullbright)` is then exactly zero, as it is
+/// for `Lit = 0`, and `FxModel>0.5&&Lit<0.5` skips the vertex colour product. The programs keep
+/// the rc5 guard text: a third `FxModel` comparison in every actor program cost the jlair2
+/// Jabberwock about 2 ms of draw time on the console (D39). Its lights stay off because `lit`
+/// is false, so `dynamicLight` adds zero.
+pub(crate) fn lighting_words(p: &Pass, fullbright: bool) -> [f32; 3] {
+    if p.model && p.unlit_white { [1., 1., 1.] }
+    else { [f32::from(fullbright), f32::from(p.lit), f32::from(p.model)] }
 }
 pub fn copy_mesh(m: &Mesh) -> Mesh {
     Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity, surface: m.surface.clone(),
@@ -341,15 +348,16 @@ fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
         let f = f.borrow();
         let m = p.material.as_ref().expect("legacy pass material");
         f.atmosphere.apply(m, f.camera);
-        m.set_uniform("Fullbright", if f.fullbright { 1_f32 } else { 0. });
-        m.set_uniform("Lit", if p.lit { 1_f32 } else { 0. });
+        let [fullbright, lit, fx_model] = lighting_words(p, f.fullbright);
+        m.set_uniform("Fullbright", fullbright);
+        m.set_uniform("Lit", lit);
         m.set_uniform("ClampUV", if p.clamp { 1_f32 } else { 0. });
         m.set_uniform("Cutout", p.cutout);
         m.set_uniform("CutoutReference", p.cutout_reference);
         m.set_uniform("Gain", p.gain);
         m.set_uniform("FogMode", p.fog);
         m.set_uniform("SkyFade", 0_f32);
-        m.set_uniform("FxModel", fx_model(p));
+        m.set_uniform("FxModel", fx_model);
         m.set_uniform(
             "FxAppearance",
             vec4(

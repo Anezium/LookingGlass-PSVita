@@ -87,8 +87,8 @@ pub(super) fn lean_pass(p: &Pass) -> bool {
 }
 /// `fx_alpha_lean` admits the plain alpha blend too. `FogMode` is 0 there, and both programs
 /// pass it to the unchanged `fogged` call as the full program does below 3.5.
-/// A layer with `FxModel = 2` (`Pass::unlit_white`) skips the vertex colour product in the
-/// full program, so it keeps that program.
+/// An `unlit_white` layer skips the vertex colour product in the full program (`Lit = 1`), while
+/// both lean programs always multiply by it, so it keeps the full program.
 pub(super) fn lean_pass_with(p: &Pass, alpha_blend: bool) -> bool {
     lite_pass(p) && p.model && !p.unlit_white
         && (additive(p.blend_index) && p.fog == 1. || alpha_blend && alpha(p.blend_index) && p.fog == 0.)
@@ -240,7 +240,7 @@ mod tests {
         cut.cutout = 0.5;
         assert!(!lean_pass(&cut), "a packet that could reach the kept test is not admitted");
         assert!(full.contains("rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;"));
-        assert!(full.contains("if(FxModel>0.5&&FxModel<1.5&&Lit<0.5)rgb*=color.rgb;"));
+        assert!(full.contains("if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;"));
         for source in [LEAN, FOG_FREE] {
             assert!(source.contains("vec3 rgb=diffuse.rgb*Gain.rgb;") && source.contains(" rgb*=color.rgb;"));
             for gone in ["LightAtlas", "SkyBackdrop", "dynamicLight", "FxAppearance", "gl_FragCoord", "lighting", "Fullbright", "CutoutReference"] {
