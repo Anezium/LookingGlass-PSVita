@@ -74,6 +74,7 @@ fn batch(faces: &[usize]) -> Batch {
             textures: Vec::new(),
             material: 0,
             lit: true,
+            detail_before_lightmap: false,
         }],
     };
     b.prepare_visibility();

@@ -256,6 +256,18 @@ pub struct Config {
     /// One spatially culled light, in the existing opaque draw, on VitaGL only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub world_dlight: bool,
+    /// R4 (DR-09, DR-10), with `world_dlight`: the retail receiver in the same draw. Up to two
+    /// lights per group, each a projected 64 x 64 lobe (`gfx/2d/proj_lobe.tga`) on the dominant
+    /// axis of the vertex normal, scaled by the plane distance, blended over the lit colour `B` as
+    /// `B + B S`, or `B + (1 - B) S` for an additive light. A third overlapping light is a recorded
+    /// tier loss. Off keeps the one-light radial program byte for byte. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_dlight_retail: bool,
+    /// R3 (DR-03): the first `detail` stage of a lit opaque world base is drawn by the base's own
+    /// draw through a third sampler, `clamp(2 (b L) D)`, or `clamp(2 b D) L` when the shader draws
+    /// detail before its lightmap. It adds no world draw: the detail stage takes no rank. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_detail_single_pass: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -963,6 +975,8 @@ impl Default for Config {
             world_lightmap_mode: WorldLightmapMode::PcLm,
             world_lightmap_overbright_bits: 0,
             world_dlight: false,
+            world_dlight_retail: false,
+            world_detail_single_pass: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -1334,6 +1348,7 @@ impl Config {
             "world_lightmap_overbright_bits requires world_lightmap_mode=pc_lm");
         ensure!(!self.world_dlight || !self.world_static_merge,
             "world_dlight excludes world_static_merge; use certified world_adjacent_batch instead");
+        ensure!(!self.world_dlight_retail || self.world_dlight, "world_dlight_retail requires world_dlight");
         ensure!(!self.world_adjacent_batch || (self.world_list_submit && self.world_shared_buffers),
             "world_adjacent_batch requires world_list_submit and world_shared_buffers");
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
@@ -1508,6 +1523,10 @@ pub(crate) fn with_config<T>(change: impl FnOnce(&mut Config), run: impl FnOnce(
     let config: &'static Config = Box::leak(Box::new(config));
     let _reset = Reset(TEST_CONFIG.with(|c| c.borrow_mut().replace(config)));
     run()
+}
+/// R4: the projected dynamic-light lobe from the game data, for `world_dlight_retail`.
+pub(crate) fn dlight_lobe(assets: &mut crate::assets::Assets) -> Option<Texture2D> {
+    world_light::lobe(assets)
 }
 #[cfg(test)]
 pub fn config() -> &'static Config {
@@ -1833,6 +1852,73 @@ struct Pending {
     sprite: Option<sprite_stream::PendingSprites>,
     immutable: bool,
     dlight_receiver: bool,
+    /// R3: the detail stage this rank-0 base draws in its own draw.
+    detail: Option<(DetailWords, Texture2D)>,
+}
+/// R3 (DR-03): a detail stage folded into its lit opaque base. `scale` is the stage's
+/// `tcMod scale` product (`Atlas.zw`), `mode` its order (`Alpha.w`): 1 for lightmap, base,
+/// detail, 2 for base, detail, lightmap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailWords { scale: Vec2, mode: f32 }
+impl DetailWords {
+    /// Write the folded detail into a group's uniform words. Both words are otherwise zero.
+    fn write(detail: Option<&Self>, u: &mut shader::Uniforms) {
+        if let Some(d) = detail {
+            u.atlas[2] = d.scale.x;
+            u.atlas[3] = d.scale.y;
+            u.alpha[3] = d.mode;
+        }
+    }
+}
+/// R3: the index of the stage a batch's base folds, and its words. Only the stage right after a
+/// lit opaque first stage, a plain `detail` stage with `GL_DST_COLOR GL_SRC_COLOR`, one image,
+/// base texture coordinates and a static `tcMod scale`, as every stock detail stage is.
+fn detail_fold(c: &Config, stages: &[&Stage], base_lit: bool, detail_before_lightmap: bool) -> Option<(usize, DetailWords)> {
+    if !c.world_detail_single_pass || !base_lit { return None; }
+    let (&base, &detail) = (stages.first()?, stages.get(1)?);
+    let plain = detail.detail && detail.blend == Blend::DoubleFilter && detail.images.len() == 1
+        && detail.fps == 0. && !detail.clamp && !detail.unsupported && !detail.environment && detail.vector_uv.is_none()
+        && detail.rgb.is_none() && detail.alpha.is_none() && detail.constant_rgb.is_none() && detail.constant_alpha.is_none()
+        && !detail.entity_rgb && !detail.entity_alpha && detail.alpha_test == 0 && !detail.vertex_alpha
+        && detail.dot_alpha.is_none() && detail.mods.iter().all(|m| matches!(m, TcMod::Scale(_)));
+    if !plain || base.blend == Blend::Invisible || !opaque_stage(base) { return None; }
+    let scale = detail.mods.iter().fold(Vec2::ONE, |s, m| match m { TcMod::Scale(v) => s * *v, _ => s });
+    scale.is_finite().then_some((1, DetailWords { scale, mode: if detail_before_lightmap { 2. } else { 1. } }))
+}
+/// R3: the full world program with the detail sampler, opaque class 0, for folded bases the low
+/// program does not draw (cutouts, or a quality without the low program). Like the lit program it
+/// is drawn through vitaGL with its own uniform fields.
+struct DetailProgram {
+    shader: ShaderId,
+    pipelines: [Pipeline; 3],
+    fields: super::uniform_fields::Cache,
+}
+impl DetailProgram {
+    fn new(ctx: &mut dyn RenderingBackend, attributes: &[VertexAttribute], vertex: &str, fragment: &str) -> Result<Self> {
+        let _name = crate::shader_cache::Name::new("retained-world-detail");
+        crate::frame_profile::shader_creation();
+        let shader = ctx.new_shader(ShaderSource::Glsl { vertex, fragment }, shader::detail_meta())?;
+        let pipelines = [CullFace::Nothing, CullFace::Back, CullFace::Front].map(|cull_face| {
+            crate::frame_profile::pipeline_creation();
+            ctx.new_pipeline(&[BufferLayout { stride: 52, ..Default::default() }], attributes, shader,
+                PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, cull_face,
+                    front_face_order: FrontFaceOrder::Clockwise, ..Default::default() })
+        });
+        Ok(Self { shader, pipelines, fields: super::uniform_fields::Cache::new(shader::detail_meta()) })
+    }
+    fn delete(self, ctx: &mut dyn RenderingBackend) {
+        for pipeline in self.pipelines { ctx.delete_pipeline(pipeline); }
+        ctx.delete_shader(self.shader);
+    }
+}
+/// The images a world group binds: diffuse and lightmap atlas, then, when a program samples
+/// them, the folded detail (R3) and the light lobe (R4). A group without a detail repeats its
+/// diffuse texture there: valid, resident and never read (`Alpha.w` is 0).
+fn world_images(texture: TextureId, atlas: TextureId, detail: Option<TextureId>, slots: usize, lobe: Option<TextureId>) -> Vec<TextureId> {
+    let mut images = vec![texture, atlas];
+    if slots > 2 { images.push(detail.unwrap_or(texture)); }
+    if slots > 3 { images.push(lobe.unwrap_or(texture)); }
+    images
 }
 struct Group {
     base_element: i32,
@@ -1852,6 +1938,8 @@ struct Group {
     /// `world_alpha_lean`: the stage draws with the lean program of its blend class.
     lean: bool,
     liquid: bool,
+    /// R3: the folded detail stage and its texture, which this group's bindings name third.
+    detail: Option<(DetailWords, Texture2D)>,
 }
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Lists {
@@ -2018,6 +2106,8 @@ struct Prepared {
 }
 struct Parameter {
     recipe: Recipe,
+    /// R3: the folded detail words every rebuild of `uniforms` writes back.
+    detail: Option<DetailWords>,
     uniforms: shader::Uniforms,
     bits: [u32; 143],
     generation: u64,
@@ -2069,6 +2159,10 @@ pub struct Renderer {
     low_pipelines: Vec<Pipeline>,
     fog_free: Option<(ShaderId, Vec<Pipeline>)>,
     world_light: Option<world_light::Program>,
+    /// R3: the full program with the detail sampler, for folded bases off the low program.
+    detail_full: Option<DetailProgram>,
+    /// R4: the projected light lobe the retail lit program samples. Kept alive here.
+    _dlight_lobe: Option<Texture2D>,
     fog_bounds: Vec<Option<Box<[low_fog::Bounds]>>>,
     sky_pipeline: Pipeline,
     sky_shader: ShaderId,
@@ -2136,10 +2230,16 @@ fn layer_cap<'a>(c: &Config, mut shaders: impl Iterator<Item = &'a str>) -> usiz
 /// The ranks the retained world gives a batch's stages, `None` for a dropped stage. Invisible
 /// stages and, with `detail_layers` off, detail stages are dropped without taking a rank; a
 /// stage past `cap` ranks is dropped.
+#[cfg(test)]
 fn stage_ranks<'a>(c: &'a Config, stages: impl Iterator<Item = &'a Stage> + 'a, cap: usize)
     -> impl Iterator<Item = Option<usize>> + 'a {
-    stages.scan(0, move |rank, spec| {
-        let dropped = spec.blend == Blend::Invisible || (spec.detail && !c.detail_layers) || *rank == cap;
+    stage_ranks_folded(c, stages, cap, None)
+}
+/// `stage_ranks` with the stage at `folded` drawn by its base (R3): it takes no rank.
+fn stage_ranks_folded<'a>(c: &'a Config, stages: impl Iterator<Item = &'a Stage> + 'a, cap: usize, folded: Option<usize>)
+    -> impl Iterator<Item = Option<usize>> + 'a {
+    stages.enumerate().scan(0, move |rank, (index, spec)| {
+        let dropped = Some(index) == folded || spec.blend == Blend::Invisible || (spec.detail && !c.detail_layers) || *rank == cap;
         *rank += usize::from(!dropped);
         Some((!dropped).then(|| *rank - 1))
     })
@@ -2269,7 +2369,8 @@ impl Renderer {
 
     /// `release[i]`: batch `i` is dropped after construction (`authored_sky::kept`), so its CPU
     /// geometry is freed here as soon as its last reader is done. Only placement changes.
-    pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool]) -> Result<Self> {
+    /// `lobe`: the projected dynamic-light lobe for `world_dlight_retail`, read by the loader.
+    pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool], lobe: Option<Texture2D>) -> Result<Self> {
         crate::render_tail::install();
         let started=std::time::Instant::now();
         let c = config();
@@ -2297,6 +2398,7 @@ impl Renderer {
         let mut pending: Vec<Pending> = Vec::new();
         let mut parameter_keys = BTreeMap::new();
         let mut parameter_recipes = Vec::new();
+        let mut parameter_details: Vec<Option<DetailWords>> = Vec::new();
         // Part key: (parameter, rank, cell). The parameter id stands for its signature string
         // one to one, and the cell's bits for its `{:?}` text (all NaNs print alike).
         let mut keys: BTreeMap<(usize, usize, [u32; 3]), Vec<usize>> = BTreeMap::new();
@@ -2305,6 +2407,7 @@ impl Renderer {
         let mut touched: Vec<usize> = Vec::new();
         let mut recipes_ms=0.;let mut chunks_ms=0.;let mut source_chunks=0;
         let mut dropped_layers = 0;
+        let mut folded_detail_layers = 0;
         let mut extra_layers = 0;
         let mut diagnostic_batches = 0;
         // `exact_blends`: the blends of pipeline classes WORLD_BLEND_CLASSES and up, in first-seen order.
@@ -2353,11 +2456,19 @@ impl Renderer {
             let cap = layer_cap(c, b.parts.iter().map(|part| scene.map.surfaces[part.face].shader)
                 .chain(b.model_shader.map(usize::from))
                 .map(|s| scene.map.shaders[s].name.as_str()));
-            for (layer, rank) in b.layers.iter().zip(stage_ranks(c, b.layers.iter().map(|l| &l.spec), cap)) {
+            let fold = detail_fold(c, &b.layers.iter().map(|l| &l.spec).collect::<Vec<_>>(),
+                b.layers.first().is_some_and(|l| l.lit), b.layers.first().is_some_and(|l| l.detail_before_lightmap));
+            let detail = fold.map(|(index, words)| (words, b.layers[index].textures[0].clone()));
+            for (index, (layer, rank)) in b.layers.iter().zip(stage_ranks_folded(c, b.layers.iter().map(|l| &l.spec), cap, fold.map(|f| f.0))).enumerate() {
+                if fold.is_some_and(|f| f.0 == index) {
+                    folded_detail_layers += 1;
+                    continue;
+                }
                 let Some(rank) = rank else {
                     dropped_layers += 1;
                     continue;
                 };
+                let layer_detail = detail.clone().filter(|_| index == 0);
                 extra_layers += usize::from(rank >= c.max_layers);
                 let recipe_started=std::time::Instant::now();
                 let deform = b
@@ -2414,7 +2525,7 @@ impl Renderer {
                     .iter()
                     .map(Texture2D::raw_miniquad_id)
                     .collect::<Vec<_>>();
-                let signature = format!(
+                let mut signature = format!(
                     "{:?}|{:?}|{}|{}|{:?}|{:?}|{}",
                     layer.spec,
                     texture_keys,
@@ -2424,11 +2535,16 @@ impl Renderer {
                     b.deforms,
                     if b.motion.is_some() { bi + 1 } else { 0 }
                 );
+                // A folded detail is part of the draw's state: its texture and words.
+                if let Some((words, texture)) = &layer_detail {
+                    signature += &format!("|detail {:?} {:?}", texture.raw_miniquad_id(), words);
+                }
                 // Match the existing immutable geometry merge signature. The
                 // cell/rank split affects ordering and visibility, not uniforms.
                 let parameter = *parameter_keys.entry(signature).or_insert_with(|| {
                     let id = parameter_recipes.len();
                     parameter_recipes.push(recipe.clone());
+                    parameter_details.push(layer_detail.as_ref().map(|d| d.0));
                     id
                 });
                 let parts = if b.parts.is_empty() {
@@ -2474,6 +2590,7 @@ impl Renderer {
                                     sprite: sprite.then(sprite_stream::PendingSprites::default),
                                     immutable,
                                     dlight_receiver: c.world_dlight && dlight_base && !liquid,
+                                    detail: layer_detail.clone(),
                                 });
                                 candidates.push(id);
                                 id
@@ -2540,8 +2657,9 @@ impl Renderer {
             .iter()
             .map(|p| p.recipe.textures[0].raw_miniquad_id())
             .collect::<Vec<_>>();
-        let material_keys_by_group = pending.iter().map(|p| format!("{:?}", p.recipe.textures.iter()
-            .map(Texture2D::raw_miniquad_id).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let material_keys_by_group = pending.iter().map(|p| format!("{:?}{}", p.recipe.textures.iter()
+            .map(Texture2D::raw_miniquad_id).collect::<Vec<_>>(),
+            p.detail.as_ref().map_or(String::new(), |(_, t)| format!(" detail {:?}", t.raw_miniquad_id())))).collect::<Vec<_>>();
         let material_keys = material_keys_by_group.iter().cloned().collect::<std::collections::BTreeSet<_>>();
         let material_order = material_keys.into_iter().enumerate().map(|(i,k)|(k,i)).collect::<BTreeMap<_,_>>();
         let groups_ms=started.elapsed().as_secs_f64()*1000.;
@@ -2609,12 +2727,18 @@ impl Renderer {
         }
         resources.pipelines.extend(pipelines.iter().copied());
         let volume_slots = scene.atmosphere.volumes.len();
-        let mut make_low = |name, vertex: &str, fragment: &str, blend: (Option<BlendState>, Option<BlendState>)| -> Result<_> {
+        // R3: with `world_detail_single_pass` the low (opaque) world program, its sky-fade and lit
+        // variants and the full opaque program for folded cutout bases take the third sampler.
+        let detail = c.world_detail_single_pass;
+        let detail_full_vertex = detail.then(|| shader::detail_vertex(&full_vertex));
+        let with_detail = |fragment: String| if detail { shader::detail_fragment(&fragment) } else { fragment };
+        let mut make_low = |name, vertex: &str, fragment: &str, blend: (Option<BlendState>, Option<BlendState>), detail: bool| -> Result<_> {
             crate::frame_profile::shader_creation();
             let shader_timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
             let _shader_name = crate::shader_cache::Name::new(name);
             let calibrated = shader::lightmap_fragment(fragment, c.world_lightmap_mode);
-            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment: &calibrated }, shader::meta())?;
+            let meta = if detail { shader::detail_meta() } else { shader::meta() };
+            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment: &calibrated }, meta)?;
             resources.shaders.push(low);
             drop(shader_timing);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -2632,18 +2756,21 @@ impl Renderer {
             resources.pipelines.extend(pipelines.iter().copied());
             Ok((low, pipelines))
         };
-        let low_sources = (c.quality == "low").then(|| shader::low_fog_sources(c, volume_slots));
+        let low_sources = (c.quality == "low").then(|| {
+            let (vertex, fragment) = shader::low_fog_sources(c, volume_slots);
+            if detail { (shader::detail_vertex(&vertex).into(), shader::detail_fragment(&fragment)) } else { (vertex, fragment) }
+        });
         let mut lit_sky_fade = None;
         let (low_shader, low_pipelines) = if let Some((vertex, fragment)) = &low_sources {
             // Desktop builds its `SkyFade` backdrop for fortress1 alone; `sky_backdrop` is that test.
             let faded = (c.fortress1_sky_fade && scene.sky_backdrop.is_some()).then(|| {
                 let (name, vertex, fragment) = if c.fortress1_sky_fade_pixel {
-                    ("retained-world-low-sky-fade-pixel", full_vertex.as_ref(),
-                        shader::sky_fade_fragment(&shader::low_fragment(true)))
+                    ("retained-world-low-sky-fade-pixel", detail_full_vertex.as_deref().unwrap_or(full_vertex.as_ref()),
+                        shader::sky_fade_fragment(&with_detail(shader::low_fragment(true))))
                 } else {
                     ("retained-world-low-sky-fade", vertex.as_ref(), shader::sky_fade_fragment(fragment))
                 };
-                let built = make_low(name, vertex, &fragment, alpha_fill::merge_blend());
+                let built = make_low(name, vertex, &fragment, alpha_fill::merge_blend(), detail);
                 if c.world_dlight && built.is_ok() { lit_sky_fade = Some((vertex, fragment)); }
                 built.map_err(|e| eprintln!("[lg/vita-renderer] warning fortress1_sky_fade program failed, key off: {e:?}")).ok()
             }).flatten();
@@ -2652,14 +2779,14 @@ impl Renderer {
             }
             let (shader, pipelines) = match faded {
                 Some(built) => built,
-                None => make_low("retained-world-low", vertex, fragment, (None, None))?,
+                None => make_low("retained-world-low", vertex, fragment, (None, None), detail)?,
             };
             if c.low_fog { println!("[lg/vita-renderer] low_fog=on"); }
             (Some(shader), pipelines)
         } else { (None, Vec::new()) };
         let fog_free = if c.low_fog_skip {
             Some(make_low("retained-world-low-fog-free",
-                &shader::vertex(c.water_normals), &shader::low_fragment(false), (None, None))?)
+                &shader::vertex(c.water_normals), &shader::low_fragment(false), (None, None), false)?)
         } else { None };
         let world_light = if c.world_dlight && !c.simple_dynamic_lights {
             let (vertex, fragment, blend) = if let Some((vertex, fragment)) = &lit_sky_fade {
@@ -2667,14 +2794,18 @@ impl Renderer {
             } else if let Some((vertex, fragment)) = &low_sources {
                 (vertex.as_ref(), fragment.as_str(), (None, None))
             } else {
-                (full_vertex.as_ref(), full_fragment.as_ref(), (None, None))
+                (detail_full_vertex.as_deref().unwrap_or(full_vertex.as_ref()), full_fragment.as_ref(), (None, None))
             };
             // Full is already calibrated above. Low keeps its original source for sky/fog generation.
             let fragment = if low_sources.is_some() {
-                shader::lightmap_fragment(fragment, c.world_lightmap_mode)
-            } else { fragment.into() };
+                shader::lightmap_fragment(fragment, c.world_lightmap_mode).into_owned()
+            } else { with_detail(fragment.to_owned()) };
+            let retail = c.world_dlight_retail && lobe.is_some();
+            if c.world_dlight_retail && !retail {
+                eprintln!("[lg/vita-renderer] world_dlight_retail key off: no projected lobe in the game data; one radial light");
+            }
             let _timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
-            match world_light::Program::new(ctx, &attributes, vertex, &fragment, blend) {
+            match world_light::Program::new(ctx, &attributes, vertex, &fragment, blend, retail, detail) {
                 Ok(program) => {
                     program.track(&mut resources);
                     Some(program)
@@ -2685,6 +2816,28 @@ impl Renderer {
                 }
             }
         } else { None };
+        // R3: folded bases the low program does not draw (cutouts, or no low program) draw with
+        // the full program plus the detail sampler, opaque class only, as an external program.
+        let detail_full = if detail {
+            let fragment = shader::detail_fragment(&full_fragment);
+            let vertex = detail_full_vertex.as_deref().expect("detail vertex");
+            let _timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
+            match DetailProgram::new(ctx, &attributes, vertex, &fragment) {
+                Ok(program) => {
+                    resources.shaders.push(program.shader);
+                    resources.pipelines.extend(program.pipelines);
+                    Some(program)
+                }
+                Err(error) => {
+                    eprintln!("[lg/vita-renderer] world_detail_single_pass full program refused: {error:?}");
+                    None
+                }
+            }
+        } else { None };
+        if detail {
+            println!("[lg/vita-renderer] world_detail_single_pass=on folded_layers={folded_detail_layers} folded_groups={} full_program={}",
+                pending.iter().filter(|p| p.detail.is_some()).count(), detail_full.is_some());
+        }
         // A key whose program does not build is turned off with a warning; the frame stays whole.
         let mut alpha_fill = alpha_fill::State::off();
         let dial_groups = if track_dial_extra {
@@ -2899,6 +3052,9 @@ impl Renderer {
             old_scene_geometry_capacity_bytes + pending_geometry_capacity_bytes + packing_capacity_bytes + uploaded_geometry_bytes);
         let sprite_buffers = sprites.as_ref().map(|s| s.buffers());
         let mut groups = Vec::new();
+        let retail_lights = world_light.as_ref().is_some_and(|program| program.retail);
+        let image_slots = 2 + usize::from(detail || retail_lights) + usize::from(retail_lights);
+        let lobe_id = lobe.as_ref().filter(|_| retail_lights).map(Texture2D::raw_miniquad_id);
         for (id, (((p, texture), (slot, base_element, indices)), material_key)) in pending.into_iter().zip(first_textures).zip(allocations).zip(material_keys_by_group).enumerate() {
             let extent = deform_extent(&p.recipe.deform);
             let (vertex,index) = if slot == usize::MAX {
@@ -2919,7 +3075,7 @@ impl Renderer {
                 bindings: Bindings {
                     vertex_buffers: vec![vertex],
                     index_buffer: index,
-                    images: vec![texture, atlas],
+                    images: world_images(texture, atlas, p.detail.as_ref().map(|(_, t)| t.raw_miniquad_id()), image_slots, lobe_id),
                 },
                 indices,
                 min,
@@ -2934,6 +3090,7 @@ impl Renderer {
                     && p.geometry.vertices.iter().all(|v| v.lightmap[2] > 0.5),
                 lean,
                 liquid: p.liquid,
+                detail: p.detail,
             });
         }
         if c.autosprite_live {
@@ -3070,12 +3227,13 @@ impl Renderer {
             g.faces = Vec::new();
         }
         let parameter_count = parameter_recipes.len();
-        let parameters = parameter_recipes.into_iter().map(|recipe| {
-            let u = uniforms(&recipe, 0., Vec3::ZERO, Mat4::IDENTITY, Mat4::IDENTITY, false, scene.atlas_grid);
+        let parameters = parameter_recipes.into_iter().zip(parameter_details).map(|(recipe, detail)| {
+            let mut u = uniforms(&recipe, 0., Vec3::ZERO, Mat4::IDENTITY, Mat4::IDENTITY, false, scene.atlas_grid);
+            DetailWords::write(detail.as_ref(), &mut u);
             let time_uv = recipe.stage.mods.iter().any(|m| matches!(m,
                 TcMod::Scroll(_) | TcMod::Rotate(_) | TcMod::Stretch(_) | TcMod::Turb(_)));
             let time_gain = recipe.stage.rgb.is_some() || recipe.stage.alpha.is_some();
-            Parameter { recipe, bits: u.bits(), uniforms: u, generation: 0, model: [0;16],
+            Parameter { recipe, detail, bits: u.bits(), uniforms: u, generation: 0, model: [0;16],
                 time: 0_f32.to_bits(), time_uv, time_gain, list_serial: 0, class: 0 }
         }).collect();
         resources.committed = true;
@@ -3105,7 +3263,8 @@ impl Renderer {
             sprites,
             surface_stream,
             pipelines,
-            shader, low_shader, low_pipelines, fog_free, fog_bounds, world_light,
+            shader, low_shader, low_pipelines, fog_free, fog_bounds, world_light, detail_full,
+            _dlight_lobe: lobe,
             sky_pipeline,
             sky_shader,
             sky_bindings,
@@ -3463,6 +3622,7 @@ impl Renderer {
                         let model_bits = model.to_cols_array().map(f32::to_bits);
                         if p.generation != self.parameter_generation || p.model != model_bits {
                             p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
+                            DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
                             p.uniforms.atmosphere(&scene.atmosphere, eye);
                             p.bits = p.uniforms.bits();
                             p.generation = self.parameter_generation;
@@ -3506,6 +3666,7 @@ impl Renderer {
                     let model_bits = model.to_cols_array().map(f32::to_bits);
                     if p.generation != self.parameter_generation || p.model != model_bits {
                         p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
+                        DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
                         p.uniforms.atmosphere(&scene.atmosphere, eye);
                         p.bits = p.uniforms.bits();
                         p.generation = self.parameter_generation;
@@ -3520,6 +3681,7 @@ impl Renderer {
                     None
                 } else {
                     let mut u = uniforms(&g.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
+                    DetailWords::write(g.detail.as_ref().map(|d| &d.0), &mut u);
                     u.atmosphere(&scene.atmosphere, eye);
                     builds += 1;
                     built = true;
@@ -3627,7 +3789,7 @@ impl Renderer {
         // The published light list has already been selected and collision-resolved. Snapshot
         // once after world visibility, then share it with both proof trials and the real pass.
         let lights = if !alpha && !fullbright && self.world_light.is_some() {
-            world_light::Snapshot::selected()
+            world_light::Snapshot::selected(self.world_light.as_ref().is_some_and(|program| program.retail))
         } else { None };
         #[cfg(target_os = "vita")]
         if list_submit && self.gxm.proof_due() { self.proof_frame(scene, time, lights.as_ref()); }
@@ -3755,6 +3917,7 @@ impl Renderer {
             self.submit_list(time, gxm::Pass::Frame, lights.as_ref(), &mut totals, &mut counts, &mut previous_end, &mut between_ns, &mut between_calls);
             water_probe::add(|f| &mut f.opaque_submit_time, submit_started);
             low_draws = counts.low_draws; pipeline_changes = counts.pipeline_changes; texture_changes = counts.texture_changes;
+            if counts.detail_draws > 0 { count("vita_world_detail_folded_draws", counts.detail_draws); }
             applications = counts.applications; uniform_traffic = counts.uniform_traffic;
             stats.batches += counts.batches; stats.triangles += counts.triangles;
             #[cfg(target_os = "vita")]
@@ -3770,24 +3933,28 @@ impl Renderer {
             let ctx = gl.quad_context;
             let low=!alpha && g.recipe.stage.alpha_test==0 && !self.low_pipelines.is_empty();
             let light = lights.as_ref().and_then(|lights| lights.for_group(g));
-            let skip_fog = light.is_none() && low && self.fog_free.is_some() && prepared.indices == g.indices
+            // R3: a folded base the low program does not draw takes the full detail program.
+            let folded_full = !alpha && light.is_none() && !low && g.detail.is_some() && self.detail_full.is_some();
+            let skip_fog = light.is_none() && g.detail.is_none() && low && self.fog_free.is_some() && prepared.indices == g.indices
                 && low_fog::free(g, self.fog_bounds.get(prepared.group).and_then(Option::as_deref), u);
             let (pipeline, program) = if light.is_some() {
                 (self.world_light.as_ref().unwrap().pipelines[g.recipe.cull], 0)
+            } else if folded_full {
+                (self.detail_full.as_ref().unwrap().pipelines[g.recipe.cull], 0)
             } else if skip_fog {
                 (self.fog_free.as_ref().unwrap().1[g.recipe.cull], low_fog::FOG_FREE_PROGRAM)
             } else if low { (self.low_pipelines[g.recipe.cull], 1) }
             else { (self.pipelines[pi], 0) };
-            let plan = if light.is_some() {
+            let plan = if light.is_some() || folded_full {
                 cache = state_cache::Cache::new();
                 state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true }
             } else if cache_enabled {
-                // World groups have one immutable VBO, one IBO and two images.
+                // World groups have one immutable VBO, one IBO and two to four images.
                 debug_assert_eq!(g.bindings.vertex_buffers.len(), 1);
-                debug_assert_eq!(g.bindings.images.len(), 2);
+                debug_assert!((2..=4).contains(&g.bindings.images.len()));
                 cache.observe(pipeline, program, !alpha,
                     (g.bindings.vertex_buffers[0], g.bindings.index_buffer,
-                     g.bindings.images[0], g.bindings.images[1]),
+                     g.bindings.images[0], g.bindings.images[1], g.bindings.images.get(2).copied()),
                     prepared.uniforms.as_ref().map_or(self.parameters[g.parameter].bits, shader::Uniforms::bits))
             } else {
                 state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true }
@@ -3803,9 +3970,11 @@ impl Renderer {
             if plan.bindings { ctx.apply_bindings(&g.bindings); applications[2] += 1; }
             totals.lap(0, &mut start);
             if plan.uniforms {
-                let traffic = if let Some(id) = light {
-                    self.world_light.as_mut().unwrap().apply(ctx, u, lights.as_ref().unwrap().payload(id),
+                let traffic = if let Some(pick) = light {
+                    self.world_light.as_mut().unwrap().apply(ctx, u, lights.as_ref().unwrap().payload(pick),
                         config().uniform_field_cache)
+                } else if folded_full {
+                    self.detail_full.as_mut().unwrap().fields.apply(ctx, u.values(), config().uniform_field_cache)
                 } else { self.field_uniforms[program].apply(ctx, u.values(), config().uniform_field_cache) };
                 applications[3] += 1;
                 uniform_traffic[0] += u64::from(traffic.calls > 0);
@@ -3828,7 +3997,13 @@ impl Renderer {
             let class = if alpha { crate::gpu_timing::MASK_WORLD_ALPHA } else if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
             if !crate::gpu_timing::masked(class) {
                 ctx.draw(g.base_element, prepared.indices, 1);
-                if light.is_some() { count("vita_world_dlight_draws", 1); }
+                if let Some(pick) = light {
+                    count("vita_world_dlight_draws", 1);
+                    if pick.second.is_some() { count("vita_world_dlight_two_light_draws", 1); }
+                    if pick.dropped > 0 { count("vita_world_dlight_tier_loss", pick.dropped as u64); }
+                }
+                if folded_full { count("vita_world_detail_full_draws", 1); }
+                if g.detail.is_some() { count("vita_world_detail_folded_draws", 1); }
             }
             totals.lap(2, &mut start);
             previous_end = start;
@@ -3929,7 +4104,7 @@ impl Renderer {
     /// as one trial of a proof frame.
     fn submit_list(&mut self, time: f32, pass: gxm::Pass, lights: Option<&world_light::Snapshot>, totals: &mut crate::frame_profile::Totals<3>, c: &mut world_list::Counts,
                    previous_end: &mut Option<std::time::Instant>, between_ns: &mut u64, between_calls: &mut u32) {
-        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, world_light, .. } = self;
+        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, world_light, detail_full, .. } = self;
         let list = list.as_ref().unwrap();
         // One lookup a pass. Nothing below changes what the context points at.
         let gl = unsafe { get_internal_gl() };
@@ -3957,7 +4132,10 @@ impl Renderer {
                 let u = &parameters[list.draws[id].parameter as usize].uniforms;
                 low_fog::free(&groups[id], fog_bounds.get(id).and_then(Option::as_deref), u)
             };
-            let check_fog = light.is_none() && low && fog_free.is_some();
+            // R3: a folded base the low program does not draw takes the full detail program, which
+            // like the lit program is drawn through vitaGL. A folded group never takes fog-free.
+            let folded_full = light.is_none() && !low && group.detail.is_some() && detail_full.is_some();
+            let check_fog = light.is_none() && low && fog_free.is_some() && group.detail.is_none();
             let skip_fog = check_fog && fog_free_for(item);
             let (end, indices) = if batch {
                 list.adjacent_run(first, groups, projection, |next, other| {
@@ -3967,10 +4145,13 @@ impl Renderer {
             } else { (first + 1, draw.indices) };
             position = end;
             if end > first + 1 { count("vita_world_adjacent_draws_saved", (end - first - 1) as u64); }
-            let binding = (draw.vertex, draw.index, item.texture, draw.atlas);
+            let binding = (draw.vertex, draw.index, item.texture, draw.atlas, draw.extra);
             let program = if skip_fog { low_fog::FOG_FREE_PROGRAM } else { usize::from(low) };
             let (pipeline, mut plan) = if light.is_some() {
                 let pipeline = world_light.as_ref().unwrap().pipelines[group.recipe.cull];
+                (pipeline, planner.observe_external(pipeline, binding))
+            } else if folded_full {
+                let pipeline = detail_full.as_ref().unwrap().pipelines[group.recipe.cull];
                 (pipeline, planner.observe_external(pipeline, binding))
             } else {
                 let pipeline = if skip_fog { fog_free.as_ref().unwrap().1[group.recipe.cull] } else { draw.pipeline };
@@ -3978,13 +4159,13 @@ impl Renderer {
             };
             // The whole point of a class: a skipped write must be a write of equal bits.
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            if light.is_none() {
+            if light.is_none() && !folded_full {
                 let storage = &mut last_written[program];
                 if plan.uniforms { *storage = Some(draw.parameter as usize); }
                 else { assert_eq!(parameters[storage.expect("a skip before any write")].bits, parameters[draw.parameter as usize].bits, "a uniform class skipped a different payload"); }
             }
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            if light.is_none() && world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
+            if light.is_none() && !folded_full && world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
             drawn += 1;
             #[cfg(target_os = "vita")]
             state.note_draw(pass);
@@ -3995,7 +4176,7 @@ impl Renderer {
             let bits = &parameters[draw.parameter as usize].bits;
             let class = if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
             #[cfg(target_os = "vita")]
-            let direct = light.is_none() && way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
+            let direct = light.is_none() && !folded_full && way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
                 && state.direct_draw(&mut real, item.group as usize, indices as u32, item.uniforms, low, bits, pass, drawn - 1);
             #[cfg(not(target_os = "vita"))]
             let direct = false;
@@ -4003,7 +4184,7 @@ impl Renderer {
                 // Reset vitaGL's view of the state when a raw draw could have preceded
                 // this one. Within a run of the alternate pipeline, every draw uses vitaGL.
                 #[cfg(target_os = "vita")]
-                if way == gxm::Way::Direct && (if light.is_some() { plan.pipeline } else { !skip_fog || plan.pipeline }) {
+                if way == gxm::Way::Direct && (if light.is_some() || folded_full { plan.pipeline } else { !skip_fog || plan.pipeline }) {
                     gxm::vita::uniforms_are_stale();
                     plan.bindings = true;
                     plan.uniforms = true;
@@ -4016,7 +4197,8 @@ impl Renderer {
                     let texture = if world_list::negative("world-list-wrong-texture") && drawn % 11 == 5 { draw.atlas } else { item.texture };
                     #[cfg(not(all(feature="sim_maps_probe",not(target_os="vita"))))]
                     let texture = item.texture;
-                    ctx.apply_bindings_from_slice(&[draw.vertex], draw.index, &[texture, draw.atlas]);
+                    let images = [texture, draw.atlas, draw.extra[0], draw.extra[1]];
+                    ctx.apply_bindings_from_slice(&[draw.vertex], draw.index, &images[..usize::from(draw.images)]);
                     c.applications[2] += 1;
                 }
             }
@@ -4024,8 +4206,10 @@ impl Renderer {
             totals.lap(0, &mut start);
             if !direct && plan.uniforms {
                 let uniforms = &parameters[draw.parameter as usize].uniforms;
-                let traffic = if let Some(id) = light {
-                    world_light.as_mut().unwrap().apply(ctx, uniforms, lights.unwrap().payload(id), true)
+                let traffic = if let Some(pick) = light {
+                    world_light.as_mut().unwrap().apply(ctx, uniforms, lights.unwrap().payload(pick), true)
+                } else if folded_full {
+                    detail_full.as_mut().unwrap().fields.apply(ctx, uniforms.values(), true)
                 } else { field_uniforms[program].apply(ctx, uniforms.values(), true) };
                 c.applications[3] += 1;
                 c.uniform_traffic[0] += u64::from(traffic.calls > 0);
@@ -4063,7 +4247,7 @@ impl Renderer {
                 // The raw route retains one layout for low world. Keep the
                 // alternate program in vitaGL; switching back forces a normal
                 // pipeline apply and a fresh capture before direct draws resume.
-                let capture_legacy = light.is_none() && !skip_fog && way != gxm::Way::Vitagl;
+                let capture_legacy = light.is_none() && !folded_full && !skip_fog && way != gxm::Way::Vitagl;
                 #[cfg(target_os = "vita")]
                 if capture_legacy { gxm::vita::arm(); }
                 #[cfg(not(target_os = "vita"))]
@@ -4087,11 +4271,17 @@ impl Renderer {
                     // A masked draw called nothing, so there is nothing to learn from it.
                     if ran { state.after_vitagl(&capture, item.group as usize, draw.animated, draw.pipeline_class, low, indices as u32, item.uniforms, bits, way); }
                 }
-                if ran && light.is_some() {
+                if let Some(pick) = light.filter(|_| ran) {
                     state.foreign_world_program();
                     count("vita_world_dlight_draws", 1);
+                    if pick.second.is_some() { count("vita_world_dlight_two_light_draws", 1); }
+                    if pick.dropped > 0 { count("vita_world_dlight_tier_loss", pick.dropped as u64); }
                     #[cfg(target_os = "vita")]
                     if way == gxm::Way::Direct && plan.pipeline { count("vita_world_dlight_interop_entries", 1); }
+                }
+                if ran && folded_full {
+                    state.foreign_world_program();
+                    count("vita_world_detail_full_draws", 1);
                 }
             }
             totals.lap(2, &mut start);
@@ -4105,6 +4295,7 @@ impl Renderer {
                 previous_texture = Some(item.texture);
             }
             c.batches += 1;
+            c.detail_draws += u64::from(group.detail.is_some());
             c.triangles += indices as usize / 3;
             #[cfg(target_os = "vita")]
             { c.static_batches += usize::from(draw.static_group); }
@@ -4421,6 +4612,7 @@ impl Drop for Renderer {
             ctx.delete_shader(shader);
         }
         if let Some(program) = self.world_light.take() { program.delete(ctx); }
+        if let Some(program) = self.detail_full.take() { program.delete(ctx); }
         ctx.delete_shader(self.shader);
         ctx.delete_shader(self.sky_shader);
         self.alpha_fill.delete(ctx);
@@ -5059,6 +5251,13 @@ mod tests {
             assert!(new.extra_layer_shaders.starts_with(&old.extra_layer_shaders));
             expected["extra_layer_shaders"] = serde_json::to_value(&new.extra_layer_shaders).unwrap();
             expected["world_farplane_cull"] = true.into();
+            // Wave 4b R3 and R4 (DR-03, DR-09, DR-10): single-pass detail and the retail light
+            // receiver. Host-qualified; device qualification is pending. Both default off, so the
+            // A/B is these two keys.
+            for key in ["world_detail_single_pass", "world_dlight_retail"] {
+                assert!(expected.get(key).is_none(), "{key}");
+                expected[key] = true.into();
+            }
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
         }
     }
@@ -7663,6 +7862,147 @@ mod tests {
         assert_eq!(ranks(&detail, EXTRA_LAYER_CAP), [Some(0), Some(1), Some(2), None, Some(3), None, None, None]);
         assert_eq!(ranks(&Config { max_layers: 1, ..Config::default() }, 1), [Some(0), None, None, None, None, None, None, None]);
     }
+    /// R3 (DR-03): the folded detail against the retail multipass it replaces, on 8-bit inputs.
+    /// Canonical order: the lightmap stage writes `L`, the base filters it to `q(b L)`, the detail
+    /// (`GL_DST_COLOR GL_SRC_COLOR`) doubles it to `q(2 q(b L) D)`. Base, detail, lightmap: `q(b)`,
+    /// `q(2 b D)`, then `q(q(2 b D) L)`. The single pass rounds once, at the end.
+    #[test]
+    fn single_pass_detail_matches_the_multipass_oracle_within_one_step() {
+        let q = |x: f32| (x.clamp(0., 1.) * 255.).round();
+        let byte = |v: u32| v as f32 / 255.;
+        // `DETAIL_RGB` per channel: `rgb` is already `b L` (Gain 1, full lightmap weight).
+        let single = |b: f32, l: f32, d: f32, mode: f32| {
+            let rgb = b * l;
+            if mode < 1.5 { q((2. * rgb * d).clamp(0., 1.)) } else { q((2. * b * d).clamp(0., 1.) * l) }
+        };
+        let canonical = |b: f32, l: f32, d: f32| q(2. * (q(b * l) / 255.) * d);
+        let exception = |b: f32, l: f32, d: f32| q(q(2. * b * d) / 255. * l);
+        let (mut worst, mut differ, mut total, mut wrong_order) = ([0f32; 2], [0usize; 2], 0usize, 0f32);
+        for b in (0..=255).step_by(3) {
+            for l in (0..=255).step_by(3) {
+                for d in 0..=255 {
+                    let (b, l, d) = (byte(b), byte(l), byte(d));
+                    total += 1;
+                    for (i, (oracle, mode)) in [(canonical(b, l, d), 1.), (exception(b, l, d), 2.)].into_iter().enumerate() {
+                        let error = (oracle - single(b, l, d, mode)).abs();
+                        worst[i] = worst[i].max(error);
+                        differ[i] += usize::from(error > 0.);
+                    }
+                    wrong_order = wrong_order.max((exception(b, l, d) - single(b, l, d, 1.)).abs());
+                }
+            }
+        }
+        eprintln!("[dr-03] single pass vs multipass over {total} texel triples: canonical max {} LSB ({} differ), \
+            exception max {} LSB ({} differ); canonical equation on the exception order: max {wrong_order} LSB",
+            worst[0], differ[0], worst[1], differ[1]);
+        assert!(worst[0] <= 1. && worst[1] <= 1., "{worst:?}");
+        // The order matters: where `2 b D` saturates, the canonical equation is far off.
+        assert!(wrong_order > 64., "{wrong_order}");
+        // The shader holds the same two expressions, and an unfolded group (`Alpha.w` 0) is untouched.
+        assert!(shader::DETAIL_RGB.starts_with(" if(Alpha.w>0.5){"));
+        assert!(shader::DETAIL_RGB.contains("rgb=Alpha.w<1.5?clamp(2.0*rgb*detail,0.0,1.0):"));
+        assert!(shader::DETAIL_RGB.contains(":clamp(2.0*diffuse.rgb*Gain.rgb*detail,0.0,1.0)*mix(vec3(1.0),lighting,Surface.y*(1.0-Surface.w));}"));
+    }
+    #[test]
+    fn detail_fold_takes_only_a_plain_detail_stage_after_a_lit_opaque_base() {
+        let on = Config { world_detail_single_pass: true, ..Config::default() };
+        let base = Stage { blend: Blend::Opaque, ..Default::default() };
+        let detail = Stage { blend: Blend::DoubleFilter, detail: true, images: vec!["textures/detail/dt_stone".into()],
+            mods: vec![TcMod::Scale(vec2(4., 4.)), TcMod::Scale(vec2(2., 0.5))], ..Default::default() };
+        let fold = |c: &Config, stages: &[&Stage], lit, before| detail_fold(c, stages, lit, before);
+        assert_eq!(fold(&on, &[&base, &detail], true, false), Some((1, DetailWords { scale: vec2(8., 2.), mode: 1. })));
+        assert_eq!(fold(&on, &[&base, &detail], true, true), Some((1, DetailWords { scale: vec2(8., 2.), mode: 2. })));
+        assert_eq!(fold(&Config::default(), &[&base, &detail], true, false), None, "key off");
+        assert_eq!(fold(&on, &[&base, &detail], false, false), None, "unlit base");
+        assert_eq!(fold(&on, &[&base], true, false), None);
+        assert_eq!(fold(&on, &[&detail, &base], true, false), None, "the detail must follow the base");
+        let cutout = Stage { blend: Blend::Filter, depth_write: true, alpha_test: 2, ..Default::default() };
+        assert!(fold(&on, &[&cutout, &detail], true, false).is_some(), "alpha-tested bases fold into the full program");
+        for (why, stage) in [
+            ("scroll", Stage { mods: vec![TcMod::Scroll(vec2(0.1, 0.))], ..detail.clone() }),
+            ("rgbGen", Stage { constant_rgb: Some(Vec3::ONE), ..detail.clone() }),
+            ("tcGen", Stage { environment: true, ..detail.clone() }),
+            ("animMap", Stage { images: vec!["a".into(), "b".into()], fps: 2., ..detail.clone() }),
+            ("blend", Stage { blend: Blend::Filter, ..detail.clone() }),
+            ("not detail", Stage { detail: false, ..detail.clone() }),
+            ("clamp", Stage { clamp: true, ..detail.clone() }),
+        ] {
+            assert_eq!(fold(&on, &[&base, &stage], true, false), None, "{why}");
+        }
+        assert_eq!(fold(&on, &[&Stage { blend: Blend::Add, ..base.clone() }, &detail], true, false), None, "blended base");
+        // The folded stage takes no rank, so the stages after it keep theirs.
+        let add = Stage { blend: Blend::Add, ..Default::default() };
+        let ranks = |c: &Config, folded| stage_ranks_folded(c, [&base, &detail, &add].into_iter(), 4, folded).collect::<Vec<_>>();
+        let layers = Config { detail_layers: true, ..on.clone() };
+        assert_eq!(ranks(&layers, None), [Some(0), Some(1), Some(2)]);
+        assert_eq!(ranks(&layers, Some(1)), [Some(0), None, Some(1)]);
+        assert_eq!(ranks(&on, None), ranks(&on, Some(1)), "with detail_layers off the stage had no rank already");
+    }
+    /// R3: the folded detail adds no world draw. The retained world draws one group per
+    /// (parameter signature, rank, cell); this rebuilds those keys from the stock BSP and shader
+    /// data with the fold off and on. Under the ship profile the detail stage already had no rank,
+    /// so the key sets must match exactly; with `detail_layers` on, folding removes the detail ranks.
+    #[test]
+    fn stock_single_pass_detail_adds_no_world_draw_on_centipede2_and_funhouse() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        let ship = parse_runtime_config(include_bytes!("../../configs/PL-v13-ship.json")).unwrap().0;
+        assert!(ship.world_detail_single_pass && !ship.detail_layers);
+        type Key = (usize, String, usize, [u32; 3]);
+        let keys = |c: &Config, map: &crate::bsp::Bsp| {
+            let (mut keys, mut folded) = (std::collections::BTreeSet::<Key>::new(), 0);
+            for (model, m) in map.models.iter().enumerate() {
+                for surface in &map.surfaces[m.surfaces.clone()] {
+                    let shader = map.shaders[surface.shader].name.to_ascii_lowercase();
+                    let spec = specs.get(&shader);
+                    if spec.is_some_and(|s| s.hidden || s.sky) || surface.vertex_count == 0 { continue; }
+                    let lightmapped = spec.is_some_and(|s| s.stages.iter().any(|p| p.images.iter().any(|i| i == "$lightmap")));
+                    let mut stages = super::super::world_layer_stages(&shader, spec);
+                    if lightmapped && !spec.is_some_and(|s| s.transparent) && stages[0].blend == Blend::Filter {
+                        stages[0].blend = Blend::Opaque;
+                    }
+                    let lit = !spec.is_some_and(|s| s.unlit) && (lightmapped || !stages[0].identity);
+                    let refs = stages.iter().collect::<Vec<_>>();
+                    let fold = detail_fold(c, &refs, lit, lit && super::super::detail_before_lightmap(spec));
+                    folded += usize::from(fold.is_some());
+                    let vertices = &map.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
+                    let (min, max) = vertices.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| (lo.min(v.position), hi.max(v.position)));
+                    let cell = cell_key(((min + max) * 0.5 / c.cell_size).floor());
+                    let cap = layer_cap(c, std::iter::once(shader.as_str()));
+                    for (index, (stage, rank)) in stages.iter().zip(stage_ranks_folded(c, stages.iter(), cap, fold.map(|f| f.0))).enumerate() {
+                        let Some(rank) = rank else { continue };
+                        let mut signature = format!("{stage:?}|{}", lit && index == 0);
+                        if let Some((at, words)) = fold.filter(|_| index == 0) {
+                            signature += &format!("|detail {:?} {words:?}", stages[at].images);
+                        }
+                        keys.insert((model, signature, rank, cell));
+                    }
+                }
+            }
+            (keys, folded)
+        };
+        for name in ["centipede2", "funhouse"] {
+            let map = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let off = Config { world_detail_single_pass: false, ..ship.clone() };
+            let (before, _) = keys(&off, &map);
+            let (after, folded) = keys(&ship, &map);
+            let layers = |on| Config { detail_layers: true, world_detail_single_pass: on, ..ship.clone() };
+            let (multipass, _) = keys(&layers(false), &map);
+            let (folded_multipass, _) = keys(&layers(true), &map);
+            eprintln!("[dr-03] {name}: world draw keys ship {} -> {} with the fold ({folded} folded surfaces); \
+                detail_layers multipass {} -> {}", before.len(), after.len(), multipass.len(), folded_multipass.len());
+            assert!(folded > 0, "{name} has folded detail surfaces");
+            assert_eq!(after.len(), before.len(), "{name}: the fold adds or removes a world draw");
+            // With `detail_layers` on, the detail stages the fold does not take (after a white
+            // base, or with a moving or generated colour) keep their own draws.
+            let unfolded = folded_multipass.iter().filter(|(_, s, ..)| s.contains("detail: true,")).count();
+            eprintln!("[dr-03] {name}: detail stages left multipass under detail_layers: {unfolded} keys");
+            assert_eq!(folded_multipass.len(), after.len() + unfolded, "{name}: only unfolded detail stages draw more");
+            assert!(multipass.len() > after.len(), "{name}: the multipass detail draws more");
+        }
+        Ok(())
+    }
     #[test]
     fn extra_stages_ship_list_is_the_release_candidate_plus_the_census_shaders() {
         let parse = |bytes: &[u8]| parse_runtime_config(bytes).unwrap().0;
@@ -8029,7 +8369,7 @@ mod tests {
             let projection=Mat4::from_scale(Vec3::splat(0.3));
             let eye=vec3(3.,5.,7.);
             let u=uniforms(&recipe,0.,eye,model,projection,false,Vec2::ONE);
-            let mut p=Parameter {recipe,bits:u.bits(),uniforms:u,generation:1,model:model.to_cols_array().map(f32::to_bits),
+            let mut p=Parameter {recipe,detail:None,bits:u.bits(),uniforms:u,generation:1,model:model.to_cols_array().map(f32::to_bits),
                 time:0,time_uv:dynamic,time_gain:true, list_serial:0, class:0 };
             for time in [-0.,0.3,3.,20.,0.,f32::from_bits(0x7fc00001)] {
                 let expected=uniforms(&p.recipe,time,eye,model,projection,false,Vec2::ONE).bits();

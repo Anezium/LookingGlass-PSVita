@@ -286,5 +286,7 @@
   "load_fast_r2": true,
   "load_fast_r3": true,
   "world_dlight": true,
+  "world_dlight_retail": true,
+  "world_detail_single_pass": true,
   "world_lightmap_mode": "pc_lm"
 }

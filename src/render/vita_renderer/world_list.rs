@@ -29,6 +29,9 @@ pub(super) struct ListDraw {
     pub low: bool,
     pub animated: bool,
     pub static_group: bool,
+    /// Bound images past the first two (R3 detail, R4 lobe), and how many images in all.
+    pub extra: [TextureId; 2],
+    pub images: u8,
 }
 impl ListDraw {
     pub fn new(g: &Group, pipelines: &[Pipeline], low_pipelines: &[Pipeline]) -> Self {
@@ -47,6 +50,8 @@ impl ListDraw {
             low,
             animated: g.recipe.textures.len() > 1 || g.recipe.stage.images.len() > 1,
             static_group: g.recipe.model.is_none() && g.recipe.motion.is_none(),
+            extra: [2, 3].map(|i| g.bindings.images.get(i).copied().unwrap_or(g.bindings.images[0])),
+            images: g.bindings.images.len() as u8,
         }
     }
 }
@@ -56,6 +61,8 @@ pub(super) struct Counts {
     pub low_draws: u64, pub pipeline_changes: u64, pub texture_changes: u64,
     pub applications: [u64; 4], pub uniform_traffic: [u64; 3],
     pub batches: usize, pub triangles: usize, pub static_batches: usize,
+    /// Draws of groups with a folded detail stage (R3).
+    pub detail_draws: u64,
 }
 /// One visible draw of this pass, in submission order.
 #[derive(Clone, Copy)]
@@ -135,6 +142,7 @@ impl WorldList {
         for member in &self.items[start..end] {
             let part = self.draws[member.group as usize];
             assert!(first.vertex == part.vertex && first.index == part.index && first.atlas == part.atlas
+                && first.extra == part.extra && first.images == part.images
                 && first.pipeline == part.pipeline && first.low == part.low
                 && first.pipeline_class == part.pipeline_class && item.texture == member.texture,
                 "adjacent command changed state at group {}", member.group);
@@ -155,6 +163,7 @@ fn adjacent_group(group: &Group) -> bool {
 
 fn adjacent_state(first: ListDraw, item: Item, indices: i32, next: ListDraw, other: Item) -> bool {
     first.vertex == next.vertex && first.index == next.index && first.atlas == next.atlas
+        && first.extra == next.extra && first.images == next.images
         && first.pipeline == next.pipeline && first.low == next.low
         && first.pipeline_class == next.pipeline_class && item.texture == other.texture
         && item.uniforms == other.uniforms && adjacent_ranges(first.base_element, indices, next.base_element, next.indices)
@@ -541,7 +550,7 @@ mod tests {
             motion: None, deform: None, wave_normal: None };
         let u = uniforms(&recipe, 0., Vec3::ZERO, Mat4::IDENTITY,
             Mat4::IDENTITY, false, Vec2::ONE);
-        Parameter { recipe, bits: u.bits(), uniforms: u, generation: 0,
+        Parameter { recipe, detail: None, bits: u.bits(), uniforms: u, generation: 0,
             model: Mat4::IDENTITY.to_cols_array().map(f32::to_bits),
             time: 0_f32.to_bits(), time_uv: false, time_gain: false,
             list_serial: 0, class: 0 }

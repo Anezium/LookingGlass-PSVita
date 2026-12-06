@@ -219,7 +219,12 @@ impl Layout {
 }
 /// What the direct path needs of one program pair.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Program { pub vertex: Layout, pub fragment: Layout, pub diffuse_unit: u32 }
+pub(crate) struct Program {
+    pub vertex: Layout, pub fragment: Layout, pub diffuse_unit: u32,
+    /// The folded detail sampler's unit (R3), when the program has one. A direct draw sets it
+    /// from the group's record as it sets the diffuse unit.
+    pub detail_unit: Option<u32>,
+}
 impl Layout {
     /// Every slot lies inside the buffer, so `write` and `image` stay inside it.
     pub(crate) fn fits(&self) -> bool {
@@ -230,6 +235,7 @@ impl Layout {
 impl Program {
     pub(crate) fn valid(&self) -> bool {
         self.vertex.fits() && self.fragment.fits() && (self.diffuse_unit as usize) < MAX_TEXTURES
+            && self.detail_unit.is_none_or(|unit| (unit as usize) < MAX_TEXTURES && unit != self.diffuse_unit)
     }
 }
 /// `shader::meta()` fields as (name, first word, word count). Pure, so a test can tie it to the struct.
@@ -268,7 +274,7 @@ pub(crate) struct Record { pub texture: usize, pub stream: usize, pub index: usi
 /// What the GXM context holds, as far as this pass knows. All of it is invalid after vitaGL draws,
 /// except what that draw itself set, which `after_vitagl` records.
 #[derive(Default)]
-pub(crate) struct Direct { known: bool, unit: u32, texture: usize, stream: usize, uniforms: Option<(u32, bool)>, streams: u32, primitive: u32, format: u32 }
+pub(crate) struct Direct { known: bool, unit: u32, texture: usize, detail: usize, stream: usize, uniforms: Option<(u32, bool)>, streams: u32, primitive: u32, format: u32 }
 impl Direct {
     /// The last vitaGL draw told nothing usable. The next draw goes through vitaGL as well.
     pub(crate) fn forget(&mut self) { self.known = false; }
@@ -277,6 +283,7 @@ impl Direct {
         self.known = true;
         self.unit = program.diffuse_unit;
         self.texture = capture.textures[program.diffuse_unit as usize];
+        self.detail = program.detail_unit.map_or(0, |unit| capture.textures[unit as usize]);
         self.stream = capture.streams[0];
         self.streams = capture.stream_mask.count_ones();
         self.primitive = capture.primitive;
@@ -286,6 +293,10 @@ impl Direct {
     /// One draw. `class` names the uniform payload. Set only what differs from the context.
     #[inline] pub(crate) fn draw(&mut self, b: &mut impl Backend, record: &Record, count: u32, class: u32, low: bool, program: &Program, bits: &[u32; 143]) {
         if record.texture != self.texture { b.texture(self.unit, record.texture); self.texture = record.texture; }
+        if let Some(unit) = program.detail_unit {
+            let detail = record.textures[unit as usize];
+            if detail != self.detail { b.texture(unit, detail); self.detail = detail; }
+        }
         if record.stream != self.stream {
             for i in 0..self.streams { b.stream(i, record.stream); }
             self.stream = record.stream;
@@ -470,7 +481,8 @@ pub(crate) mod vita {
         });
         let (vertex_layout, fragment_layout) = (build(vertex), build(fragment));
         let diffuse = parameter(fragment, "Diffuse")?;
-        let program = Program { vertex: vertex_layout, fragment: fragment_layout, diffuse_unit: unsafe { sceGxmProgramParameterGetResourceIndex(diffuse) } };
+        let detail_unit = parameter(fragment, "Detail").map(|detail| unsafe { sceGxmProgramParameterGetResourceIndex(detail) });
+        let program = Program { vertex: vertex_layout, fragment: fragment_layout, diffuse_unit: unsafe { sceGxmProgramParameterGetResourceIndex(diffuse) }, detail_unit };
         (typed && program.valid()).then_some(program)
     }
     /// The bytes behind the default buffers vitaGL last set. It may have left one from an earlier
@@ -579,7 +591,7 @@ mod tests {
     fn program() -> Program {
         // One word of padding inside, as a resource index allows, and a field past the middle.
         Program { vertex: Layout { slots: vec![FieldSlot { first: 0, words: 2, offset: 0 }, FieldSlot { first: 142, words: 1, offset: 12 }], size: 16 },
-                  fragment: Layout { slots: vec![FieldSlot { first: 2, words: 1, offset: 4 }], size: 8 }, diffuse_unit: 1 }
+                  fragment: Layout { slots: vec![FieldSlot { first: 2, words: 1, offset: 4 }], size: 8 }, diffuse_unit: 1, detail_unit: None }
     }
     fn record(texture: usize, stream: usize, index: usize) -> Record { Record { texture, stream, index, textures: [99, texture, 0, 0] } }
     fn bits(a: u32) -> [u32; 143] { let mut b = [0; 143]; b[0] = a; b[1] = a + 1; b[2] = a + 2; b[142] = a + 3; b }
@@ -740,6 +752,35 @@ mod tests {
         // Equal class on the other program is a different payload image.
         direct.draw(&mut tape, &record(11, 501, 900), 6, 2, false, &p, &bits(5));
         assert_eq!(tape.calls[0], "reserve 16");
+    }
+    #[test]
+    fn a_detail_program_sets_the_detail_unit_only_when_the_group_changes_it() {
+        // R3: the low program with a third sampler. Unit 2 follows each group's record.
+        let p = Program { detail_unit: Some(2), ..program() };
+        assert!(p.valid());
+        assert!(!Program { detail_unit: Some(1), ..program() }.valid(), "the detail unit is not the diffuse one");
+        assert!(!Program { detail_unit: Some(MAX_TEXTURES as u32), ..program() }.valid());
+        let with = |texture: usize, detail: usize, index: usize| Record { texture, stream: 500, index, textures: [99, texture, detail, 0] };
+        let mut first = capture(10, 500, 600, 12);
+        first.textures[2] = 70;
+        let mut direct = Direct::default();
+        direct.after_vitagl(&first, &p, 1, true);
+        let mut tape = Tape::default();
+        direct.draw(&mut tape, &with(10, 70, 600), 12, 1, true, &p, &bits(1));
+        assert_eq!(tape.calls, ["draw 3 4 600 12 12"], "the detail vitaGL bound is known");
+        tape.calls.clear();
+        direct.draw(&mut tape, &with(10, 71, 700), 6, 1, true, &p, &bits(1));
+        assert_eq!(tape.calls, ["texture 2 71", "draw 3 4 700 6 6"]);
+        tape.calls.clear();
+        direct.draw(&mut tape, &with(11, 71, 800), 6, 1, true, &p, &bits(1));
+        assert_eq!(tape.calls, ["texture 1 11", "draw 3 4 800 6 6"]);
+        tape.calls.clear();
+        // Without a detail unit the third texture is never set, as before.
+        let plain = program();
+        let mut direct = Direct::default();
+        direct.after_vitagl(&first, &plain, 1, true);
+        direct.draw(&mut tape, &with(10, 72, 900), 6, 1, true, &plain, &bits(1));
+        assert_eq!(tape.calls, ["draw 3 4 900 6 6"]);
     }
     #[test]
     fn a_vitagl_draw_resets_what_the_direct_path_assumes() {
