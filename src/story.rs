@@ -50,6 +50,9 @@ pub(crate) fn decode_localized_text(bytes: &[u8], legacy: LegacyTextEncoding) ->
             LegacyTextEncoding::Windows1252 => {
                 encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0
             }
+            LegacyTextEncoding::Windows1251 => {
+                encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes).0
+            }
             LegacyTextEncoding::Windows1250 => Cow::Owned(
                 bytes.iter().map(|&byte| {
                     if byte.is_ascii() {
@@ -1524,6 +1527,19 @@ mod tests {
         assert_eq!(decode_localized_text(b"Niet treuzelen: \xeb \xef \xe9", western), "Niet treuzelen: ë ï é");
         assert_eq!(decode_localized_text(b"\xe0 \xe8 \xe9 \xec \xf2 \xf9", western), "à è é ì ò ù");
         assert_eq!(decode_localized_text("\u{feff}Zvědavec è".as_bytes(), central), "Zvědavec è");
+    }
+
+    #[test]
+    fn localized_subtitles_decode_russian_windows_1251() {
+        let cyrillic = LegacyTextEncoding::Windows1251;
+        assert_eq!(decode_localized_text(&[0xC0, 0xEB, 0xE8, 0xF1, 0xE0], cyrillic), "Алиса");
+        assert_eq!(decode_localized_text(b"\xa8\xb8 \xc0\xdf\xe0\xff", cyrillic), "Ёё АЯая");
+        let tlk = b"\"sound/character/test.wav\"\r\r\n\x93\xc0\xeb\xe8\xf1\xe0\x94 \x97 \xea\xee\xf2\x85";
+        assert_eq!(subtitles(tlk, cyrillic)["sound/character/test.wav"], "\"Алиса\" - кот...");
+        // UTF-8 still wins over the legacy code page.
+        assert_eq!(decode_localized_text("Алиса".as_bytes(), cyrillic), "Алиса");
+        // The same bytes under Windows-1252 are Latin-1 letters, the old behaviour.
+        assert_eq!(decode_localized_text(&[0xC0, 0xEB, 0xE8, 0xF1, 0xE0], LegacyTextEncoding::Windows1252), "Àëèñà");
     }
 
     #[test]

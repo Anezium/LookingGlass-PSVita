@@ -64,7 +64,8 @@ pub struct Assets {
     entries: PackIndex,
     pub base: PathBuf,
     content_fingerprint: Option<String>,
-    central_european_pack: Option<usize>,
+    /// The language pack index and its legacy code page, when it is not Windows-1252.
+    legacy_pack: Option<(usize, LegacyTextEncoding)>,
     art_read_cache: Option<ArtReadCache>,
     pub(crate) parsed_load: Option<Box<ParsedLoad>>,
     // One immutable, override-resolved shader library per mounted corpus.
@@ -137,7 +138,7 @@ impl PackLanguage {
     }
 
     fn known_pack(stem: &str) -> Option<(&'static str, LegacyTextEncoding)> {
-        use LegacyTextEncoding::{Windows1250, Windows1252};
+        use LegacyTextEncoding::{Windows1250, Windows1251, Windows1252};
         if stem.starts_with("pak5_dutch") {
             return Some(("Dutch", Windows1252));
         }
@@ -162,7 +163,7 @@ impl PackLanguage {
             "hungarian" | "magyar" | "hun" | "hu" => ("Hungarian", Windows1250),
             "polish" | "polski" | "pl" => ("Polish", Windows1250),
             "portuguese" | "ptbr" | "pt" => ("Portuguese", Windows1252),
-            "russian" | "ru" => ("Russian", Windows1252),
+            "russian" | "ru" => ("Russian", Windows1251),
             "japanese" | "jp" => ("Japanese", Windows1252),
             "slovak" | "slovencina" | "slovenčina" | "sk" => ("Slovak", Windows1250),
             "croatian" | "hrvatski" | "hr" => ("Croatian", Windows1250),
@@ -197,13 +198,12 @@ impl PackLanguage {
         Cow::Owned(if label.is_empty() { original.into() } else { label })
     }
 
-    fn uses_windows_1250(&self) -> bool {
+    /// Code page of the pack's non-UTF-8 text. Unknown packs keep Windows-1252.
+    fn legacy_encoding(&self) -> LegacyTextEncoding {
         match self {
-            Self::Custom(filename) => matches!(
-                Self::known_pack(&filename.stem().to_lowercase()),
-                Some((_, LegacyTextEncoding::Windows1250))
-            ),
-            _ => false,
+            Self::Custom(filename) => Self::known_pack(&filename.stem().to_lowercase())
+                .map_or(LegacyTextEncoding::Windows1252, |(_, encoding)| encoding),
+            _ => LegacyTextEncoding::Windows1252,
         }
     }
 }
@@ -212,6 +212,8 @@ impl PackLanguage {
 pub(crate) enum LegacyTextEncoding {
     Windows1252,
     Windows1250,
+    /// Cyrillic, used by Russian packs.
+    Windows1251,
 }
 
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
@@ -296,9 +298,10 @@ impl Assets {
             bail!("No PK3 archives found in {}", base.display());
         }
         let base_count = paths.len();
-        let central_european_pack = language.as_ref()
-            .filter(|language| language.uses_windows_1250())
-            .map(|_| base_count);
+        let legacy_pack = language.as_ref()
+            .map(PackLanguage::legacy_encoding)
+            .filter(|&encoding| encoding != LegacyTextEncoding::Windows1252)
+            .map(|encoding| (base_count, encoding));
         if let Some(language) = language {
             paths.push(base.join("loc").join(language.filename()));
         }
@@ -338,7 +341,7 @@ impl Assets {
             entries,
             base: base.to_path_buf(),
             content_fingerprint,
-            central_european_pack,
+            legacy_pack,
             art_read_cache: None,
             parsed_load: None,
             material_specs: None,
@@ -353,12 +356,10 @@ impl Assets {
     }
     /// A partial translation must not change the decoding of entries inherited from the base.
     pub(crate) fn text_encoding(&self, name: &str) -> LegacyTextEncoding {
-        if self.central_european_pack.is_some_and(|pack| {
-            self.entries.get(&normalize(name)).is_some_and(|entry| entry.0 == pack)
-        }) {
-            LegacyTextEncoding::Windows1250
-        } else {
-            LegacyTextEncoding::Windows1252
+        match self.legacy_pack {
+            Some((pack, encoding))
+                if self.entries.get(&normalize(name)).is_some_and(|entry| entry.0 == pack) => encoding,
+            _ => LegacyTextEncoding::Windows1252,
         }
     }
     pub(crate) fn entry_size(&self, name: &str) -> Option<u64> {
@@ -753,6 +754,7 @@ mod tests {
             ("custom_pack.pk3", &b"\"sound/character/test.wav\"\nA custom line"[..]),
             ("czech.pk3", &b"\"sound/character/test.wav\"\r\r\nZn\xe1m\xe1 tv\xe1\xf8"[..]),
             ("Extra.PK3", &b"\"sound/character/test.wav\"\nMixed-case extension"[..]),
+            ("russian.pk3", &b"\"sound/character/test.wav\"\n\xc0\xeb\xe8\xf1\xe0 \xa8\xb8"[..]),
         ] {
             pack(&loc.join(filename), &[(SHARED, tlk)])?;
         }
@@ -763,6 +765,7 @@ mod tests {
             ("Extra.PK3", "Mixed-case extension"),
             ("pak5_dutch2.pk3", "Niet treuzelen: ë"),
             ("pak5_italiano.pk3", "è ì ù"),
+            ("russian.pk3", "Алиса Ёё"),
         ];
         let available = Assets::available_languages(base);
         assert_eq!(available.iter().map(PackLanguage::filename).collect::<Vec<_>>(),
@@ -770,6 +773,7 @@ mod tests {
         for (language, (_, line)) in available.into_iter().zip(expected) {
             let mut assets = Assets::open_configured(base, false, false, Some(language))?;
             assert_eq!(read_subtitles(&mut assets, SHARED)?[LINE], line);
+            // Entries inherited from the base keep Windows-1252, even under a Russian pack.
             assert_eq!(read_subtitles(&mut assets, "DIALOG/BASE_ONLY.TLK")?[LINE], "marì");
             assert_eq!(assets.fingerprint()?, identity);
         }
@@ -803,8 +807,13 @@ mod tests {
                 let filename: PackFilename = format!("{}.PK3", stem.to_uppercase()).try_into().unwrap();
                 let language = PackLanguage::Custom(filename.clone());
                 assert_eq!(PackLanguage::label_for_filename(&filename), expected);
-                assert_eq!(language.uses_windows_1250(), matches!(expected,
-                    "Czech" | "Hungarian" | "Polish" | "Slovak" | "Croatian" | "Slovenian" | "Romanian"));
+                let central = matches!(expected,
+                    "Czech" | "Hungarian" | "Polish" | "Slovak" | "Croatian" | "Slovenian" | "Romanian");
+                assert_eq!(language.legacy_encoding(), match expected {
+                    "Russian" => LegacyTextEncoding::Windows1251,
+                    _ if central => LegacyTextEncoding::Windows1250,
+                    _ => LegacyTextEncoding::Windows1252,
+                }, "{stem}");
             }
         }
         let filename = "PaK5_CUSTOM-pack.pk3".to_owned().try_into().unwrap();

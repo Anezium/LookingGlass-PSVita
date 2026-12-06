@@ -54,6 +54,10 @@ pub(crate) struct FontMetrics {
     indices: Vec<i32>,
     glyphs: Vec<Rect>,
     height: f32,
+    /// Set for a font that a Windows-1251 (Russian) language pack ships. Its 256-entry table
+    /// is then indexed by Windows-1251 byte: each high entry maps the character that byte
+    /// decodes to, sorted for lookup. Empty for retail fonts, which are Latin-1 indexed.
+    cp1251_slots: Vec<(char, u8)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FontFace {
@@ -110,9 +114,16 @@ impl FontMetrics {
                 .all(|&i| i == -1 || (i >= 0 && (i as usize) < glyphs.len())),
             "Invalid glyph reference"
         );
+        let path = format!("fonts/{name}.ritualfont");
+        let cp1251_slots = if assets.text_encoding(&path) == crate::assets::LegacyTextEncoding::Windows1251 {
+            cp1251_slots()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             indices,
             glyphs,
+            cp1251_slots,
             height: tokens
                 .get(2)
                 .context("Font height")?
@@ -123,12 +134,22 @@ impl FontMetrics {
     pub(crate) fn strip_high_placeholders(&mut self) {
         // Asrafel's 128..256 atlas entries are hollow notdef boxes; clear them so
         // non-ASCII characters fall back to courier-14's real Latin-1 glyphs.
+        // A Windows-1251 font from a Russian pack is assumed to draw real letters there.
+        if !self.cp1251_slots.is_empty() {
+            return;
+        }
         for index in &mut self.indices[128..] {
             *index = -1;
         }
     }
     pub(crate) fn glyph(&self, c: char) -> Option<Rect> {
-        let i = *self.indices.get(c as usize)?;
+        let slot = if self.cp1251_slots.is_empty() || c.is_ascii() {
+            c as usize
+        } else {
+            let found = self.cp1251_slots.binary_search_by_key(&c, |&(c, _)| c).ok()?;
+            usize::from(self.cp1251_slots[found].1)
+        };
+        let i = *self.indices.get(slot)?;
         (i >= 0).then(|| self.glyphs[i as usize])
     }
 
@@ -152,6 +173,20 @@ impl FontMetrics {
         }
         None
     }
+}
+
+/// Windows-1251 bytes 0x80..=0xff paired with the character each decodes to, sorted by
+/// character. The unassigned byte 0x98 decodes to the C1 control U+0098, as on the web.
+fn cp1251_slots() -> Vec<(char, u8)> {
+    let mut slots: Vec<(char, u8)> = (0x80..=0xff_u8)
+        .filter_map(|byte| {
+            let bytes = [byte];
+            let c = encoding_rs::WINDOWS_1251.decode_without_bom_handling(&bytes).0.chars().next()?;
+            Some((c, byte))
+        })
+        .collect();
+    slots.sort_unstable();
+    slots
 }
 
 fn approximate_glyph(c: char) -> Option<char> {
@@ -530,6 +565,47 @@ fn nine(t: &Texture2D, r: Rect, b: f32) {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn synthetic_font(cp1251: bool) -> FontMetrics {
+        // Glyph i sits at x = i, so a resolved rectangle names its table slot.
+        FontMetrics {
+            indices: (0..256).collect(),
+            glyphs: (0..256).map(|i| Rect::new(i as f32, 0., 8., 12.)).collect(),
+            height: 12.,
+            cp1251_slots: if cp1251 { cp1251_slots() } else { Vec::new() },
+        }
+    }
+
+    #[test]
+    fn cp1251_pack_fonts_index_cyrillic_by_code_page_byte() {
+        let slots = cp1251_slots();
+        assert_eq!(slots.len(), 128);
+        let font = synthetic_font(true);
+        let slot = |c| font.glyph(c).map(|r| r.x as u32);
+        for (i, c) in ('А'..='я').enumerate() {
+            assert_eq!(slot(c), Some(0xc0 + i as u32), "{c:?}");
+        }
+        assert_eq!((slot('Ё'), slot('ё')), (Some(0xa8), Some(0xb8)));
+        assert_eq!((slot('…'), slot('A'), slot('«')), (Some(0x85), Some(0x41), Some(0xab)));
+        // Latin-1 letters whose byte holds a Cyrillic letter are not drawn from it.
+        assert_eq!(slot('À'), None);
+        let mut menu = synthetic_font(true);
+        menu.strip_high_placeholders();
+        assert_eq!(menu.glyph('Ж').map(|r| r.x as u32), Some(0xc6));
+    }
+
+    #[test]
+    fn latin1_fonts_do_not_draw_cyrillic_from_latin_slots() {
+        // Retail fonts have a Latin-1 indexed table, so Cyrillic text from a pack without
+        // its own fonts falls back to '?', never to an unrelated Latin-1 letter.
+        let font = synthetic_font(false);
+        let question = font.resolve_glyph(None, '?');
+        for c in "АлисаЖЁё".chars() {
+            assert_eq!(font.glyph(c), None, "{c:?}");
+            assert_eq!(font.resolve_glyph(None, c), question, "{c:?}");
+        }
+        assert_eq!(font.glyph('À').map(|r| r.x as u32), Some(0xc0));
+    }
 
     #[test]
     fn retail_fonts_keep_exact_latin1_and_cover_central_european_letters() -> Result<()> {
