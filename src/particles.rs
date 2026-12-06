@@ -2130,6 +2130,24 @@ impl Attached {
             e.spec.size.high *= factor;
         }
     }
+    /// The original's sprite size law for this instance: a billboard as wide as
+    /// its image times the TIKI `scale`, with a compounding `scalerate`
+    /// (`a381eca6`, `9a64065e`). `widths` holds each emitter's image width, in
+    /// emitter order; a missing width keeps the 64-unit baseline.
+    pub(crate) fn retail_sprite_size(&mut self, widths: &[Option<f32>]) {
+        self.persisted_spec_changed();
+        let emitters = self.steam.sim.emitters.iter_mut().zip(&mut self.steam.art.emitters);
+        for ((e, visual), width) in emitters.zip(widths) {
+            let factor = width.map_or(1., |w| w / 64.);
+            e.spec.size.low *= factor;
+            e.spec.size.high *= factor;
+            visual.spec.growth_compounds = true;
+        }
+    }
+    /// Each emitter's first image width, for `retail_sprite_size`.
+    pub(crate) fn sprite_widths(&self) -> Vec<Option<f32>> {
+        self.steam.art.emitters.iter().map(|v| v.textures.first().map(Texture2D::width)).collect()
+    }
     /// Attenuate this instance without changing shared materials or other effects.
     pub(crate) fn attenuate(&mut self, opacity: f32) {
         self.persisted_spec_changed();
@@ -2626,6 +2644,20 @@ pub(crate) mod tests {
         spec.growth_compounds = true;
         assert!((spec.grown(8., 5.) - 8. * 0.5f32.exp()).abs() < 1e-5);
     }
+    #[test]
+    fn retail_sprite_size_scales_by_image_width_and_compounds_growth() {
+        let mut a = attached_fixture(2);
+        for (e, v) in a.steam.sim.emitters.iter_mut().zip(&mut a.steam.art.emitters) {
+            e.spec.size = Range { low: 160., high: 160. };
+            v.spec.growth = 1.5;
+        }
+        a.retail_sprite_size(&[Some(16.), None]);
+        let (sim, art) = (&a.steam.sim.emitters, &a.steam.art.emitters);
+        assert_eq!((sim[0].spec.size.low, sim[0].spec.size.high), (40., 40.), "a 16-pixel image is a quarter of 64");
+        assert_eq!(sim[1].spec.size.high, 160., "no width keeps the 64-unit baseline");
+        assert!(art.iter().all(|v| v.spec.growth_compounds));
+        assert!((art[0].spec.grown(40., 1.) - 40. * 1.5f32.exp()).abs() < 1e-3);
+    }
     #[cfg(feature="vita_renderer")]
     pub(crate) fn census_quad_fixture(attached:&mut Attached) {
         // CPU producer entry used by prepare_quads, no retained renderer/GL.
@@ -3107,6 +3139,27 @@ pub(crate) mod tests {
             4. * radius * radius
         });
         (a.steam.sim.puffs.len(), area.sum())
+    }
+    /// Each emitter's image name, for tests that size sprites without textures.
+    pub(crate) fn sprite_images(a: &Attached) -> Vec<String> {
+        a.steam.sim.emitters.iter().map(|e| e.spec.image.clone()).collect()
+    }
+    /// Screen fill of the sampled quads in full-screen equivalents. The effect
+    /// sits at the origin with +X toward a camera `distance` away, looking down
+    /// -X with the 90-degree gameplay field of view on a 768 x 436 target. A quad
+    /// counts the pixels of its axis-aligned square clipped to the screen; a
+    /// centre within 4 units of the eye or behind it counts nothing.
+    pub(crate) fn screens(a: &Attached, distance: f32) -> f32 {
+        let (w, h) = (768_f32, 436_f32);
+        let focal = w / 2.;
+        a.steam.sim.puffs.iter().map(|p| {
+            let radius = a.steam.art.emitters[p.emitter].spec.grown(p.size, p.age);
+            let depth = distance - p.position.x;
+            if depth < 4. { return 0.; }
+            let (x, y, half) = (-p.position.y / depth * focal, p.position.z / depth * focal, radius / depth * focal);
+            let span = |c: f32, edge: f32| ((c + half).min(edge) - (c - half).max(-edge)).max(0.);
+            span(x, w / 2.) * span(y, h / 2.) / (w * h)
+        }).sum()
     }
     pub(crate) fn pickup_fixture(burst: bool) -> Attached {
         let mut a = attached_fixture(if burst { 1 } else { 3 });
