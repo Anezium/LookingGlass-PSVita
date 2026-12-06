@@ -7985,12 +7985,8 @@ mod tests {
                     let shader = map.shaders[surface.shader].name.to_ascii_lowercase();
                     let spec = specs.get(&shader);
                     if spec.is_some_and(|s| s.hidden || s.sky) || surface.vertex_count == 0 { continue; }
-                    let lightmapped = spec.is_some_and(|s| s.stages.iter().any(|p| p.images.iter().any(|i| i == "$lightmap")));
-                    let mut stages = super::super::world_layer_stages(&shader, spec);
-                    if lightmapped && !spec.is_some_and(|s| s.transparent) && stages[0].blend == Blend::Filter {
-                        stages[0].blend = Blend::Opaque;
-                    }
-                    let lit = !spec.is_some_and(|s| s.unlit) && (lightmapped || !stages[0].identity);
+                    let (stages, lits): (Vec<_>, Vec<_>) = super::super::world_layer_plan(&shader, spec).into_iter().unzip();
+                    let lit = lits[0];
                     let refs = stages.iter().collect::<Vec<_>>();
                     let fold = detail_fold(c, &refs, lit, lit && super::super::detail_before_lightmap(spec));
                     folded += usize::from(fold.is_some());
@@ -8000,7 +7996,7 @@ mod tests {
                     let cap = layer_cap(c, std::iter::once(shader.as_str()));
                     for (index, (stage, rank)) in stages.iter().zip(stage_ranks_folded(c, stages.iter(), cap, fold.map(|f| f.0))).enumerate() {
                         let Some(rank) = rank else { continue };
-                        let mut signature = format!("{stage:?}|{}", lit && index == 0);
+                        let mut signature = format!("{stage:?}|{}", lits[index]);
                         if let Some((at, words)) = fold.filter(|_| index == 0) {
                             signature += &format!("|detail {:?} {words:?}", stages[at].images);
                         }

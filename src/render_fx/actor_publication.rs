@@ -94,8 +94,10 @@ fn deferred_passes(
                 v.color[3] = (255. * 1. * stage.opacity(n, (camera - v.position).normalize_or_zero(), v.color[3])) as u8;
             }
         }
-        out.push(super::pass_at(mesh, stage, true, !stage.identity, appearance, time)
-            .expect("deferred layers require retained material-free submission"));
+        let mut pass = super::pass_at(mesh, stage, true, !stage.model_unlit(), appearance, time)
+            .expect("deferred layers require retained material-free submission");
+        pass.unlit_white = stage.model_unlit();
+        out.push(pass);
     }
 }
 
@@ -111,7 +113,8 @@ pub(super) fn recycle_deferred(groups: &mut [Group], limit: usize) {
             if scratch.buffers.len() == LayerScratch::MAX_BUFFERS { break; }
             for p in &mut group.passes {
                 if p.model && !p.effect && p.geometry.is_none() && p.gpu_skin.is_none()
-                    && p.mesh.surface.as_ref().is_some_and(|s| s.layers.iter().take(limit).any(|l| !actor_cache::simple(&l.stage))) {
+                    && p.mesh.surface.as_ref().is_some_and(|s| s.layers.iter().take(limit + usize::from(s.extra_actor_layer))
+                        .any(|l| !actor_cache::simple(&l.stage))) {
                     scratch.recycle(p);
                 }
             }
@@ -784,7 +787,7 @@ pub(crate) fn charge_culled(skeleton:&Skeleton,meshes:&[Option<Mesh>]) {
 /// single synthesized pass of a mesh whose surface is not registered. The direct recipe,
 /// the deferred placeholder and the serial fallback all submit the same capped count.
 fn culled_layers(mesh:&Mesh)->usize {
-    culled_surface(mesh).map_or(1,|surface|actor_max_layers(crate::render::vita_renderer::config()).min(surface.layers.len()))
+    culled_surface(mesh).map_or(1,|surface|actor_layer_cap(crate::render::vita_renderer::config(),&surface).min(surface.layers.len()))
 }
 /// The same surface lookup prepare() uses, without its census side effects: a culled body
 /// charges a budget, it does not report eligibility.
@@ -864,7 +867,7 @@ pub(super) fn deferred_accepts(surface:&Surface,limit:usize)->bool {
 #[allow(clippy::too_many_arguments)]
 fn prepare_deferred(mesh:&Mesh,cpu:Arc<SkinSurface>,unchanged:bool,instance:u64,key:Key,surface:Rc<Surface>,time:f32,appearance:Appearance)->Option<(usize,PublicationMode)> {
     let c=crate::render::vita_renderer::config();
-    let cap=super::actor_max_layers(c);
+    let cap=super::actor_layer_cap(c,&surface);
     let limit=cap.min(surface.layers.len());
     if !deferred_accepts(&surface,limit) {return None;}
     // The fallback's `fast` must hold, so pass_at takes its material-free branch, which
@@ -1018,7 +1021,7 @@ fn note_eligibility(surface: &Rc<Surface>) {
 /// Stage flags and the uniform/mixed class for one actor surface. Host inventory and tests
 /// both use this; it does not allocate a bank or submit a layer.
 pub(crate) fn eligibility_record(surface: &Surface) -> serde_json::Value {
-    let limit = super::actor_max_layers(crate::render::vita_renderer::config()).min(surface.layers.len());
+    let limit = super::actor_layer_cap(crate::render::vita_renderer::config(), surface).min(surface.layers.len());
     let layers: Vec<_> = surface.layers.iter().map(|layer| {
         let stage = &layer.stage;
         serde_json::json!({
@@ -1525,7 +1528,7 @@ mod tests {
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None}),material:None,lit:false,clamp:false,cutout:0.,
-            cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.}
+            cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.,unlit_white:false}
     }
     /// The thread-local frame path of prepare() after its texture/recipe checks.
     fn publish(mesh:&Mesh,cpu:&Arc<SkinSurface>,key:Key)->Option<usize> {

@@ -262,7 +262,7 @@ mod tests {
             mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
                 vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2], texture: None }),
             material: None, lit: true, clamp: false, cutout: 4., cutout_reference: 0.5, gain: Vec4::ONE,
-            fog: 0., model: true, appearance: Default::default(), filter_fade: 0.,
+            fog: 0., model: true, appearance: Default::default(), filter_fade: 0., unlit_white: false,
         }
     }
     /// The payload words `uniforms` writes for `p`, without a retained frame.
@@ -370,7 +370,7 @@ mod tests {
             " float alpha=diffuse.a*Gain.a*color.a;",
             " vec3 lighting=FxModel>0.5?color.rgb:max(color.rgb,vec3(0.18));",
             " vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;",
-            " if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;",
+            " if(FxModel>0.5&&FxModel<1.5&&Lit<0.5)rgb*=color.rgb;",
             fog_call, " gl_FragColor=vec4(rgb,alpha);", "// FOG",
         ] {
             for source in [&lean, &opaque] { assert_eq!(source.lines().filter(|l| *l == kept).count(), 1, "{kept}"); }

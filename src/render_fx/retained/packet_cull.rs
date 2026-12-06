@@ -174,7 +174,7 @@ mod tests {
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:points.iter().map(|p| Vertex::new(p.x,p.y,p.z,0.,0.,WHITE)).collect(),indices:Vec::new(),texture:None}),
             material:None,lit:false,clamp:false,cutout:0.,cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,
-            appearance:super::super::super::Appearance::default(),filter_fade:0.}
+            appearance:super::super::super::Appearance::default(),filter_fade:0.,unlit_white:false}
     }
     #[test]
     fn outcode_names_planes_and_keeps_points_on_a_plane_inside() {
@@ -223,7 +223,7 @@ mod tests {
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None}),material:None,lit:false,clamp:false,cutout:0.,
-            cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:super::super::super::Appearance::default(),filter_fade:0.};
+            cutout_reference:0.,gain:Vec4::ONE,fog:0.,model:true,appearance:super::super::super::Appearance::default(),filter_fade:0.,unlit_white:false};
         pass.geometry = Some(std::rc::Rc::new(super::super::super::prepared::Geometry {
             mesh: quad(5.), version: g.version, valid: true,
         }));

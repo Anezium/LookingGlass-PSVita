@@ -30,6 +30,8 @@ pub mod imp_check;
 mod imp_spawns;
 mod magma_art;
 mod magma_check;
+#[cfg(test)]
+mod magma_geometry_tests;
 mod route_threats;
 mod lights;
 mod resident;

@@ -28,7 +28,7 @@ pub(super) fn recycle_empty(passes:&mut Vec<Pass>) {
 
 #[derive(Clone,Copy)]
 struct LayerState {
-    blend:usize, equal:bool, lit:bool, clamp:bool, cutout:f32, reference:f32,
+    blend:usize, equal:bool, lit:bool, unlit_white:bool, clamp:bool, cutout:f32, reference:f32,
     gain:Vec4, fog:f32, frame:usize, vertex_alpha:bool, dynamic:bool,
 }
 pub(super) struct State { layers:Vec<LayerState>, time:u32, geometry:[prepared::Cache;2] }
@@ -41,13 +41,13 @@ pub(super) fn simple(s:&Stage)->bool {
 }
 fn state(s:&Stage,t:f32)->LayerState {
     LayerState {blend:crate::render::blend_index(s.blend),equal:s.depth_equal,
-        lit:!s.identity,clamp:s.clamp,cutout:s.alpha_test as f32,reference:s.alpha_reference,
+        lit:!s.model_unlit(),unlit_white:s.model_unlit(),clamp:s.clamp,cutout:s.alpha_test as f32,reference:s.alpha_reference,
         gain:gain(s,t),fog:fog(s.blend),frame:s.frame(t),vertex_alpha:s.vertex_alpha,
         dynamic:s.rgb.is_some()||s.alpha.is_some()||s.images.len()>1}
 }
 pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appearance,producer:Option<&actor_vertices::Publication<'_>>,unchanged:bool)->Option<Vec<Pass>> {
     let c=crate::render::vita_renderer::config();
-    let limit=super::actor_max_layers(c).min(surface.layers.len());
+    let limit=super::actor_layer_cap(c,surface).min(surface.layers.len());
     if !surface.layers.iter().take(limit).all(|l|simple(&l.stage)){return None;}
     if surface.layers.len()>limit {retained::count("vita_fx_dropped_layers",(surface.layers.len()-limit) as u64);}
     let mut actors=surface.actors.borrow_mut();
@@ -105,7 +105,7 @@ pub(super) fn prepare(surface:&Rc<Surface>,mesh:&Mesh,time:f32,appearance:Appear
             world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: l.upload_identities.get(p.frame).copied().flatten(), surface: Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:layer_texture(l, p.frame)}),
             material:None,lit:p.lit,clamp:p.clamp,cutout:p.cutout,cutout_reference:p.reference,
-            gain:p.gain,fog:p.fog,model:true,appearance,filter_fade:0.});
+            gain:p.gain,fog:p.fog,model:true,appearance,filter_fade:0.,unlit_white:p.unlit_white});
     }
     #[cfg(target_os="vita")]
     crate::frame_profile::counts(&[
@@ -141,7 +141,7 @@ mod tests {
 /// Capture game-thread material/texture handles before dispatch. No geometry is read
 /// until collection replaces the empty recipe with its owned immutable publication.
 pub(super) fn recipe(surface:&Rc<Surface>,time:f32,appearance:Appearance)->Option<(Vec<Pass>,bool)> {
-    let limit=super::actor_max_layers(crate::render::vita_renderer::config()).min(surface.layers.len());
+    let limit=super::actor_layer_cap(crate::render::vita_renderer::config(),surface).min(surface.layers.len());
     let layers=&surface.layers[..limit];
     let alpha=layers.first().or_else(||{crate::phase_census::rejection(3);None})?.stage.vertex_alpha;
     if !layers.iter().all(|l|simple(&l.stage)&&l.stage.vertex_alpha==alpha) {
@@ -159,7 +159,7 @@ pub(super) fn recipe(surface:&Rc<Surface>,time:f32,appearance:Appearance)->Optio
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: l.upload_identities.get(p.frame).copied().flatten(), surface: Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:layer_texture(l, p.frame)}),
             material:None,lit:p.lit,clamp:p.clamp,cutout:p.cutout,cutout_reference:p.reference,
-            gain:p.gain,fog:p.fog,model:true,appearance,filter_fade:0.});
+            gain:p.gain,fog:p.fog,model:true,appearance,filter_fade:0.,unlit_white:p.unlit_white});
     }
     Some((passes,alpha))
 }

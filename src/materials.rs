@@ -154,6 +154,12 @@ pub struct Stage {
     pub alpha: Option<Wave>,
     pub constant_alpha: Option<f32>,
     pub identity: bool,
+    /// The stage names no recognised `rgbGen`. The retail stage parser (`0x483040`, closing
+    /// brace at `0x484264`) then picks `identity` when the stage maps `$lightmap` or its source
+    /// blend factor is set and is neither `GL_ONE` nor `GL_SRC_ALPHA`, and `identityLighting`
+    /// otherwise. Neither is diffuse lighting: only an implicit shader built without a script
+    /// gets `lightingDiffuse` (`0x486ae9`).
+    pub rgb_default: bool,
     pub detail: bool,
     pub unsupported: bool,
     pub environment: bool,
@@ -204,6 +210,12 @@ pub fn sort_value(word: &str) -> Option<f32> {
     })
 }
 impl Stage {
+    /// Whether a model or actor pass draws this stage without the diffuse light: an explicit
+    /// `rgbGen identity` or `identityLighting`, or no `rgbGen` at all (`rgb_default`). Retail
+    /// fills these with a constant colour, so the texture shows at full brightness.
+    pub fn model_unlit(&self) -> bool {
+        self.identity || self.rgb_default
+    }
     pub fn view_uv(&self, uv: Vec2, position: Vec3, normal: Vec3, eye: Vec3, time: f32) -> Vec2 {
         let uv = if let Some((s, t)) = self.vector_uv {
             vec2(position.dot(s), position.dot(t))
@@ -356,6 +368,9 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
         if key == "{" {
             depth += 1;
             ensure!(depth <= 2, "Material nesting too deep");
+            if depth == 2 {
+                stage.rgb_default = true;
+            }
             continue;
         }
         if key == "}" {
@@ -493,6 +508,11 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                 }
             }
             "rgbgen" => {
+                // The generators the retail parser accepts; anything else, or a missing
+                // argument, only warns there and leaves the default.
+                stage.rgb_default &= !matches!(arg, "wave" | "colorwave" | "identity" | "identitylighting"
+                    | "global" | "entity" | "fromentity" | "oneminusentity" | "vertex" | "fromclient"
+                    | "exactvertex" | "lightingdiffuse" | "oneminusvertex" | "globalcolor" | "const" | "constant");
                 stage.identity = arg == "identity" || arg == "identitylighting";
                 stage.entity_rgb = arg == "entity";
                 if arg == "wave" {

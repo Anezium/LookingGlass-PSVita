@@ -37,6 +37,8 @@ pub(crate) mod sky_cube;
 mod sky_stats;
 #[cfg(test)]
 mod visibility_tests;
+#[cfg(test)]
+mod late_lightmap_tests;
 pub use sky_face_check::check_school_floor;
 mod water_check;
 pub use water_check::check as check_water;
@@ -85,7 +87,7 @@ void main(){
  vec3 lighting=FxModel>0.5?color.rgb:max(color.rgb,vec3(0.18));
  if(lm.z>0.5&&FxModel<0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));vec2 sampleUV=(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid;lighting=min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0);}
  vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;
- if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;
+ if(FxModel>0.5&&FxModel<1.5&&Lit<0.5)rgb*=color.rgb;
  rgb+=diffuse.rgb*dynamicLight(worldPosition)*Gain.rgb;
  if(FxAppearance.z>1.5)rgb=mix(rgb,rgb*vec3(0.65,1.15,0.7),0.6);else if(FxAppearance.z>0.5)rgb=mix(rgb,rgb*vec3(1.3,0.55,0.4),0.6);
  // Multiplicative actor layers fade toward their neutral blend colour.
@@ -148,7 +150,7 @@ void main(){
  vec4 diffuse=texture2D(Texture,uv);
  float alpha=diffuse.a*Gain.a*color.a;
  vec3 rgb=diffuse.rgb*Gain.rgb;
- if(FxModel>0.5)rgb*=color.rgb;
+ if(FxModel>0.5&&FxModel<1.5)rgb*=color.rgb;
  if(FogMode>3.5){
   float visible=fogged(vec3(1.0),1.0).r;
   rgb=mix(vec3(1.0),rgb,visible);alpha*=visible;
@@ -771,24 +773,11 @@ fn load_layers(
     missing: &mut Vec<String>,
     prep: Option<&mut texture_prep::Prep>,
 ) -> Result<Vec<Layer>> {
-    let lightmapped = spec.is_some_and(|s| {
-        s.stages
-            .iter()
-            .any(|p| p.images.iter().any(|i| i == "$lightmap"))
-    });
-    let stages = world_layer_stages(name, spec);
     let mipmaps = !spec.is_some_and(|s| s.nomipmaps);
     let fog = stage_fog(spec);
     let mut prep = prep;
     let mut layers = Vec::new();
-    for (index, mut stage) in stages.into_iter().enumerate() {
-        if index == 0
-            && lightmapped
-            && !spec.is_some_and(|s| s.transparent)
-            && stage.blend == Blend::Filter
-        {
-            stage.blend = Blend::Opaque;
-        }
+    for (index, (mut stage, lit)) in world_layer_plan(name, spec).into_iter().enumerate() {
         let mut textures = Vec::new();
         for image in &stage.images {
             if image == "$whiteimage" || image == "*white" {
@@ -829,7 +818,6 @@ fn load_layers(
             };
             textures.push(tex);
         }
-        let lit = index == 0 && !spec.is_some_and(|s| s.unlit) && (lightmapped || !stage.identity);
         stage.fog = fog(&stage);
         layers.push(Layer {
             detail_before_lightmap: lit && detail_before_lightmap(spec),
@@ -862,6 +850,55 @@ fn stage_fog(spec: Option<&texture::MaterialSpec>) -> impl Fn(&Stage) -> crate::
         Blend::Add | Blend::AlphaAdd | Blend::Factors(0, 3) => StageFog::Fade,
         _ => StageFog::Blend,
     }
+}
+/// The world layers of one shader, as `load_layers` draws them, and whether each multiplies
+/// its colour by the lightmap.
+pub(crate) fn world_layer_plan(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<(Stage, bool)> {
+    let lightmapped = spec.is_some_and(|s| {
+        s.stages
+            .iter()
+            .any(|p| p.images.iter().any(|i| i == "$lightmap"))
+    });
+    let late_lightmap = late_lightmap_layers(spec);
+    world_layer_stages(name, spec).into_iter().enumerate().map(|(index, mut stage)| {
+        if index == 0
+            && lightmapped
+            && !spec.is_some_and(|s| s.transparent)
+            && stage.blend == Blend::Filter
+        {
+            stage.blend = Blend::Opaque;
+        }
+        let lit = world_layer_lit(spec, index, &stage, lightmapped, late_lightmap);
+        (stage, lit)
+    }).collect()
+}
+/// The number of world layers authored before a late `$lightmap` stage: one that is not the first
+/// stage and multiplies the destination (`GL_DST_COLOR GL_ZERO`). Retail draws those layers, then
+/// multiplies everything they wrote by the lightmap (`flehblobber`, `q_hearts2_1`).
+fn late_lightmap_layers(spec: Option<&texture::MaterialSpec>) -> Option<usize> {
+    let spec = spec?;
+    let at = spec.stages.iter().position(|s| s.images.iter().any(|i| i == "$lightmap"))?;
+    (at > 0 && spec.stages[at].blend == Blend::Filter).then(|| {
+        spec.stages[..at].iter().filter(|s| !s.unsupported && !s.images.iter().any(|i| i == "$lightmap")).count()
+    })
+}
+/// Whether world layer `index` multiplies its own colour by the lightmap. The first layer of a
+/// lightmapped shader always does. Before a late lightmap (see `late_lightmap_layers`) every layer
+/// whose blend writes its own colour does too, since the product distributes over them:
+/// `(d (1 - a) + s a) L = d L (1 - a) + s L a` and `(d + s) L = d L + s L`. A `Filter` or
+/// `DoubleFilter` layer scales a destination that already carries `L`, so it stays unlit; that
+/// keeps the base, detail, lightmap order (`detail_before_lightmap`, DR-03) as it was.
+fn world_layer_lit(
+    spec: Option<&texture::MaterialSpec>, index: usize, stage: &Stage, lightmapped: bool, late_lightmap: Option<usize>,
+) -> bool {
+    if spec.is_some_and(|s| s.unlit) {
+        return false;
+    }
+    if index == 0 {
+        return lightmapped || !stage.identity;
+    }
+    late_lightmap.is_some_and(|n| index < n)
+        && matches!(stage.blend, Blend::Opaque | Blend::Alpha | Blend::Add | Blend::AlphaAdd)
 }
 /// Whether the authored stage order puts the first `detail` stage before the `$lightmap` stage.
 /// 231 of the 145,851 stock detail surfaces do (base, detail, lightmap: `rib_cage01`,

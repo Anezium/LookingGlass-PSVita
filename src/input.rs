@@ -717,6 +717,13 @@ impl Input {
         self.running_with(prefs, shift, Preferences::vita_emulation())
     }
     fn running_with(&self, prefs: &Preferences, shift: bool, handheld: bool) -> bool {
+        // The Vita preset leaves "Run / walk" unbound (L is the alternate attack), so the stick
+        // alone sets the gait there: a gentle push walks and a full one runs, or any push runs
+        // with Always run on. A rebound action keeps the modifier rule below.
+        let run_row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift");
+        if handheld && run_row.is_some_and(|i| prefs.bindings[i] == "None") {
+            return if prefs.always_run { self.pad.move_axis != Vec2::ZERO } else { analog_run(self.pad.move_axis) };
+        }
         prefs.run(shift) && (!handheld || !prefs.always_run || analog_run(self.pad.move_axis))
     }
     pub fn movement(&self) -> Vec2 {
@@ -957,6 +964,40 @@ mod vita_preset_tests {
         input.pad.move_axis = Vec2::X;
         let shift = input.action_with(&p, "Shift", false, |key, edge| key == "H" && !edge);
         assert!(input.running_with(&p, shift, true));
+    }
+
+    /// Fresh Vita installs and saved Vita preferences leave "Run / walk" unbound; the stick
+    /// must still run (playtest of v1.1-rc5, regression from the modifier rule).
+    #[test]
+    fn vita_preset_runs_from_the_stick_without_a_run_binding() {
+        let mut p = Preferences::default();
+        p.apply_vita_preset();
+        let row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();
+        assert_eq!(p.bindings[row], "None", "the preset gives L to the alternate attack");
+        assert!(!p.always_run, "default preferences walk on a gentle push");
+        let mut input = Input::default();
+        input.focused = true;
+        for (always_run, axis, run) in [
+            (false, 0., false), (false, 0.35, false), (false, RUN_THRESHOLD, true), (false, 1., true),
+            (true, 0., false), (true, 0.35, true), (true, RUN_THRESHOLD, true), (true, 1., true),
+        ] {
+            p.always_run = always_run;
+            input.pad.move_axis = vec2(0., axis);
+            // No button can press the unbound action, and a stray Shift report changes nothing.
+            for shift in [false, true] {
+                assert_eq!(input.running_with(&p, shift, true), run, "always_run={always_run} axis={axis} shift={shift}");
+            }
+        }
+        // A rebound "Run / walk" keeps the modifier: it inverts Always run.
+        p.bindings[row] = "H".into();
+        input.pad.move_axis = vec2(0., 0.35);
+        p.always_run = false;
+        assert!(!input.running_with(&p, false, true));
+        assert!(input.running_with(&p, true, true));
+        p.always_run = true;
+        input.pad.move_axis = Vec2::Y;
+        assert!(input.running_with(&p, false, true));
+        assert!(!input.running_with(&p, true, true));
     }
 
     #[test]

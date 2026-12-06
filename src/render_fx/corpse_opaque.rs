@@ -80,7 +80,7 @@ mod tests {
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:vec![Vertex::new(0.,0.,0.,0.,0.,WHITE);3],indices:vec![0,1,2],texture:None}),
             material:None,lit:true,clamp:false,cutout:4.,cutout_reference:0.5,gain:Vec4::ONE,
-            fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.};
+            fog:0.,model:true,appearance:Appearance::default(),filter_fade:0.,unlit_white:false};
         assert!(eligible(&p));
         assert!(!discard_free(&p), "certified cutout remains on the original actor shader");
         assert!(cutout_discard_free(&p), "the certified default cutout has no reachable rejection");
@@ -110,7 +110,7 @@ mod tests {
             transparent:false,preserve_skin:true,
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             label:(false,None),
-            actors:RefCell::default(),
+            actors:RefCell::default(), extra_actor_layer:false,
         }));
         assert!(discard_free(&p), "two-stage environment+skin actor body");
         let pair=p.mesh.surface.take().unwrap();
@@ -120,7 +120,7 @@ mod tests {
             transparent:false,preserve_skin:true,
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             label:(true,Some("models/marble/skin01.tga".into())),
-            actors:RefCell::default(),
+            actors:RefCell::default(), extra_actor_layer:false,
         }));
         assert!(!discard_free(&p), "trailing environment prop keeps the original program");
         p.mesh.surface=Some(Rc::new(Surface {
@@ -129,7 +129,7 @@ mod tests {
             transparent:false,preserve_skin:true,
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             label:(true,Some("models/pickups/health_small".into())),
-            actors:RefCell::default(),
+            actors:RefCell::default(), extra_actor_layer:false,
         }));
         assert!(!discard_free(&p), "single-layer pickup keeps the original program");
         p.mesh.surface=Some(pair);

@@ -164,7 +164,7 @@ fn uniforms(p: &Pass, f: &Frame) -> [f32; UNIFORM_FLOATS] {
         p.cutout_reference,
     ]);
     append(&p.gain.to_array());
-    append(&[p.fog, 1., 1., 0., f32::from(p.model)]);
+    append(&[p.fog, 1., 1., 0., super::fx_model(p)]);
     append(&[
         p.appearance.dissolve,
         f32::from(p.appearance.ghost),
@@ -206,7 +206,7 @@ fn prepared_uniforms(p: &Pass, templates: &mut [Option<[f32; UNIFORM_FLOATS]>; 4
     let key=usize::from(p.model)*2+usize::from(p.lit);
     let mut u=*templates[key].get_or_insert_with(|| FRAME.with(|f|uniforms(p,&f.borrow())));
     u[35]=f32::from(p.lit); u[36]=f32::from(p.clamp); u[37]=p.cutout; u[38]=p.cutout_reference;
-    u[39..43].copy_from_slice(&p.gain.to_array()); u[43]=p.fog; u[47]=f32::from(p.model);
+    u[39..43].copy_from_slice(&p.gain.to_array()); u[43]=p.fog; u[47]=super::fx_model(p);
     u[48..52].copy_from_slice(&[p.appearance.dissolve,f32::from(p.appearance.ghost),p.appearance.power,p.filter_fade]);
     u
 }
@@ -1266,6 +1266,7 @@ fn same_packet(a: &Pass, b: &Pass) -> bool {
         && a.gain == b.gain
         && a.fog == b.fog
         && a.model == b.model
+        && a.unlit_white == b.unlit_white
         && a.appearance == b.appearance
         && a.filter_fade == b.filter_fade
 }
@@ -1301,7 +1302,7 @@ fn packet_key(p: &Pass) -> PacketKey {
             p.gain.z.to_bits(),
             p.gain.w.to_bits(),
             p.fog.to_bits(),
-            u32::from(p.model),
+            u32::from(p.model) | u32::from(p.unlit_white) << 1,
             p.appearance.dissolve.to_bits(),
             u32::from(p.appearance.ghost),
             p.appearance.power.to_bits(),
@@ -2705,7 +2706,7 @@ mod tests {
                 fog: 0.,
                 model: true,
                 appearance: Default::default(),
-                filter_fade: 0.,
+                filter_fade: 0., unlit_white: false,
             }],
         }
     }
@@ -2919,6 +2920,26 @@ mod tests {
         }
         assert_eq!(Specialized::UnlitExact.fragment(), exact);
         assert_ne!(Specialized::Lite.fragment(), exact);
+    }
+    /// `fx_lite` admits only unlit passes, so its vertex colour product is the full program's
+    /// with `Lit < 0.5` always true. Both skip it for an unlit model layer (`FxModel = 2`).
+    #[test]
+    fn fx_lite_keeps_the_full_program_vertex_colour_guard() {
+        let full = crate::render::FRAGMENT;
+        assert_eq!(full.matches("rgb*=color.rgb;").count(), 1);
+        assert!(full.contains(" if(FxModel>0.5&&FxModel<1.5&&Lit<0.5)rgb*=color.rgb;\n"));
+        let lite = crate::render::FX_LITE_FRAGMENT;
+        assert_eq!(lite.matches("rgb*=color.rgb;").count(), 1);
+        assert!(lite.contains(" if(FxModel>0.5&&FxModel<1.5)rgb*=color.rgb;\n"));
+        let mut p = effect_pass(false, true);
+        p.unlit_white = true;
+        assert!(lite_pass(&p));
+        assert_eq!(super::super::fx_model(&p), 2.);
+        p.unlit_white = false;
+        assert_eq!(super::super::fx_model(&p), 1.);
+        p.model = false;
+        p.unlit_white = true;
+        assert_eq!(super::super::fx_model(&p), 0., "a world pass never reads the unlit word");
     }
     #[test]
     fn specialized_program_precedence_and_fallback_are_explicit() {
@@ -3157,8 +3178,11 @@ mod tests {
     fn lit_material_producers_keep_lighting_and_electric_frozen_and_tints_stay_full() {
         use super::super::Appearance;
         let shock = parsed_stage("shock\n{\n{\nalphatest greaterequal 0.3\nmap lightning.tga\nblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA\nalphaGen wave inversesawtooth -2 3 0 1\n}\n}", "shock");
+        // `powerups/shock1` names no `rgbGen`: retail fills it with `identityLighting`, so the
+        // shell is unlit (`Stage::rgb_default`). Its alpha test keeps it out of `fx_lite`.
+        assert!(shock.rgb_default && shock.model_unlit());
         let (effect, lit, admitted) = produced_classification(shock, 0x7f01, true, Appearance::default());
-        assert!(effect && lit);
+        assert!(effect && !lit);
         assert!(!admitted, "electric shell entered the unlit program");
         for (index, generator) in ["lightingdiffuse", "vertex", "entity"].into_iter().enumerate() {
             let stage = parsed_stage(&format!("lit\n{{\n{{\nmap {generator}.tga\nrgbGen {generator}\n}}\n}}"), "lit");
@@ -3167,10 +3191,11 @@ mod tests {
             assert!(lit, "rgbGen {generator} lost its lighting classification");
             assert!(!admitted, "rgbGen {generator} entered the unlit program");
         }
+        // No `rgbGen` with an alpha generator LG does not draw: the colour is unlit, and
+        // `fx_lite` draws it as the full program does (both skip the `FxModel = 2` product).
         let alpha_lit = parsed_stage("lit\n{\n{\nmap alpha.tga\nalphaGen lightingSpecular\n}\n}", "lit");
         let (effect, lit, admitted) = produced_classification(alpha_lit, 0x7f20, true, Appearance::default());
-        assert!(effect && lit);
-        assert!(!admitted, "lighting-dependent alpha entered the unlit program");
+        assert!(effect && !lit && admitted);
         for (index, material) in ["powerups/iceblock1", "powerups/iceblock2"].into_iter().enumerate() {
             let name = material.rsplit('/').next().unwrap();
             let stage = parsed_stage(&format!("{material}\n{{\n{{\nmap ice.tga\nblendFunc GL_ONE GL_ONE\nrgbGen entity\n}}\n}}"), material);
