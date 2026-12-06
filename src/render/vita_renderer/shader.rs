@@ -145,7 +145,8 @@ pub(super) fn detail_fragment(source: &str) -> String {
 /// Y) and the byte-quantized plane-distance modulation `(r - |(L - P).N|) 1.333333373 (0.75/r)`
 /// clamped to 0..1 (EXE `0x48ce53`-`0x48d181`). `light.w` is 1/r, 0 for an empty slot.
 pub(super) const RETAIL_LIGHT_VERTEX: &str = r#"uniform highp vec4 WorldLightPos, WorldLight1Pos;
-varying mediump vec3 dlight0, dlight1;
+varying mediump vec3 dlight0;
+varying mediump vec3 dlight1;
 vec3 retailLight(highp vec4 light,highp vec3 p,highp vec3 n){
  if(light.w<=0.0)return vec3(0.0);
  highp vec3 d=light.xyz-p;
@@ -178,7 +179,7 @@ pub(super) fn retail_dlight_vertex(source: &str) -> String {
 pub(super) fn retail_dlight_fragment(source: &str) -> String {
     assert_eq!(source.matches(STATIC_RGB).count(), 1);
     let anchor = lit_colour_anchor(source);
-    source.replacen("precision mediump float;", "precision mediump float;\nuniform sampler2D Lobe;\nuniform highp vec4 WorldLightColor, WorldLight1Color;\nvarying mediump vec3 dlight0, dlight1;", 1)
+    source.replacen("precision mediump float;", "precision mediump float;\nuniform sampler2D Lobe;\nuniform highp vec4 WorldLightColor, WorldLight1Color;\nvarying mediump vec3 dlight0;\nvarying mediump vec3 dlight1;", 1)
         .replacen(anchor, &format!("{anchor}\n{RETAIL_LIGHT_RGB}"), 1)
 }
 
@@ -464,7 +465,7 @@ mod low_fog_tests {
         let detail_vertex_parts = ["\nvarying highp vec2 detailUv;", "\n detailUv=texcoord*Atlas.zw;"];
         let detail_fragment_parts = [", Detail", "\nvarying highp vec2 detailUv;", &format!("\n{DETAIL_RGB}")];
         let retail_vertex_parts = [RETAIL_LIGHT_VERTEX, "\n dlight0=retailLight(WorldLightPos,world.xyz,n);\n dlight1=retailLight(WorldLight1Pos,world.xyz,n);"];
-        let retail_fragment_parts = ["\nuniform sampler2D Lobe;\nuniform highp vec4 WorldLightColor, WorldLight1Color;\nvarying mediump vec3 dlight0, dlight1;",
+        let retail_fragment_parts = ["\nuniform sampler2D Lobe;\nuniform highp vec4 WorldLightColor, WorldLight1Color;\nvarying mediump vec3 dlight0;\nvarying mediump vec3 dlight1;",
             &format!("\n{RETAIL_LIGHT_RGB}")];
         let full = (vertex(true).into_owned(), crate::environment::fragment(FRAGMENT));
         let mut sources = vec![full];
@@ -553,5 +554,25 @@ mod low_fog_tests {
             assert_eq!((pixel.matches(volume).count(), faded.matches(volume).count()), (1, 1), "{volume}");
         }
         assert!(!faded.contains("FogFactors"));
+    }
+
+    #[test]
+    fn vita_varying_declarations_are_never_comma_separated() {
+        // vitaGL's glsl_translator records one varying name per declaration and
+        // hands a literal `a,b` identifier to SceShaccCg, crashing the compiler.
+        let config = Config { low_fog: true, low_fog_per_vertex: true, ..Config::default() };
+        let (low_v, low_f) = low_fog_sources(&config, 2);
+        let det_v = detail_vertex(&low_v);
+        let det_f = detail_fragment(&low_f);
+        let ret_v = retail_dlight_vertex(&det_v);
+        let ret_f = retail_dlight_fragment(&det_f);
+        for src in [VERTEX, FRAGMENT, &low_v, &low_f, &det_v, &det_f, &ret_v, &ret_f] {
+            for line in src.lines() {
+                if let Some(rest) = line.trim().strip_prefix("varying ") {
+                    let decl = rest.split(';').next().unwrap_or(rest);
+                    assert!(!decl.contains(','), "comma-separated varying breaks vitaGL: {line}");
+                }
+            }
+        }
     }
 }
