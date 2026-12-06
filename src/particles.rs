@@ -2153,6 +2153,24 @@ impl Attached {
             visual.spec.growth = visual.spec.growth.min(max);
         }
     }
+    /// `limit_growth` for the emitters whose image passes `keep`.
+    pub(crate) fn limit_growth_where(&mut self, keep: impl Fn(&str) -> bool, max: f32) {
+        self.persisted_spec_changed();
+        for (e, visual) in self.steam.sim.emitters.iter().zip(&mut self.steam.art.emitters) {
+            if keep(&e.spec.image) {
+                visual.spec.growth = visual.spec.growth.min(max);
+            }
+        }
+    }
+    /// Scale every emitter's particle life. A `fade` sprite then fades over the
+    /// shorter life; births, travel and size are unchanged.
+    pub(crate) fn scale_life(&mut self, factor: f32) {
+        self.persisted_spec_changed();
+        for e in &mut self.steam.sim.emitters {
+            e.spec.life.low *= factor.max(0.);
+            e.spec.life.high *= factor.max(0.);
+        }
+    }
     /// Each emitter's first image width, for `retail_sprite_size`.
     pub(crate) fn sprite_widths(&self) -> Vec<Option<f32>> {
         self.steam.art.emitters.iter().map(|v| v.textures.first().map(Texture2D::width)).collect()
@@ -3148,6 +3166,10 @@ pub(crate) mod tests {
             4. * radius * radius
         });
         (a.steam.sim.puffs.len(), area.sum())
+    }
+    /// Each sampled sprite's position and drawn radius.
+    pub(crate) fn sprite_list(a: &Attached) -> Vec<(Vec3, f32)> {
+        a.steam.sim.puffs.iter().map(|p| (p.position, a.steam.art.emitters[p.emitter].spec.grown(p.size, p.age))).collect()
     }
     /// Each emitter's image name, for tests that size sprites without textures.
     pub(crate) fn sprite_images(a: &Attached) -> Vec<String> {
