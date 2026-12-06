@@ -33,9 +33,10 @@ impl SpriteOrientation {
     /// default, exactly as an unparsed keyword never changes a retail parse.
     fn parse(word: &str) -> Option<Self> {
         match word.to_ascii_lowercase().as_str() {
-            "parallel" | "parallel_upright" => Some(Self::Billboard),
+            // `parallel_oriented` is camera-facing with entity roll in Q3/FAKK;
+            // velocity alignment comes from the explicit TIKI `align` keyword.
+            "parallel" | "parallel_upright" | "parallel_oriented" => Some(Self::Billboard),
             "oriented" => Some(Self::AxisAligned),
-            "parallel_oriented" => Some(Self::VelocityAligned),
             _ => None,
         }
     }
@@ -94,17 +95,18 @@ fn read_spritegen(assets: &mut Assets) -> BTreeMap<String, SpriteOrientation> {
 /// particle materials. A missing or unreadable shader keeps the default.
 pub(crate) fn sprite_orientation(assets: &mut Assets, image: &str) -> SpriteOrientation {
     SPRITEGEN.with(|cache| {
-        let map = cache
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| Rc::new(read_spritegen(assets)));
-        *cache.borrow_mut() = Some(map.clone());
-        map.get(&image.to_ascii_lowercase()).copied().unwrap_or_default()
+        if let Some(map) = cache.borrow().as_ref() {
+            return map.get(&image.to_ascii_lowercase()).copied().unwrap_or_default();
+        }
+        let map = Rc::new(read_spritegen(assets));
+        let found = map.get(&image.to_ascii_lowercase()).copied().unwrap_or_default();
+        *cache.borrow_mut() = Some(map);
+        found
     })
 }
 
-/// The TIKI `angles`/`avelocity` keywords are authored in degrees per axis
-/// (pitch, yaw, roll). The port reads them with the Q3 euler order.
+/// The TIKI `angles`/`avelocity` keywords are authored in degrees per axis.
+/// Composed in XYZ order around the emitter's spawn frame.
 pub(crate) fn degrees_quat(angles: Vec3) -> Quat {
     Quat::from_euler(
         EulerRot::XYZ,
@@ -165,7 +167,7 @@ mod tests {
         assert_eq!(SpriteOrientation::parse("oriented"), Some(SpriteOrientation::AxisAligned));
         assert_eq!(
             SpriteOrientation::parse("parallel_oriented"),
-            Some(SpriteOrientation::VelocityAligned)
+            Some(SpriteOrientation::Billboard)
         );
         assert_eq!(SpriteOrientation::parse("unknown"), None);
     }

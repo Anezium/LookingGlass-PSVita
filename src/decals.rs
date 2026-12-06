@@ -77,7 +77,10 @@ pub struct Decal {
     age: f32,
     life: f32,
     image: String,
+    next: usize,
 }
+
+const NONE: usize = usize::MAX;
 
 impl Decal {
     /// The clipped polygon, offset above its face.
@@ -109,10 +112,34 @@ impl Decal {
     }
 }
 
-/// A fixed-capacity ring of clipped world marks.
+/// Iterator over live marks in strict oldest-first birth order.
+struct ActiveIter<'a> {
+    entries: &'a [Decal],
+    cur: usize,
+}
+
+impl<'a> Iterator for ActiveIter<'a> {
+    type Item = &'a Decal;
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cur != NONE {
+            let idx = self.cur;
+            let d = &self.entries[idx];
+            self.cur = d.next;
+            if d.vertex_count > 0 && d.alive() {
+                return Some(d);
+            }
+        }
+        None
+    }
+}
+
+/// A fixed-capacity pool of clipped world marks with O(1) free-slot reuse and
+/// oldest-first eviction when full.
 pub struct DecalPool {
     entries: Box<[Decal]>,
-    ring: usize,
+    head: usize,
+    tail: usize,
+    free: usize,
     alive: usize,
     enabled: bool,
 }
@@ -131,7 +158,7 @@ impl DecalPool {
     /// A pool with an explicit capacity. Zero is a valid empty pool.
     pub fn with_capacity(capacity: usize) -> Self {
         let mut entries = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
+        for i in 0..capacity {
             entries.push(Decal {
                 vertices: [Vec3::ZERO; MAX_VERTICES],
                 uvs: [Vec2::ZERO; MAX_VERTICES],
@@ -142,9 +169,17 @@ impl DecalPool {
                 age: 0.,
                 life: 0.,
                 image: String::new(),
+                next: if i + 1 < capacity { i + 1 } else { NONE },
             });
         }
-        Self { entries: entries.into_boxed_slice(), ring: 0, alive: 0, enabled: true }
+        Self {
+            entries: entries.into_boxed_slice(),
+            head: NONE,
+            tail: NONE,
+            free: if capacity > 0 { 0 } else { NONE },
+            alive: 0,
+            enabled: true,
+        }
     }
     /// Retail `cg_marks`: a disabled pool releases every contact.
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -164,32 +199,53 @@ impl DecalPool {
     }
     /// Every live fragment, oldest first.
     pub fn active(&self) -> impl Iterator<Item = &Decal> {
-        self.entries.iter().filter(|d| d.vertex_count > 0 && d.alive())
+        ActiveIter { entries: &self.entries, cur: self.head }
     }
     /// Expire every fragment immediately.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&mut self) {
-        for d in self.entries.iter_mut() {
+        let n = self.entries.len();
+        for (i, d) in self.entries.iter_mut().enumerate() {
             d.vertex_count = 0;
             d.age = 0.;
             d.life = 0.;
+            d.next = if i + 1 < n { i + 1 } else { NONE };
         }
+        self.head = NONE;
+        self.tail = NONE;
+        self.free = if n > 0 { 0 } else { NONE };
         self.alive = 0;
-        self.ring = 0;
     }
-    /// Advance every fragment's lifetime. Expired fragments free their ring
-    /// slots without moving any storage.
+    /// Advance every fragment's lifetime. Expired fragments return to the free
+    /// list without moving any storage.
     pub fn update(&mut self, dt: f32) {
+        if !(dt > 0.) || !dt.is_finite() {
+            return;
+        }
         let mut alive = 0;
-        for d in self.entries.iter_mut() {
-            if d.vertex_count > 0 {
-                d.age += dt;
-                if d.alive() {
-                    alive += 1;
+        let mut prev = NONE;
+        let mut cur = self.head;
+        while cur != NONE {
+            let next = self.entries[cur].next;
+            let d = &mut self.entries[cur];
+            d.age += dt;
+            if d.vertex_count > 0 && d.alive() {
+                alive += 1;
+                prev = cur;
+            } else {
+                d.vertex_count = 0;
+                if prev == NONE {
+                    self.head = next;
                 } else {
-                    d.vertex_count = 0;
+                    self.entries[prev].next = next;
                 }
+                if self.tail == cur {
+                    self.tail = prev;
+                }
+                self.entries[cur].next = self.free;
+                self.free = cur;
             }
+            cur = next;
         }
         self.alive = alive;
     }
@@ -199,8 +255,10 @@ impl DecalPool {
     pub fn spawn_from_contact(&mut self, contact: &Contact) -> usize {
         if !self.enabled
             || contact.actor
-            || contact.life <= 0.
-            || contact.radius <= 0.
+            || !(contact.life > 0.)
+            || !contact.life.is_finite()
+            || !(contact.radius > 0.)
+            || !contact.radius.is_finite()
             || contact.faces.is_empty()
             || contact.faces[0].no_mark
             || self.entries.is_empty()
@@ -213,13 +271,21 @@ impl DecalPool {
                 continue;
             }
             let Some(fragment) = clip_fragment(contact, face) else { continue };
-            let index = self.ring;
-            self.ring = (self.ring + 1) % self.entries.len();
-            let slot = &mut self.entries[index];
-            if slot.vertex_count > 0 && slot.alive() {
-                // A full ring evicts its oldest live fragment in place.
+            let index = if self.free != NONE {
+                let idx = self.free;
+                self.free = self.entries[idx].next;
+                idx
+            } else {
+                // Every slot is live: evict the oldest fragment from the head.
+                let idx = self.head;
+                self.head = self.entries[idx].next;
+                if self.head == NONE {
+                    self.tail = NONE;
+                }
                 self.alive = self.alive.saturating_sub(1);
-            }
+                idx
+            };
+            let slot = &mut self.entries[index];
             slot.vertices = fragment.vertices;
             slot.uvs = fragment.uvs;
             slot.vertex_count = fragment.vertex_count;
@@ -230,6 +296,14 @@ impl DecalPool {
             slot.life = contact.life;
             slot.image.clear();
             slot.image.push_str(contact.image);
+            slot.next = NONE;
+            if self.tail == NONE {
+                self.head = index;
+                self.tail = index;
+            } else {
+                self.entries[self.tail].next = index;
+                self.tail = index;
+            }
             self.alive += 1;
             stored += 1;
         }
@@ -251,9 +325,13 @@ fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
     if normal.length_squared() < 0.5 {
         return None;
     }
+    let signed_dist = (contact.point - face.point).dot(normal);
+    if !signed_dist.is_finite() || signed_dist.abs() > contact.radius {
+        return None;
+    }
     // Centre: the impact projected onto this face's plane.
-    let center = contact.point - normal * (contact.point - face.point).dot(normal);
-    // The quad's axes lie in the face plane.
+    let center = contact.point - normal * signed_dist;
+    // The quad's axes lie in the face plane; winding is CCW about +normal.
     let right = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
     let up = normal.cross(right);
     let radius = contact.radius;
@@ -265,11 +343,13 @@ fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
         center - right * radius + up * radius,
     ]);
     let mut count = 4;
-    for &(plane_normal, distance) in face.clips {
-        let plane_normal = plane_normal.normalize_or_zero();
-        if plane_normal.length_squared() < 0.5 {
+    for &(raw_normal, raw_distance) in face.clips {
+        let len = raw_normal.length();
+        if !len.is_finite() || len < 1e-6 {
             continue;
         }
+        let plane_normal = raw_normal / len;
+        let distance = raw_distance / len;
         // Sutherland-Hodgman against one keep-side plane; the convex polygon
         // grows by at most one vertex per cut.
         let mut next = [Vec3::ZERO; MAX_VERTICES];
@@ -279,30 +359,34 @@ fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
             let previous = polygon[(i + count - 1) % count];
             let inside = |p: Vec3| plane_normal.dot(p) + distance >= 0.;
             if inside(current) {
-                next[next_count] = current;
-                next_count += 1;
                 if !inside(previous) {
                     let edge = current - previous;
                     let denominator = plane_normal.dot(edge);
                     if denominator.abs() > 1e-8 {
                         let t = -(plane_normal.dot(previous) + distance) / denominator;
-                        if next_count < MAX_VERTICES {
-                            next[next_count] = previous + edge * t;
-                            next_count += 1;
+                        if next_count >= MAX_VERTICES {
+                            return None;
                         }
+                        next[next_count] = previous + edge * t;
+                        next_count += 1;
                     }
                 }
-            } else if inside(previous) && next_count < MAX_VERTICES {
+                if next_count >= MAX_VERTICES {
+                    return None;
+                }
+                next[next_count] = current;
+                next_count += 1;
+            } else if inside(previous) {
                 let edge = current - previous;
                 let denominator = plane_normal.dot(edge);
                 if denominator.abs() > 1e-8 {
                     let t = -(plane_normal.dot(previous) + distance) / denominator;
+                    if next_count >= MAX_VERTICES {
+                        return None;
+                    }
                     next[next_count] = previous + edge * t;
                     next_count += 1;
                 }
-            }
-            if next_count >= MAX_VERTICES {
-                break;
             }
         }
         if next_count < 3 {
@@ -410,6 +494,87 @@ mod tests {
             assert!((v.y - MARK_SURFACE_OFFSET).abs() < 1e-5);
             assert!(v.x >= -1e-5);
         }
+        // Every clipped fragment must stay convex with consistent CCW winding
+        // about its outward face normal and positive area (no bow-tie crossings).
+        let check_convex = |d: &Decal, expected_area: f32| {
+            let verts = d.vertices();
+            assert!(verts.len() >= 3);
+            let mut area2 = 0f32;
+            for i in 0..verts.len() {
+                let a = verts[i];
+                let b = verts[(i + 1) % verts.len()];
+                let c = verts[(i + 2) % verts.len()];
+                let cross = (b - a).cross(c - b).dot(d.normal);
+                assert!(cross > 1e-3, "non-convex or reversed turn: {cross} in {verts:?}");
+                area2 += (b - verts[0]).cross(c - verts[0]).dot(d.normal);
+            }
+            // Note: fan sum over i=0..len-2 equals twice the polygon area.
+            let mut fan_area2 = 0f32;
+            for i in 1..verts.len() - 1 {
+                fan_area2 += (verts[i] - verts[0]).cross(verts[i + 1] - verts[0]).dot(d.normal);
+            }
+            assert!((fan_area2 * 0.5 - expected_area).abs() < 1e-2,
+                "expected area {expected_area}, got {} (sum {area2})", fan_area2 * 0.5);
+        };
+        // Wall X: contact y=4, r=8 clipped to y>=0 -> y in [0, 12], z in [24, 40] -> 12 * 16 = 192.
+        check_convex(on_wall_x[0], 192.);
+        // Wall Y: contact x=0, r=8 clipped to x>=0 -> x in [0, 8], z in [24, 40] -> 8 * 16 = 128.
+        check_convex(on_wall_y[0], 128.);
+    }
+
+    #[test]
+    fn active_iterates_oldest_first_after_wraparound_and_reuses_expired_slots() {
+        let mut pool = DecalPool::with_capacity(4);
+        let faces = [wall()];
+        let spawn = |pool: &mut DecalPool, y: f32, life: f32| {
+            let mut c = contact_with(&faces);
+            c.point = vec3(0., y, 64.);
+            c.life = life;
+            assert_eq!(pool.spawn_from_contact(&c), 1);
+        };
+        // Mix a long-lived oldest mark with a short-lived second mark.
+        spawn(&mut pool, 10., 20.);
+        spawn(&mut pool, 20., 1.);
+        spawn(&mut pool, 30., 20.);
+        spawn(&mut pool, 40., 20.);
+        // Let only y=20 expire; spawning y=50 must reuse that dead slot, NOT evict y=10.
+        pool.update(2.);
+        assert_eq!(pool.len(), 3);
+        spawn(&mut pool, 50., 20.);
+        assert_eq!(pool.len(), 4);
+        let order = |pool: &DecalPool| -> Vec<i32> {
+            pool.active()
+                .map(|d| (d.vertices().iter().map(|v| v.y).sum::<f32>() / d.vertices().len() as f32).round() as i32)
+                .collect()
+        };
+        assert_eq!(order(&pool), vec![10, 30, 40, 50], "expired slot reused and order preserved");
+        // Now pool is full: spawning y=60 and y=70 evicts strictly oldest first (10, then 30).
+        spawn(&mut pool, 60., 20.);
+        spawn(&mut pool, 70., 20.);
+        assert_eq!(order(&pool), vec![40, 50, 60, 70], "oldest-first order survives wraparound");
+    }
+
+    #[test]
+    fn nan_inputs_and_distant_faces_are_rejected() {
+        let mut pool = pool();
+        let faces = [wall()];
+        let mut c = contact_with(&faces);
+        c.life = f32::NAN;
+        assert_eq!(pool.spawn_from_contact(&c), 0);
+        c.life = 10.;
+        c.radius = f32::NAN;
+        assert_eq!(pool.spawn_from_contact(&c), 0);
+        c.radius = f32::INFINITY;
+        assert_eq!(pool.spawn_from_contact(&c), 0);
+        // A face further than radius from the contact point gets skipped.
+        let far_faces = [
+            wall(),
+            Face { normal: Vec3::Y, point: vec3(0., 500., 0.), no_mark: false, clips: &[] },
+        ];
+        let mut c = contact_with(&far_faces);
+        c.point = vec3(0., 0., 64.);
+        assert_eq!(pool.spawn_from_contact(&c), 1);
+        assert!(pool.active().all(|d| d.normal == Vec3::X));
     }
 
     #[test]

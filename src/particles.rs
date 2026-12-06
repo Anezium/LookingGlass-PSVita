@@ -750,7 +750,7 @@ struct Puff {
     variant: u8,
     /// Retail spawn orientation (`angles`), kept for the non-billboard modes.
     frame: Quat,
-    /// Per-axis angular velocity in radians per second (`avelocity`).
+    /// Per-axis angular velocity in degrees per second (`avelocity`).
     avel: Vec3,
 }
 impl Puff {
@@ -2429,7 +2429,7 @@ impl Attached {
                         + slot.offset * scale
                         + (e.spec.min_velocity + slot.velocity * scale) * elapsed
                         + slot.accel * (0.5 * elapsed * elapsed),
-                    velocity: slot.velocity,
+                    velocity: e.spec.min_velocity + slot.velocity * scale + slot.accel * elapsed,
                     accel: Vec3::ZERO,
                     age: elapsed,
                     life: slot.life,
@@ -2541,7 +2541,7 @@ impl Attached {
                         + offset * scale
                         + (e.spec.min_velocity + velocity * scale) * elapsed
                         + accel * (0.5 * elapsed * elapsed),
-                    velocity,
+                    velocity: e.spec.min_velocity + velocity * scale + accel * elapsed,
                     accel: Vec3::ZERO,
                     age: elapsed,
                     life,
@@ -3833,8 +3833,12 @@ dlight .5 .5 1 32 viewlensflare additive
         let bursts = burst_specs(&text, None, 0.05);
         let drip = bursts.iter().find(|s| s.emission.align).unwrap();
         assert_eq!(drip.emission.image, "blood_drip");
-        assert_eq!(emitter_language::sprite_orientation(&mut assets, "blood_drip"),
-            emitter_language::SpriteOrientation::VelocityAligned);
+        let drip_base = emitter_language::sprite_orientation(&mut assets, "blood_drip");
+        assert_eq!(drip_base, emitter_language::SpriteOrientation::Billboard);
+        assert_eq!(
+            drip_base.resolve(drip.emission.align, None),
+            emitter_language::SpriteOrientation::VelocityAligned
+        );
         // The gib bursts carry the full collision language.
         let text = String::from_utf8_lossy(&assets.read("models/fx_rgib8.tik")?).into_owned();
         let gibs = burst_specs(&text, None, 0.05);
