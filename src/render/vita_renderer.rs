@@ -2204,6 +2204,8 @@ pub struct Renderer {
     fx_gpu: Option<Box<crate::render_fx::retained::Gpu>>,
     visibility_key: Option<[u32; 27]>,
     visibility_generation: u64,
+    /// DR-18: set while a camera aperture's remote view draws through this renderer.
+    remote: Option<RemoteView>,
     visibility: Vec<(u64, Option<(f32, Mat4)>)>,
     models: Vec<Option<Mat4>>,
     /// `alpha_model_pvs`: the last PVS answer per group, keyed by camera cluster and model matrix.
@@ -3272,7 +3274,7 @@ impl Renderer {
             extra_stages: extra_groups > 0,
             skip_dial_extra,
             fx_gpu: None,
-            visibility_key: None, visibility_generation: 0,
+            visibility_key: None, visibility_generation: 0, remote: None,
             visibility: vec![(0, None); groups.len()],
             models: vec![None; groups.len()],
             model_pvs: model_pvs_cache(),
@@ -3416,6 +3418,23 @@ impl Renderer {
             crate::frame_profile::record_geometry(run.count / 3, 0, true);
         }
     }
+    /// DR-18: draw one camera aperture's remote view (opaque world only) into the redirected
+    /// 3D pass. The view takes its PVS from `view.pvs`, not from the virtual eye, and leaves the
+    /// main view's visibility, parameter, schedule and model caches untouched.
+    pub(super) fn draw_remote(
+        &mut self,
+        scene: &Scene,
+        eye: Vec3,
+        view: RemoteView,
+        time: f32,
+        fullbright: bool,
+        transforms: &[(usize, Vec3, Quat)],
+    ) -> super::DrawStats {
+        self.remote = Some(view);
+        let stats = self.draw(scene, eye, time, fullbright, false, transforms);
+        self.remote = None;
+        stats
+    }
     pub(super) fn draw(
         &mut self,
         scene: &Scene,
@@ -3426,6 +3445,16 @@ impl Renderer {
         transforms: &[(usize, Vec3, Quat)],
     ) -> super::DrawStats {
         use crate::light_profile::{RenderMetrics, RenderPhase};
+        let remote = self.remote;
+        // DR-18: a remote room is not fogged or far-culled as if it stood at the player.
+        let remote_atmosphere;
+        let atmosphere = match remote {
+            Some(view) if !view.own_atmosphere => {
+                remote_atmosphere = crate::environment::Atmosphere::default();
+                &remote_atmosphere
+            }
+            _ => &scene.atmosphere,
+        };
         let phase = if alpha { RenderPhase::WorldAlpha } else { RenderPhase::WorldOpaque };
         crate::render_tail::end();
         let _owner = crate::render_tail::owner(phase);
@@ -3448,7 +3477,7 @@ impl Renderer {
         let visibility_started = MetricInstant::now();
         let visibility_span = crate::frame_profile::span("vita_cluster_frustum");
         let projection = crate::render_fx::projection().expect("world camera projection");
-        let cluster = scene.map.visibility.cluster(eye, &scene.map.planes);
+        let cluster = scene.map.visibility.cluster(view_pvs_origin(eye, remote), &scene.map.planes);
         let lists = self.pvs.get(cluster);
         let ids = if alpha { &lists.alpha } else { &lists.opaque };
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -3464,15 +3493,17 @@ impl Renderer {
         // can hold a group borrow and the cache at once.
         let mut model_pvs = (alpha && config().alpha_model_pvs).then(|| std::mem::take(&mut self.model_pvs));
         self.alpha_order.clear();
-        let reuse = config().world_view_reuse;
-        let far = farplane_cull_distance(config(), &scene.atmosphere);
+        // A remote view neither reads nor writes the main view's caches, so the main view
+        // keeps its hits on a frame that also draws a remote view.
+        let reuse = config().world_view_reuse && remote.is_none();
+        let far = farplane_cull_distance(config(), atmosphere);
         let mut key = [0u32; 27];
         key[..16].copy_from_slice(&projection.to_cols_array().map(f32::to_bits));
         key[16..19].copy_from_slice(&eye.to_array().map(f32::to_bits));
         key[19..25].copy_from_slice(&crate::render_fx::depth_view_bits());
         key[25] = u32::from(crate::render_fx::retained_active());
         key[26] = far.map_or(u32::MAX, f32::to_bits);
-        if self.visibility_key != Some(key) {
+        if remote.is_none() && self.visibility_key != Some(key) {
             self.visibility_key = Some(key);
             self.visibility_generation = self.visibility_generation.wrapping_add(1);
             if self.visibility_generation == 0 {
@@ -3484,7 +3515,8 @@ impl Renderer {
         let mut tests = 0u64;
         let mut hits = 0u64;
         let world_min = config().world_min_pixels;
-        let list_submit = !alpha && self.list.is_some();
+        // The remote view takes the plain GL submission: no world list, no direct GXM records.
+        let list_submit = !alpha && self.list.is_some() && remote.is_none();
         if list_submit {
             let list = self.list.as_mut().unwrap();
             let generation = self.visibility_generation;
@@ -3562,7 +3594,8 @@ impl Renderer {
             };
             water_probe::add(|f| &mut f.vis_time, visibility);
             if g.liquid { water_probe::add(|f| &mut f.water_vis_time, visibility); }
-            self.models[id] = result.map(|(_, model)| model);
+            // List hits read the matrices a main view stored, so a remote view keeps out.
+            if remote.is_none() { self.models[id] = result.map(|(_, model)| model); }
             if let Some((depth, _)) = result {
                 self.alpha_order.push((depth, id));
                 if !alpha && g.liquid {
@@ -3581,7 +3614,7 @@ impl Renderer {
         if !alpha { water_probe::add_n(|f| &mut f.opaque_groups, self.alpha_order.len() as u64); }
         let sort_started = water_probe::tick();
         if alpha && !config().world_alpha {self.alpha_order.clear();}
-        if !alpha && config().world_texture_sort {
+        if !alpha && config().world_texture_sort && remote.is_none() {
             self.texture_sort.apply(&mut self.alpha_order, &self.groups);
         } else if !alpha && config().opaque_order=="front_to_back" {
             if list_submit { self.list.as_mut().unwrap().sort.apply(&mut self.alpha_order); }
@@ -3592,7 +3625,7 @@ impl Renderer {
             self.alpha_order
                 .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
-        if !alpha && config().world_material_sort {
+        if !alpha && config().world_material_sort && remote.is_none() {
             self.schedule.apply(&mut self.alpha_order, &self.groups, projection, self.visibility_generation);
         }
         water_probe::add(|f| &mut f.sort_time, sort_started);
@@ -3615,11 +3648,11 @@ impl Renderer {
             let _census = crate::phase_census::span(crate::phase_census::Region::WorldParameters);
             let parameters_started = MetricInstant::now();
             let _parameters = crate::frame_profile::span("vita_world_parameters");
-            let parameter_reuse = config().world_parameter_reuse;
+            let parameter_reuse = config().world_parameter_reuse && remote.is_none();
             let split = config().world_parameter_time_split;
             let key = parameter_view_key(projection, eye, fullbright, scene.atlas_grid,
-                if split {0.} else {time}, &scene.atmosphere);
-            if self.parameter_key != Some(key) {
+                if split {0.} else {time}, atmosphere);
+            if remote.is_none() && self.parameter_key != Some(key) {
                 self.parameter_key = Some(key);
                 self.parameter_generation = self.parameter_generation.wrapping_add(1);
                 if self.parameter_generation == 0 {
@@ -3646,7 +3679,7 @@ impl Renderer {
                         if p.generation != self.parameter_generation || p.model != model_bits {
                             p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
                             DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
-                            p.uniforms.atmosphere(&scene.atmosphere, eye);
+                            p.uniforms.atmosphere(atmosphere, eye);
                             p.bits = p.uniforms.bits();
                             p.generation = self.parameter_generation;
                             p.model = model_bits;
@@ -3690,7 +3723,7 @@ impl Renderer {
                     if p.generation != self.parameter_generation || p.model != model_bits {
                         p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
                         DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
-                        p.uniforms.atmosphere(&scene.atmosphere, eye);
+                        p.uniforms.atmosphere(atmosphere, eye);
                         p.bits = p.uniforms.bits();
                         p.generation = self.parameter_generation;
                         p.model = model_bits;
@@ -3705,7 +3738,7 @@ impl Renderer {
                 } else {
                     let mut u = uniforms(&g.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
                     DetailWords::write(g.detail.as_ref().map(|d| &d.0), &mut u);
-                    u.atmosphere(&scene.atmosphere, eye);
+                    u.atmosphere(atmosphere, eye);
                     builds += 1;
                     built = true;
                     Some(u)
@@ -3822,11 +3855,13 @@ impl Renderer {
             let probe = super::sky_stats::begin(false);
             let _sky_span=crate::frame_profile::span("vita_world_sky_submit");
             let mut totals = crate::frame_profile::Totals::<3>::profile_only();
-            let bg = scene.atmosphere.background();
-            let sky = sky_gradient(bg, config().fog_sky && scene.atmosphere.distance.w > 0.);
+            let bg = atmosphere.background();
+            let sky = sky_gradient(bg, config().fog_sky && atmosphere.distance.w > 0.);
             let gl = unsafe { get_internal_gl() };
             let ctx = gl.quad_context;
-            let cube = scene.sky_cube.as_ref().filter(|c| c.ready())
+            // DR-18: a remote view takes the gradient. The sky cube and the live sky room are
+            // captured for the main eye, and the room would render its target a second time.
+            let cube = scene.sky_cube.as_ref().filter(|c| c.ready() && remote.is_none())
                 .filter(|_| !config().sky_cube_capture_only && self.sky_surfaces.is_some()).map(|c| {
                 let rotation = if scene.sky_origin.is_some() {
                     scene.sky_rotation * scene.sky_motion.as_ref().map_or(Quat::IDENTITY, |m| m.transform(time).1)
@@ -3844,7 +3879,7 @@ impl Renderer {
             let background = self.sky_surfaces.as_ref().is_some_and(|s| s.has_background(cube.as_ref()));
             // `sky_live`: the authored sky stands where the gradient stood. Holes in it show the
             // target's clear colour, as with the legacy authored sky.
-            let live = self.sky_room.is_some();
+            let live = self.sky_room.is_some() && remote.is_none();
             let background = background || live;
             let start = totals.start();
             if !background {
@@ -4708,6 +4743,20 @@ fn in_frustum(m: Mat4, min: Vec3, max: Vec3) -> bool {
 /// (`0x472f90`, G0.2 3.1). Retail turns both off in a sky portal view; here the sky room and the
 /// sky cube are drawn by their own passes, never by `draw`. A camera portal view draws with the
 /// scene's atmosphere, so its fog and its cull agree.
+/// DR-18: one camera aperture's remote view on the retained world.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RemoteView {
+    /// The planner's destination point (`PortalPlan::pvs`), whose cluster drives the view.
+    pub pvs: Vec3,
+    /// A mirror shows the player's own room and keeps its fog and far-plane cull; a remote
+    /// camera's room takes the default atmosphere, as on the host path.
+    pub own_atmosphere: bool,
+}
+/// The point whose PVS cluster drives a view. A remote view's virtual eye mostly sits in
+/// the void behind its destination wall, which would draw the whole map, or a wrong room.
+fn view_pvs_origin(eye: Vec3, remote: Option<RemoteView>) -> Vec3 {
+    remote.map_or(eye, |view| view.pvs)
+}
 fn farplane_cull_distance(c: &Config, atmosphere: &crate::environment::Atmosphere) -> Option<f32> {
     let distance = atmosphere.distance.w;
     (c.world_farplane_cull && atmosphere.far_cull && distance.is_finite() && distance > 0.).then_some(distance)
@@ -5047,6 +5096,18 @@ pub(crate) async fn visualizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_view_takes_its_pvs_from_the_destination_point() {
+        let eye = vec3(-2000., 600., -400.);
+        assert_eq!(view_pvs_origin(eye, None), eye);
+        let pvs = vec3(-2175., 617., -424.);
+        for own_atmosphere in [false, true] {
+            assert_eq!(view_pvs_origin(eye, Some(RemoteView { pvs, own_atmosphere })), pvs);
+        }
+        // The flag stays off in the default config and in the qualified ship profiles until
+        // a device run qualifies DR-18.
+        assert!(!Config::default().vita_camera_portals);
+    }
     #[test]
     fn fast_load_keys_default_off_and_require_booleans() {
         let check = |bytes: &[u8], collision: bool, pvs: bool| {

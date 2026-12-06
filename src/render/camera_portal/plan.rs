@@ -198,6 +198,12 @@ pub(crate) fn budget_target(aspect: f32) -> (u32, u32) {
     (WIDTH, (height + 3) & !3)
 }
 
+/// DR-18: the retained path reads a mirror's target with U flipped instead of flipping its
+/// projection, which would invert the winding its fixed-cull world pipelines rely on.
+pub(crate) fn retained_flip_u(mirror: bool, retained: bool) -> bool {
+    mirror && retained
+}
+
 pub(crate) fn transform(model: usize, transforms: &[(usize, Vec3, Quat)]) -> Option<(Vec3, Quat)> {
     if model == 0 {
         Some((Vec3::ZERO, Quat::IDENTITY))
@@ -517,6 +523,104 @@ mod tests {
                 plan(&views, &camera, &transforms, None, aspect, target, 1).is_empty(),
                 "{name}: recursion depth one planned a view"
             );
+        }
+        Ok(())
+    }
+
+    /// DR-18 P0-1 on the stock data. For every aperture of the four portal maps and player
+    /// positions 60 to 600 units in front of it, 150 units either side, the planner's PVS
+    /// point lands in a valid cluster that sees geometry around the destination. The virtual
+    /// eye, which the retained path used before, misses a cluster or picks another one.
+    #[test]
+    fn retail_portal_pvs_origin_sees_the_remote_room() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        for name in ["fortress1", "skool2", "hatter1", "keep"] {
+            let map = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let apertures = discover(name, &map, &specs)?;
+            let transforms: Vec<_> = (1..map.models.len())
+                .map(|model| {
+                    let origin = map
+                        .entities
+                        .iter()
+                        .find(|e| e.get("model").is_some_and(|s| s == &format!("*{model}")))
+                        .and_then(|e| e.get("origin"))
+                        .and_then(|s| vector(s))
+                        .unwrap_or(Vec3::ZERO);
+                    (model, origin, Quat::IDENTITY)
+                })
+                .collect();
+            let views: Vec<_> = apertures.iter().map(Aperture::view).collect();
+            let aspect = 16. / 9.;
+            let (mut samples, mut eye_misses) = (0, 0);
+            for (index, aperture) in apertures.iter().enumerate() {
+                let (origin, rotation) = transform(aperture.model, &transforms).unwrap();
+                let center = origin + rotation * aperture.center;
+                let normal = rotation * aperture.normal;
+                let side = normal.cross(Vec3::Z).normalize();
+                for distance in [60., 200., 400., 600.] {
+                    for lateral in [-150., 0., 150.] {
+                        let camera = camera_at(center + normal * distance + side * lateral, center);
+                        let plans = plan(&views, &camera, &transforms, None, aspect, budget_target(aspect), 0);
+                        let planned = plans
+                            .iter()
+                            .find(|p| p.aperture == index)
+                            .unwrap_or_else(|| panic!("{name}/{}: no plan at {distance} {lateral}", aperture.surface));
+                        assert_eq!(planned.mirror, aperture.mirror);
+                        let cluster = map.visibility.cluster(planned.pvs, &map.planes);
+                        let Some(cluster) = cluster else {
+                            panic!("{name}/{}: PVS origin {} has no cluster", aperture.surface, planned.pvs)
+                        };
+                        // The point is fixed by the aperture, never by the player.
+                        let anchor = if aperture.mirror {
+                            center + normal * 2.
+                        } else {
+                            aperture.destination + aperture.forward
+                        };
+                        assert!(planned.pvs.distance(anchor) < 0.01, "{name}/{}", aperture.surface);
+                        let faces = map.visibility.faces(Some(cluster)).expect("stock map has PVS");
+                        let seen = faces.iter().filter(|&&v| v).count();
+                        assert!(seen > 0, "{name}/{}: cluster {cluster} sees nothing", aperture.surface);
+                        assert!(seen < faces.len(), "{name}/{}: cluster {cluster} sees the whole map", aperture.surface);
+                        // The destination room is in the set: a visible world face lies near the anchor.
+                        let near = faces.iter().enumerate().filter(|(_, v)| **v).any(|(surface, _)| {
+                            let (vertices, _) = map.triangulate(&map.surfaces[surface]);
+                            !vertices.is_empty()
+                                && (vertices.iter().map(|v| v.position).sum::<Vec3>() / vertices.len() as f32)
+                                    .distance(anchor) < 512.
+                        });
+                        assert!(near, "{name}/{}: cluster {cluster} does not see the destination room", aperture.surface);
+                        samples += 1;
+                        if map.visibility.cluster(planned.eye, &map.planes) != Some(cluster) {
+                            eye_misses += 1;
+                        }
+                    }
+                }
+                // Retained mirrors draw with U flipped; remote views never flip U.
+                assert_eq!(retained_flip_u(aperture.mirror, true), aperture.mirror);
+                assert!(!retained_flip_u(aperture.mirror, false));
+            }
+            assert!(samples == apertures.len() * 12, "{name}: {samples} samples");
+            println!("{name}: {samples} samples, virtual eye off the PVS origin cluster in {eye_misses}");
+            if matches!(name, "fortress1" | "skool2") {
+                assert!(eye_misses > samples / 2, "{name}: virtual-eye PVS was expected to miss ({eye_misses}/{samples})");
+            }
+            match name {
+                "hatter1" | "keep" => assert!(apertures.iter().all(|a| a.mirror), "{name}: mirror expected"),
+                _ => assert!(apertures.iter().all(|a| !a.mirror), "{name}: remote view expected"),
+            }
+            if name == "skool2" {
+                // Two skool2 markers carry `roll 180`. Discovery ignores marker roll, as the
+                // retail behaviour is not known; a retail picture decides (DR-18 P1-5).
+                let rolled = map
+                    .entities
+                    .iter()
+                    .filter(|e| e.get("classname").is_some_and(|s| s == "portal_surface"))
+                    .filter(|e| e.get("roll").is_some_and(|r| r.trim() == "180"))
+                    .count();
+                assert_eq!(rolled, 2, "skool2: rolled marker count changed");
+            }
         }
         Ok(())
     }

@@ -35,6 +35,13 @@ pub(super) struct Portal {
     shown: bool,
     pupil: Option<Pupil>,
     mirror: bool,
+    /// DR-18: the retained path draws a mirror with an ordinary projection and reads its
+    /// target with `u = 1 - u`; the host path flips the projection instead.
+    flip_u: bool,
+    /// Remote views drawn into this aperture's target since load, and at the last log line.
+    drawn: u32,
+    logged: u32,
+    logged_at: Option<std::time::Instant>,
     cat: Option<crate::npc::Puppet>,
     actor: Option<crate::level::ReflectionActor>,
     extra: Vec<(usize, Vec3, Quat)>,
@@ -182,6 +189,31 @@ impl Camera for View {
     }
 }
 
+/// The remote projection's near plane. The oblique aperture plane replaces it in the final
+/// matrix, so this only keeps the unclipped projection well conditioned (DR-18).
+const REMOTE_NEAR: f32 = 4.;
+
+/// True when a target read must invert V: the pinned vitaGL stores framebuffer rows top
+/// first. Same rule as the upscale, the sky cube and the sky-room copy.
+fn invert_target_v() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    {
+        target_inverts_v(cfg!(target_os = "vita"), &vita_renderer::config().scaled_target)
+    }
+    #[cfg(not(feature = "vita_renderer"))]
+    {
+        cfg!(target_os = "vita")
+    }
+}
+#[cfg_attr(not(feature = "vita_renderer"), allow(dead_code))]
+fn target_inverts_v(vita: bool, scaled_target: &str) -> bool {
+    vita != (scaled_target == "direct_flip")
+}
+/// The aperture shader's `Flip` uniform: x mirrors U, y inverts V.
+fn aperture_flip(flip_u: bool, invert_v: bool) -> Vec2 {
+    vec2(f32::from(u8::from(flip_u)), f32::from(u8::from(invert_v)))
+}
+
 /// Allocate one offscreen aperture target and check that its framebuffer is complete
 /// (DR-18). An incomplete target is dropped, so the aperture stays undrawn.
 fn allocate(width: u32, height: u32) -> Option<RenderTarget> {
@@ -189,7 +221,9 @@ fn allocate(width: u32, height: u32) -> Option<RenderTarget> {
         width,
         height,
         RenderTargetParams {
-            depth: true,
+            // The Vita main 3D target takes vitaGL's own depth buffer (`scale.rs`); the
+            // aperture does the same instead of a 16-bit depth texture.
+            depth: !cfg!(target_os = "vita"),
             ..Default::default()
         },
     );
@@ -208,13 +242,14 @@ fn allocate(width: u32, height: u32) -> Option<RenderTarget> {
         );
         return None;
     }
+    println!("[lg/portal] target {width}x{height} status={status:#x} complete");
     target.texture.set_filter(FilterMode::Linear);
     Some(target)
 }
 
 /// Load the map's camera apertures. `retained` is the Vita retained world (DR-18): each
-/// aperture gets its budget target here, at load, and mirrors are left out because the
-/// retained world pipelines fix their face culling, which a mirrored view would invert.
+/// aperture gets its budget target here, at load. Its world pipelines fix their face
+/// culling, so a mirror is drawn with an ordinary projection and read back with U flipped.
 pub(super) fn load(
     assets: &mut Assets,
     name: &str,
@@ -225,9 +260,6 @@ pub(super) fn load(
 ) -> Result<Vec<Portal>> {
     let mut portals = Vec::new();
     for aperture in plan::discover(name, map, specs)? {
-        if retained && aperture.mirror {
-            continue;
-        }
         let material = crate::frame_profile::load_material(
             ShaderSource::Glsl {
                 vertex: VERTEX,
@@ -239,6 +271,7 @@ pub(super) fn load(
                     depth_write: true,
                     ..Default::default()
                 },
+                uniforms: vec![UniformDesc::new("Flip", UniformType::Float2)],
                 ..Default::default()
             },
         )?;
@@ -279,8 +312,21 @@ pub(super) fn load(
             ready: false,
             age: 0,
             shown: false,
-            pupil, mirror: aperture.mirror, extra: vec![], hide: vec![],
+            pupil, mirror: aperture.mirror, flip_u: plan::retained_flip_u(aperture.mirror, retained),
+            drawn: 0, logged: 0, logged_at: None, extra: vec![], hide: vec![],
         });
+    }
+    if retained {
+        let (width, height) = plan::budget_target(screen_width() / screen_height());
+        println!(
+            "[lg/portal] loaded map={name} apertures={} remote={} mirrors={} targets={} size={width}x{height} depth={} invert_v={}",
+            portals.len(),
+            portals.iter().filter(|p| !p.mirror).count(),
+            portals.iter().filter(|p| p.mirror).count(),
+            portals.iter().filter(|p| p.target.is_some()).count(),
+            if cfg!(target_os = "vita") { "vitagl" } else { "texture" },
+            invert_target_v(),
+        );
     }
     Ok(portals)
 }
@@ -318,6 +364,7 @@ impl Portal {
         let material = &self.material;
         #[cfg(test)]
         let material = material.as_ref().expect("portal fixture cannot draw");
+        material.set_uniform("Flip", aperture_flip(self.flip_u, invert_target_v()));
         gl_use_material(material);
         crate::sim_maps::count("imm_camera_portal", 1);
         draw_mesh(&self.mesh);
@@ -471,8 +518,9 @@ impl Scene {
             let eye = planned.eye;
             let direction = planned.direction;
             let view = Mat4::look_at_rh(eye, eye + direction, planned.up);
-            let mut projection=Mat4::perspective_rh_gl(camera.fovy,aspect,0.1,super::draw_distance_far(camera.z_far));
-            if planned.mirror { projection.x_axis.x = -projection.x_axis.x; }
+            let near = if budget { camera.z_near.max(REMOTE_NEAR) } else { 0.1 };
+            let mut projection = Mat4::perspective_rh_gl(camera.fovy, aspect, near, super::draw_distance_far(camera.z_far));
+            if planned.mirror && !portal.flip_u { projection.x_axis.x = -projection.x_axis.x; }
             let view = View {
                 matrix: clipped_projection(projection, view, planned.plane) * view,
                 target: portal.target.as_ref().unwrap().clone(),
@@ -488,7 +536,8 @@ impl Scene {
             if let Some(renderer) = retained.as_mut() {
                 crate::sim_maps::count("vita_camera_portal_views", 1);
                 vita_renderer::redirect_3d_pass(Some(view.target.render_pass.raw_miniquad_id()));
-                renderer.draw(self, eye, time, fullbright, false, &reflected);
+                let remote = vita_renderer::RemoteView { pvs: planned.pvs, own_atmosphere: planned.mirror };
+                renderer.draw_remote(self, eye, remote, time, fullbright, &reflected);
                 vita_renderer::redirect_3d_pass(None);
             }
             if !budget {
@@ -541,6 +590,10 @@ impl Scene {
             portal.ready = true;
             portal.age = 0;
             portal.shown = true;
+            portal.drawn = portal.drawn.saturating_add(1);
+        }
+        if budget {
+            log_views(&mut portals);
         }
         // The main view draws into the scaled 3D target again, as the frame set it up.
         #[cfg(feature = "vita_renderer")]
@@ -561,12 +614,40 @@ uniform mat4 Projection;
 varying highp vec4 screenPosition;
 void main() { gl_Position=Projection*Model*vec4(position,1.0); screenPosition=gl_Position; }
 "#;
+// `Flip.x` mirrors U (retained mirror), `Flip.y` inverts V (Vita target rows top first).
 const FRAGMENT: &str = r#"#version 100
 precision mediump float;
 uniform sampler2D Texture;
+uniform vec2 Flip;
 varying highp vec4 screenPosition;
-void main() { gl_FragColor=vec4(texture2D(Texture,screenPosition.xy/screenPosition.w*0.5+0.5).rgb,1.0); }
+void main() {
+    highp vec2 uv = screenPosition.xy / screenPosition.w * 0.5 + 0.5;
+    uv = mix(uv, vec2(1.0) - uv, Flip);
+    gl_FragColor = vec4(texture2D(Texture, uv).rgb, 1.0);
+}
 "#;
+
+/// DR-18 device proof without the profiler: one line when an aperture draws its first remote
+/// view, then at most one line every few seconds per aperture while views keep drawing.
+/// Silent while nothing draws.
+fn log_views(portals: &mut [Portal]) {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+    let now = std::time::Instant::now();
+    for p in portals.iter_mut().filter(|p| p.drawn != p.logged) {
+        if p.logged_at.is_some_and(|t| now.duration_since(t) < PERIOD) {
+            continue;
+        }
+        println!(
+            "[lg/portal] views surface={} kind={} drawn={} new={}",
+            p.surface,
+            if p.mirror { "mirror" } else { "remote" },
+            p.drawn,
+            p.drawn - p.logged,
+        );
+        p.logged = p.drawn;
+        p.logged_at = Some(now);
+    }
+}
 
 pub async fn check(assets: &mut Assets) -> Result<()> {
     let Loaded { mut scene, mut world } = Scene::load(assets, "fortress1")?;
@@ -773,6 +854,65 @@ mod tests {
                 assert!((clipped.z + clipped.w).abs() < 0.001);
             }
         }
+    }
+    #[test]
+    fn vita_target_reads_invert_v_and_host_reads_do_not() {
+        // Same rule as the upscale, the sky cube and the sky-room copy.
+        for target in ["resolve", "direct"] {
+            assert!(target_inverts_v(true, target), "Vita {target}");
+            assert!(!target_inverts_v(false, target), "host {target}");
+        }
+        assert!(!target_inverts_v(true, "direct_flip"));
+        assert!(target_inverts_v(false, "direct_flip"));
+        #[cfg(not(target_os = "vita"))]
+        assert!(!invert_target_v(), "host default target must not invert V");
+        assert_eq!(aperture_flip(false, false), vec2(0., 0.));
+        assert_eq!(aperture_flip(false, true), vec2(0., 1.));
+        assert_eq!(aperture_flip(true, true), vec2(1., 1.));
+    }
+    #[test]
+    fn retained_mirror_u_flip_reads_the_host_mirror_picture() {
+        // The host mirror flips the projection; the retained mirror keeps an ordinary
+        // projection and samples `u = 1 - u`. Both must land on the same remote texel.
+        let flip = Mat4::from_scale(vec3(-1., 1., 1.));
+        let projection = Mat4::perspective_rh_gl(75_f32.to_radians(), 16. / 9., REMOTE_NEAR, 20000.);
+        for degrees in [-60_f32, -20., 0., 20., 60.] {
+            let angle = degrees.to_radians();
+            let eye = vec3(30., -300., 60.);
+            let direction = vec3(angle.sin(), angle.cos(), -0.05).normalize();
+            let view = Mat4::look_at_rh(eye, eye + direction, Vec3::Z);
+            let plane = Vec3::Y.extend(0.);
+            let host = clipped_projection(flip * projection, view, plane) * view;
+            let vita = clipped_projection(projection, view, plane) * view;
+            for point in [vec3(0., 200., 40.), vec3(-150., 500., 10.), vec3(90., 80., 120.)] {
+                let a = host * point.extend(1.);
+                let b = vita * point.extend(1.);
+                let host_uv = vec2(a.x / a.w, a.y / a.w) * 0.5 + Vec2::splat(0.5);
+                let vita_uv = vec2(b.x / b.w, b.y / b.w) * 0.5 + Vec2::splat(0.5);
+                let read = Vec2::ONE - vita_uv;
+                assert!((host_uv.x - read.x).abs() < 1e-4, "U at {degrees} degrees");
+                assert!((host_uv.y - vita_uv.y).abs() < 1e-4, "V at {degrees} degrees");
+                assert!((a.z / a.w - b.z / b.w).abs() < 1e-4, "depth at {degrees} degrees");
+            }
+        }
+    }
+    #[test]
+    fn remote_near_plane_is_replaced_by_the_aperture_plane() {
+        // The oblique plane replaces the near plane, so raising near from 0.1 to REMOTE_NEAR
+        // leaves the final matrix unchanged: depth precision is set by the aperture distance,
+        // the far plane and the attachment, not by this value.
+        let eye = vec3(40., -400., 24.);
+        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Z);
+        let plane = Vec3::Y.extend(0.);
+        let far = 20000.;
+        let old = clipped_projection(Mat4::perspective_rh_gl(1.2, 1.5, 0.1, far), view, plane) * view;
+        let new = clipped_projection(Mat4::perspective_rh_gl(1.2, 1.5, REMOTE_NEAR, far), view, plane) * view;
+        for p in [vec3(0., 1., 0.), vec3(10., 300., 5.), vec3(-200., 4000., 50.)] {
+            let (a, b) = (old * p.extend(1.), new * p.extend(1.));
+            assert!((a / a.w - b / b.w).abs().max_element() < 1e-3, "{p}");
+        }
+        let on_plane = new * vec3(80., 0., 30.).extend(1.);
+        assert!((on_plane.z + on_plane.w).abs() < 0.01);
     }
     #[test]
     fn oblique_plane_clips_remote_back_wall_and_keeps_room() {
