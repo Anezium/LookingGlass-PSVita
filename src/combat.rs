@@ -955,7 +955,7 @@ pub(crate) fn walk_body_liquids(
     walk_body_with_navigation(world, feet, delta, half, allowed, None)
 }
 
-fn walk_body_with_navigation(
+pub(crate) fn walk_body_with_navigation(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Vec3 {

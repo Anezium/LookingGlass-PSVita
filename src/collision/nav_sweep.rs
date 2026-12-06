@@ -22,6 +22,11 @@ impl Default for Window {
 }
 
 impl NavSweepCache {
+    /// Forget both windows, so the next trace gathers its candidates again.
+    pub(crate) fn clear(&mut self) {
+        self.point.region = None;
+        self.body.region = None;
+    }
     #[cfg(test)]
     pub(crate) fn has_candidates(&self) -> bool {
         self.body.len > 0 && self.point.len > 0

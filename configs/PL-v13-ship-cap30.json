@@ -235,7 +235,8 @@
   "mover_shape_reuse": true,
   "gpu_skin_actor_maps": [
     "wchess1",
-    "skool1"
+    "skool1",
+    "grounds2"
   ],
   "actor_glow_subset": true,
   "actor_glow_subset_maps": [

@@ -167,6 +167,10 @@ impl ModelArt {
     fn draw_card_inner(&mut self, g: &Guard, fullbright: bool,
         material: &crate::character::SkinMaterial, overrides: &PoseOverrides,
         mut pose: Option<&mut Vec<Transform>>) {
+        // Skip the pose and event samples of a draw that would emit nothing.
+        if g.draws_nothing(self.data.as_ref()) {
+            return;
+        }
         let _frozen_consumer = crate::character::skinning::CullGuard::publication_reason(
             g.frozen, crate::phase_census::FROZEN);
         let time = g.sample_time(self.data.as_ref());

@@ -130,13 +130,17 @@ fn edge(
     Some(p)
 }
 
+/// Whether movement sweeps go through a `NavSweepCache` (the `nav_sweep_cache` switch).
+pub(crate) fn sweep_cache_enabled() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    return crate::render::vita_renderer::config().nav_sweep_cache;
+    #[cfg(not(feature = "vita_renderer"))]
+    false
+}
 fn plan(world: &World, feet: Vec3, goal: Vec3, half: Vec3) -> Vec<Vec3> {
     let timer = crate::spike_log::on().then(std::time::Instant::now);
     let mut tests = 0u32;
-    #[cfg(feature = "vita_renderer")]
-    let mut nav = crate::render::vita_renderer::config().nav_sweep_cache.then(NavSweepCache::default);
-    #[cfg(not(feature = "vita_renderer"))]
-    let mut nav = None;
+    let mut nav = sweep_cache_enabled().then(NavSweepCache::default);
     let mut edge = |from: Vec3, aim: Vec3| {
         tests += 1;
         edge(world, from, aim, half, nav.as_mut())

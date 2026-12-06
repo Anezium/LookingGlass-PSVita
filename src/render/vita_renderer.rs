@@ -5286,7 +5286,30 @@ mod tests {
             assert!(expected.get("per_map_render_scale").is_none());
             expected["per_map_render_scale"] = true.into();
             assert!(!new.vita_camera_portals);
+            // v1.4 Battle Royale end fight: grounds2 joins the GPU skin list. Host-qualified;
+            // device qualification is pending.
+            let mut maps = old.gpu_skin_actor_maps.clone().unwrap();
+            maps.push("grounds2".into());
+            assert_eq!(new.gpu_skin_actor_maps.as_ref(), Some(&maps));
+            expected["gpu_skin_actor_maps"] = serde_json::to_value(&maps).unwrap();
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
+        }
+    }
+    #[test]
+    fn ship_profiles_gpu_skin_battle_royale_actors() {
+        let embedded = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..], RELEASE_RENDERER_PROFILE] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!(config.gpu_skin_actor_maps.as_deref(),
+                Some(&["wchess1".to_owned(), "skool1".to_owned(), "grounds2".to_owned()][..]));
+            for map in ["wchess1", "skool1", "grounds2"] {
+                assert!(config.gpu_skin_actors_for_map(map), "{map}");
+            }
+            assert!(!config.gpu_skin_actors_for_map("grounds1"));
+            assert!(config.nav_sweep_cache);
+            assert_eq!(config.gpu_skin_actor_maps, embedded.gpu_skin_actor_maps);
         }
     }
     #[test]

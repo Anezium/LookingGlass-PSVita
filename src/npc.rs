@@ -1337,6 +1337,9 @@ pub struct CardRig(ModelData);
 impl CardRig {
     pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(ModelData::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
     pub fn step(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback) { guard.step(world, eye, &self.0, out); }
+    pub(crate) fn step_with_navigation(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback,
+        nav: Option<&mut crate::collision::NavSweepCache>) { guard.step_with_navigation(world, eye, &self.0, out, nav); }
+    pub(crate) fn settled(&self, guard: &crate::cards::Guard) -> bool { guard.settled_corpse(&self.0) }
 }
 impl Puppet {
     /// Draw a supplied death animation with only one side of its authored surface split.

@@ -26,14 +26,14 @@ fn current_map() -> Option<String> {
 }
 
 /// The per-map tier list (DR-25): raise the render scale above the shipped
-/// 0.75 floor only where the R0 device budget holds the 30 FPS cap. grounds2
-/// is the best stretch candidate (0.85 at p50, p95 on the line); hatter2 and
-/// wchess1 fit 0.80 at p50; the centipede1 tail and the jlair2 breath
-/// close-ups stay on the floor. Unlisted maps stay on the config floor.
+/// 0.75 floor only where the R0 device budget holds the 30 FPS cap. hatter2 and
+/// wchess1 fit 0.80 at p50. grounds2 measured 0.85 at p50 with p95 on the line, but
+/// that sample stopped before the end fight, so it takes 0.80 for fill margin (owner
+/// decision, v1.4). The centipede1 tail and the jlair2 breath close-ups stay on the
+/// floor. Unlisted maps stay on the config floor.
 fn tier(map: &str) -> Option<f32> {
     match map {
-        "grounds2" => Some(0.85),
-        "hatter2" | "wchess1" => Some(0.80),
+        "grounds2" | "hatter2" | "wchess1" => Some(0.80),
         "centipede1" | "jlair2" => Some(0.75),
         _ => None,
     }
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn per_map_tier_keeps_the_floor_where_r0_found_no_headroom() {
-        assert_eq!(tier("grounds2"), Some(0.85));
+        assert_eq!(tier("grounds2"), Some(0.80));
         assert_eq!(tier("hatter2"), Some(0.80));
         assert_eq!(tier("wchess1"), Some(0.80));
         assert_eq!(tier("centipede1"), Some(0.75));
@@ -445,7 +445,7 @@ mod tests {
             assert_eq!(resolve_with(Some("jlair2"), Some(0.85)), 0.85);
             // Without a pin the tier list applies, and unlisted maps (and no map
             // at all) fall back to the shipped config floor.
-            assert_eq!(resolve_with(Some("grounds2"), None), 0.85);
+            assert_eq!(resolve_with(Some("grounds2"), None), 0.80);
             assert_eq!(resolve_with(Some("jlair2"), None), 0.75);
             assert_eq!(resolve_with(None, None), config().render_scale);
             assert_eq!(config().render_scale, 0.75);
@@ -468,10 +468,10 @@ mod tests {
         super::super::with_config(|c| c.per_map_render_scale = true, || {
             set_map(Some("grounds2"));
             assert_eq!(current_map().as_deref(), Some("grounds2"));
-            assert_eq!(resolve_with(current_map().as_deref(), None), 0.85);
+            assert_eq!(resolve_with(current_map().as_deref(), None), 0.80);
             assert_eq!(
                 aligned_target(resolve_with(current_map().as_deref(), None), 960., 544.),
-                (816, 464)
+                (768, 436)
             );
             set_map(Some("hatter2"));
             assert_eq!(
@@ -492,7 +492,7 @@ mod tests {
         let floor = config().render_scale;
         assert_eq!(resolve_keyed(false, Some("grounds2"), None), floor);
         assert_eq!(resolve_keyed(false, Some("grounds2"), Some(0.85)), floor);
-        assert_eq!(resolve_keyed(true, Some("grounds2"), None), 0.85);
+        assert_eq!(resolve_keyed(true, Some("grounds2"), None), 0.80);
         assert_eq!(resolve_keyed(true, Some("hatter2"), None), 0.80);
         assert_eq!(resolve_keyed(true, Some("fortress1"), None), floor);
         assert_eq!(resolve_keyed(true, Some("grounds2"), Some(0.75)), 0.75);

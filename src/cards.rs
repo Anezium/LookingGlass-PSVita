@@ -311,6 +311,11 @@ impl Guard {
             (1. - (self.time - rig.duration(self.kind.model(), self.clip())) / 2.).clamp(0., 1.)
         }
     }
+    /// True when a draw would emit nothing: the body has faded out and no severed piece
+    /// is left. The card draw then returns before sampling any pose.
+    pub(crate) fn draws_nothing(&self, rig: &impl Rig) -> bool {
+        !(self.fade(rig) > 0.) && self.dismember.fragment.is_none()
+    }
     fn sound(&self) -> Option<&'static str> {
         match (self.kind, self.phase) {
             (Kind::Heart, Phase::Alert) => Some("sound/character/cardguard/heart/alert1.wav"),
@@ -505,6 +510,34 @@ impl Guard {
         &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
         paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
+        self.step_inner(world, eye, rig, out, paths, None);
+    }
+    /// `step` with the movement sweeps answered through `nav`. The cache only narrows the
+    /// static broad phase; every trace is bit-identical to the uncached one.
+    pub(crate) fn step_with_navigation(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        nav: Option<&mut crate::collision::NavSweepCache>,
+    ) {
+        self.step_inner(world, eye, rig, out, None, nav);
+    }
+    /// True when `step` would leave this guard unchanged: dead and placed, no shot or impact
+    /// left, any severed piece gone, and the death clock already at the cap `step` holds it to.
+    pub(crate) fn settled_corpse(&self, rig: &impl Rig) -> bool {
+        self.health <= 0.
+            && self.placed
+            && self.shots.is_empty()
+            && self.impacts.is_empty()
+            && (!self.cut
+                || (self.dismember.severed
+                    && self.dismember.age == dismember::LIFE
+                    && self.dismember.fragment.is_none()))
+            && self.time == rig.duration(self.kind.model(), self.clip()) + 6.
+    }
+    fn step_inner(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
+        mut nav: Option<&mut crate::collision::NavSweepCache>,
+    ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
         self.projectiles(world, eye, out);
@@ -530,10 +563,11 @@ impl Guard {
         self.feet += self.recoil.step(STEP, world, body);
         let body = self.target(0);
         self.falling = (self.falling - 800. * STEP).max(-1000.);
-        let trace = world.sweep(
+        let trace = world.sweep_with_navigation(
             body.center,
             body.center + Vec3::Z * self.falling * STEP,
             body.half,
+            nav.as_deref_mut(),
         );
         if !trace.start_solid {
             self.feet.z += self.falling * STEP * trace.fraction;
@@ -669,8 +703,9 @@ impl Guard {
                         self.detour.clear();
                     }
                     for angle in [0., 0.65, -0.65, 1.1, -1.1] {
-                        let next = combat::walk_body(
-                            world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half,
+                        let next = combat::walk_body_with_navigation(
+                            world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half, 0,
+                            nav.as_deref_mut(),
                         );
                         if (next - self.feet).truncate().length_squared() > 0.0001 {
                             self.feet = next;

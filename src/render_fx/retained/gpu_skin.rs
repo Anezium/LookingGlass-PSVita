@@ -581,6 +581,52 @@ mod tests {
         let lit=crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(4.,5.,6.),64.,Vec3::ONE);
         assert_eq!(occurrence(input(surface(&[1,2,5])).ok().unwrap(),&mut Share::default(),&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),lit).err(),Some(Reason::Light));
     }
+    /// Battle Royale's guards and Alice build vertex-program streams from the stock data;
+    /// every other grounds2 skeleton either builds one or is refused at load (CPU skin),
+    /// and a draw lit by a bolt's dynamic light stays on the CPU for that frame.
+    #[test]
+    fn stock_grounds2_actors_build_gpu_skin_streams() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).unwrap();
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/grounds2.bsp").unwrap()).unwrap();
+        let mut models: std::collections::BTreeSet<String> = map.entities.iter()
+            .filter_map(|e| e.get("model")).filter(|m| m.ends_with(".tik"))
+            .map(|m| format!("models/{m}")).collect();
+        for required in ["models/cardguard_spade.tik", "models/cardguard_heart.tik", "models/alice.tik", "models/c_magmamen.tik"] {
+            models.insert(required.into());
+        }
+        let mut admitted = BTreeMap::<String, (usize, usize)>::new();
+        for path in &models {
+            let Ok(def) = crate::skeletal::Definition::load(&mut assets, path) else { continue };
+            if def.model.is_empty() { continue; }
+            let skeleton = assets.parsed_skeleton(&format!("{}/{}", def.path, def.model), false).unwrap();
+            for surface in &skeleton.surfaces {
+                let row = admitted.entry(path.clone()).or_default();
+                match input(surface.cpu()) {
+                    Ok(input) => {
+                        row.0 += 1;
+                        assert_eq!(input.vertices.len(), surface.cpu().vertices.len(), "{path} {}", surface.name);
+                        let pose = vec![Transform {translation: Vec3::ZERO, rotation: Quat::IDENTITY}; input.bones.last().map_or(1, |b| b + 1)];
+                        let model = Transform {translation: vec3(10., 20., 30.), rotation: Quat::from_rotation_z(0.5)};
+                        let lit = crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(10., 20., 60.), 144., Vec3::ONE);
+                        assert_eq!(occurrence(input.clone(), &mut Share::default(), &pose, &[], model, 1., false, 1., Vec3::ZERO, lit).err(),
+                            Some(Reason::Light), "{path} {}", surface.name);
+                        assert!(occurrence(input, &mut Share::default(), &pose, &[], model, 1., false, 1., Vec3::ZERO,
+                            crate::lighting::CubeLight::IDENTITY).is_ok(), "{path} {}", surface.name);
+                    }
+                    Err(reason) => {
+                        row.1 += 1;
+                        assert!(matches!(reason, Reason::Influences | Reason::Bones | Reason::Topology), "{path} {reason:?}");
+                    }
+                }
+            }
+        }
+        println!("grounds2 gpu skin streams (built, refused): {admitted:?}");
+        for path in ["models/cardguard_spade.tik", "models/cardguard_heart.tik", "models/alice.tik"] {
+            let (built, refused) = admitted[path];
+            assert!(built > 0 && refused == 0, "{path}: built {built}, refused {refused}");
+        }
+    }
     #[test]
     fn declaration_and_uniform_budget_fit_native_contract() {
         assert_eq!(std::mem::size_of::<Vertex>(),120);
