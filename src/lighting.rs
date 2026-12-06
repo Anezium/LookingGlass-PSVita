@@ -196,6 +196,23 @@ thread_local! {
 pub(crate) fn install_level(map: &Arc<crate::bsp::Bsp>) {
     LEVEL.with(|level| *level.borrow_mut() = Some(map.clone()));
 }
+/// Release the TLS map handle if it points to `map`, so load-time `Arc::get_mut`
+/// (e.g. setting difficulty during save restore or death-retry) keeps exclusive ownership.
+pub(crate) fn clear_level_if_same(map: &Arc<crate::bsp::Bsp>) {
+    LEVEL.with(|level| {
+        if level.borrow().as_ref().is_some_and(|cur| Arc::ptr_eq(cur, map)) {
+            *level.borrow_mut() = None;
+        }
+    });
+}
+/// Fast-path re-install after load-time mutation: a single `Arc::ptr_eq` check on hits.
+pub(crate) fn ensure_level(map: &Arc<crate::bsp::Bsp>) {
+    LEVEL.with(|level| {
+        if !level.borrow().as_ref().is_some_and(|cur| Arc::ptr_eq(cur, map)) {
+            *level.borrow_mut() = Some(map.clone());
+        }
+    });
+}
 pub(crate) fn clear_level() {
     LEVEL.with(|level| *level.borrow_mut() = None);
 }

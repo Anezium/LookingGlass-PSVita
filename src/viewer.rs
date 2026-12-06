@@ -215,6 +215,7 @@ async fn rebuild_outgoing(
                 let Loaded { mut scene, mut world } = Scene::load(assets, &level.map)?;
                 // The recovered scene still owns the only map handle before cast loading.
                 scene.map_mut().difficulty = difficulty;
+                crate::lighting::ensure_level(&scene.map);
                 interactions.restore_static_worlds(&scene.map)?;
                 interactions.sync(&mut world);
                 let mut cast = crate::npc::Npcs::load(assets, &scene.map, &level.map,

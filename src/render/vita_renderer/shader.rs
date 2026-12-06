@@ -160,8 +160,10 @@ vec3 retailLight(highp vec4 light,highp vec3 p,highp vec3 n){
 /// Each light blends over the lit colour as its own retail pass would, saturating in between:
 /// `B + B S` for a regular light (`DST_COLOR, ONE`), `B + (1 - B) S` for an additive one
 /// (`ONE_MINUS_DST_COLOR, ONE`). `S` is colour times modulation times the filtered lobe.
-/// `WorldLight*Color.w` is the blend: 0 regular, 1 additive. An empty slot has colour 0.
-pub(super) const RETAIL_LIGHT_RGB: &str = " vec3 s=WorldLightColor.rgb*(dlight0.z*texture2D(Lobe,dlight0.xy).r);\n rgb=min(rgb+mix(rgb,vec3(1.0)-rgb,WorldLightColor.w)*s,vec3(1.0));\n s=WorldLight1Color.rgb*(dlight1.z*texture2D(Lobe,dlight1.xy).r);\n rgb=min(rgb+mix(rgb,vec3(1.0)-rgb,WorldLight1Color.w)*s,vec3(1.0));";
+/// `WorldLight*Color.w` is the blend: 0 regular, 1 additive. An empty slot has `dlight*.z == 0`,
+/// and `proj_lobe.tga` has a black clamped border outside `(0, 1)`, so out-of-range pixels skip
+/// the lobe fetch cleanly without changing a single shaded bit.
+pub(super) const RETAIL_LIGHT_RGB: &str = " if(dlight0.z>0.0&&dlight0.x>0.0&&dlight0.x<1.0&&dlight0.y>0.0&&dlight0.y<1.0){vec3 s=WorldLightColor.rgb*(dlight0.z*texture2D(Lobe,dlight0.xy).r);rgb=min(rgb+mix(rgb,vec3(1.0)-rgb,WorldLightColor.w)*s,vec3(1.0));}\n if(dlight1.z>0.0&&dlight1.x>0.0&&dlight1.x<1.0&&dlight1.y>0.0&&dlight1.y<1.0){vec3 s=WorldLight1Color.rgb*(dlight1.z*texture2D(Lobe,dlight1.xy).r);rgb=min(rgb+mix(rgb,vec3(1.0)-rgb,WorldLight1Color.w)*s,vec3(1.0));}";
 
 pub(super) fn retail_dlight_vertex(source: &str) -> String {
     let mut source = source.to_string();

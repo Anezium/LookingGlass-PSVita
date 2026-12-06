@@ -1410,6 +1410,7 @@ impl Restored {
         crate::transition_memory::fault("scene")?;
         // The fresh scene still owns the only map handle during restore.
         scene.map_mut().difficulty = game.stats.difficulty;
+        crate::lighting::ensure_level(&scene.map);
         let Logic {
             interactions,
             story,

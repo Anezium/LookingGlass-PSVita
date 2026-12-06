@@ -689,3 +689,13 @@ fn map_mut_panics_when_shared() {
     let _other_owner = Arc::clone(&scene.map);
     scene.map_mut();
 }
+
+#[test]
+fn map_mut_succeeds_after_lighting_install_level() {
+    let mut scene = scene_fixture();
+    crate::lighting::install_level(&scene.map);
+    scene.map_mut().difficulty = crate::powerups::Difficulty::Hard;
+    assert_eq!(scene.map.difficulty, crate::powerups::Difficulty::Hard);
+    crate::lighting::ensure_level(&scene.map);
+    crate::lighting::clear_level();
+}

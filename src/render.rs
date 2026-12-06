@@ -1505,11 +1505,13 @@ fn draw_batch(
 
 impl Scene {
     pub(crate) fn map_mut(&mut self) -> &mut Bsp {
+        crate::lighting::clear_level_if_same(&self.map);
         Arc::get_mut(&mut self.map).expect("map is not shared while the level loads")
     }
 
     /// Final loading work on the GL owner, using this visit's GPU-skin selection.
     pub(crate) fn prepare_level_gpu(&mut self) {
+        crate::lighting::ensure_level(&self.map);
         #[cfg(feature = "vita_renderer")]
         if vita_renderer::config().eager_level_gpu {
             crate::game_thread::assert_current();
@@ -2823,6 +2825,7 @@ impl Scene {
         transparent: bool,
         transforms: &[(usize, Vec3, Quat)],
     ) {
+        crate::lighting::ensure_level(&self.map);
         #[cfg(target_os = "vita")]
         if crate::frame_profile::mode().no_world() {
             self.stats = DrawStats::default();
