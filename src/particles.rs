@@ -2162,6 +2162,24 @@ impl Attached {
             e.spec.size.high *= factor.clamp(0., 1.);
         }
     }
+    /// Apply the retail `cg_effectdetail` burst conversion (`DR-20`) to this
+    /// instance's burst emitters whose authored size (TIKI `scale`) is at least
+    /// `min_size`. Smaller bursts, continuous emitters, travel, size and timing
+    /// are unchanged. Returns the burst sprites removed per spawn.
+    pub(crate) fn burst_detail(&mut self, min_size: f32, detail: f32) -> u32 {
+        self.persisted_spec_changed();
+        let mut removed = 0;
+        for e in &mut self.steam.sim.emitters {
+            if let Some((_, count)) = &mut e.spec.burst {
+                if e.spec.size.high >= min_size {
+                    let kept = population::spawn_count(*count, detail);
+                    removed += count.saturating_sub(kept);
+                    *count = kept;
+                }
+            }
+        }
+        removed
+    }
     /// Mouth jets use the animated attachment frame for their spread.
     pub(crate) fn orient_velocity(&mut self, name: &str) {
         self.persisted_spec_changed();
@@ -2636,7 +2654,7 @@ pub(crate) mod tests {
         a.steam.sim.emitters[3].spec.burst = Some((0.9, 40));
         a
     }
-    fn puff_bits(a: &Attached) -> Vec<[u32; 13]> {
+    pub(crate) fn puff_bits(a: &Attached) -> Vec<[u32; 13]> {
         a.steam.sim.puffs.iter().map(|p| {
             let (x, c) = (p.position.to_array().map(f32::to_bits), p.constraint_center.to_array().map(f32::to_bits));
             [x[0], x[1], x[2], c[0], c[1], c[2], p.age.to_bits(), p.life.to_bits(), p.size.to_bits(), p.roll.to_bits(),
@@ -3051,6 +3069,44 @@ pub(crate) mod tests {
                 0, &Spec::default(), vec![], vec![], Default::default(), false, Default::default(),
             )).collect(), vec![]),
         }
+    }
+    /// The sprite emitters of a retail TIKI without GPU textures, as `Attached::load`
+    /// (or `load_bursts` with `Some(frame_time)`) builds them. Model children are
+    /// dropped, like the loader drops sprites without textures.
+    pub(crate) fn untextured(text: &str, bursts: Option<f32>) -> Attached {
+        let specs = match bursts {
+            Some(frame_time) => burst_specs(text, None, frame_time),
+            None => parse(text),
+        };
+        let mut a = attached_fixture(0);
+        for spec in specs.into_iter().filter(|s| !s.emission.image.ends_with(".tik")) {
+            a.steam.art.emitters.push(EmitterVisual::new(
+                0, &spec, vec![], vec![], Default::default(), false, Default::default(),
+            ));
+            a.steam.sim.emitters.push(EmitterSim {
+                id: 0,
+                pickup: false,
+                origin: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                local: crate::skeletal::Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY },
+                scale: 1.,
+                spec: spec.emission,
+                light_style: None,
+                light_rgba: None,
+                carry: 0.,
+                enabled: true,
+                animation_enabled: None,
+            });
+        }
+        a
+    }
+    /// Sampled sprites and the summed world area of their drawn quads.
+    pub(crate) fn census(a: &Attached) -> (usize, f32) {
+        let area = a.steam.sim.puffs.iter().map(|p| {
+            let radius = a.steam.art.emitters[p.emitter].spec.grown(p.size, p.age);
+            4. * radius * radius
+        });
+        (a.steam.sim.puffs.len(), area.sum())
     }
     pub(crate) fn pickup_fixture(burst: bool) -> Attached {
         let mut a = attached_fixture(if burst { 1 } else { 3 });

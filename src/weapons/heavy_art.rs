@@ -160,6 +160,22 @@ impl BeamRig {
         }), crate::materials::Blend::AlphaAdd);
     }
 }
+/// Vita blast budget for the Blunderbuss explosion. At frame 10,
+/// `fx_blundersplode_stage2` and `_person` each burst 150 fireball cards at TIKI
+/// scale 5: 320-unit quads that grow past 1,000 units across, the heaviest
+/// sprite burst in the retail data (five times the next). Each card covers much
+/// of the screen near the blast, and that blended fill stalled the SGX543 frame.
+/// The Vita renderer applies retail's own `cg_effectdetail` burst conversion
+/// (`DR-20`) to those large cards only: same sizes, travel, colours and timing,
+/// with a quarter of the cards. The small fire9 flames, the dust emitters, the
+/// shockwave and the damage are unchanged.
+const BLAST_CARD_SCALE: f32 = 2.;
+const BLAST_CARD_DETAIL: f32 = 0.25;
+const VITA_BLAST_BUDGET: bool = cfg!(feature = "vita_renderer");
+fn blast_budget(burst: &mut Attached) -> u32 {
+    burst.burst_detail(BLAST_CARD_SCALE, BLAST_CARD_DETAIL)
+}
+
 pub(super) struct Art {
     props: Vec<Prop>,
     beam: BeamRig,
@@ -182,6 +198,58 @@ mod tests {
             !source.contains(concat!("texture_set", "_wrap")),
             "no post-upload sampler mutation in the beam: ask for the repeat key instead"
         );
+    }
+
+    /// The peak sprites and quad area of each retail Blunderbuss explosion burst,
+    /// sampled through the real attached sampler, with and without the Vita budget.
+    #[test]
+    fn the_vita_blunderbuss_blast_keeps_a_bounded_card_fill() -> Result<()> {
+        use crate::particles::tests::{census, puff_bits, untextured};
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let pose = |_: f32, _: Option<&str>| Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        let mut tik = |name: &str| -> Result<String> {
+            Ok(String::from_utf8_lossy(&assets.read(&format!("models/{name}.tik"))?).into_owned())
+        };
+        // The dust emitters run while the shockwave clock is under 0.7 s.
+        let wall = tik("fx_blundersplode_wall")?;
+        let mut dust = untextured(&wall, None);
+        let mut dust_peak = (0, 0_f32);
+        for frame in 0..=60 {
+            dust.sample(frame as f32 / 30., 1., pose, |_, t, on| on && t < 0.7);
+            let (n, area) = census(&dust);
+            dust_peak = (dust_peak.0.max(n), dust_peak.1.max(area));
+        }
+        assert_eq!(dust_peak.0, 224, "eight 40/s dust emitters for 0.7 s");
+        assert_eq!(blast_budget(&mut dust), 0, "continuous emitters keep their rate");
+        assert_eq!(blast_budget(&mut untextured(&wall, Some(0.05))), 0);
+        for name in ["fx_blundersplode_stage2", "fx_blundersplode_person"] {
+            let text = tik(name)?;
+            let mut retail = untextured(&text, Some(0.05));
+            let mut vita = untextured(&text, Some(0.05));
+            assert_eq!(blast_budget(&mut vita), 5 * 23, "{name}: 23 of each 30 large cards");
+            let (mut retail_peak, mut vita_peak) = ((0, 0_f32), (0, 0_f32));
+            for frame in 0..=60 {
+                let age = frame as f32 / 30.;
+                retail.sample(age, 1., pose, |_, _, _| true);
+                vita.sample(age, 1., pose, |_, _, _| true);
+                let (r, v) = (census(&retail), census(&vita));
+                retail_peak = (retail_peak.0.max(r.0), retail_peak.1.max(r.1));
+                vita_peak = (vita_peak.0.max(v.0), vita_peak.1.max(v.1));
+                // Every kept card is a retail card: same birth, place, size, life and travel.
+                let all = puff_bits(&retail);
+                assert!(puff_bits(&vita).iter().all(|p| all.contains(p)), "{name} at {age}");
+            }
+            // Five 30-card spawns at scale 5 plus 30 fire9 flames at scale 1.5.
+            assert_eq!(retail_peak.0, 180, "{name}");
+            // Seven large cards per spawn; the flames keep their authored count.
+            assert_eq!(vita_peak.0, 5 * 7 + 30, "{name}");
+            assert!(vita_peak.1 <= retail_peak.1 * 0.25, "{name}: {vita_peak:?} of {retail_peak:?}");
+            // The large cards are the fill: the whole dust cloud is under 3% of them.
+            assert!(dust_peak.1 < retail_peak.1 * 0.03, "{dust_peak:?} against {retail_peak:?}");
+        }
+        assert_eq!(VITA_BLAST_BUDGET, cfg!(feature = "vita_renderer"));
+        Ok(())
     }
 }
 impl Art {
@@ -244,6 +312,11 @@ impl Art {
         templates[0].attenuate(0.45);
         templates[4].orient_velocity("burst0");
         templates[4].orient_velocity("burst1");
+        if VITA_BLAST_BUDGET {
+            for burst in &mut templates[6..=7] {
+                blast_budget(burst);
+            }
+        }
         Ok(Self {
             beam: BeamRig::load(a, specs)?,
             props,
