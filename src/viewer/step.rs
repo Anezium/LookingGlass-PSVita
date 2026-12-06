@@ -1931,17 +1931,16 @@ pub(super) fn step_b_in_place(
             if active { dt } else { 0. },
         )
     })();
-    let quake = sim
-        .interactions
-        .pool
-        .as_ref()
-        .map_or(Vec3::ZERO, |p| p.quake_offset())
-        + sim
-            .interactions
-            .levels
-            .iter()
-            .map(|s| s.ctl.quake_offset())
-            .sum::<Vec3>();
+    // Retail earthquakes: the levels report their sources, the global state
+    // draws the 20 Hz view-angle jitter. The eye does not move.
+    let mut quake_feed = crate::camera::quake::Feed::default();
+    if let Some(pool) = sim.interactions.pool.as_ref() {
+        pool.earthquakes(&mut quake_feed);
+    }
+    for s in sim.interactions.levels.iter() {
+        s.ctl.earthquakes(&mut quake_feed);
+    }
+    let quake = sim.camera_handoff.quakes.step(if active { dt } else { 0. }, &quake_feed);
     // C4: publish the scene state the renderer will draw from in Phase 2.
     // Nothing below reads it for the picture yet.
     sim.camera_handoff.scene.publish(crate::camera::scene::Step {
@@ -1952,7 +1951,7 @@ pub(super) fn step_b_in_place(
         shake: quake,
         dt: if active { dt } else { 0. },
     });
-    let (camera, target) = (view.eye + quake, view.target + quake);
+    let (camera, target) = (view.eye, view.target);
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     let (camera, target) = crate::sim_maps::probe::moving_view(frame, camera, target);
     #[cfg(target_os = "vita")]
@@ -2008,10 +2007,14 @@ pub(super) fn step_b_in_place(
     };
     let presentation =
         crate::presentation_input::PresentationInput::capture(liquid_contents, &sim.interactions);
+    let up = pand_camera.map_or_else(|| crate::camera::gameplay_up(camera, target, *sim.yaw), |c| c.up);
+    #[cfg(target_os = "vita")]
+    let quake = if bench_camera.is_some() { Vec3::ZERO } else { quake };
+    let (target, up) = crate::camera::quake::shaken(camera, target, up, quake);
     let camera_out = CameraOut {
         position: camera,
         target,
-        up: pand_camera.map_or_else(|| crate::camera::gameplay_up(camera, target, *sim.yaw), |c| c.up),
+        up,
         fovy: sim
             .interactions
             .beyond

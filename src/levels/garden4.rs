@@ -681,25 +681,18 @@ impl LevelController for Garden {
             cues,
         });
     }
-    fn quake_offset(&self) -> Vec3 {
-        if self.saved.scene.is_some() {
-            return Vec3::ZERO;
+    fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        let Some(s) = self.saved.course.as_ref() else { return };
+        // `while (worldpos == 1) { trigger $world_quake1; wait 20 }`; the port's
+        // first world position lasts until the marble ride starts.
+        if s.marble.is_none() {
+            let cycle = (s.age / 20.).floor();
+            feed.func(crate::camera::quake::owner("world_quake1"), cycle as u32,
+                (s.age - cycle * 20.) as f32, self.data.world_quake);
         }
-        let s = self.course();
-        let bounce = s
-            .bounce
-            .map_or(0., |t| (1. - (s.age - t) as f32 * 2.5).max(0.));
-        let cycle = if s.marble.is_none() {
-            (1. - (s.age % 20.) as f32).max(0.) * 0.4
-        } else {
-            0.
-        };
-        vec3(
-            (s.age as f32 * 43.).sin(),
-            (s.age as f32 * 57.).sin(),
-            (s.age as f32 * 71.).cos(),
-        ) * (bounce + cycle)
-            * 2.
+        for (k, rock) in s.rocks.iter().enumerate() {
+            feed.shot(crate::camera::quake::owner("garden4_fallingrock").wrapping_add(k as u32), &rock.quake);
+        }
     }
     fn restore(&mut self, v: &serde_json::Value, map: &Bsp) -> Result<()> {
         let mut s: Saved = state::load(v, state::Visit { returning: false })?;

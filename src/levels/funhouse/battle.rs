@@ -51,7 +51,6 @@ pub struct Boss {
     pub velocity: Vec3,
     pub grenades: Vec<Grenade>,
     pub attacks: u8,
-    pub quake: f32,
     pub weapon: Weapon,
     serial: u32,
     random: u32,
@@ -85,7 +84,6 @@ impl Boss {
             velocity: Vec3::ZERO,
             grenades: vec![],
             attacks: 0,
-            quake: 0.,
             weapon: Weapon::None,
             serial: 0,
             random: 0x715a3 + id as u32,
@@ -286,7 +284,6 @@ impl Boss {
         let old = self.time;
         self.time += STEP;
         self.pain_wait = (self.pain_wait - STEP).max(0.);
-        self.quake = (self.quake - STEP).max(0.);
         self.projectiles(w, eye, out);
         let rig = &d.rigs[self.model()];
         let clip = self.clip();
@@ -520,7 +517,6 @@ impl Boss {
                         half: crate::collision::PLAYER_HALF };
                     combat::splash(&combat::Context { world: w, targets: &[victim] },
                         self.at, None, 300., 50., 50., DamageKind::Other, out);
-                    self.quake = if self.family == 0 { 3. } else { 2.5 };
                     self.attacks |= 8;
                     self.set(Action::Impact);
                 }

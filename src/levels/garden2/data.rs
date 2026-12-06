@@ -11,6 +11,8 @@ pub(super) struct Data {
     pub world: World,
     clips: BTreeMap<String, (f32, f32, f32)>,
     pub lady: crate::ladybug::Timing,
+    /// `hatter_jquake1`; `hatter_jquake2` has the same 1.5 s and 1.2.
+    pub jump_quake: crate::camera::quake::FuncQuake,
 }
 pub(super) fn at(e: &crate::levels::Entity) -> Transform {
     let angles = e
@@ -101,7 +103,10 @@ impl Data {
                 Spline::camera_track(Track::load(a, &n)?.controls().collect()),
             );
         }
+        let jump_quake = crate::camera::quake::FuncQuake::find(map, "hatter_jquake1")
+            .context("Missing func_earthquake hatter_jquake1")?;
         Ok(Self {
+            jump_quake,
             points,
             cameras,
             world: World::from_bsp(map)?,

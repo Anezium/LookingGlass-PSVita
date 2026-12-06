@@ -10,7 +10,13 @@ pub(super) struct Data {
     pub travel: [f32; 4],
     pub shroom_triangles: Vec<[Vec3; 3]>,
     pub shroom_scale: f32,
+    /// The map's `func_earthquake` entities the chase script triggers:
+    /// `first_quake1`, `pillar_quake1`, `pillar_quake2`, `ice_quake1`.
+    pub quakes: [crate::camera::quake::FuncQuake; 4],
 }
+/// garden3_cinematics.scr: `Garden3_FirstQuake`, `Garden3_Pillar_Break1`,
+/// `Garden3_Quake1` and `Garden3_IceFloor_Break1` trigger these.
+pub(super) const QUAKES: [&str; 4] = ["first_quake1", "pillar_quake1", "pillar_quake2", "ice_quake1"];
 pub(super) fn at(e: &crate::levels::Entity) -> Transform {
     let v = e
         .get("angles")
@@ -125,6 +131,11 @@ impl Data {
             s.indices.chunks_exact(3).map(|t|
                 [t[0], t[1], t[2]].map(|i| s.frames[0][i as usize] * def.scale * shroom_scale)))
             .collect();
+        let mut quakes = [crate::camera::quake::FuncQuake::DEFAULT; 4];
+        for (quake, name) in quakes.iter_mut().zip(QUAKES) {
+            *quake = crate::camera::quake::FuncQuake::find(map, name)
+                .with_context(|| format!("Missing func_earthquake {name}"))?;
+        }
         Ok(Self {
             world: World::from_bsp(map)?,
             points,
@@ -134,6 +145,7 @@ impl Data {
             travel,
             shroom_triangles,
             shroom_scale,
+            quakes,
         })
     }
     pub fn landing(&self, w: &World) -> Result<Transform> {

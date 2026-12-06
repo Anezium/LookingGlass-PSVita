@@ -3,6 +3,7 @@ use crate::collision::World;
 use macroquad::prelude::*;
 
 mod handoff;
+pub(crate) mod quake;
 pub(crate) mod scene;
 pub use handoff::Handoff;
 

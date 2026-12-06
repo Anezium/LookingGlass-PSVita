@@ -17,12 +17,17 @@ fn tick(i: &mut Interactions, map: &Bsp, w: &mut World, p: &mut Player, dt: f32)
     i.sync(w);
     Ok(())
 }
+fn quakes(g: &Garden) -> crate::camera::quake::Feed {
+    let mut feed = crate::camera::quake::Feed::default();
+    g.earthquakes(&mut feed);
+    feed
+}
 fn identical(a: &Garden, b: &Garden) -> Result<()> {
     ensure!(a.snapshot() == b.snapshot(), "Saved chase future differs");
     ensure!(a.transforms() == b.transforms(), "Saved geometry differs");
     let cameras = |g: &Garden| g.scene_camera().map(|c| (c.eye, c.target, c.up));
     ensure!(cameras(a) == cameras(b), "Saved camera differs");
-    ensure!(a.quake_offset() == b.quake_offset(), "Saved quake differs");
+    ensure!(quakes(a) == quakes(b), "Saved quake differs");
     Ok(())
 }
 pub(super) fn check(a: &mut Assets) -> Result<()> {
@@ -207,18 +212,15 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     }
     let g = owner(&mut i)?;
     p.feet = vec3(20000., 20000., 0.);
-    let mut quakes = [false; 3];
+    let mut quakes_seen = [false; 3];
     for _ in 0..120 * 120 {
         g.advance(FIXED_DT, &map, &mut w, &mut p, &[])?;
-        for (seen, at) in quakes
+        for (seen, at) in quakes_seen
             .iter_mut()
             .zip([g.saved.pillar, g.saved.second_quake, g.saved.ice])
         {
             if !*seen && at.is_some_and(|at| g.saved.age - at < 0.1) {
-                ensure!(
-                    g.quake_offset().length() > 0.01 && g.quake_offset().length() < 3.,
-                    "Missing or excessive chase quake"
-                );
+                ensure!(!quakes(g).is_empty(), "Missing chase quake");
                 let mut resumed = Garden::load(a, &map)?;
                 resumed.restore(&g.snapshot(), &map)?;
                 identical(g, &resumed)?;
@@ -227,7 +229,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         }
     }
     ensure!(
-        quakes.into_iter().all(|v| v) && g.quake_offset() == Vec3::ZERO,
+        quakes_seen.into_iter().all(|v| v) && quakes(g).is_empty(),
         "Quake event missing or never settled"
     );
     ensure!(

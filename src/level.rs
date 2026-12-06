@@ -209,7 +209,9 @@ pub trait LevelController: Any + Send {
     fn blocks_weapons(&self) -> bool { false }
     /// Boss arenas may prohibit Demon Dice allies while keeping ordinary toys available.
     fn dismiss_summons(&self) -> bool { false }
-    fn quake_offset(&self) -> Vec3 { Vec3::ZERO }
+    /// Report this visit's retail earthquake sources (`earthquake` calls and
+    /// triggered `func_earthquake` entities) for the global quake state.
+    fn earthquakes(&self, _feed: &mut crate::camera::quake::Feed) {}
     /// A visit may hold a shared door locked; its collider still belongs to the door system.
     fn door_locked(&self, _id: Id) -> Option<bool> { None }
     /// A durable, map-authored checkpoint request.

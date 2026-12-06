@@ -477,21 +477,6 @@ impl LevelController for Funhouse {
     fn scene_fovy(&self, aspect: f32) -> Option<f32> {
         self.scene_fov(aspect)
     }
-    fn quake_offset(&self) -> Vec3 {
-        let strength = self
-            .saved
-            .bosses
-            .iter()
-            .chain(&self.saved.minis)
-            .map(|b| b.quake)
-            .fold(0., f32::max)
-            .min(1.);
-        if self.scripted() {
-            return Vec3::ZERO;
-        }
-        let t = self.saved.time;
-        vec3((t * 63.).sin(), (t * 79.).sin(), (t * 93.).sin()) * strength * 2.
-    }
     fn advance(
         &mut self,
         dt: f32,

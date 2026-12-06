@@ -66,19 +66,21 @@ impl Letterbox {
 }
 
 /// TIKI `earthquake magnitude time [max_distance_and_attenuate] [fade_with_time]`
-/// (fgame event signature `ffFB`). The parameters are published; their
-/// camera response is Phase 2 work and the actor owners that emit them are
-/// outside this module.
+/// (fgame event signature `ffFB`). Owners fire it through `quake::Shot`; the
+/// camera response is `quake::Quakes`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Earthquake {
     pub magnitude: f32,
     pub time: f32,
     pub max_distance: Option<f32>,
     pub fade_with_time: bool,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 impl Earthquake {
+    /// The four arguments of a TIKI or script `earthquake` call.
+    pub(crate) const fn new(magnitude: f32, time: f32, max_distance: Option<f32>, fade_with_time: bool) -> Self {
+        Self { magnitude, time, max_distance, fade_with_time }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn parse(args: &[&str]) -> Option<Self> {
         let number = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite());
         let quake = Self {
@@ -109,7 +111,8 @@ pub(crate) struct Scene {
     /// Screen fade published this step, RGBA.
     #[serde(default)]
     pub fade: [f32; 4],
-    /// Camera displacement from active shakes this step.
+    /// Earthquake view-angle jitter this step: pitch, yaw, roll in degrees,
+    /// subtracted from the view angles with the eye fixed (`camera::quake`).
     #[serde(default)]
     pub shake: [f32; 3],
     /// Increments on every scripted cut in or out, so interpolation can snap.

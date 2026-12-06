@@ -226,18 +226,8 @@ impl LevelController for Centipede {
     fn dismiss_summons(&self) -> bool {
         true
     }
-    fn quake_offset(&self) -> Vec3 {
-        let b = &self.saved.battle;
-        if self.saved.phase == Phase::Fight {
-            vec3(
-                (self.saved.clock * 53.).sin(),
-                (self.saved.clock * 67.).sin(),
-                (self.saved.clock * 73.).cos(),
-            ) * b.quake
-                * 2.
-        } else {
-            Vec3::ZERO
-        }
+    fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        feed.shot(crate::camera::quake::owner("c_centipede"), &self.saved.battle.quake_shot);
     }
     fn advance(
         &mut self,

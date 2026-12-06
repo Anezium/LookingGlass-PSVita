@@ -1,3 +1,4 @@
+use crate::camera::scene::Earthquake;
 use super::*;
 use crate::{
     ant::Timing,
@@ -91,7 +92,9 @@ pub(super) struct Battle {
     pub pain_at: Vec3,
     pub blood_age: f32,
     pub decision: f32,
-    pub quake: f32,
+    /// The latest `c_centipede.tik` earthquake call (G0.3 5.2).
+    #[serde(default)]
+    pub quake_shot: crate::camera::quake::Shot,
 }
 impl Battle {
     pub fn new(pose: Transform) -> Self {
@@ -116,7 +119,7 @@ impl Battle {
             pain_at: Vec3::ZERO,
             blood_age: 5.,
             decision: 1.,
-            quake: 0.,
+            quake_shot: Default::default(),
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -162,10 +165,10 @@ impl Battle {
             ("action", self.time, 3600.),
             ("blood", self.blood_age, 5.),
             ("decision", self.decision, 5.),
-            ("quake", self.quake, 1.),
         ] {
             state::clock(name, t, max)?;
         }
+        ensure!(self.quake_shot.valid(), "Invalid boss earthquake");
         ensure!(
             self.grab_camera.is_finite()
                 && self.grab_feet.is_finite()
@@ -451,7 +454,7 @@ impl Battle {
         let old = self.time;
         self.time = (self.time + STEP).min(3600.);
         self.blood_age = (self.blood_age + STEP).min(5.);
-        self.quake = (self.quake - STEP).max(0.);
+        self.quake_shot.advance(STEP);
         let rig = d.boss();
         let frame = rig.frame(clip);
         let duration = rig.duration(clip);
@@ -484,6 +487,8 @@ impl Battle {
         self.projectile_step(c.world, c.player.feet + Vec3::Z * 32., out);
         let delta = c.player.feet - self.pose.translation;
         let distance = delta.truncate().length();
+        // `Entity::Earthquake` measures origin to player origin in 3D.
+        let quake_distance = delta.length();
         if matches!(
             self.action,
             Action::Walk | Action::Ready | Action::Spit | Action::Larvae | Action::Strike
@@ -553,8 +558,9 @@ impl Battle {
                 }
             }
             Action::Crush => {
+                // attack_crush frame 25: `earthquake 1 0.5 2000 1`.
                 if cross(25.) {
-                    self.quake = 0.5;
+                    self.quake_shot.fire(Earthquake::new(1., 0.5, Some(2000.), true), quake_distance);
                 }
                 if cross(30.) {
                     self.melee(c, 25., out);
@@ -616,8 +622,12 @@ impl Battle {
                 }
             }
             Action::Charge => {
+                // attack_juggernaught frames 0, 2, ... 14 of each loop:
+                // `earthquake 0.25 0.5 2000 1`.
+                if (0..=14).step_by(2).any(|f| looped_cross(old, STEP, f as f32 * frame, duration)) {
+                    self.quake_shot.fire(Earthquake::new(0.25, 0.5, Some(2000.), true), quake_distance);
+                }
                 self.move_toward(c.world, self.pose.rotation * Vec3::X, 400.);
-                self.quake = 0.15;
                 if distance < 240. || self.time > 3. {
                     self.melee(c, if self.stage == 2 { 25. } else { 35. }, out);
                     self.set(Action::Ready);
@@ -691,8 +701,9 @@ impl Battle {
                 }
             }
             Action::Death => {
+                // death_start frame 18: `earthquake 2 0.5 3000 1`.
                 if cross(18.) {
-                    self.quake = 0.5;
+                    self.quake_shot.fire(Earthquake::new(2., 0.5, Some(3000.), true), quake_distance);
                 }
                 if self.time >= duration {
                     self.set(Action::Thrash);
@@ -729,6 +740,14 @@ impl Battle {
 }
 fn self_time_cross(old: f32, dt: f32, t: f32) -> bool {
     old <= t && old + dt > t
+}
+/// `self_time_cross` on a clip that keeps looping past its duration.
+fn looped_cross(old: f32, dt: f32, t: f32, duration: f32) -> bool {
+    if duration <= 0. {
+        return self_time_cross(old, dt, t);
+    }
+    let at = t + ((old - t) / duration).ceil().max(0.) * duration;
+    self_time_cross(old, dt, at)
 }
 
 #[cfg(test)]

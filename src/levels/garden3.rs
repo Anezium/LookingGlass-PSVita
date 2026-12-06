@@ -501,27 +501,14 @@ impl LevelController for Garden {
             .lerp(colors[step % 3], (t % 10.) / 10.),
         )
     }
-    fn quake_offset(&self) -> Vec3 {
-        if self.scripted() {
-            return Vec3::ZERO;
+    fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        // Each trigger time is saved state, so a restore resumes the same quake.
+        let fired = [self.saved.first_quake, self.saved.pillar, self.saved.second_quake, self.saved.ice];
+        for ((at, quake), name) in fired.into_iter().zip(self.data.quakes).zip(data::QUAKES) {
+            if let Some(at) = at {
+                feed.func(crate::camera::quake::owner(name), 0, self.saved.age - at, quake);
+            }
         }
-        let strength = [
-            (self.saved.first_quake, 2., 0.4),
-            (self.saved.pillar, 3., 0.6),
-            (self.saved.second_quake, 2., 0.4),
-            (self.saved.ice, 4., 0.6),
-        ]
-        .into_iter()
-        .filter_map(|(at, duration, magnitude)| {
-            at.map(|at| magnitude * (1. - (self.saved.age - at) / duration).clamp(0., 1.))
-        })
-        .fold(0., f32::max);
-        vec3(
-            (self.saved.age * 97.).sin(),
-            (self.saved.age * 113.).sin(),
-            (self.saved.age * 83.).cos(),
-        ) * strength
-            * 2.
     }
     fn transforms(&self) -> Vec<(usize, Vec3, Quat)> {
         self.objects

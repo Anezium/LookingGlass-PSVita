@@ -343,6 +343,11 @@ impl LevelController for Garden {
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.world);
     }
+    fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        if let Some((instance, elapsed)) = self.jump_quake() {
+            feed.func(crate::camera::quake::owner("hatter_jquake1"), instance, elapsed, self.data.jump_quake);
+        }
+    }
     fn id(&self) -> &'static str {
         "garden2"
     }

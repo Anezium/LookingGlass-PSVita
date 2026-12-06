@@ -16,8 +16,6 @@ pub struct State {
     pub damage: f32,
     pub sounds: Vec<String>,
     pub fade_until: f32,
-    pub quake: f32,
-    pub quake_until: f32,
 }
 impl Pool {
     pub(super) fn restore_boulders(&mut self) -> Result<()> {
@@ -36,11 +34,7 @@ impl Pool {
                     && b.sounds.len() <= 32
                     && b.sounds
                         .iter()
-                        .all(|s| s == "sound/ambience/special/quake_step1.wav")
-                    && b.quake.is_finite()
-                    && (0. ..=1.).contains(&b.quake)
-                    && b.quake_until.is_finite()
-                    && b.quake_until >= 0.,
+                        .all(|s| s == "sound/ambience/special/quake_step1.wav"),
                 "Invalid Pool boulder state"
             );
             for (spec, s) in self.cinema.rocks.iter().zip(&b.rocks) {
@@ -95,8 +89,6 @@ impl Pool {
             damage: 0.,
             sounds: Vec::new(),
             fade_until: 0.,
-            quake: 0.,
-            quake_until: 0.,
         });
         Ok(())
     }
@@ -177,6 +169,7 @@ impl Pool {
                 .map(|(i, a)| a.target(ants::IDS[i])),
         );
         for (i, (spec, s)) in self.cinema.rocks.iter().zip(&mut b.rocks).enumerate() {
+            s.quake.advance(dt);
             if c.beat == Some(cinema::Beat::Boulder2) && i == 1 {
                 s.visible = true;
             }
@@ -213,25 +206,20 @@ impl Pool {
                         b.sounds.insert(0, sound.clone());
                     }
                 }
-                if spec.flags & 4 != 0 && spec.distance > 0. {
-                    let amount = (1. - position.distance(player.feet) / spec.distance).max(0.);
-                    b.quake = amount * spec.magnitude;
-                    b.quake_until = self.state.age + amount * 0.5;
-                }
+                spec.land_quake(s, position, player.feet);
             }
             // All four reviewed Pool paths have no waypoint threads. Reject any
             // newly authored callback at load instead of silently dropping it.
             debug_assert!(out.threads.is_empty());
         }
     }
-    pub fn quake_offset(&self) -> Vec3 {
-        let b = self.state.boulders.as_ref().unwrap();
-        let strength = b.quake * (b.quake_until - self.state.age).max(0.) * 2.;
-        vec3(
-            (self.state.age * 97.).sin(),
-            (self.state.age * 113.).sin(),
-            (self.state.age * 83.).cos(),
-        ) * strength
+    /// Each rock's latest landing earthquake.
+    pub fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        if let Some(b) = self.state.boulders.as_ref() {
+            for (i, rock) in b.rocks.iter().enumerate() {
+                feed.shot(crate::camera::quake::owner("pool_fallingrock").wrapping_add(i as u32), &rock.quake);
+            }
+        }
     }
     pub fn targets(&self) -> Vec<Target> {
         self.state
