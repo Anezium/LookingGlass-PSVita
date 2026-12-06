@@ -636,9 +636,14 @@ pub fn finish() -> (usize, usize) {
     gl_use_default_material();
     (order.len(), dropped)
 }
+/// Fog mode of an effect stage. Mode 1 fades the source toward black with fog, which is
+/// right for additive stages and for `GL_ZERO GL_ONE_MINUS_SRC_COLOR` (`Factors(0, 3)`),
+/// where the source colour is the darkening amount: mixing it toward the fog colour (mode 0)
+/// would darken the whole quad, corners included. The world path classes the same blend
+/// as `StageFog::Fade` (`render.rs`).
 pub fn fog(blend: Blend) -> f32 {
     match blend {
-        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
+        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd | Blend::Factors(0, 3) => 1.,
         Blend::Filter => 2.,
         Blend::DoubleFilter => 3.,
         Blend::AlphaColor => 4.,
@@ -1729,6 +1734,19 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fog_table_fades_subtractive_marks_like_additive_stages() {
+        // `markShadow` draws `GL_ZERO GL_ONE_MINUS_SRC_COLOR`: fog must fade its darkening
+        // to nothing, as the world path does, never mix it toward the fog colour.
+        assert_eq!(fog(Blend::Factors(0, 3)), 1.);
+        for blend in [Blend::Add, Blend::AlphaAdd, Blend::ColorAdd] { assert_eq!(fog(blend), 1.); }
+        assert_eq!(fog(Blend::Filter), 2.);
+        assert_eq!(fog(Blend::DoubleFilter), 3.);
+        assert_eq!(fog(Blend::AlphaColor), 4.);
+        assert_eq!(fog(Blend::Alpha), 0.);
+        // Other factor pairs keep the default mode.
+        assert_eq!(fog(Blend::Factors(4, 0)), 0.);
+    }
     #[test]
     fn clip_rejection_preserves_crossing_triangles() {
         assert!(outside([

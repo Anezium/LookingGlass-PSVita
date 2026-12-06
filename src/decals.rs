@@ -2,8 +2,8 @@
 //! `0x3001e030`). One pool owns every mark fragment: decal quads are projected
 //! and clipped against brush planes at spawn, fade over their lifetime and are
 //! evicted deterministically from a fixed ring when the pool is full. The pool
-//! never allocates in steady state: fragments and image names reuse their
-//! storage, and a full ring overwrites the oldest slot in place.
+//! never allocates after construction: fragments reuse their storage, image
+//! names are static, and a full ring overwrites the oldest slot in place.
 use macroquad::prelude::*;
 
 /// Retail default capacity of the mark pool, host side.
@@ -73,7 +73,7 @@ pub struct Contact<'a> {
     /// Lifetime in seconds.
     pub life: f32,
     /// Mark image or shader name.
-    pub image: &'a str,
+    pub image: &'static str,
     /// Actors never take world marks.
     pub actor: bool,
 }
@@ -89,7 +89,7 @@ pub struct Decal {
     alpha: f32,
     age: f32,
     life: f32,
-    image: String,
+    image: &'static str,
     next: usize,
 }
 
@@ -105,8 +105,8 @@ impl Decal {
         &self.uvs[..self.vertex_count as usize]
     }
     /// The mark image or shader name this fragment was spawned with.
-    pub fn image(&self) -> &str {
-        &self.image
+    pub fn image(&self) -> &'static str {
+        self.image
     }
     /// Remaining lifetime in seconds; zero once the mark has expired.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -192,7 +192,7 @@ impl DecalPool {
                 alpha: 0.,
                 age: 0.,
                 life: 0.,
-                image: String::new(),
+                image: "",
                 next: if i + 1 < capacity { i + 1 } else { NONE },
             });
         }
@@ -321,8 +321,7 @@ impl DecalPool {
             slot.alpha = contact.alpha.clamp(0., 1.);
             slot.age = 0.;
             slot.life = contact.life;
-            slot.image.clear();
-            slot.image.push_str(contact.image);
+            slot.image = contact.image;
             slot.next = NONE;
             if self.tail == NONE {
                 self.head = index;
@@ -848,17 +847,17 @@ mod tests {
     fn warm_spawns_and_updates_allocate_nothing() {
         let mut pool = DecalPool::with_capacity(4);
         let faces = [wall()];
-        // Warm every ring slot with the longest image name the test uses, so
-        // each slot's stored image keeps its capacity through the scope.
+        // Image names are static: even the first use of each slot, and a longer name
+        // landing in a slot, allocate nothing.
         let mut contact = contact_with(&faces);
-        contact.image = "blood_splat";
+        let scope = crate::kernel_alloc::Scope::begin();
         for i in 0..8 {
             contact.point = vec3(0., i as f32, 64.);
-            pool.spawn_from_contact(&contact);
+            contact.image = if i % 2 == 0 { "mark" } else { "blood_splat" };
+            assert_eq!(pool.spawn_from_contact(&contact), 1);
             pool.update(0.01);
         }
         assert_eq!(pool.len(), 4);
-        let scope = crate::kernel_alloc::Scope::begin();
         for i in 0..16 {
             contact.point = vec3(0., i as f32, 64.);
             contact.image = "blood_splat";

@@ -115,10 +115,10 @@ const ACTOR_DLIGHTS: usize = 8;
 /// Retail fast inverse square root (`0x421c10`): the `0x5f3759df` estimate and
 /// one Newton step, `y = 1.5*y - 0.5*x*y^3`.
 ///
-/// Port guard: callers floor `x` at 1 (one unit of distance). Retail evaluates
-/// these terms in x87 extended precision, where a sample sitting on a light stays
-/// finite; in `f32` it overflows to infinity and the cube renormalization turns
-/// that into NaN. At distances of one unit or more the floor changes nothing.
+/// Port guard: callers floor `x` at 1 (one unit of distance). How retail behaves
+/// with a sample sitting on a light is not traced. In `f32` the term overflows to
+/// infinity there and the cube renormalization turns that into NaN. At distances
+/// of one unit or more the floor changes nothing.
 fn rsqrt(x: f32) -> f32 {
     let y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
     1.5 * y - 0.5 * x * y * y * y
@@ -240,47 +240,68 @@ impl CubeLight {
     /// is the cone slope; a negative one slides the light toward the sample's beam
     /// axis by at most `|radius|` and uses slope 1.25. The cone has a 32-unit soft
     /// edge. Unlike the point branch there is no `abs` and no cap.
-    fn accumulate_spot(&mut self, light: &crate::bsp::SphereLight, sample: Vec3, entity_radius: f32) {
-        let dir = light.spot_dir;
-        let s = light.spot_radius;
-        let (source, slope) = if s >= 0. {
-            (light.origin, s)
-        } else {
-            let p = sample - light.origin;
-            let mut perp = p - p.dot(dir) * dir;
-            let len = perp.length();
-            if len > -s {
-                perp *= -s / len;
-            }
-            (light.origin + perp, 1.25)
-        };
-        let d = source - sample;
-        // One-unit port floor on the denominator, as in `rsqrt`.
-        let intensity = light.intensity * LIGHT_K / d.dot(d).max(1.);
-        if intensity < 1. {
-            return;
-        }
-        let along = -dir.dot(d);
-        if along < -entity_radius {
-            return;
-        }
+    /// Retail spot light into the cube (`0x4a43e0`), the per-face part after
+    /// `spot_term`: `w = -axis.dir`, faces with `w < 0` skipped, `c = w * intensity
+    /// * edge` added when `c >= 0`. A non-negative spot radius is the cone slope; a
+    /// negative one slides the light toward the sample's beam axis by at most
+    /// `|radius|` and uses slope 1.25. The cone has a 32-unit soft edge. Unlike the
+    /// point branch there is no `abs` and no cap.
+    fn add_spot(&mut self, light: &crate::bsp::SphereLight, term: SpotTerm) {
         for (face, axis) in CUBE_AXES.iter().enumerate() {
-            let w = -axis.dot(dir);
-            if w < 0. || along < 0. {
+            let w = -axis.dot(light.spot_dir);
+            if w < 0. {
                 continue;
             }
-            let r = (d + along * dir).length();
-            let cone = along * slope;
-            if r > cone {
-                continue;
-            }
-            let edge = if r > cone - 32. { (cone - r) / 32. } else { 1. };
-            let c = w * intensity * edge;
+            let c = w * term.intensity * term.edge;
             if c >= 0. {
                 self.faces[face] += light.color * c;
             }
         }
     }
+}
+
+/// The face-independent part of one spot light at one sample.
+#[derive(Clone, Copy, Debug)]
+struct SpotTerm {
+    intensity: f32,
+    edge: f32,
+}
+/// Everything in the retail spot branch (`0x4a43e0`) that does not depend on the
+/// cube face: the slide, the falloff, the behind-the-light and cone rejects and
+/// the soft edge. `None` means no face takes the light, so the caller skips its
+/// visibility trace as well. Retail evaluates `r`, the cone and the edge inside the
+/// face loop; they do not depend on the face, so hoisting them gives the same bits.
+fn spot_term(light: &crate::bsp::SphereLight, sample: Vec3, entity_radius: f32) -> Option<SpotTerm> {
+    let dir = light.spot_dir;
+    let s = light.spot_radius;
+    let (source, slope) = if s >= 0. {
+        (light.origin, s)
+    } else {
+        let p = sample - light.origin;
+        let mut perp = p - p.dot(dir) * dir;
+        let len = perp.length();
+        if len > -s {
+            perp *= -s / len;
+        }
+        (light.origin + perp, 1.25)
+    };
+    let d = source - sample;
+    // One-unit port floor on the denominator, as in `rsqrt`.
+    let intensity = light.intensity * LIGHT_K / d.dot(d).max(1.);
+    if intensity < 1. {
+        return None;
+    }
+    let along = -dir.dot(d);
+    if along < -entity_radius || along < 0. {
+        return None;
+    }
+    let r = (d + along * dir).length();
+    let cone = along * slope;
+    if r > cone {
+        return None;
+    }
+    let edge = if r > cone - 32. { (cone - r) / 32. } else { 1. };
+    Some(SpotTerm { intensity, edge })
 }
 
 /// One light-grid sample for a non-Sentient model (lump 16 path, 1.4-1.6):
@@ -557,10 +578,12 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
             }
             let light = &map.sphere_lights[index];
             // The "needs trace" test is a pure filter, so running it after the
-            // cheap intensity checks (point branch) gives the same cube.
+            // cheap distance and cone checks (both branches) gives the same cube.
             if light.spot {
-                if !(light.needs_trace && blocked(&map, light.origin, origin)) {
-                    cube.accumulate_spot(light, origin, radius);
+                if let Some(term) = spot_term(light, origin, radius) {
+                    if !(light.needs_trace && blocked(&map, light.origin, origin)) {
+                        cube.add_spot(light, term);
+                    }
                 }
                 continue;
             }
@@ -1347,6 +1370,61 @@ mod retail_actor_lighting_tests {
         assert!(rsqrt(0.).is_finite());
     }
 
+    /// The hoisted spot branch (`spot_term` + `add_spot`) against the per-face loop it
+    /// replaced, bit for bit, over slopes, sliding radii, distances and directions.
+    #[test]
+    fn hoisted_spot_branch_matches_the_per_face_loop() {
+        fn per_face(faces: &mut [Vec3; 6], light: &crate::bsp::SphereLight, sample: Vec3, entity_radius: f32) {
+            let dir = light.spot_dir;
+            let s = light.spot_radius;
+            let (source, slope) = if s >= 0. { (light.origin, s) } else {
+                let p = sample - light.origin;
+                let mut perp = p - p.dot(dir) * dir;
+                let len = perp.length();
+                if len > -s { perp *= -s / len; }
+                (light.origin + perp, 1.25)
+            };
+            let d = source - sample;
+            let intensity = light.intensity * LIGHT_K / d.dot(d).max(1.);
+            if intensity < 1. { return; }
+            let along = -dir.dot(d);
+            if along < -entity_radius { return; }
+            for (face, axis) in CUBE_AXES.iter().enumerate() {
+                let w = -axis.dot(dir);
+                if w < 0. || along < 0. { continue; }
+                let r = (d + along * dir).length();
+                let cone = along * slope;
+                if r > cone { continue; }
+                let edge = if r > cone - 32. { (cone - r) / 32. } else { 1. };
+                let c = w * intensity * edge;
+                if c >= 0. { faces[face] += light.color * c; }
+            }
+        }
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 };
+        let mut lit = 0;
+        for _ in 0..20_000 {
+            let dir = vec3(next() - 0.5, next() - 0.5, next() - 0.8).normalize_or(Vec3::NEG_Z);
+            let spot_radius = if next() < 0.3 { 0.1 + next() * 1.2 } else { -next() * 200. };
+            let light = crate::bsp::SphereLight {
+                origin: vec3(next() * 600. - 300., next() * 600. - 300., next() * 300.),
+                color: vec3(next(), next(), next()), intensity: next() * 20. - 2., leaf: 0,
+                needs_trace: false, spot: true, spot_dir: dir, spot_radius, cap: 0.,
+            };
+            let sample = vec3(next() * 400. - 200., next() * 400. - 200., next() * 100. - 50.);
+            let entity_radius = next() * 40.;
+            let mut reference = [Vec3::splat(3.); 6];
+            per_face(&mut reference, &light, sample, entity_radius);
+            let mut cube = CubeLight::from_faces([Vec3::splat(3.); 6]);
+            if let Some(term) = spot_term(&light, sample, entity_radius) {
+                cube.add_spot(&light, term);
+            }
+            let bits = |f: &[Vec3; 6]| f.map(|v| v.to_array().map(f32::to_bits));
+            assert_eq!(bits(&cube.faces), bits(&reference), "{light:?} at {sample}");
+            lit += usize::from(cube.faces != [Vec3::splat(3.); 6]);
+        }
+        assert!(lit > 500, "the sweep must light enough samples to mean something: {lit}");
+    }
     #[test]
     fn spot_lights_follow_the_retail_cone() {
         let down = vec3(0., 0., -1.);

@@ -198,6 +198,12 @@ struct Adjust {
     owner: u32,
     next: f32,
     amount: f32,
+    /// `level.time` when the call's quake ends. The slot retires after the event at
+    /// or past this time: by then a fading quake has removed its whole magnitude and
+    /// a plain one has removed it at once. Retail reposts until its entity dies; the
+    /// port has no entity lifetime here, so a finished slot would keep subtracting
+    /// from a later owner's quake until the map changes.
+    end: f32,
     live: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -277,14 +283,24 @@ impl Quakes {
             }
             mag *= 1. - d / limit;
         }
+        // Port guard: a zero, negative or non-finite duration would post a fade step of
+        // `mag / 0`, and `0 / 0` turns the magnitude into NaN for the rest of the visit.
+        // Such a call ends at once: it overwrites the pair, shakes nothing and posts no
+        // `quakeadjust`. No stock call does this.
+        if !(quake.time > 0.) || !quake.time.is_finite() {
+            self.end = at;
+            self.mag = 0.;
+            return;
+        }
+        let end = at + quake.time;
         let (next, amount) = if quake.fade_with_time {
             (at + ADJUST, mag / (quake.time * 10.))
         } else {
-            (at + quake.time, mag)
+            (end, mag)
         };
         let slot = self.adjust.iter().position(|a| !a.live).unwrap_or(0);
-        self.adjust[slot] = Adjust { owner, next, amount, live: true };
-        self.end = at + quake.time;
+        self.adjust[slot] = Adjust { owner, next, amount, end, live: true };
+        self.end = end;
         self.mag = mag;
     }
     /// `func_earthquake` activation at `level.time = at`. A trigger while the
@@ -316,6 +332,9 @@ impl Quakes {
                 self.mag -= self.adjust[i].amount;
                 if self.mag <= 0.1 {
                     self.mag = 0.;
+                }
+                if self.adjust[i].next >= self.adjust[i].end - 1e-4 {
+                    self.adjust[i].live = false;
                 }
                 self.adjust[i].next += ADJUST;
             }
@@ -460,6 +479,46 @@ mod tests {
         assert_eq!(q.mag, 1.);
         assert_eq!(q.adjust.iter().filter(|a| a.live).count(), 2);
         assert_eq!(q.adjust.iter().filter(|a| a.live && a.owner == 1).count(), 1);
+    }
+
+    #[test]
+    fn finished_adjusts_retire_and_zero_durations_stay_finite() {
+        // A fading quake retires its slot once its decay has run out, so it does not
+        // eat into a later owner's quake.
+        let mut q = Quakes::default();
+        q.call(1, 0., call(1., 0.5, None, true), 0.);
+        for _ in 0..12 {
+            q.time += FRAME;
+            q.frame();
+        }
+        assert_eq!(q.mag, 0.);
+        assert!(q.adjust.iter().all(|a| !a.live), "the decay is over");
+        q.call(2, q.time, call(0.8, 1., None, false), 0.);
+        for _ in 0..19 {
+            q.time += FRAME;
+            q.frame();
+            assert_eq!(q.mag, 0.8, "only the new owner's adjust runs");
+            assert!(q.shake != Vec3::ZERO);
+        }
+        q.time += FRAME;
+        q.frame();
+        assert_eq!(q.mag, 0.);
+        assert!(q.adjust.iter().all(|a| !a.live), "a plain quake retires with its one event");
+        // `earthquake m 0 d 1` and friends end at once without a NaN.
+        for time in [0., -1., f32::NAN, f32::INFINITY] {
+            let mut q = Quakes::default();
+            q.call(1, 0., call(1., time, None, true), 0.);
+            assert_eq!((q.end, q.mag), (0., 0.), "{time}");
+            assert!(q.adjust.iter().all(|a| !a.live));
+            q.time += FRAME;
+            q.frame();
+            assert_eq!(q.shake, Vec3::ZERO);
+            // A later quake shakes normally.
+            q.call(2, q.time, call(1., 0.5, None, true), 0.);
+            q.time += FRAME;
+            q.frame();
+            assert!(q.mag.is_finite() && q.mag > 0. && q.shake != Vec3::ZERO, "{time}");
+        }
     }
 
     #[test]

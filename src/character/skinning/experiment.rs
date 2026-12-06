@@ -71,7 +71,9 @@ pub(super) fn cached(surface: &std::sync::Arc<crate::skeletal::SkinSurface>, act
 }
 fn cache_with_flags(surface:&std::sync::Arc<crate::skeletal::SkinSurface>,actor:Option<super::identity::ActorId>,
     output:&mut [Vertex],p:Params<'_>,reuse:bool,duplicate:bool,compute:impl FnOnce(&mut [Vertex]))->bool {
-    if !reuse && !duplicate { compute(output); return false; }
+    // The key holds the cube faces only. Kept dynamic lights move and change colours
+    // without touching the pose, so a lit surface always recomputes.
+    if (!reuse && !duplicate) || p.light.has_dlights() { compute(output); return false; }
     let frame=FRAME.load(Ordering::Relaxed); let key=key(p);
     {
         let cache=CACHE.lock().unwrap();
@@ -147,6 +149,15 @@ mod tests {
         assert_ne!(key(p),key(Params {fullbright:true,..p}));
         reset();
         assert!(!cache_with_flags(&surface,actor,&mut output,p,true,true,fill));
+        // A surface under a kept dynamic light never reuses, for pose or duplicate.
+        begin();
+        let lit=Params {light:crate::lighting::CubeLight::IDENTITY.with_test_dlight(Vec3::Z,150.,Vec3::ONE),..p};
+        let mut computed=0;
+        for (reuse,duplicate) in [(true,false),(false,true),(true,true)] {
+            assert!(!cache_with_flags(&surface,actor,&mut output,lit,reuse,duplicate,|v|{computed+=1;fill(v)}));
+            assert!(!cache_with_flags(&surface,actor,&mut output,lit,reuse,duplicate,|v|{computed+=1;fill(v)}));
+        }
+        assert_eq!(computed,6);
         reset();
     }
     #[test]

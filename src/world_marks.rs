@@ -13,11 +13,14 @@
 //!
 //! Every per-frame buffer is sized at bind time. Spawning, ageing and drawing a warm pool
 //! allocate nothing; a map bind (load, restore) rebuilds the brush index once.
+//!
+//! The pool holds its map weakly and the scene unload calls `unbind`, so an outgoing
+//! map's BSP is freed before the next one loads, as the transition memory rules require.
 use crate::bsp::Bsp;
 use crate::decals::{Contact, DecalPool, Face};
 use macroquad::prelude::*;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Surface flags that refuse marks: sky (0x4), noimpact (0x10), nomarks (0x20).
 const NO_MARK_FLAGS: i32 = 0x4 | 0x10 | 0x20;
@@ -136,7 +139,9 @@ impl Surfaces {
 /// The marks pool of the current visit and the scratch it draws through.
 pub(crate) struct WorldMarks {
     pool: DecalPool,
-    map: Option<Arc<Bsp>>,
+    /// The bound visit's map. Weak, so the pool never keeps a released map alive; the
+    /// handle also keeps the allocation's address from being reused by a later map.
+    map: Weak<Bsp>,
     surfaces: Surfaces,
     clips: Vec<(Vec3, f32)>,
     faces: Vec<(f32, Vec3, Vec3, bool, Range<usize>)>,
@@ -155,7 +160,7 @@ impl WorldMarks {
         let capacity = crate::decals::mark_capacity();
         Self {
             pool: DecalPool::with_capacity(capacity),
-            map: None,
+            map: Weak::new(),
             surfaces: Surfaces::default(),
             clips: Vec::with_capacity(CLIP_SCRATCH),
             faces: Vec::with_capacity(MAX_FACES),
@@ -169,11 +174,19 @@ impl WorldMarks {
     /// Follow the visit's map. A new map (load, restore, reset) clears every mark and
     /// returns true.
     pub(crate) fn bind(&mut self, map: &Arc<Bsp>) -> bool {
-        if self.map.as_ref().is_some_and(|m| Arc::ptr_eq(m, map)) { return false; }
+        if self.map.strong_count() > 0 && std::ptr::eq(self.map.as_ptr(), Arc::as_ptr(map)) { return false; }
         self.pool.clear();
         self.surfaces = Surfaces::from_bsp(map);
-        self.map = Some(map.clone());
+        self.map = Arc::downgrade(map);
         true
+    }
+
+    /// Forget the visit's map: drop every mark, the brush index and the map handle. Called
+    /// with `render_fx::release_scene` when a scene unloads, before the next map loads.
+    pub(crate) fn unbind(&mut self) {
+        self.pool.clear();
+        self.surfaces = Surfaces::default();
+        self.map = Weak::new();
     }
 
     /// One viewer frame: follow the map, age the marks by `dt`, take the queued impacts
@@ -464,5 +477,41 @@ mod tests {
             assert!(m.pool.is_empty());
         }
         Ok(())
+    }
+
+    /// A small brush map: the interaction fixture with a shader on every side.
+    fn floor_map() -> Bsp {
+        let mut map = crate::interaction::tests::fixture();
+        map.side_shaders = vec![0; map.side_planes.len()];
+        map
+    }
+
+    /// The pool never keeps a map alive: once the caller drops its handle, the BSP goes,
+    /// bound or unbound, and `unbind` also frees the brush index and the marks.
+    #[test]
+    fn marks_do_not_keep_the_previous_map_alive() {
+        let map = Arc::new(floor_map());
+        let mut m = WorldMarks::new();
+        assert!(m.bind(&map));
+        assert!(!m.bind(&map), "the same visit stays bound");
+        assert_eq!(Arc::strong_count(&map), 1, "binding takes no strong handle");
+        assert!(!m.surfaces.brushes.is_empty());
+        // A card on the fixture's floor brush (z in [-20, 0]).
+        assert_eq!(m.spawn(&mark(vec3(10., 10., 8.), Vec3::Z)), 1);
+        m.unbind();
+        assert!(m.pool.is_empty());
+        assert!(m.surfaces.sides.is_empty() && m.surfaces.brushes.is_empty());
+        let weak = Arc::downgrade(&map);
+        drop(map);
+        assert_eq!(weak.strong_count(), 0, "the dropped map is gone immediately");
+        assert!(weak.upgrade().is_none());
+        // A map dropped while still bound is gone as well, and its successor rebinds.
+        let next = Arc::new(floor_map());
+        assert!(m.bind(&next));
+        let weak = Arc::downgrade(&next);
+        drop(next);
+        assert_eq!(weak.strong_count(), 0);
+        let after = Arc::new(floor_map());
+        assert!(m.bind(&after), "a new map after a dropped one rebinds");
     }
 }

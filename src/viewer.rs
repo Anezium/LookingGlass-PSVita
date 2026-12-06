@@ -203,6 +203,7 @@ async fn rebuild_outgoing(
     loop {
         // Nothing from a failed load outlives its window into this retirement.
         crate::texture::release_shared();
+        // The caller's `unload_scene!` already unbound the world marks pool.
         crate::render_fx::release_scene();
         crate::transition_memory::released().await;
         // Partial resources drop together on error, before the next retirement; the
@@ -2266,6 +2267,8 @@ pub async fn run(
             // before budgeting the destination build.
             if sim_overlap { drop(acoustic_view.take()); }
             crate::render_fx::release_scene();
+            // The marks pool drops its brush index and map handle with the scene.
+            world_marks.unbind();
             let resources = (level_art, npcs, steam, Loaded { scene, world });
             if crate::transition_memory::legacy_overlap() { Some(resources) } else {
                 drop(resources);
