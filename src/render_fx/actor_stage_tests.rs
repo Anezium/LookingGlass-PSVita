@@ -108,7 +108,7 @@ fn extra_actor_layer_shaders_keep_three_layers_under_the_ship_cap() -> Result<()
             glow_subset: None, extra_actor_layer: extra_actor_layer(name),
         }
     };
-    assert_eq!(EXTRA_ACTOR_LAYER_SHADERS.len(), 6);
+    assert_eq!(EXTRA_ACTOR_LAYER_SHADERS.len(), 7);
     for name in EXTRA_ACTOR_LAYER_SHADERS {
         let s = surface(name);
         assert_eq!(s.layers.len(), 3, "{name}");
@@ -153,6 +153,34 @@ fn torch_gnome_lantern_and_centipede_glow_are_cap_exceptions() -> Result<()> {
             .unwrap_or_else(|| panic!("{model}: {:?}", found.iter().map(|(a, b, _)| (a, b)).collect::<Vec<_>>()));
         assert_eq!(stages.len(), 3, "{model} {shader}");
         assert!(extra_actor_layer(shader), "{shader}");
+    }
+    Ok(())
+}
+
+/// R1: the Rage Box pickup (`w_ragebox`) resolves to `models/weapons/ragebox/skin01` and keeps
+/// both glow stages and the box art under the ship cap of 2.
+#[test]
+fn rage_box_keeps_its_box_art_under_the_ship_cap() -> Result<()> {
+    let Some((mut assets, specs)) = stock()? else { return Ok(()) };
+    let shader = "models/weapons/ragebox/skin01";
+    let found = surfaces(&mut assets, &specs, "w_ragebox")?;
+    let (_, _, stages) = found.iter().find(|(_, s, _)| s.as_deref() == Some(shader))
+        .unwrap_or_else(|| panic!("{:?}", found.iter().map(|(a, b, _)| (a, b)).collect::<Vec<_>>()));
+    assert_eq!(stages.iter().map(|s| s.blend).collect::<Vec<_>>(), [Blend::Opaque, Blend::Add, Blend::Alpha]);
+    assert_eq!(stages[2].images, ["models/weapons/ragebox/skin01.tga"], "the box art is the third stage");
+    assert!(extra_actor_layer(shader));
+    #[cfg(feature = "vita_renderer")]
+    {
+        let c = crate::render::vita_renderer::config();
+        assert_eq!(c.actor_max_layers, 2);
+        let surface = Surface {
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            label: (false, None),
+            layers: stages.iter().cloned().map(|stage| Layer { stage, textures: Vec::new(), upload_identities: Vec::new() }).collect(),
+            transparent: false, preserve_skin: false, actors: RefCell::default(),
+            glow_subset: None, extra_actor_layer: extra_actor_layer(shader),
+        };
+        assert_eq!(actor_layer_cap(c, &surface), 3);
     }
     Ok(())
 }

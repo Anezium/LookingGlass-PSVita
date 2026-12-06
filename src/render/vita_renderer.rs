@@ -7858,7 +7858,9 @@ mod tests {
             eprintln!("[dr-04] {profile} shaders past max_layers before the allowlist: {census:?}");
             assert!(lost.is_empty(), "{profile}: non-detail stages still dropped: {lost:?}");
             assert!(census.keys().all(|shader| ship.extra_layer_shaders.contains(shader)));
-            assert!(census.contains_key("textures/chess_red/bw_window"), "{census:?}");
+            // `chess_red/bw_window` resolves to its first-file, lightmap-first definition, which
+            // keeps two layers after the detail drop and so is no longer past max_layers.
+            assert!(!census.contains_key("textures/chess_red/bw_window"), "{census:?}");
         }
         Ok(())
     }

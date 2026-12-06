@@ -40,10 +40,11 @@ fn layers_before_a_late_lightmap_carry_the_lightmap() {
 }
 
 /// Every stock shader whose `$lightmap` stage comes third or later. The script scan in
-/// BATTLE-ROYALE-VISUAL-INVESTIGATION.md counts 31 names over every definition; 29 remain
-/// after the loader keeps the last of a duplicated name. Each own-colour layer before the lightmap is lit
-/// exactly once, no multiplicative layer is lit, nothing after the lightmap is lit, and the
-/// detail-before-lightmap shaders keep their DR-03 base.
+/// BATTLE-ROYALE-VISUAL-INVESTIGATION.md counts 31 names over every definition; 30 remain
+/// after the loader keeps the first file's definition of a duplicated name, as retail does.
+/// Each own-colour layer before the lightmap is lit exactly once, no multiplicative layer is
+/// lit, nothing after the lightmap is lit, and the detail-before-lightmap shaders keep their
+/// DR-03 base.
 #[test]
 fn stock_late_lightmap_shaders_are_lit_once() -> Result<()> {
     let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
@@ -69,18 +70,28 @@ fn stock_late_lightmap_shaders_are_lit_once() -> Result<()> {
         }
         late.push(name.clone());
     }
-    assert_eq!(late.len(), 29, "stock late-lightmap shaders: {late:?}");
+    assert_eq!(late.len(), 30, "stock late-lightmap shaders: {late:?}");
     let name = "textures/skin/flehblobber";
     let layers = world_layer_plan(name, specs.get(name));
     assert_eq!(layers.iter().map(|(s, lit)| (s.blend, *lit)).collect::<Vec<_>>(),
         [(Blend::Opaque, true), (Blend::Alpha, true)], "{name}");
     // `q_hearts2_1` and `icewall5_2` have a late-lightmap definition in `chris.shader` and a
-    // lightmap-first one in a later `detail_*.shader`; the loader keeps the later one.
+    // lightmap-first one in a later `detail_*.shader`; the loader keeps the first, `chris.shader`.
     for name in ["textures/queen/q_hearts2_1", "textures/natural/icewall5_2"] {
-        let spec = specs.get(name).unwrap();
-        assert!(spec.stages[0].images.iter().any(|i| i == "$lightmap"), "{name}");
-        assert!(!late.iter().any(|n| n == name), "{name}");
+        assert!(late.iter().any(|n| n == name), "{name}");
     }
+    // The `grounds2` heart patches: both layers before the lightmap carry it.
+    let name = "textures/queen/q_hearts2_1";
+    let layers = world_layer_plan(name, specs.get(name));
+    assert_eq!(layers.iter().map(|(s, lit)| (s.blend, *lit)).collect::<Vec<_>>(),
+        [(Blend::Opaque, true), (Blend::Alpha, true)], "{name}");
+    // `q_wall1_3` is the reverse: the late-lightmap body is in the later `wall.shader`, and the
+    // first file, `detail_queen.shader`, draws a static lightmap-first wall.
+    let name = "textures/queen/q_wall1_3";
+    let spec = specs.get(name).unwrap();
+    assert_eq!(spec.stages[0].images, ["$lightmap"], "{name}");
+    assert!(!late.iter().any(|n| n == name), "{name}");
+    assert!(spec.stages.iter().flat_map(|s| &s.mods).all(|m| !matches!(m, crate::materials::TcMod::Scroll(_) | crate::materials::TcMod::Turb(_))), "{name}");
     let fleh = world_layer_plan("textures/skin/flehblobber", specs.get("textures/skin/flehblobber"));
     assert_eq!(fleh.iter().map(|(s, _)| s.images[0].as_str()).collect::<Vec<_>>(),
         ["textures/skin/innergoop.tga", "textures/skin/outergoop.tga"]);

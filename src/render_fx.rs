@@ -154,7 +154,7 @@ fn actor_max_layers(c: &crate::render::vita_renderer::Config) -> usize {
 /// ship cap of 2 the body never fades to rock and pops between forms. The listed shaders keep
 /// one layer over the cap; every other actor surface keeps the configured cap.
 #[cfg(any(feature = "vita_renderer", test))]
-pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 6] = [
+pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 7] = [
     "models/characters/magmamen/skin01",
     "models/characters/magmamen/skin01a",
     "models/characters/magmamen/magmaskin03",
@@ -163,6 +163,9 @@ pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 6] = [
     // third stage too: one surface per actor, at most four gnomes or one boss on screen.
     "torchgnome_ball",
     "models/characters/centipede/skin02",
+    // The Rage Box pickup draws its box and cage art (`skin01.tga`) over two glow stages.
+    // Without it the world pickup and the scripted `beyond` pickup are a bare glow block.
+    "models/weapons/ragebox/skin01",
 ];
 /// The actor layer cap for one surface: the configured cap, plus one for the DR-24 shaders.
 #[cfg(feature = "vita_renderer")]
@@ -2020,6 +2023,56 @@ mod material_identity_tests {
         assert!(geometry.mesh.surface.is_none());
         drop((b_pass, b, alpha));
         assert!(weak.upgrade().is_none());
+        ts::end_frame(); ts::clear();
+    }
+
+    /// DR-24 and R1: a three-layer actor surface keeps its third layer through `skin` (the
+    /// world pickup) and through a direct `submit` (the scripted `beyond` pickup) only when its
+    /// shader is in `EXTRA_ACTOR_LAYER_SHADERS`. The exception is one layer over the cap.
+    #[test]
+    fn extra_actor_layer_surface_submits_one_layer_over_the_cap() {
+        crate::game_thread::assert_current();
+        assert_eq!(crate::render::vita_renderer::config().actor_max_layers, 2);
+        let textures = [ts::texture(903), ts::texture(904), ts::texture(905)];
+        let stages = [Stage::default(), Stage { blend: Blend::Add, ..Default::default() },
+            Stage { blend: Blend::Alpha, ..Default::default() }];
+        let surface = |extra_actor_layer| Rc::new(Surface {
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            label: (false, None),
+            layers: stages.iter().cloned().zip(&textures)
+                .map(|(stage, t)| Layer { stage, textures: vec![t.clone()], upload_identities: vec![None] }).collect(),
+            transparent: false, preserve_skin: false, actors: RefCell::default(), glow_subset: None, extra_actor_layer,
+        });
+        let mesh = |surface| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface),
+            texture: Some(textures[0].clone()), vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2] });
+        // One frame: the textures of each submitted group and the layers the cap dropped.
+        let frame = |draw: &dyn Fn()| {
+            ts::begin_direct(Vec3::ZERO, Vec3::Z, 0., Appearance::default());
+            retained::host_reset();
+            draw();
+            let s = ts::snapshot();
+            (s.groups.into_iter().map(|(_, passes)| passes.into_iter().map(|p| p.texture.unwrap()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                s.dropped_layers)
+        };
+        let listed = mesh(surface(true));
+        let other = mesh(surface(false));
+        for (m, kept) in [(&listed, 3), (&other, 2)] {
+            assert_eq!(actor_layer_cap(crate::render::vita_renderer::config(), m.surface.as_ref().unwrap()), kept);
+            let expected = (vec![textures[..kept].to_vec()], (3 - kept) as u64);
+            assert_eq!(frame(&|| skin(m)), expected, "skin, {kept} layers");
+            assert_eq!(frame(&|| {
+                let passes = layer_passes(&m.vertices, &m.indices, m.surface.as_ref().unwrap(), Vec3::Z,
+                    0., 1., Appearance::default(), true, None, usize::MAX);
+                assert_eq!(passes.len(), 3);
+                submit(passes, false);
+            }), expected, "submit, {kept} layers");
+        }
+        // Fresh surfaces: the actor layer cache keeps the layer count it first saw, and the
+        // configured cap never changes in a build.
+        ts::with_actor_max_layers(1, || {
+            assert_eq!(frame(&|| skin(&mesh(surface(true)))), (vec![textures[..2].to_vec()], 1));
+            assert_eq!(frame(&|| skin(&mesh(surface(false)))), (vec![textures[..1].to_vec()], 2));
+        });
         ts::end_frame(); ts::clear();
     }
 }

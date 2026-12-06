@@ -535,12 +535,16 @@ pub fn read_materials(assets: &mut Assets) -> Result<std::rc::Rc<BTreeMap<String
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let mut result = BTreeMap::new();
+    // Retail (`0x487110` loads, `0x487310` indexes, `0x486810` finds) resolves a shader name
+    // defined in several files to the first file in list order. All 52 stock files sit in
+    // `pak0.pk3` in alphabetical order, so the alphabetically first file wins here. Within one
+    // file `materials::parse` keeps the later definition, as retail does.
     for name in files {
         let bytes = assets.read(&name)?;
         let text = String::from_utf8_lossy(&bytes);
-        result.extend(
-            crate::materials::parse(&text).with_context(|| format!("Material file {name}"))?,
-        );
+        for (key, spec) in crate::materials::parse(&text).with_context(|| format!("Material file {name}"))? {
+            result.entry(key).or_insert(spec);
+        }
     }
     let result = std::rc::Rc::new(result);
     if reuse { assets.material_specs = Some(result.clone()); }
@@ -744,6 +748,66 @@ mod tests {
         eprintln!("[lightmap-atlas] grounds2 full={full} capped={capped} added={added} largest={largest:?}");
         // The +2.6 MB figure of the DR-02 budget, within one atlas row (512 KiB).
         assert!((2_100_000..=3_200_000).contains(&added), "{added}");
+        Ok(())
+    }
+
+    /// A shader name defined in more than one stock `.shader` file resolves to the
+    /// alphabetically first file, as retail does (see `read_materials`). The six such names
+    /// that stock maps place draw the retail definition.
+    #[test]
+    fn stock_duplicate_shaders_keep_the_first_file() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = read_materials(&mut assets)?;
+        let files = assets.names().filter(|n| n.ends_with(".shader")).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(files.len(), 52);
+        // Shader name -> each file that defines it, in load order, with that file's definition.
+        let mut defined = BTreeMap::<String, Vec<(String, MaterialSpec)>>::new();
+        for file in &files {
+            let text = String::from_utf8_lossy(&assets.read(file)?).into_owned();
+            for (name, spec) in crate::materials::parse(&text)? {
+                defined.entry(name).or_default().push((file.clone(), spec));
+            }
+        }
+        let duplicates = defined.iter().filter(|(_, d)| d.len() > 1).collect::<Vec<_>>();
+        for (name, d) in &duplicates {
+            assert_eq!(format!("{:?}", specs[*name]), format!("{:?}", d[0].1), "{name} keeps {}", d[0].0);
+        }
+        eprintln!("[shader-duplicates] {:?}", duplicates.iter().map(|(n, d)| (n, d.iter().map(|(f, _)| f).collect::<Vec<_>>())).collect::<Vec<_>>());
+        assert_eq!(duplicates.len(), 15);
+        // The twelve whose definitions differ, and the file retail takes each from.
+        for (name, file) in [
+            ("textures/queen/q_wall1_3", "detail_queen"), ("textures/queen/q_hearts2_1", "chris"),
+            ("textures/natural/rock_wall1_6", "detail_natural"), ("textures/chess_red/bw_window", "detail_chess_red"),
+            ("textures/chess/bw_rw_clock3_1", "chris"), ("textures/natural/snow_ground2_9", "detail_natural"),
+            ("textures/natural/icewall1_1", "chris"), ("textures/natural/icewall1_2", "chris"),
+            ("textures/natural/icewall5_2", "chris"), ("textures/floor/ice_ground1_1", "chris"),
+            ("textures/enlarged/vines_sideways1_1", "detail_enlarged"), ("textures/natural/cave_03_slide", "darin"),
+        ] {
+            assert_eq!(defined[name][0].0, format!("scripts/{file}.shader"), "{name}");
+        }
+        let images = |name: &str| specs[name].stages.iter().map(|s| s.images[0].clone()).collect::<Vec<_>>();
+        // `grounds2` and `facade` walls: a static lightmapped wall with a detail, no animated hearts.
+        assert_eq!(images("textures/queen/q_wall1_3"),
+            ["$lightmap", "textures/queen/q_wall1_3.tga", "textures/detail_shader/detail_metal04.tga"]);
+        assert_eq!(specs["textures/queen/q_wall1_3"].face_side, crate::materials::FaceSide::Front);
+        // `grounds2` heart patches: the scrolling vein layer and hearts under a late lightmap.
+        assert_eq!(images("textures/queen/q_hearts2_1"),
+            ["textures/queen/wall_ins_bone-vein1_1.tga", "textures/queen/q_hearts1_5.tga", "$lightmap"]);
+        assert_eq!(specs["textures/queen/q_hearts2_1"].face_side, crate::materials::FaceSide::Both);
+        assert!(specs["textures/queen/q_hearts2_1"].stages[0].mods.len() >= 2, "the vein layer moves");
+        // `utemple` walls, `garden4` snow and `rchess1` windows: lightmap, texture, detail. No
+        // environment shimmer and no pulsing glow.
+        for name in ["textures/natural/rock_wall1_6", "textures/natural/snow_ground2_9", "textures/chess_red/bw_window"] {
+            let stages = &specs[name].stages;
+            assert_eq!(stages.len(), 3, "{name}");
+            assert_eq!(stages[0].images, ["$lightmap"], "{name}");
+            assert!(stages[2].detail && stages.iter().all(|s| !s.environment && s.rgb.is_none()), "{name}");
+        }
+        // The `wchess1` clock face is fullbright: one stage, no lightmap.
+        let clock = &specs["textures/chess/bw_rw_clock3_1"];
+        assert!(clock.unlit);
+        assert_eq!(images("textures/chess/bw_rw_clock3_1"), ["textures/chess/bw_rw_clock3_1.tga"]);
         Ok(())
     }
 
