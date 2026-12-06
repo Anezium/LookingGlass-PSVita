@@ -5026,10 +5026,13 @@ interactions
         }
         // All simulation queries and rejection decisions precede this boundary.
         // Remaining families/failures keep the conservative end-of-3D marker.
+        // The damage flash reads the health this frame's simulation left.
+        hud_ops.push(HudOp::Health(stats.sanity()));
         let captured_hud_view = snapshot_world_free.then(|| HudView::capture(&input));
         if spike_world_reads { crate::spike_log::world_last_read(); }
         let lag_free = lag_dispatch && worker_complete && snapshot_world_free && active && focused
             && !liquid_screen.visible() // the retained lag tail does not carry a pre-HUD blend
+            && camera_handoff.scene.letterbox.fraction() <= 0. // nor the letterbox bars
             && stats.alive() && !paused && !menu && !inventory_menu && !console.open && !console_input
             && !lag_control::mute_fences_lag(normal_key, audio.settings.muted)
             && context_before == (menu, inventory_menu, console.open, paused)
@@ -5550,6 +5553,12 @@ interactions
         crate::phase_census::count_under(crate::phase_census::Region::Hud,crate::phase_census::Counter::HudDraw,1);
         set_default_camera();
         liquid_screen.draw();
+        if !world_only {
+            // Retail 2D pass over the unchanged 3D view: the screen blend
+            // (damage flash), then the letterbox bars, then the HUD.
+            hud.draw_damage_flash();
+            crate::hud::draw_letterbox(camera_handoff.scene.letterbox.fraction());
+        }
         let hud_timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Hud);
         #[cfg(feature = "vita_renderer")]
         let mut hud_submitted = false;

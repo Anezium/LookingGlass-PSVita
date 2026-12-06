@@ -92,13 +92,18 @@ fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -
     Some(eye.lerp(end, fraction * 0.9))
 }
 
-const CROSSHAIR_MAXSCALE: f32 = 8.;
-
-fn crosshair_scale(distance: f32) -> f32 {
-    // Bounded presentation scale. F 100b0925 uses 1 / 8192 on a
-    // separate debug/player crosshair path, not on the target emitter itself.
-    (distance * (CROSSHAIR_MAXSCALE / 8192.)).min(1.)
-}
+/// G0.1 capture 4: the retail marker keeps about 109 world units of width on
+/// the Card Guard at every player distance. It measured 81 x 12 px at 430 u
+/// of camera depth and 178 x 37 px at 210 u, so perspective alone sizes it.
+/// The width is the visible blob and assumes the sprite fills its quad.
+const RETICLE_WORLD_WIDTH: f32 = 109.;
+/// `fx_emitter_target.tik` draws `meta.spr` at `scale 1.35` on the 32-unit
+/// sprite radius of the port's emitters.
+const RETICLE_EMITTER_WIDTH: f32 = 2. * 32. * 1.35;
+/// One scale for every distance. The `max(1, d * 8 / 8192)` rule at fgame
+/// `0x100b0560` scales `crosshair.spr`, which the data does not contain, and
+/// the boss TIKI `reticlesize` key has no traced consumer, so neither applies.
+const RETICLE_SCALE: f32 = RETICLE_WORLD_WIDTH / RETICLE_EMITTER_WIDTH;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -133,7 +138,7 @@ impl Marker {
         let (origin, orbit) = orbit.map_or((origin, None), |(t, _)| {
             (t.center, Some((t.id, t.half.x.max(t.half.y))))
         });
-        Some(Self { origin, direction, scale: crosshair_scale(sight.eye.distance(origin)), orbit, red: rule.kind == 4 })
+        Some(Self { origin, direction, scale: RETICLE_SCALE, orbit, red: rule.kind == 4 })
     }
 
     fn pose(self, clock: f32, opposite: bool) -> crate::skeletal::Transform {
@@ -414,8 +419,38 @@ mod tests {
         assert_eq!(pair.orbit, Some((2, 18.)));
         assert_eq!(pair.pose(0., false).translation, targets[0].center + Vec3::Y * 18.);
         assert_eq!(pair.pose(0., true).translation, targets[0].center - Vec3::Y * 18.);
-        assert_eq!(crosshair_scale(512.), 0.5);
-        assert_eq!(crosshair_scale(4096.), 1.);
+        assert_eq!(pair.scale, RETICLE_SCALE);
+    }
+
+    /// Screen width in pixels of a world-space width at a camera depth.
+    fn projected(width: f32, depth: f32, screen_height: f32, fovy_degrees: f32) -> f32 {
+        width * (screen_height * 0.5) / ((fovy_degrees.to_radians() * 0.5).tan() * depth)
+    }
+
+    #[test]
+    fn reticle_keeps_one_world_width_and_perspective_sizes_it() {
+        let world = World::fixture(&[]);
+        let base = Rule::read("").unwrap();
+        let at = |distance: f32| {
+            let targets = [combat::Target { id: 3, center: vec3(distance, 0., 0.), half: Vec3::splat(20.) }];
+            let ctx = combat::Context { world: &world, targets: &targets };
+            let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false };
+            let near_rule = Rule { kind: 2, ..base };
+            let paired = Marker::resolve(&ctx, &sight, near_rule).unwrap();
+            let traced = Marker::resolve(&ctx, &sight, Rule { kind: 1, ..base }).unwrap();
+            (paired.scale, traced.scale)
+        };
+        // Alice's distance from the target no longer changes the marker size.
+        for distance in [64., 210., 430., 1024., 1900.] {
+            assert_eq!(at(distance), (RETICLE_SCALE, RETICLE_SCALE), "{distance}");
+        }
+        let width = RETICLE_EMITTER_WIDTH * RETICLE_SCALE;
+        assert!((width - RETICLE_WORLD_WIDTH).abs() < 1e-3);
+        // Capture 4 depths: the near marker is about twice as wide on screen.
+        let (near, far) = (projected(width, 210., 544., 75.), projected(width, 430., 544., 75.));
+        assert!((near / far - 430. / 210.).abs() < 1e-4, "{near} {far}");
+        let measured = 178. / 81.;
+        assert!((near / far - measured).abs() / measured < 0.08, "retail ratio {measured}");
     }
 
     #[test]
