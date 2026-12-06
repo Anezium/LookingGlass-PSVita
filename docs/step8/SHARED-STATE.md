@@ -310,6 +310,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/particles.rs:1642` | `BURST_MATERIAL` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1652. |
 | `src/particles.rs:1755` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/particles.rs:1756` | `PARTICLE_MATERIALS` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1759. |
+| `src/particles/emitter_language.rs:59` | `thread_local!` | cache | TLS block. Level art load or effect load reads the retail spritegen orientation table. Immutable after first build; cloned per load. Keep creation on the owner. |
+| `src/particles/emitter_language.rs:60` | `SPRITEGEN` | cache | Level art load or effect load reads the retail spritegen orientation table. Immutable after first build; cloned per load. Keep creation on the owner. See line 61. |
 | `src/pass_clock.rs:23` | `ON` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 44. |
 | `src/pass_clock.rs:24` | `FRAME` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 44. |
 | `src/pass_clock.rs:25` | `US` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 61. |

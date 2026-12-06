@@ -54,6 +54,7 @@ mod clockwork;
 mod collision;
 mod combat;
 mod console;
+mod decals;
 mod decorations;
 mod dice;
 mod dismember;

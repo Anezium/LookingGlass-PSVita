@@ -82,6 +82,16 @@ struct EmissionSpec {
     random_roll: bool,
     sphere: bool,
     start_off: bool,
+    /// Retail TIKI `angles`: per-axis spawn orientation in degrees.
+    angles: [Range; 3],
+    /// Retail TIKI `avelocity`: per-axis angular velocity in degrees per second.
+    avelocity: [Range; 3],
+    /// Retail TIKI `collision`: particles collide with the world.
+    collision: bool,
+    /// Retail TIKI `bouncefactor`: velocity kept after a collision.
+    bounce_factor: f32,
+    /// Retail TIKI `align`: the sprite stays aligned with its travel.
+    align: bool,
 }
 #[derive(Clone, Copy, Debug)]
 struct EmitterLight {
@@ -140,6 +150,37 @@ impl VisualSpec {
 fn sphere_axis(seed: &mut u32) -> Vec3 {
     vec3(random(seed) * 2. - 1., random(seed) * 2. - 1., random(seed) * 2. - 1.)
 }
+/// True when a birth consumes the retail `angles`/`avelocity` draws. Emitters
+/// without them keep their historical RNG stream untouched.
+fn orientation_needed(spec: &EmissionSpec) -> bool {
+    spec.angles.iter().chain(spec.avelocity.iter())
+        .any(|r| r.low != 0. || r.high != 0.)
+}
+/// One birth's retail orientation: the spawn frame and its angular velocity in
+/// degrees per second, integrated to `elapsed` in closed form.
+fn orientation_draws(spec: &EmissionSpec, seed: &mut u32, rotation: Quat, elapsed: f32) -> (Quat, Vec3) {
+    let angles = sampled(spec.angles, seed);
+    let rates = sampled(spec.avelocity, seed);
+    let frame = rotation * emitter_language::degrees_quat(angles);
+    (frame * emitter_language::degrees_quat(rates * elapsed), rates)
+}
+/// Replays a birth's seed through its persisted constants to the orientation
+/// draws, so both sampler arms derive the same frame without new state.
+fn replayed_orientation(spec: &EmissionSpec, slot_seed: u32, rotation: Quat, elapsed: f32) -> (Quat, Vec3) {
+    let mut seed = slot_seed;
+    let _ = sampled(spec.offset, &mut seed);
+    let _ = sampled(spec.axis_offset, &mut seed);
+    let _ = sampled(spec.velocity, &mut seed);
+    if crate::sim_maps::fx_attached_sphere() && spec.sphere {
+        sphere_axis(&mut seed);
+    }
+    let _ = sampled(spec.accel, &mut seed);
+    let _ = spec.size.sample(&mut seed);
+    if spec.random_roll {
+        random(&mut seed);
+    }
+    orientation_draws(spec, &mut seed, rotation, elapsed)
+}
 impl Default for EmissionSpec {
     fn default() -> Self {
         Self {
@@ -165,6 +206,11 @@ impl Default for EmissionSpec {
             random_roll: false,
             sphere: false,
             start_off: false,
+            angles: [Range::default(); 3],
+            avelocity: [Range::default(); 3],
+            collision: false,
+            bounce_factor: 0.,
+            align: false,
         }
     }
 }
@@ -304,6 +350,21 @@ fn parse(text: &str) -> Vec<Spec> {
             "randomroll" => emission.random_roll = true,
             "sphere" => emission.sphere = true,
             "startoff" => emission.start_off = true,
+            // Retail emitter language (`DR-21`): orientation and collision
+            // metadata, stored without changing any existing acceptance rule.
+            "angles" => {
+                if let Some(v) = vector(&t) {
+                    emission.angles = v;
+                }
+            }
+            "avelocity" => {
+                if let Some(v) = vector(&t) {
+                    emission.avelocity = v;
+                }
+            }
+            "collision" => emission.collision = true,
+            "bouncefactor" => emission.bounce_factor = n(1).unwrap_or(0.).clamp(0., 1.),
+            "align" => emission.align = true,
             _ => {}
         }
     }
@@ -458,6 +519,9 @@ impl ModelBurst {
         if !(0. ..s.emission.life.high).contains(&age) {
             return;
         }
+        // Retail burst conversion (`DR-20`): `cg_effectdetail` scales
+        // multi-particle counts, with a floor of one after the conversion.
+        let count = population::spawn_count(count, population::EFFECT_DETAIL);
         for i in 0..count.min(128) {
             let mut seed = seed.wrapping_add(i.wrapping_mul(2654435761));
             let life = s.emission.life.sample(&mut seed);
@@ -512,6 +576,8 @@ pub(crate) fn attached_lights(
         .collect())
 }
 mod check;
+pub(crate) mod emitter_language;
+pub(crate) mod population;
 pub(crate) mod light_style;
 pub(crate) mod model_lights;
 pub(crate) mod indexed_lights;
@@ -539,6 +605,8 @@ struct EmitterVisual {
     upload_identities: Vec<u64>,
     stage: crate::materials::Stage,
     additive: bool,
+    /// Resolved retail sprite orientation (`DR-21`).
+    orientation: emitter_language::SpriteOrientation,
     alternate_sprites: Vec<Option<SpriteVisual>>,
     #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
     diagnostic: EmitterDiagnostic,
@@ -550,6 +618,7 @@ struct SpriteVisual {
     upload_identities: Vec<u64>,
     stage: crate::materials::Stage,
     additive: bool,
+    orientation: emitter_language::SpriteOrientation,
 }
 
 struct SpriteRef<'a> {
@@ -579,7 +648,8 @@ fn load_sprite(
         textures.push(shared.texture);
     }
     let additive = matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd);
-    Ok(SpriteVisual { textures, upload_identities, stage, additive })
+    let orientation = emitter_language::sprite_orientation(assets, image);
+    Ok(SpriteVisual { textures, upload_identities, stage, additive, orientation })
 }
 
 #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -591,10 +661,15 @@ struct EmitterDiagnostic {
 }
 impl EmitterVisual {
     fn new(id: usize, spec: &Spec, textures: Vec<Texture2D>, upload_identities: Vec<u64>,
-           stage: crate::materials::Stage, additive: bool) -> Self {
+           stage: crate::materials::Stage, additive: bool,
+           orientation: emitter_language::SpriteOrientation) -> Self {
         let _ = id;
+        // The TIKI `align` and `angles` keywords refine the shader's mode.
+        let pitch = (spec.emission.angles[0].low == spec.emission.angles[0].high)
+            .then_some(spec.emission.angles[0].low);
         Self {
             spec: spec.visual, textures, upload_identities, stage, additive,
+            orientation: orientation.resolve(spec.emission.align, pitch),
             alternate_sprites: Vec::new(),
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             diagnostic: EmitterDiagnostic {
@@ -673,6 +748,10 @@ struct Puff {
     roll: f32,
     emitter: usize,
     variant: u8,
+    /// Retail spawn orientation (`angles`), kept for the non-billboard modes.
+    frame: Quat,
+    /// Per-axis angular velocity in degrees per second (`avelocity`).
+    avel: Vec3,
 }
 impl Puff {
     fn render_input(&self)->crate::render_snapshot::ParticleInput {
@@ -687,6 +766,11 @@ impl<'a> RenderPuffs<'a> {
     fn len(self)->usize {match self {Self::Live(p)=>p.len(),Self::Input(p)=>p.len()}}
     fn is_empty(self)->bool {self.len()==0}
     fn at(self,index:usize)->crate::render_snapshot::ParticleInput {match self {Self::Live(p)=>p[index].render_input(),Self::Input(p)=>p[index]}}
+    /// The retail spawn frame. Snapshot inputs carry only the published
+    /// particle fields, so they fall back to the identity frame.
+    fn frame_at(self,index:usize)->Quat {match self {Self::Live(p)=>p[index].frame,Self::Input(_)=>Quat::IDENTITY}}
+    /// The travel axis a velocity-aligned sprite follows.
+    fn travel_at(self,index:usize)->Vec3 {match self {Self::Live(p)=>p[index].velocity,Self::Input(_)=>Vec3::ZERO}}
     fn iter(self)->RenderPuffIter<'a> {match self {Self::Live(p)=>RenderPuffIter::Live(p.iter()),Self::Input(p)=>RenderPuffIter::Input(p.iter())}}
 }
 impl Iterator for RenderPuffIter<'_> {
@@ -1191,7 +1275,7 @@ impl Steam {
                     point += rotation * *offset * scale;
                     axes *= m.tag_rotations[tag][0];
                 }
-                let SpriteVisual { stage, textures, upload_identities, additive } =
+                let SpriteVisual { stage, textures, upload_identities, additive, orientation } =
                     load_sprite(assets, &spec.emission.image, &specs)?;
                 if spec.emission.light.is_none()
                     && (textures.len() != stage.images.len() || textures.is_empty())
@@ -1208,7 +1292,7 @@ impl Steam {
                 }
                 spec.true_bubble_size(textures.first().map(Texture2D::width));
                 let enabled = !spec.emission.start_off;
-                let mut visual = EmitterVisual::new(id, &spec, textures, upload_identities, stage, additive);
+                let mut visual = EmitterVisual::new(id, &spec, textures, upload_identities, stage, additive, orientation);
                 visual.load_alternates(assets, &spec.emission, &specs)?;
                 visuals.push(visual);
                 emitters.push(EmitterSim {
@@ -1293,6 +1377,9 @@ impl SteamSim {
                 continue;
             }
             p.age += dt;
+            if p.avel.length_squared() > 0. {
+                p.frame = p.frame * emitter_language::degrees_quat(p.avel * dt);
+            }
             p.velocity += p.accel * dt;
             let mut next = p.position + p.velocity * dt;
             if let Some(bounds) = self.emitters[p.emitter].spec.constrain {
@@ -1386,22 +1473,45 @@ impl SteamSim {
                     e.rotation * Vec3::X
                 };
                 let velocity = sampled(e.spec.velocity, &mut self.seed) + axis * e.spec.forward;
+                let accel = sampled(e.spec.accel, &mut self.seed);
+                let life = e.spec.life.sample(&mut self.seed);
+                let radius = 32. * e.spec.size.sample(&mut self.seed) * e.scale;
+                let roll = if e.spec.random_roll {
+                    random(&mut self.seed) * std::f32::consts::TAU
+                } else {
+                    0.
+                };
+                let variant = e.spec.sprite_variant(self.seed);
+                let (frame, avel) = if orientation_needed(&e.spec) {
+                    orientation_draws(&e.spec, &mut self.seed, e.rotation, 0.)
+                } else {
+                    (e.rotation, Vec3::ZERO)
+                };
+                let position = e.origin + offset * e.scale;
+                // Retail per-spawn thinning (`DR-20`): the view distance over
+                // the spawned sprite's world diameter must stay within
+                // `cg_particledistanceratio`, or this spawn is released.
+                if population::distance_thinned(
+                    eye.distance(position),
+                    2. * radius,
+                    population::DISTANCE_RATIO,
+                ) {
+                    continue;
+                }
                 self.puffs.push(Puff {
                     sweep: PuffSweep::default(),
-                    position: e.origin + offset * e.scale,
+                    position,
                     constraint_center: e.origin + offset,
                     velocity: e.spec.min_velocity + velocity * e.scale,
-                    accel: sampled(e.spec.accel, &mut self.seed),
+                    accel,
                     age: 0.,
-                    life: e.spec.life.sample(&mut self.seed),
-                    size: 32. * e.spec.size.sample(&mut self.seed) * e.scale,
-                    roll: if e.spec.random_roll {
-                        random(&mut self.seed) * std::f32::consts::TAU
-                    } else {
-                        0.
-                    },
+                    life,
+                    size: radius,
+                    roll,
                     emitter: index,
-                    variant: e.spec.sprite_variant(self.seed),
+                    variant,
+                    frame,
+                    avel,
                 });
             }
         }
@@ -1459,6 +1569,9 @@ impl SteamSim {
                 continue;
             }
             p.age += dt;
+            if p.avel.length_squared() > 0. {
+                p.frame = p.frame * emitter_language::degrees_quat(p.avel * dt);
+            }
             p.velocity += p.accel * dt;
             let mut next = p.position + p.velocity * dt;
             if let Some(bounds) = self.emitters[p.emitter].spec.constrain {
@@ -1550,22 +1663,45 @@ impl SteamSim {
                     e.rotation * Vec3::X
                 };
                 let velocity = sampled(e.spec.velocity, &mut self.seed) + axis * e.spec.forward;
+                let accel = sampled(e.spec.accel, &mut self.seed);
+                let life = e.spec.life.sample(&mut self.seed);
+                let radius = 32. * e.spec.size.sample(&mut self.seed) * e.scale;
+                let roll = if e.spec.random_roll {
+                    random(&mut self.seed) * std::f32::consts::TAU
+                } else {
+                    0.
+                };
+                let variant = e.spec.sprite_variant(self.seed);
+                let (frame, avel) = if orientation_needed(&e.spec) {
+                    orientation_draws(&e.spec, &mut self.seed, e.rotation, 0.)
+                } else {
+                    (e.rotation, Vec3::ZERO)
+                };
+                let position = e.origin + offset * e.scale;
+                // Retail per-spawn thinning (`DR-20`): the view distance over
+                // the spawned sprite's world diameter must stay within
+                // `cg_particledistanceratio`, or this spawn is released.
+                if population::distance_thinned(
+                    eye.distance(position),
+                    2. * radius,
+                    population::DISTANCE_RATIO,
+                ) {
+                    continue;
+                }
                 self.puffs.push(Puff {
                     sweep: PuffSweep::default(),
-                    position: e.origin + offset * e.scale,
+                    position,
                     constraint_center: e.origin + offset,
                     velocity: e.spec.min_velocity + velocity * e.scale,
-                    accel: sampled(e.spec.accel, &mut self.seed),
+                    accel,
                     age: 0.,
-                    life: e.spec.life.sample(&mut self.seed),
-                    size: 32. * e.spec.size.sample(&mut self.seed) * e.scale,
-                    roll: if e.spec.random_roll {
-                        random(&mut self.seed) * std::f32::consts::TAU
-                    } else {
-                        0.
-                    },
+                    life,
+                    size: radius,
+                    roll,
                     emitter: index,
-                    variant: e.spec.sprite_variant(self.seed),
+                    variant,
+                    frame,
+                    avel,
                 });
             }
         }
@@ -1675,10 +1811,22 @@ impl<'a> SteamDraw<'a> {
         crate::render_fx::effect(&mesh, blend);
     }
     fn puff_mesh(&self, index: usize, camera: Vec3, direction: Vec3) -> Mesh {
-        let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-        let up = right.cross(direction).normalize_or_zero();
         let p = self.puffs.at(index);
         let e = &self.art.emitters[p.emitter];
+        // A camera-facing billboard keeps the passed view direction bit-for-bit;
+        // the retail non-billboard modes derive their own per-puff basis.
+        let (right, up) = if e.orientation == emitter_language::SpriteOrientation::Billboard {
+            let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+            (right, right.cross(direction).normalize_or_zero())
+        } else {
+            emitter_language::sprite_axes(
+                e.orientation,
+                camera,
+                p.position,
+                self.puffs.frame_at(index),
+                self.puffs.travel_at(index),
+            )
+        };
         let radius = e.spec.grown(p.size, p.age);
         let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
         let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
@@ -2062,13 +2210,13 @@ impl Attached {
         let mut emitters = Vec::new();
         let mut visuals = Vec::new();
         for mut spec in definitions {
-            let SpriteVisual { stage, textures, upload_identities, additive } =
+            let SpriteVisual { stage, textures, upload_identities, additive, orientation } =
                 load_sprite(assets, &spec.emission.image, materials)?;
             if textures.is_empty() || textures.len() != stage.images.len() {
                 continue;
             }
             spec.true_bubble_size(textures.first().map(Texture2D::width));
-            let mut visual = EmitterVisual::new(0, &spec, textures, upload_identities, stage, additive);
+            let mut visual = EmitterVisual::new(0, &spec, textures, upload_identities, stage, additive, orientation);
             visual.load_alternates(assets, &spec.emission, materials)?;
             visuals.push(visual);
             emitters.push(EmitterSim {
@@ -2205,7 +2353,7 @@ impl Attached {
             }
             let last = e.spec.burst.map_or_else(
                 || (age * e.spec.rate).floor() as u32,
-                |(_, n)| n.saturating_sub(1),
+                |(_, n)| population::spawn_count(n, population::EFFECT_DETAIL).saturating_sub(1),
             );
             let first = if e.spec.burst.is_some() {
                 0
@@ -2267,6 +2415,13 @@ impl Attached {
                 }
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 if negative("persist-size") { slot.size *= 1.0001; }
+                // The replay re-derives the same orientation draws the legacy
+                // arm samples after its roll, so both arms agree exactly.
+                let (frame, avel) = if orientation_needed(&e.spec) {
+                    replayed_orientation(&e.spec, slot.seed, slot.rotation, elapsed)
+                } else {
+                    (slot.rotation, Vec3::ZERO)
+                };
                 self.steam.sim.puffs.push(Puff {
                     sweep: PuffSweep::default(),
                     constraint_center: slot.translation + slot.offset,
@@ -2274,7 +2429,7 @@ impl Attached {
                         + slot.offset * scale
                         + (e.spec.min_velocity + slot.velocity * scale) * elapsed
                         + slot.accel * (0.5 * elapsed * elapsed),
-                    velocity: Vec3::ZERO,
+                    velocity: e.spec.min_velocity + slot.velocity * scale + slot.accel * elapsed,
                     accel: Vec3::ZERO,
                     age: elapsed,
                     life: slot.life,
@@ -2282,6 +2437,8 @@ impl Attached {
                     roll: slot.roll,
                     emitter: index,
                     variant: e.spec.sprite_variant(slot.seed),
+                    frame,
+                    avel,
                 });
             }
         }
@@ -2325,7 +2482,7 @@ impl Attached {
             }
             let last = e.spec.burst.map_or_else(
                 || (age * e.spec.rate).floor() as u32,
-                |(_, n)| n.saturating_sub(1),
+                |(_, n)| population::spawn_count(n, population::EFFECT_DETAIL).saturating_sub(1),
             );
             let first = if e.spec.burst.is_some() {
                 0
@@ -2366,6 +2523,17 @@ impl Attached {
                     random_velocity
                 } + forward * e.spec.forward;
                 let accel = sampled(e.spec.accel, &mut seed);
+                let size = 32. * e.spec.size.sample(&mut seed) * scale;
+                let roll = if e.spec.random_roll {
+                    random(&mut seed) * std::f32::consts::TAU
+                } else {
+                    0.
+                };
+                let (frame, avel) = if orientation_needed(&e.spec) {
+                    orientation_draws(&e.spec, &mut seed, pose.rotation, elapsed)
+                } else {
+                    (pose.rotation, Vec3::ZERO)
+                };
                 self.steam.sim.puffs.push(Puff {
                     sweep: PuffSweep::default(),
                     constraint_center: pose.translation + offset,
@@ -2373,18 +2541,16 @@ impl Attached {
                         + offset * scale
                         + (e.spec.min_velocity + velocity * scale) * elapsed
                         + accel * (0.5 * elapsed * elapsed),
-                    velocity: Vec3::ZERO,
+                    velocity: e.spec.min_velocity + velocity * scale + accel * elapsed,
                     accel: Vec3::ZERO,
                     age: elapsed,
                     life,
-                    size: 32. * e.spec.size.sample(&mut seed) * scale,
-                    roll: if e.spec.random_roll {
-                        random(&mut seed) * std::f32::consts::TAU
-                    } else {
-                        0.
-                    },
+                    size,
+                    roll,
                     emitter: index,
                     variant,
+                    frame,
+                    avel,
                 });
             }
         }
@@ -2584,7 +2750,8 @@ pub(crate) mod tests {
         steam.sim.emitters[0].spec.constrain = None;
         steam.sim.puffs.push(Puff { sweep: PuffSweep::default(), position: Vec3::ZERO,
             constraint_center: Vec3::ZERO, velocity: Vec3::X * 20., accel: Vec3::ZERO,
-            age: 0., life: 5., size: 1., roll: 0., emitter: 0, variant: 0 });
+            age: 0., life: 5., size: 1., roll: 0., emitter: 0, variant: 0,
+            frame: Quat::IDENTITY, avel: Vec3::ZERO });
         let config = Config { puff_sweep_every: 3, ..Config::default() };
         steam.sim.update_clocks_config(0.05,0.05,Vec3::ZERO,&world,&config);
         steam.sim.update_clocks_config(0.05,0.05,Vec3::ZERO,&world,&config);
@@ -2651,6 +2818,8 @@ pub(crate) mod tests {
                         life: 1.,
                         size: 2.,
                         roll: 0.,
+                        frame: Quat::IDENTITY,
+                        avel: Vec3::ZERO,
                         emitter: i % 4,
                         variant: 0,
                     }
@@ -2854,7 +3023,7 @@ pub(crate) mod tests {
                 puffs: vec![],
                 seed: 1,
             }, (0..count).map(|_| EmitterVisual::new(
-                0, &Spec::default(), vec![], vec![], Default::default(), false,
+                0, &Spec::default(), vec![], vec![], Default::default(), false, Default::default(),
             )).collect(), vec![]),
         }
     }
@@ -3242,6 +3411,7 @@ dlight .5 .5 1 32 viewlensflare additive
                 upload_identities: vec![],
                 stage: crate::materials::Stage { images: vec!["alternate".into()], ..Default::default() },
                 additive: true,
+                orientation: Default::default(),
             }));
             let emission = &mut a.steam.sim.emitters[0].spec;
             emission.rate = 30.;
@@ -3456,6 +3626,241 @@ dlight .5 .5 1 32 viewlensflare additive
         assert_eq!(b.persisted[0].slots.len(), 1000);
         assert_eq!(b.persisted[0].slots.capacity(), 1024);
     }
+
+    #[test]
+    fn retail_emitter_language_keywords_parse_cleanly() {
+        let s = "originemitter gib\n(\nspawnrate 1\nmodel gib.spr\nangles 90 0 crandom 360\navelocity crandom 180 crandom 180 crandom 180\ncollision\nbouncefactor 0.6\nalign\n)";
+        let p = parse(s);
+        assert_eq!(p.len(), 1, "the new keywords must not reject the emitter");
+        let e = &p[0].emission;
+        assert_eq!((e.angles[0].low, e.angles[0].high), (90., 90.));
+        assert_eq!((e.angles[1].low, e.angles[1].high), (0., 0.));
+        assert_eq!((e.angles[2].low, e.angles[2].high), (-360., 360.));
+        assert_eq!((e.avelocity[0].low, e.avelocity[0].high), (-180., 180.));
+        assert_eq!(e.avelocity[2].high, 180.);
+        assert!(e.collision);
+        assert!((e.bounce_factor - 0.6).abs() < 1e-6);
+        assert!(e.align);
+        // Existing keywords keep their meaning beside the new ones.
+        assert_eq!(e.rate, 1.);
+        assert_eq!(e.image, "gib");
+        let plain = &parse("originemitter plain\n(\nspawnrate 1\nmodel a.spr\n)")[0].emission;
+        assert!(!plain.collision && !plain.align && plain.bounce_factor == 0.);
+        assert!(plain.angles.iter().chain(plain.avelocity.iter())
+            .all(|r| r.low == 0. && r.high == 0.),
+            "emitters without the new keywords are unchanged");
+    }
+
+    #[test]
+    fn world_spawns_release_small_particles_beyond_the_retail_ratio() {
+        let world = World::fixture(&[]);
+        // Two emitters at one distance: only the large sprite is within
+        // `cg_particledistanceratio` and keeps its spawn.
+        let mut fixture = attached_fixture(2);
+        let steam = &mut fixture.steam;
+        for (i, e) in steam.sim.emitters.iter_mut().enumerate() {
+            e.spec.rate = 100.;
+            e.spec.life = Range::fixed(10.);
+            e.spec.start_off = false;
+            e.spec.size = Range::fixed([0.1, 3.0][i]);
+        }
+        let eye = vec3(1200., 0., 0.);
+        steam.update(0.05, eye, &world);
+        assert_eq!(steam.sim.puffs.len(), 5, "five spawns of the large model only");
+        assert!(steam.sim.puffs.iter().all(|p| p.emitter == 1));
+        // The same large model just inside versus just beyond its own threshold.
+        steam.sim.emitters[1].spec.size = Range::fixed(0.3);
+        steam.sim.emitters[1].spec.rate = 100.;
+        steam.sim.puffs.clear();
+        steam.update(0.05, vec3(2870., 0., 0.), &world);
+        assert_eq!(steam.sim.puffs.len(), 5, "inside the ratio the spawn survives");
+        steam.sim.puffs.clear();
+        steam.update(0.05, vec3(2890., 0., 0.), &world);
+        assert!(steam.sim.puffs.is_empty(), "beyond the ratio every spawn is released");
+        // A view on top of the emitter never thins either model.
+        steam.sim.puffs.clear();
+        steam.update(0.05, Vec3::ZERO, &world);
+        assert_eq!(steam.sim.puffs.len(), 10);
+    }
+
+    #[test]
+    fn burst_counts_keep_their_authored_size_at_retail_detail() {
+        let mut emitter = attached_fixture(2);
+        emitter.steam.sim.emitters[0].spec.burst = Some((0., 30));
+        emitter.steam.sim.emitters[0].spec.life = Range::fixed(1.);
+        emitter.steam.sim.emitters[1].spec.burst = Some((0., 1));
+        emitter.steam.sim.emitters[1].spec.life = Range::fixed(1.);
+        let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
+            translation: Vec3::ZERO, rotation: Quat::IDENTITY,
+        };
+        emitter.sample(0.5, 1., pose, |_, _, _| true);
+        assert_eq!(emitter.steam.sim.puffs.iter().filter(|p| p.emitter == 0).count(), 30);
+        assert_eq!(emitter.steam.sim.puffs.iter().filter(|p| p.emitter == 1).count(), 1,
+            "a singleton count is never thinned");
+        // Model children use the same conversion.
+        let source = "animations\n{\nidle timer.tan\n{\nclient\n{\n2 originspawn\n(\ncount 8\nmodel models/test_ring.tik\nlife 1\n)\n}\n}\n}";
+        let bursts = ModelBurst::parse(source, 0.1);
+        assert_eq!(bursts.len(), 1);
+        assert_eq!(bursts[0].sample(0.45, 123).len(), 8);
+    }
+
+    #[test]
+    fn orientation_draws_match_between_the_sampler_arms() {
+        let build = || {
+            let mut a = attached_fixture(3);
+            for (i, e) in a.steam.sim.emitters.iter_mut().enumerate() {
+                e.spec.name = format!("e{i}");
+                e.spec.rate = 30.;
+                e.spec.life = Range::fixed(2.);
+                e.spec.start_off = false;
+                e.spec.random_roll = i % 2 == 0;
+                e.spec.sphere = i == 2;
+                e.spec.angles = [Range::fixed(90. * i as f32),
+                    Range { low: -360., high: 360. }, Range::fixed(0.)];
+                e.spec.avelocity = [Range { low: -180., high: 180. }; 3];
+                e.spec.align = i == 1;
+                e.spec.velocity = [Range::fixed(-40.), Range::default(), Range::default()];
+                e.spec.offset = [Range { low: -1., high: 1. }; 3];
+            }
+            a
+        };
+        let mut legacy = build();
+        let mut persisted = build();
+        let pose = |at: f32, _: Option<&str>| crate::skeletal::Transform {
+            translation: Vec3::X * at, rotation: Quat::from_rotation_z(at * 0.3),
+        };
+        let bits = |a: &Attached| a.steam.sim.puffs.iter().map(|p| (
+            p.position.to_array().map(f32::to_bits),
+            p.frame.to_array().map(f32::to_bits),
+            p.avel.to_array().map(f32::to_bits),
+            p.velocity.to_array().map(f32::to_bits),
+            p.emitter)).collect::<Vec<_>>();
+        for &(clock, scale) in &[(0.5, 1.), (1.0, 1.), (2.0, 1.5), (1.7, 1.), (0.9, 1.), (3., 1.)] {
+            crate::sim_maps::with_fx_attached_persist(false, || legacy.sample(clock, scale, pose, |_, _, _| true));
+            crate::sim_maps::with_fx_attached_persist(true, || persisted.sample(clock, scale, pose, |_, _, _| true));
+            assert_eq!(bits(&legacy), bits(&persisted), "clock {clock}");
+            assert!(!legacy.steam.sim.puffs.is_empty());
+        }
+        // The integrated angular velocity turns the world frame over time.
+        let mut fixture = build();
+        let steam = &mut fixture.steam;
+        steam.sim.emitters[0].spec.avelocity = [Range::fixed(90.), Range::fixed(0.), Range::fixed(0.)];
+        steam.sim.emitters[0].spec.rate = 100.;
+        steam.sim.emitters[0].spec.life = Range::fixed(10.);
+        steam.sim.emitters[0].spec.start_off = false;
+        let world = World::fixture(&[]);
+        steam.update(0.05, Vec3::ZERO, &world);
+        let first = steam.sim.puffs[0].frame;
+        steam.update(0.05, Vec3::ZERO, &world);
+        assert!(steam.sim.puffs.iter().any(|p| p.frame != first),
+            "avelocity must rotate the spawn frame");
+    }
+
+    #[test]
+    fn non_billboard_puffs_orient_their_quads_off_the_camera() {
+        let mut fixture = attached_fixture(2);
+        {
+            let e = &mut fixture.steam.sim.emitters[0];
+            e.spec.rate = 10.;
+            e.spec.life = Range::fixed(2.);
+            e.spec.start_off = false;
+            e.spec.angles = [Range::fixed(90.), Range::fixed(0.), Range::fixed(0.)];
+        }
+        fixture.steam.art.emitters[0].orientation = emitter_language::SpriteOrientation::FlatOnPlane;
+        {
+            let e = &mut fixture.steam.sim.emitters[1];
+            e.spec.rate = 10.;
+            e.spec.life = Range::fixed(2.);
+            e.spec.start_off = false;
+            e.spec.velocity = [Range::default(), Range::default(), Range::fixed(-40.)];
+        }
+        fixture.steam.art.emitters[1].orientation = emitter_language::SpriteOrientation::VelocityAligned;
+        let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
+            translation: vec3(0., 0., 3.), rotation: Quat::IDENTITY,
+        };
+        fixture.sample(1., 1., pose, |_, _, _| true);
+        // A camera broadside to the fall keeps the travel axis unforeshortened.
+        let flat_camera = fixture.steam.sim.puffs.iter()
+            .find(|p| p.emitter == 0).map(|p| p.position + vec3(50., 0., 0.)).unwrap();
+        let center = |mesh: &Mesh| mesh.vertices.iter().map(|v| v.position).sum::<Vec3>() / 4.;
+        let plane_normal = |mesh: &Mesh| {
+            (mesh.vertices[1].position - mesh.vertices[0].position)
+                .cross(mesh.vertices[2].position - mesh.vertices[0].position)
+                .normalize_or_zero()
+        };
+        let draw = fixture.steam.live_draw();
+        let flat = fixture.steam.sim.puffs.iter().position(|p| p.emitter == 0).unwrap();
+        let flat_mesh = draw.puff_mesh(flat, flat_camera,
+            (fixture.steam.sim.puffs[flat].position - flat_camera).normalize_or_zero());
+        assert!(flat_mesh.vertices.iter().all(|v| (v.position.z - center(&flat_mesh).z).abs() < 1e-4),
+            "a flat-on-plane sprite lies in the horizontal plane");
+        assert!(plane_normal(&flat_mesh).dot(Vec3::Z).abs() > 0.99,
+            "a flat-on-plane sprite faces up, away from the camera");
+        let drip = fixture.steam.sim.puffs.iter().position(|p| p.emitter == 1).unwrap();
+        let drip_camera = fixture.steam.sim.puffs[drip].position + vec3(50., 0., 0.);
+        let drip_mesh = draw.puff_mesh(drip, drip_camera,
+            (fixture.steam.sim.puffs[drip].position - drip_camera).normalize_or_zero());
+        let travel = fixture.steam.sim.puffs[drip].velocity.normalize_or_zero();
+        let up_axis = (drip_mesh.vertices[3].position - drip_mesh.vertices[0].position).normalize_or_zero();
+        assert!(up_axis.dot(travel) > 0.9,
+            "a velocity-aligned sprite keeps its travel as the up axis");
+        let to_camera = (drip_camera - center(&drip_mesh)).normalize_or_zero();
+        assert!(plane_normal(&drip_mesh).dot(to_camera).abs() > 0.99,
+            "a velocity-aligned sprite still faces the camera");
+    }
+
+    #[test]
+    fn retail_pak0_emitters_parse_and_orient_the_sprite_language() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        // The mushroom steam emitter pitches its oriented sprite onto the ground.
+        let text = String::from_utf8_lossy(&assets.read("models/fx_mushroom_steam.tik")?).into_owned();
+        let definitions = parse(&text);
+        assert_eq!(definitions.len(), 1);
+        let spec = &definitions[0].emission;
+        assert_eq!((spec.angles[0].low, spec.angles[0].high), (90., 90.));
+        let base_mode = emitter_language::sprite_orientation(&mut assets, &spec.image);
+        assert_eq!(base_mode, emitter_language::SpriteOrientation::AxisAligned,
+            "the mushroom_steam shader declares spritegen oriented");
+        let resolved = base_mode.resolve(spec.align, Some(spec.angles[0].low));
+        assert_eq!(resolved, emitter_language::SpriteOrientation::FlatOnPlane);
+        let (right, up) = emitter_language::sprite_axes(resolved, vec3(100., 0., 0.),
+            vec3(0., 0., 5.), emitter_language::degrees_quat(vec3(90., 0., 0.)), Vec3::ZERO);
+        assert!(right.z.abs() < 1e-5 && up.z.abs() < 1e-5,
+            "the resolved retail mode orients the sprite flat on the plane");
+        // The blood spurt aligns its parallel_oriented drips with their travel.
+        let text = String::from_utf8_lossy(&assets.read("models/fx_bspurt_decap.tik")?).into_owned();
+        let bursts = burst_specs(&text, None, 0.05);
+        let drip = bursts.iter().find(|s| s.emission.align).unwrap();
+        assert_eq!(drip.emission.image, "blood_drip");
+        let drip_base = emitter_language::sprite_orientation(&mut assets, "blood_drip");
+        assert_eq!(drip_base, emitter_language::SpriteOrientation::Billboard);
+        assert_eq!(
+            drip_base.resolve(drip.emission.align, None),
+            emitter_language::SpriteOrientation::VelocityAligned
+        );
+        // The gib bursts carry the full collision language.
+        let text = String::from_utf8_lossy(&assets.read("models/fx_rgib8.tik")?).into_owned();
+        let gibs = burst_specs(&text, None, 0.05);
+        assert!(gibs.iter().any(|s| s.emission.collision
+            && (s.emission.bounce_factor - 0.6).abs() < 1e-5
+            && s.emission.avelocity[0].low == -180.
+            && s.emission.avelocity[0].high == 180.), "gib bursts parse collision, bouncefactor and avelocity");
+        // Every retail model parses both emitter forms cleanly.
+        let names = assets
+            .names()
+            .filter(|n| n.starts_with("models/") && n.ends_with(".tik"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut parsed = 0;
+        for name in names {
+            let text = String::from_utf8_lossy(&assets.read(&name)?).into_owned();
+            parsed += parse(&text).len();
+            let _ = burst_specs(&text, None, 0.05);
+        }
+        assert!(parsed > 300, "expected the retail emitter corpus to parse, got {parsed}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3491,7 +3896,7 @@ mod snapshot_render_tests {
     #[test]
     fn captured_world_puffs_survive_live_mutation_and_retire_on_restore() {
         let mut steam=super::tests::world_test_steam();
-        steam.sim.puffs.push(Puff{sweep:Default::default(),position:Vec3::X,constraint_center:Vec3::ZERO,velocity:Vec3::Y,accel:Vec3::ZERO,age:0.2,life:1.,size:2.,roll:0.3,emitter:0,variant:0});
+        steam.sim.puffs.push(Puff{sweep:Default::default(),position:Vec3::X,constraint_center:Vec3::ZERO,velocity:Vec3::Y,accel:Vec3::ZERO,age:0.2,life:1.,size:2.,roll:0.3,emitter:0,variant:0,frame:Quat::IDENTITY,avel:Vec3::ZERO});
         let visit = crate::render_snapshot::RenderVisit::default().id();
         assert!(!steam.extract_render_input(visit).1);
         steam.sim.puffs[0].position = Vec3::Z;
