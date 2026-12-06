@@ -90,8 +90,11 @@ struct EmissionSpec {
     collision: bool,
     /// Retail TIKI `bouncefactor`: velocity kept after a collision.
     bounce_factor: f32,
-    /// Retail TIKI `align`: the sprite stays aligned with its travel.
+    /// Retail TIKI `align`: the tempmodel angles follow the velocity, roll 0.
     align: bool,
+    /// `R_ModelRadius` of the sprite image (`emitter_language::sprite_model_radius`),
+    /// the divisor of the spawn thinning. Zero (no image) never thins.
+    model_size: f32,
 }
 #[derive(Clone, Copy, Debug)]
 struct EmitterLight {
@@ -211,6 +214,7 @@ impl Default for EmissionSpec {
             collision: false,
             bounce_factor: 0.,
             align: false,
+            model_size: 0.,
         }
     }
 }
@@ -619,6 +623,8 @@ struct SpriteVisual {
     stage: crate::materials::Stage,
     additive: bool,
     orientation: emitter_language::SpriteOrientation,
+    /// `R_ModelRadius` of the first frame's image.
+    model_size: f32,
 }
 
 struct SpriteRef<'a> {
@@ -648,8 +654,11 @@ fn load_sprite(
         textures.push(shared.texture);
     }
     let additive = matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd);
-    let orientation = emitter_language::sprite_orientation(assets, image);
-    Ok(SpriteVisual { textures, upload_identities, stage, additive, orientation })
+    let spritegen = emitter_language::spritegen(assets, image);
+    let model_size = textures.first().map_or(0., |t| {
+        emitter_language::sprite_model_radius(t.width(), t.height(), spritegen.scale)
+    });
+    Ok(SpriteVisual { textures, upload_identities, stage, additive, orientation: spritegen.orientation, model_size })
 }
 
 #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -664,12 +673,10 @@ impl EmitterVisual {
            stage: crate::materials::Stage, additive: bool,
            orientation: emitter_language::SpriteOrientation) -> Self {
         let _ = id;
-        // The TIKI `align` and `angles` keywords refine the shader's mode.
-        let pitch = (spec.emission.angles[0].low == spec.emission.angles[0].high)
-            .then_some(spec.emission.angles[0].low);
+        // The TIKI `align` keyword reaches the modes that read the entity angles.
         Self {
             spec: spec.visual, textures, upload_identities, stage, additive,
-            orientation: orientation.resolve(spec.emission.align, pitch),
+            orientation: orientation.resolve(spec.emission.align),
             alternate_sprites: Vec::new(),
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             diagnostic: EmitterDiagnostic {
@@ -1275,8 +1282,9 @@ impl Steam {
                     point += rotation * *offset * scale;
                     axes *= m.tag_rotations[tag][0];
                 }
-                let SpriteVisual { stage, textures, upload_identities, additive, orientation } =
+                let SpriteVisual { stage, textures, upload_identities, additive, orientation, model_size } =
                     load_sprite(assets, &spec.emission.image, &specs)?;
+                spec.emission.model_size = model_size;
                 if spec.emission.light.is_none()
                     && (textures.len() != stage.images.len() || textures.is_empty())
                 {
@@ -1489,11 +1497,11 @@ impl SteamSim {
                 };
                 let position = e.origin + offset * e.scale;
                 // Retail per-spawn thinning (`DR-20`): the view distance over
-                // the spawned sprite's world diameter must stay within
-                // `cg_particledistanceratio`, or this spawn is released.
+                // the sprite's `R_ModelRadius` (no tempmodel scale) must stay
+                // within `cg_particledistanceratio`, or this spawn is released.
                 if population::distance_thinned(
                     eye.distance(position),
-                    2. * radius,
+                    e.spec.model_size,
                     population::DISTANCE_RATIO,
                 ) {
                     continue;
@@ -1679,11 +1687,11 @@ impl SteamSim {
                 };
                 let position = e.origin + offset * e.scale;
                 // Retail per-spawn thinning (`DR-20`): the view distance over
-                // the spawned sprite's world diameter must stay within
-                // `cg_particledistanceratio`, or this spawn is released.
+                // the sprite's `R_ModelRadius` (no tempmodel scale) must stay
+                // within `cg_particledistanceratio`, or this spawn is released.
                 if population::distance_thinned(
                     eye.distance(position),
-                    2. * radius,
+                    e.spec.model_size,
                     population::DISTANCE_RATIO,
                 ) {
                     continue;
@@ -1813,23 +1821,19 @@ impl<'a> SteamDraw<'a> {
     fn puff_mesh(&self, index: usize, camera: Vec3, direction: Vec3) -> Mesh {
         let p = self.puffs.at(index);
         let e = &self.art.emitters[p.emitter];
-        // A camera-facing billboard keeps the passed view direction bit-for-bit;
-        // the retail non-billboard modes derive their own per-puff basis.
-        let (right, up) = if e.orientation == emitter_language::SpriteOrientation::Billboard {
-            let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-            (right, right.cross(direction).normalize_or_zero())
-        } else {
-            emitter_language::sprite_axes(
-                e.orientation,
-                camera,
-                p.position,
-                self.puffs.frame_at(index),
-                self.puffs.travel_at(index),
-            )
-        };
+        // The view basis of the passed direction, then the retail sprite mode;
+        // `particles::quad` repeats this arithmetic bit for bit.
+        let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let view = (right, right.cross(direction).normalize_or_zero());
         let radius = e.spec.grown(p.size, p.age);
-        let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
-        let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
+        let (x, y) = emitter_language::sprite_axes(
+            e.orientation,
+            view,
+            self.puffs.frame_at(index),
+            self.puffs.travel_at(index),
+            p.roll,
+        )
+        .map_or((Vec3::ZERO, Vec3::ZERO), |(x, y)| (x * radius, y * radius));
         let opacity = e.spec.alpha
             * if e.spec.fade { 1. - p.age / p.life } else { 1. }
             * (p.age / e.spec.fade_in.max(0.02)).min(1.)
@@ -2210,8 +2214,9 @@ impl Attached {
         let mut emitters = Vec::new();
         let mut visuals = Vec::new();
         for mut spec in definitions {
-            let SpriteVisual { stage, textures, upload_identities, additive, orientation } =
+            let SpriteVisual { stage, textures, upload_identities, additive, orientation, model_size } =
                 load_sprite(assets, &spec.emission.image, materials)?;
+            spec.emission.model_size = model_size;
             if textures.is_empty() || textures.len() != stage.images.len() {
                 continue;
             }
@@ -3412,6 +3417,7 @@ dlight .5 .5 1 32 viewlensflare additive
                 stage: crate::materials::Stage { images: vec!["alternate".into()], ..Default::default() },
                 additive: true,
                 orientation: Default::default(),
+                model_size: 0.,
             }));
             let emission = &mut a.steam.sim.emitters[0].spec;
             emission.rate = 30.;
@@ -3658,25 +3664,27 @@ dlight .5 .5 1 32 viewlensflare additive
         // `cg_particledistanceratio` and keeps its spawn.
         let mut fixture = attached_fixture(2);
         let steam = &mut fixture.steam;
+        // Retail `R_ModelRadius` of a sprite: half the larger image side times
+        // `spritescale`. A 16 px and a 64 px image.
         for (i, e) in steam.sim.emitters.iter_mut().enumerate() {
             e.spec.rate = 100.;
             e.spec.life = Range::fixed(10.);
             e.spec.start_off = false;
-            e.spec.size = Range::fixed([0.1, 3.0][i]);
+            e.spec.model_size = emitter_language::sprite_model_radius([16., 64.][i], 8., 1.);
+            // The drawn size and the TIKI scale take no part in the test.
+            e.spec.size = Range::fixed([3.0, 0.1][i]);
+            e.scale = [4., 0.25][i];
         }
-        let eye = vec3(1200., 0., 0.);
+        let eye = vec3(1200. + 1., 0., 0.);
         steam.update(0.05, eye, &world);
         assert_eq!(steam.sim.puffs.len(), 5, "five spawns of the large model only");
         assert!(steam.sim.puffs.iter().all(|p| p.emitter == 1));
-        // The same large model just inside versus just beyond its own threshold.
-        steam.sim.emitters[1].spec.size = Range::fixed(0.3);
-        steam.sim.emitters[1].spec.rate = 100.;
+        // The 16 px sprite keeps its spawns to 150 * 8 = 1,200 units.
+        steam.sim.emitters[1].spec.rate = 0.;
         steam.sim.puffs.clear();
-        steam.update(0.05, vec3(2870., 0., 0.), &world);
+        steam.update(0.05, vec3(1190., 0., 0.), &world);
         assert_eq!(steam.sim.puffs.len(), 5, "inside the ratio the spawn survives");
-        steam.sim.puffs.clear();
-        steam.update(0.05, vec3(2890., 0., 0.), &world);
-        assert!(steam.sim.puffs.is_empty(), "beyond the ratio every spawn is released");
+        steam.sim.emitters[1].spec.rate = 100.;
         // A view on top of the emitter never thins either model.
         steam.sim.puffs.clear();
         steam.update(0.05, Vec3::ZERO, &world);
@@ -3766,7 +3774,7 @@ dlight .5 .5 1 32 viewlensflare additive
             e.spec.start_off = false;
             e.spec.angles = [Range::fixed(90.), Range::fixed(0.), Range::fixed(0.)];
         }
-        fixture.steam.art.emitters[0].orientation = emitter_language::SpriteOrientation::FlatOnPlane;
+        fixture.steam.art.emitters[0].orientation = emitter_language::SpriteOrientation::AxisAligned(false);
         {
             let e = &mut fixture.steam.sim.emitters[1];
             e.spec.rate = 10.;
@@ -3774,14 +3782,11 @@ dlight .5 .5 1 32 viewlensflare additive
             e.spec.start_off = false;
             e.spec.velocity = [Range::default(), Range::default(), Range::fixed(-40.)];
         }
-        fixture.steam.art.emitters[1].orientation = emitter_language::SpriteOrientation::VelocityAligned;
+        fixture.steam.art.emitters[1].orientation = emitter_language::SpriteOrientation::Billboard.resolve(true);
         let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
             translation: vec3(0., 0., 3.), rotation: Quat::IDENTITY,
         };
         fixture.sample(1., 1., pose, |_, _, _| true);
-        // A camera broadside to the fall keeps the travel axis unforeshortened.
-        let flat_camera = fixture.steam.sim.puffs.iter()
-            .find(|p| p.emitter == 0).map(|p| p.position + vec3(50., 0., 0.)).unwrap();
         let center = |mesh: &Mesh| mesh.vertices.iter().map(|v| v.position).sum::<Vec3>() / 4.;
         let plane_normal = |mesh: &Mesh| {
             (mesh.vertices[1].position - mesh.vertices[0].position)
@@ -3789,24 +3794,22 @@ dlight .5 .5 1 32 viewlensflare additive
                 .normalize_or_zero()
         };
         let draw = fixture.steam.live_draw();
+        // `oriented` with `angles 90 0 0`: entity axes 1 and 2 lie flat, so the
+        // sprite faces up with no special case.
         let flat = fixture.steam.sim.puffs.iter().position(|p| p.emitter == 0).unwrap();
+        let flat_camera = fixture.steam.sim.puffs[flat].position + vec3(50., 0., 0.);
         let flat_mesh = draw.puff_mesh(flat, flat_camera,
             (fixture.steam.sim.puffs[flat].position - flat_camera).normalize_or_zero());
         assert!(flat_mesh.vertices.iter().all(|v| (v.position.z - center(&flat_mesh).z).abs() < 1e-4),
-            "a flat-on-plane sprite lies in the horizontal plane");
-        assert!(plane_normal(&flat_mesh).dot(Vec3::Z).abs() > 0.99,
-            "a flat-on-plane sprite faces up, away from the camera");
+            "an oriented sprite pitched 90 degrees lies in the horizontal plane");
+        assert!(plane_normal(&flat_mesh).dot(Vec3::Z).abs() > 0.99);
+        // `align` on a parallel sprite never makes a velocity streak: the quad
+        // stays parallel to the view.
         let drip = fixture.steam.sim.puffs.iter().position(|p| p.emitter == 1).unwrap();
         let drip_camera = fixture.steam.sim.puffs[drip].position + vec3(50., 0., 0.);
-        let drip_mesh = draw.puff_mesh(drip, drip_camera,
-            (fixture.steam.sim.puffs[drip].position - drip_camera).normalize_or_zero());
-        let travel = fixture.steam.sim.puffs[drip].velocity.normalize_or_zero();
-        let up_axis = (drip_mesh.vertices[3].position - drip_mesh.vertices[0].position).normalize_or_zero();
-        assert!(up_axis.dot(travel) > 0.9,
-            "a velocity-aligned sprite keeps its travel as the up axis");
-        let to_camera = (drip_camera - center(&drip_mesh)).normalize_or_zero();
-        assert!(plane_normal(&drip_mesh).dot(to_camera).abs() > 0.99,
-            "a velocity-aligned sprite still faces the camera");
+        let drip_mesh = draw.puff_mesh(drip, drip_camera, vec3(-1., 0., 0.));
+        assert!(plane_normal(&drip_mesh).dot(Vec3::X).abs() > 0.999,
+            "a parallel sprite faces the view whatever its travel");
     }
 
     #[test]
@@ -3820,24 +3823,24 @@ dlight .5 .5 1 32 viewlensflare additive
         let spec = &definitions[0].emission;
         assert_eq!((spec.angles[0].low, spec.angles[0].high), (90., 90.));
         let base_mode = emitter_language::sprite_orientation(&mut assets, &spec.image);
-        assert_eq!(base_mode, emitter_language::SpriteOrientation::AxisAligned,
+        assert_eq!(base_mode, emitter_language::SpriteOrientation::AxisAligned(false),
             "the mushroom_steam shader declares spritegen oriented");
-        let resolved = base_mode.resolve(spec.align, Some(spec.angles[0].low));
-        assert_eq!(resolved, emitter_language::SpriteOrientation::FlatOnPlane);
-        let (right, up) = emitter_language::sprite_axes(resolved, vec3(100., 0., 0.),
-            vec3(0., 0., 5.), emitter_language::degrees_quat(vec3(90., 0., 0.)), Vec3::ZERO);
+        let resolved = base_mode.resolve(spec.align);
+        let (right, up) = emitter_language::sprite_axes(resolved, (Vec3::Y, Vec3::Z),
+            emitter_language::degrees_quat(vec3(90., 0., 0.)), Vec3::ZERO, 0.).unwrap();
         assert!(right.z.abs() < 1e-5 && up.z.abs() < 1e-5,
-            "the resolved retail mode orients the sprite flat on the plane");
-        // The blood spurt aligns its parallel_oriented drips with their travel.
+            "the retail axes lay the sprite flat on the plane");
+        // The blood spurt drips are parallel_oriented with `align`: their roll
+        // follows the travel frame instead of streaking along it.
         let text = String::from_utf8_lossy(&assets.read("models/fx_bspurt_decap.tik")?).into_owned();
         let bursts = burst_specs(&text, None, 0.05);
         let drip = bursts.iter().find(|s| s.emission.align).unwrap();
         assert_eq!(drip.emission.image, "blood_drip");
         let drip_base = emitter_language::sprite_orientation(&mut assets, "blood_drip");
-        assert_eq!(drip_base, emitter_language::SpriteOrientation::Billboard);
+        assert_eq!(drip_base, emitter_language::SpriteOrientation::ParallelOriented(false));
         assert_eq!(
-            drip_base.resolve(drip.emission.align, None),
-            emitter_language::SpriteOrientation::VelocityAligned
+            drip_base.resolve(drip.emission.align),
+            emitter_language::SpriteOrientation::ParallelOriented(true)
         );
         // The gib bursts carry the full collision language.
         let text = String::from_utf8_lossy(&assets.read("models/fx_rgib8.tik")?).into_owned();

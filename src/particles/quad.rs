@@ -28,15 +28,11 @@ fn recipe(p: &ParticleInput, e: &EmitterVisual, camera: Vec3, axes: (Vec3, Vec3)
 }
 fn quad(p: &Recipe) -> [Vertex; 4] {
     let radius = p.size * (1. + p.growth * p.age).max(0.);
-    // Billboard keeps the shared or per-puff camera basis exactly; the retail
-    // non-billboard modes derive their own per-puff basis, like `puff_mesh`.
-    let (right, up) = if p.orientation == SpriteOrientation::Billboard {
-        if p.per_puff_basis { basis((p.position-p.camera).normalize_or_zero()) } else { (p.right, p.up) }
-    } else {
-        sprite_axes(p.orientation, p.camera, p.position, p.frame, p.travel)
-    };
-    let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
-    let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
+    // The shared or per-puff view basis, the same arithmetic as `puff_mesh`. A
+    // sprite retail skips collapses to a zero-area quad, keeping the indices.
+    let view = if p.per_puff_basis { basis((p.position-p.camera).normalize_or_zero()) } else { (p.right, p.up) };
+    let (x, y) = sprite_axes(p.orientation, view, p.frame, p.travel, p.roll)
+        .map_or((Vec3::ZERO, Vec3::ZERO), |(x, y)| (x * radius, y * radius));
     let opacity = p.alpha * if p.fade { 1. - p.age / p.life } else { 1. }
         * (p.age / p.fade_in.max(0.02)).min(1.)
         * (p.camera.distance(p.position) / 28.).min(1.);
@@ -198,7 +194,7 @@ mod tests {
             e.spec.start_off = false;
             e.spec.angles = [Range::fixed(90.), Range::fixed(0.), Range::fixed(0.)];
         }
-        fixture.steam.art.emitters[0].orientation = SpriteOrientation::FlatOnPlane;
+        fixture.steam.art.emitters[0].orientation = SpriteOrientation::AxisAligned(false);
         {
             let e = &mut fixture.steam.sim.emitters[1];
             e.spec.rate = 10.;
@@ -206,7 +202,7 @@ mod tests {
             e.spec.start_off = false;
             e.spec.velocity = [Range::default(), Range::default(), Range::fixed(-40.)];
         }
-        fixture.steam.art.emitters[1].orientation = SpriteOrientation::VelocityAligned;
+        fixture.steam.art.emitters[1].orientation = SpriteOrientation::ParallelOriented(true);
         let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
             translation: vec3(0., 0., 3.), rotation: Quat::IDENTITY,
         };
