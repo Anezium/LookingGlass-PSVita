@@ -611,6 +611,8 @@ struct EmitterVisual {
     additive: bool,
     /// Resolved retail sprite orientation (`DR-21`).
     orientation: emitter_language::SpriteOrientation,
+    /// `spec.alpha` before any parent alpha (`Attached::parent_alpha`).
+    authored_alpha: f32,
     alternate_sprites: Vec<Option<SpriteVisual>>,
     #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
     diagnostic: EmitterDiagnostic,
@@ -677,6 +679,7 @@ impl EmitterVisual {
         Self {
             spec: spec.visual, textures, upload_identities, stage, additive,
             orientation: orientation.resolve(spec.emission.align),
+            authored_alpha: spec.visual.alpha,
             alternate_sprites: Vec::new(),
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             diagnostic: EmitterDiagnostic {
@@ -2132,6 +2135,23 @@ impl Attached {
         self.persisted_spec_changed();
         for visual in &mut self.steam.art.emitters {
             visual.spec.alpha *= opacity.clamp(0., 1.);
+            visual.authored_alpha *= opacity.clamp(0., 1.);
+        }
+    }
+    /// The parent entity alpha this frame: retail scales a tempmodel's colour by
+    /// the parent alpha byte over 255 (cgame `0x300154d0`). Only the draw reads
+    /// it, so births keep their persisted constants and nothing allocates.
+    pub(crate) fn parent_alpha(&mut self, alpha: f32) {
+        for visual in &mut self.steam.art.emitters {
+            visual.spec.alpha = visual.authored_alpha * alpha.clamp(0., 1.);
+        }
+    }
+    /// Scale every emitter's spawn rate, for a birth law the closed-form sampler
+    /// does not model frame by frame.
+    pub(crate) fn scale_rate(&mut self, factor: f32) {
+        self.persisted_spec_changed();
+        for e in &mut self.steam.sim.emitters {
+            e.spec.rate *= factor.max(0.);
         }
     }
     /// Change only billboard size, preserving tag placement and particle travel.

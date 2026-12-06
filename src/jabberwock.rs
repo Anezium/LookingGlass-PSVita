@@ -390,6 +390,9 @@ fn projectile_lights(shots: &[battle::Shot]) -> impl Iterator<Item = crate::ligh
 }
 
 impl LevelController for Encounter {
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        (id == self.saved.kind.base()).then(|| crate::targeting::reticle_size("c_jabberwock")).flatten()
+    }
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.arena);
     }

@@ -375,6 +375,9 @@ pub trait LevelController: Any + Send {
     /// Targets can take friendly fire without being enemies for an automated combat driver.
     fn hostile_target(&self, _id: usize) -> bool { true }
     fn melee_target(&self, _id: usize) -> bool { false }
+    /// The TIKI `reticlesize` behind a target id: the orbit radius of its paired reticle
+    /// (fgame `0x100bb5e0`). `None` keeps the reticle's own fallback.
+    fn reticle_size(&self, _id: usize) -> Option<f32> { None }
     /// Apply a hit; the sound to play at the target, if any.
     fn hit(&mut self, _hit: Hit) -> Option<&'static str> {
         None

@@ -391,6 +391,17 @@ impl Queen {
 }
 
 impl LevelController for Queen {
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        crate::targeting::reticle_size(match id.checked_sub(BASE)? {
+            0 => "c_queen1",
+            1 => "c_q2_body",
+            2 => "c_q2_t01",
+            3 => "c_q2_t02",
+            4 => "c_q2_t03",
+            5 => "c_q2_t04",
+            _ => return None,
+        })
+    }
     fn id(&self) -> &'static str {
         "qlair"
     }

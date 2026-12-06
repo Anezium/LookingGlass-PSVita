@@ -297,6 +297,8 @@ struct Metadata {
     name: String,
     bounds: Option<(Vec3, Vec3)>,
     airborne: bool,
+    /// Server `reticlesize`: the orbit radius of a paired reticle on this model.
+    reticle_size: Option<f32>,
 }
 /// Read only the init/server declaration, excluding comments, client effects and animation events.
 fn metadata(text: &str) -> Result<Metadata> {
@@ -336,6 +338,9 @@ fn metadata(text: &str) -> Result<Metadata> {
                     }
                     "friend" | "civilian" => result.friendly = true,
                     "name" if args.len() >= 2 => result.name = args[1].clone(),
+                    "reticlesize" if args.len() >= 2 => {
+                        result.reticle_size = args[1].parse::<f32>().ok().filter(|r| r.is_finite() && *r > 0.);
+                    }
                     "surface" if args.len() >= 3 && args[2] == "+nodraw" => {
                         result.hidden.insert(args[1].to_lowercase());
                     }
@@ -3308,6 +3313,11 @@ impl Npcs {
     pub fn targets(&self) -> Vec<combat::Target> {
         self.sim.targets()
     }
+    /// The model `reticlesize` of the actor behind an NPC target id.
+    pub fn reticle_size(&self, id: usize) -> Option<f32> {
+        let actor = self.sim.actors.get(id)?;
+        self.sim.models.get(actor.model)?.meta.reticle_size
+    }
     pub fn mallet_contacts(&self) -> Vec<combat::Target> {
         self.sim.mallet_contacts()
     }
@@ -6039,6 +6049,16 @@ mod tests {
             entity("normal"),
         ]);
         assert_eq!(placements(&scene, "test", None, false).len(), 1);
+    }
+    #[test]
+    fn server_reticlesize_reaches_the_model_metadata() {
+        assert_eq!(metadata("init { server { noshadow reticlesize 64 } }").unwrap().reticle_size, Some(64.));
+        assert_eq!(metadata("init { server { noshadow } }").unwrap().reticle_size, None);
+        assert_eq!(metadata("init { client { reticlesize 64 } }").unwrap().reticle_size, None);
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let text = assets.read("models/c_magmamen.tik").unwrap();
+        assert_eq!(metadata(&String::from_utf8_lossy(&text)).unwrap().reticle_size, Some(64.));
     }
     #[test]
     fn grounded_actors_use_scaled_bounds_preserve_identity_and_airborne_poses() {

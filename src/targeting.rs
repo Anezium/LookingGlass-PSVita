@@ -104,14 +104,55 @@ const RETICLE_WORLD_DIAMETER: f32 = RETICLE_SPRITE_PIXELS * RETICLE_TIKI_SCALE;
 /// One scale for every distance; perspective alone sizes the marker on screen.
 /// `use_sprite_dimensions` already maps the 16 px image onto the emitter's
 /// 64-unit quad baseline. The `max(1, d * 8 / 8192)` rule at fgame
-/// `0x100b0560` scales `crosshair.spr`, which the data does not contain, and
-/// the boss TIKI `reticlesize` key has no traced consumer, so neither applies.
+/// `0x100b0560` scales `crosshair.spr`, which the data does not contain.
 const RETICLE_SCALE: f32 = 1.;
-/// `spawnrate 150` with `life 0.15` keeps about 22 fading births (mean opacity
-/// 0.5) on one point under `GL_ONE GL_ONE`, which sums to a saturated flare.
-/// 0.1 brings the stack back near one sprite's brightness, as capture 4 shows.
-/// Port tuning, not a retail constant: the retail spawn-rate scaling is untraced.
-const RETICLE_OPACITY: f32 = 0.1;
+/// Births per second over the authored `spawnrate`. The cgame emitter loop
+/// (`0x30017f06`) spawns `trunc(dt_ms / I)` births a frame with `I = 1000 / 150`
+/// ms and drops the remainder: 4 births per 33 ms frame and 2 per 16 or 17 ms
+/// frame, so `spawnrate 150` gives 120 births a second at 30 and 60 fps.
+const RETICLE_BIRTH_RATIO: f32 = 120. / 150.;
+/// TIKI `reticlesize` (fgame Sentient `+0x330`): the orbit radius of the paired
+/// reticles around a target of that model. `reticle_sizes_match_the_stock_tikis`
+/// checks every stock TIKI that sets it.
+const RETICLE_SIZES: [(&str, f32); 10] = [
+    ("c_centipede", 30.),
+    ("c_jabberwock", 100.),
+    ("c_madhatter", 64.),
+    ("c_magmamen", 64.),
+    ("c_q2_body", 512.),
+    ("c_q2_t01", 96.),
+    ("c_q2_t02", 96.),
+    ("c_q2_t03", 96.),
+    ("c_q2_t04", 96.),
+    ("c_queen1", 128.),
+];
+/// The `reticlesize` of a stock TIKI model.
+pub(crate) fn reticle_size(model: &str) -> Option<f32> {
+    RETICLE_SIZES.iter().find(|(name, _)| *name == model).map(|(_, size)| *size)
+}
+/// Seconds after the last lock that the reticle keeps full alpha.
+const LOCK_HOLD: f32 = 10.;
+/// Alpha the reticle settles at long after the last lock.
+const LOCK_FLOOR: f32 = 0.15;
+/// The reticle entity alpha (fgame `0x10064d50`), fed to the emitters as their
+/// parent alpha: 1 while locked and for 10 s after, then down 0.1 a second to
+/// 0.15. `since_lock` counts from the last frame with a target lock, or from the
+/// visit start before any lock, as retail counts from `level.time` 0.
+///
+/// Brightness: `meta` and `metared` draw `GL_ONE GL_ONE` with `rgbGen vertex`, so
+/// a particle adds `texture.rgb * alpha * fade`. With 120 births a second and
+/// `life 0.15`, about 18 particles overlap on one point and their fades sum to
+/// about 9, so a fresh lock adds nine times the dark `meta` texel (centre
+/// 0x24 0x2e 0x7e) and the centre clips. At the 0.15 floor the stack adds about
+/// 1.35 times the texel. The quad stays 21.6 u wide either way; only the
+/// summed colour changes.
+fn lock_alpha(since_lock: f32) -> f32 {
+    if since_lock < LOCK_HOLD {
+        1.
+    } else {
+        (1. - (since_lock - LOCK_HOLD) * 0.1).max(LOCK_FLOOR)
+    }
+}
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -127,24 +168,28 @@ impl Marker {
     fn resolve(ctx: &combat::Context<'_>, sight: &Sight, rule: Rule) -> Option<Self> {
         let direction = sight.direction.try_normalize()?;
         let origin = endpoint(ctx, sight.eye, direction, rule)?;
-        // Kind 2 uses paired target markers when a candidate is available.
-        // Kind 3 first applies the tighter mallet facing test (cosine .95).
+        // Kind 2 uses paired target markers when a candidate is available; the
+        // retail function has no facing gate for it. Kind 3 first applies the
+        // mallet facing test (cosine .95). The port picks the best-aligned visible
+        // candidate in range; the retail candidate choice upstream is not traced.
         let orbit = match rule.kind {
             2 | 3 => ctx.targets.iter().copied().filter_map(|t| {
                 let offset = t.center - sight.eye;
                 let distance = offset.length();
                 let alignment = direction.dot(offset.try_normalize()?);
-                let gate = if rule.kind == 3 { 0.95 } else { std::f32::consts::FRAC_1_SQRT_2 };
                 (crate::weapons::enemy_candidate(&t)
                     && (rule.min_range..=rule.range.min(2048.)).contains(&distance)
-                    && alignment >= gate
+                    && (rule.kind != 3 || alignment >= 0.95)
                     && crate::weapons::trace_candidate(ctx, sight.eye, t))
                     .then_some((t, alignment))
             }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.id.cmp(&a.0.id))),
             _ => None,
         };
+        // The orbit radius is the target's TIKI `reticlesize`. Without one, retail
+        // takes half of an unidentified edict field (`+0x24c`); the port keeps the
+        // larger horizontal half extent of the target box.
         let (origin, orbit) = orbit.map_or((origin, None), |(t, _)| {
-            (t.center, Some((t.id, t.half.x.max(t.half.y))))
+            (t.center, Some((t.id, (sight.reticle)(t.id).unwrap_or(t.half.x.max(t.half.y)))))
         });
         Some(Self { origin, direction, scale: RETICLE_SCALE, orbit, red: rule.kind == 4 })
     }
@@ -162,12 +207,18 @@ impl Marker {
     }
 }
 
-pub struct Sight {
+pub struct Sight<'a> {
     pub eye: Vec3,
     pub direction: Vec3,
     /// None suppresses the marker for menus, performances and unavailable weapons.
     pub weapon: Option<usize>,
     pub alternate: bool,
+    /// The `reticlesize` behind a target id, from its level or NPC owner.
+    pub reticle: &'a dyn Fn(usize) -> Option<f32>,
+}
+/// A sight lookup for targets without a `reticlesize`.
+pub(crate) fn no_reticle_size(_: usize) -> Option<f32> {
+    None
 }
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Input { generation:u64, scene_visit:u64, point:Option<(usize,Marker)> }
@@ -176,13 +227,13 @@ impl Input {
     pub(crate) fn capture(
         rules: &[Rule],
         ctx: &combat::Context<'_>,
-        sight: Sight,
+        sight: &Sight<'_>,
         generation: u64,
         scene_visit: u64,
     ) -> Self {
         let point = sight.weapon.and_then(|weapon| {
             let rule = rules.get(weapon)?.for_mode(sight.alternate);
-            Some((weapon, Marker::resolve(ctx, &sight, rule)?))
+            Some((weapon, Marker::resolve(ctx, sight, rule)?))
         });
         Self { generation, scene_visit, point }
     }
@@ -193,6 +244,8 @@ pub struct Pointer {
     rules: Arc<[Rule]>,
     age: f32,
     previous: Option<(usize, Marker)>,
+    /// Seconds since the last target lock, for `lock_alpha`.
+    since_lock: f32,
 }
 impl Pointer {
     pub fn load(assets: &mut Assets) -> Result<Self> {
@@ -206,24 +259,25 @@ impl Pointer {
         let mut effect = Attached::load(assets, "fx_emitter_target", &materials)?
             .context("Missing aim marker emitters")?;
         effect.use_sprite_dimensions();
-        effect.attenuate(RETICLE_OPACITY);
+        effect.scale_rate(RETICLE_BIRTH_RATIO);
         Ok(Self {
             visit: Default::default(),
             effects: [effect.fork(), effect],
             rules: rules.into(),
             age: 0.,
             previous: None,
+            since_lock: 0.,
         })
     }
     pub fn draw(
         &mut self,
         ctx: &combat::Context<'_>,
-        sight: Sight,
+        sight: Sight<'_>,
         dt: f32,
         camera: Vec3,
         atmosphere: &Atmosphere,
     ) {
-        let input=self.resolve(ctx,sight,self.visit.id());
+        let input=self.resolve(ctx,&sight,self.visit.id());
         self.draw_input(&input,self.visit.id(),dt,camera,atmosphere);
     }
     /// Copy the CPU inputs once while the pointer is on the owner.
@@ -231,7 +285,7 @@ impl Pointer {
         (self.visit.id(), Arc::clone(&self.rules))
     }
 
-    pub(crate) fn resolve(&self,ctx:&combat::Context<'_>,sight:Sight,scene_visit:u64)->Input {
+    pub(crate) fn resolve(&self,ctx:&combat::Context<'_>,sight:&Sight<'_>,scene_visit:u64)->Input {
         Input::capture(&self.rules, ctx, sight, self.visit.id(), scene_visit)
     }
     pub(crate) fn valid_input(&self,input:&Input,scene_visit:u64)->bool {
@@ -240,6 +294,8 @@ impl Pointer {
     pub(crate) fn draw_input(&mut self,input:&Input,scene_visit:u64,dt:f32,camera:Vec3,atmosphere:&Atmosphere) {
         assert!(self.valid_input(input,scene_visit));
         let point=input.point;
+        let dt = dt.clamp(0., 0.1);
+        self.since_lock = if point.is_some_and(|(_, m)| m.orbit.is_some()) { 0. } else { self.since_lock + dt };
         let Some((weapon, marker)) = point else {
             self.previous = None;
             self.age = 0.;
@@ -253,10 +309,12 @@ impl Pointer {
             self.age = 0.;
         }
         self.previous = Some((weapon, marker));
-        self.age += dt.clamp(0., 0.1);
+        self.age += dt;
+        let alpha = lock_alpha(self.since_lock);
         let color = if marker.red { "red" } else { "blue" };
         let count = if marker.orbit.is_some() { 2 } else { 1 };
         for (i, effect) in self.effects[..count].iter_mut().enumerate() {
+            effect.parent_alpha(alpha);
             effect.draw(
                 self.age, marker.scale, |at, _| marker.pose(at, i != 0),
                 |name, _, _| name == color, camera, atmosphere,
@@ -311,6 +369,7 @@ pub async fn render_check(assets: &mut Assets) -> Result<()> {
                         direction: Vec3::X,
                         weapon,
                         alternate: false,
+                        reticle: &no_reticle_size,
                     },
                     0.1,
                     camera.position,
@@ -348,9 +407,9 @@ pub(crate) fn test_pure_capture(assets: &mut Assets) {
     for (eye, direction) in [(Vec3::ZERO, Vec3::X), (Vec3::ZERO, Vec3::ZERO), (Vec3::X * 105., Vec3::X)] {
         for weapon in (0..=rules.len()).map(Some).chain([None]) {
             for alternate in [false, true] {
-                let sight = || Sight { eye, direction, weapon, alternate };
-                let captured = Input::capture(&rules, &ctx, sight(), generation, visit);
-                assert_eq!(captured, pointer.resolve(&ctx, sight(), visit));
+                let sight = || Sight { eye, direction, weapon, alternate, reticle: &no_reticle_size };
+                let captured = Input::capture(&rules, &ctx, &sight(), generation, visit);
+                assert_eq!(captured, pointer.resolve(&ctx, &sight(), visit));
                 assert!(pointer.valid_input(&captured, visit));
             }
         }
@@ -419,7 +478,7 @@ mod tests {
         let world = World::fixture(&[]);
         let targets = [combat::Target { id: 2, center: vec3(400., 160., 0.), half: Vec3::splat(18.) }];
         let ctx = combat::Context { world: &world, targets: &targets };
-        let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false };
+        let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false, reticle: &no_reticle_size };
         let base = Rule::read("").unwrap();
         let marker = |kind| Marker::resolve(&ctx, &sight, Rule { kind, ..base }).unwrap();
         assert_eq!(marker(1).origin, Vec3::X * 900.);
@@ -453,10 +512,91 @@ mod tests {
         assert!((16. ..=23.).contains(&far) && (16. ..=23.).contains(&near), "{far} {near}");
         assert!(width >= far.min(near) * 0.95 && width <= far.max(near) * 1.05, "{width}");
         assert!(width < 30., "the 109 u orbit span is not one sprite");
-        assert!(RETICLE_OPACITY > 0. && RETICLE_OPACITY <= 0.1);
-        // About 22 births overlap at mean fade 0.5; attenuated they stay near one sprite.
-        let stacked = 150. * 0.15 * 0.5 * RETICLE_OPACITY;
-        assert!(stacked < 1.5, "{stacked}");
+    }
+
+    /// The cgame emitter count loop (`0x30017f06`) for `spawnrate 150` over one
+    /// second of equal integer-millisecond frames.
+    fn retail_births(frame_ms: &[i64]) -> usize {
+        let interval = 1000. / 150.;
+        let (mut now, mut last, mut births) = (0_i64, 0_i64, 0);
+        while now < 1000 {
+            for &step in frame_ms {
+                now += step;
+                let mut dt = (now - last) as f64;
+                let count = (dt / interval) as usize;
+                if count == 1 {
+                    births += 1;
+                    last = now;
+                } else if count >= 2 {
+                    while dt > interval {
+                        last = now;
+                        dt = (dt - interval).trunc();
+                        births += 1;
+                    }
+                }
+            }
+        }
+        births
+    }
+
+    #[test]
+    fn reticle_births_follow_the_retail_frame_loop() {
+        assert_eq!(retail_births(&[33, 33, 34]), 120);
+        assert_eq!(retail_births(&[16, 17, 17]), 120);
+        assert!((150. * RETICLE_BIRTH_RATIO - 120.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reticle_alpha_follows_the_lock_age() {
+        assert_eq!(lock_alpha(0.), 1.);
+        assert_eq!(lock_alpha(9.99), 1.);
+        assert_eq!(lock_alpha(10.), 1.);
+        assert!((lock_alpha(15.) - 0.5).abs() < 1e-6);
+        assert!((lock_alpha(18.4) - 0.16).abs() < 1e-5);
+        assert_eq!(lock_alpha(18.5), LOCK_FLOOR);
+        assert_eq!(lock_alpha(1e6), LOCK_FLOOR);
+        // About 18 particles at mean fade 0.5 overlap on one point under GL_ONE GL_ONE.
+        let stacked = 150. * RETICLE_BIRTH_RATIO * 0.15 * 0.5;
+        assert!((stacked - 9.).abs() < 1e-4, "{stacked}");
+        assert!((stacked * LOCK_FLOOR - 1.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn paired_reticles_orbit_at_the_target_reticlesize() {
+        let world = World::fixture(&[]);
+        // A target to the side: kind 2 has no facing gate, kind 3 keeps cosine .95.
+        let targets = [combat::Target { id: 7, center: vec3(300., 300., 0.), half: Vec3::splat(20.) }];
+        let ctx = combat::Context { world: &world, targets: &targets };
+        let boss = |id: usize| (id == 7).then_some(100.);
+        let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false, reticle: &boss };
+        let base = Rule::read("").unwrap();
+        let pair = Marker::resolve(&ctx, &sight, Rule { kind: 2, ..base }).unwrap();
+        assert_eq!(pair.orbit, Some((7, 100.)));
+        assert!((pair.pose(0., false).translation - (targets[0].center + Vec3::Y * 100.)).length() < 1e-4);
+        assert!(Marker::resolve(&ctx, &sight, Rule { kind: 3, ..base }).unwrap().orbit.is_none());
+        assert_eq!(reticle_size("c_q2_body"), Some(512.));
+        assert_eq!(reticle_size("c_cardguard"), None);
+    }
+
+    #[test]
+    fn reticle_sizes_match_the_stock_tikis() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let names: Vec<String> = assets.names().filter(|n| n.ends_with(".tik")).map(str::to_owned).collect();
+        let mut found = Vec::new();
+        for name in names {
+            let text = String::from_utf8_lossy(&assets.read(&name)?).into_owned();
+            for line in crate::materials::lines(&text) {
+                if line[0].eq_ignore_ascii_case("reticlesize") {
+                    let model = name.trim_start_matches("models/").trim_end_matches(".tik").to_owned();
+                    found.push((model, line[1].parse::<f32>()?));
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let table: Vec<(String, f32)> = RETICLE_SIZES.iter().map(|(m, r)| (m.to_string(), *r)).collect();
+        assert_eq!(found, table);
+        Ok(())
     }
 
     #[test]
@@ -489,7 +629,7 @@ mod tests {
         let at = |distance: f32| {
             let targets = [combat::Target { id: 3, center: vec3(distance, 0., 0.), half: Vec3::splat(20.) }];
             let ctx = combat::Context { world: &world, targets: &targets };
-            let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false };
+            let sight = Sight { eye: Vec3::ZERO, direction: Vec3::X, weapon: Some(0), alternate: false, reticle: &no_reticle_size };
             let near_rule = Rule { kind: 2, ..base };
             let paired = Marker::resolve(&ctx, &sight, near_rule).unwrap();
             let traced = Marker::resolve(&ctx, &sight, Rule { kind: 1, ..base }).unwrap();

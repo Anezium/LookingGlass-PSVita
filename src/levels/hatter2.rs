@@ -378,6 +378,9 @@ impl Encounter {
 }
 
 impl LevelController for Encounter {
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        (id == BASE).then(|| crate::targeting::reticle_size("c_madhatter")).flatten()
+    }
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.arena);
     }

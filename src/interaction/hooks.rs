@@ -403,6 +403,11 @@ impl Interactions {
             .fold(normal, |entry, s| s.ctl.recovery_entry(entry))
     }
     /// Targets the registered controllers publish, each inside its own hit range.
+    /// The `reticlesize` of the controller target that owns `id`, if it declares one.
+    pub fn reticle_size(&self, id: usize) -> Option<f32> {
+        self.levels.iter().find(|s| s.hit_range().is_some_and(|r| r.contains(&id)))
+            .and_then(|s| s.ctl.reticle_size(id))
+    }
     pub fn levels_targets(&self) -> Vec<Target> {
         let mut targets = level::targets(&self.levels);
         targets.extend(self.pool.iter().flat_map(|p| p.targets()));

@@ -152,6 +152,10 @@ impl Centipede {
 }
 
 impl LevelController for Centipede {
+    /// The eight body boxes are the boss; the larvae from `BASE + 100` are not.
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        (BASE..BASE + 100).contains(&id).then(|| crate::targeting::reticle_size("c_centipede")).flatten()
+    }
     fn id(&self) -> &'static str {
         "centipede2"
     }
