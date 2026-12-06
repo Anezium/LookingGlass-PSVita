@@ -92,18 +92,26 @@ fn endpoint(ctx: &combat::Context<'_>, eye: Vec3, direction: Vec3, rule: Rule) -
     Some(eye.lerp(end, fraction * 0.9))
 }
 
-/// G0.1 capture 4: the retail marker keeps about 109 world units of width on
-/// the Card Guard at every player distance. It measured 81 x 12 px at 430 u
-/// of camera depth and 178 x 37 px at 210 u, so perspective alone sizes it.
-/// The width is the visible blob and assumes the sprite fills its quad.
-const RETICLE_WORLD_WIDTH: f32 = 109.;
-/// `fx_emitter_target.tik` draws `meta.spr` at `scale 1.35` on the 32-unit
-/// sprite radius of the port's emitters.
-const RETICLE_EMITTER_WIDTH: f32 = 2. * 32. * 1.35;
-/// One scale for every distance. The `max(1, d * 8 / 8192)` rule at fgame
+/// `sprites/meta.ftx` and `sprites/metared.ftx` are 16 x 16 px images.
+const RETICLE_SPRITE_PIXELS: f32 = 16.;
+/// Both `fx_emitter_target.tik` emitters draw their sprite at `scale 1.35`.
+const RETICLE_TIKI_SCALE: f32 = 1.35;
+/// A retail `.spr` quad is its image size in world units times the TIKI scale:
+/// one sprite is 21.6 u wide. G0.1 capture 4 agrees: a single sprite there is
+/// 12 of 81 px tall at 430 u of depth and 37 of 178 px at 210 u, so 16 to 23 u
+/// against the 109 u span of the two sprites orbiting the Card Guard.
+const RETICLE_WORLD_DIAMETER: f32 = RETICLE_SPRITE_PIXELS * RETICLE_TIKI_SCALE;
+/// One scale for every distance; perspective alone sizes the marker on screen.
+/// `use_sprite_dimensions` already maps the 16 px image onto the emitter's
+/// 64-unit quad baseline. The `max(1, d * 8 / 8192)` rule at fgame
 /// `0x100b0560` scales `crosshair.spr`, which the data does not contain, and
 /// the boss TIKI `reticlesize` key has no traced consumer, so neither applies.
-const RETICLE_SCALE: f32 = RETICLE_WORLD_WIDTH / RETICLE_EMITTER_WIDTH;
+const RETICLE_SCALE: f32 = 1.;
+/// `spawnrate 150` with `life 0.15` keeps about 22 fading births (mean opacity
+/// 0.5) on one point under `GL_ONE GL_ONE`, which sums to a saturated flare.
+/// 0.1 brings the stack back near one sprite's brightness, as capture 4 shows.
+/// Port tuning, not a retail constant: the retail spawn-rate scaling is untraced.
+const RETICLE_OPACITY: f32 = 0.1;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -195,8 +203,10 @@ impl Pointer {
             ))?);
         }
         let materials = crate::texture::read_materials(assets)?;
-        let effect = Attached::load(assets, "fx_emitter_target", &materials)?
+        let mut effect = Attached::load(assets, "fx_emitter_target", &materials)?
             .context("Missing aim marker emitters")?;
+        effect.use_sprite_dimensions();
+        effect.attenuate(RETICLE_OPACITY);
         Ok(Self {
             visit: Default::default(),
             effects: [effect.fork(), effect],
@@ -427,6 +437,51 @@ mod tests {
         width * (screen_height * 0.5) / ((fovy_degrees.to_radians() * 0.5).tan() * depth)
     }
 
+    /// Quad width the port draws: `Attached` radius `32 * scale * size`, with
+    /// `use_sprite_dimensions` scaling `size` by the image width over 64.
+    fn drawn_width(sprite_pixels: f32, tiki_scale: f32, scale: f32) -> f32 {
+        2. * 32. * tiki_scale * (sprite_pixels / 64.) * scale
+    }
+
+    #[test]
+    fn reticle_is_one_retail_sprite_wide() {
+        let width = drawn_width(RETICLE_SPRITE_PIXELS, RETICLE_TIKI_SCALE, RETICLE_SCALE);
+        assert!((width - RETICLE_WORLD_DIAMETER).abs() < 1e-4, "{width}");
+        assert!((width - 21.6).abs() < 1e-4, "{width}");
+        // G0.1 capture 4 single-sprite height: 12/81 and 37/178 of the 109 u span.
+        let (far, near): (f32, f32) = (12. / 81. * 109., 37. / 178. * 109.);
+        assert!((16. ..=23.).contains(&far) && (16. ..=23.).contains(&near), "{far} {near}");
+        assert!(width >= far.min(near) * 0.95 && width <= far.max(near) * 1.05, "{width}");
+        assert!(width < 30., "the 109 u orbit span is not one sprite");
+        assert!(RETICLE_OPACITY > 0. && RETICLE_OPACITY <= 0.1);
+        // About 22 births overlap at mean fade 0.5; attenuated they stay near one sprite.
+        let stacked = 150. * 0.15 * 0.5 * RETICLE_OPACITY;
+        assert!(stacked < 1.5, "{stacked}");
+    }
+
+    #[test]
+    fn retail_reticle_data_matches_the_sprite_constants() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else {
+            eprintln!("Skipping retail reticle check without ALICE_BASE_DIR");
+            return Ok(());
+        };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let tik = String::from_utf8_lossy(&assets.read("models/fx_emitter_target.tik")?).into_owned();
+        let lines = crate::materials::lines(&tik);
+        let models: Vec<_> = lines.iter().filter(|l| l[0] == "model").filter_map(|l| l.get(1).cloned()).collect();
+        assert_eq!(models, ["meta.spr", "metared.spr"]);
+        let scales: Vec<f32> = lines.iter().filter(|l| l[0] == "scale")
+            .filter_map(|l| l.get(1)?.parse().ok()).collect();
+        // The setup block's model scale, then one per emitter.
+        assert_eq!(scales, [1., RETICLE_TIKI_SCALE, RETICLE_TIKI_SCALE]);
+        for image in ["sprites/meta.ftx", "sprites/metared.ftx"] {
+            let bytes = assets.read(image)?;
+            let size = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as f32;
+            assert_eq!((size(0), size(4)), (RETICLE_SPRITE_PIXELS, RETICLE_SPRITE_PIXELS), "{image}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn reticle_keeps_one_world_width_and_perspective_sizes_it() {
         let world = World::fixture(&[]);
@@ -444,11 +499,12 @@ mod tests {
         for distance in [64., 210., 430., 1024., 1900.] {
             assert_eq!(at(distance), (RETICLE_SCALE, RETICLE_SCALE), "{distance}");
         }
-        let width = RETICLE_EMITTER_WIDTH * RETICLE_SCALE;
-        assert!((width - RETICLE_WORLD_WIDTH).abs() < 1e-3);
-        // Capture 4 depths: the near marker is about twice as wide on screen.
+        let width = drawn_width(RETICLE_SPRITE_PIXELS, RETICLE_TIKI_SCALE, RETICLE_SCALE);
+        assert!((width - RETICLE_WORLD_DIAMETER).abs() < 1e-4);
+        // Capture 4 depths: the near marker is about twice as tall on screen.
         let (near, far) = (projected(width, 210., 544., 75.), projected(width, 430., 544., 75.));
         assert!((near / far - 430. / 210.).abs() < 1e-4, "{near} {far}");
+        assert!((near / far - 2.05).abs() < 0.01, "{}", near / far);
         let measured = 178. / 81.;
         assert!((near / far - measured).abs() / measured < 0.08, "retail ratio {measured}");
     }
