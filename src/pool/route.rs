@@ -158,7 +158,7 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
         let trace = std::env::var_os("LOOKING_GLASS_POOL_LEAVES").is_some();
         for t in 0..120 * 120 {
             let p = r.interactions.pool.as_ref().unwrap();
-            let center = riding_leaf(p, &name, r.player.feet);
+            let center = p.objects.iter().find(|o| o.name == name).unwrap().pose.0;
             let d = center + Vec3::Z * 8. - r.player.feet;
             if trace && t % 120 == 0 {
                 println!(
@@ -253,7 +253,7 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
             {
                 return Ok(());
             }
-            let center = riding_leaf(p, &name, r.player.feet);
+            let center = p.objects.iter().find(|o| o.name == name).unwrap().pose.0;
             let d = center - r.player.feet;
             if trace && t % 60 == 0 {
                 println!(
@@ -328,30 +328,6 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
 const GAP_LOOK: f32 = 44.;
 const GAP_DROP: f32 = 120.;
 
-/// Where the leaf the ride is counted from is right now. A leaf that has finished its own course
-/// is no longer solid, and the replacement leaves of the same river carry Alice in its place, so
-/// the nearest leaf still carrying riders answers for it.
-fn riding_leaf(p: &super::Pool, name: &str, feet: Vec3) -> Vec3 {
-    if let Some(o) = p.objects.iter().find(|o| o.name == name) {
-        if p.solid(&o.name) {
-            return o.pose.0;
-        }
-    }
-    let mut best = f32::MAX;
-    let mut at = p.objects.iter().find(|o| o.name == name).unwrap().pose.0;
-    for o in &p.objects {
-        if !(o.name.starts_with("rideleaf") || o.name.starts_with("leaftrain")) || !p.solid(&o.name)
-        {
-            continue;
-        }
-        let d = o.pose.0.distance(feet);
-        if d < best {
-            best = d;
-            at = o.pose.0;
-        }
-    }
-    at
-}
 fn steer(r: &mut Route, goal: Vec3) -> Result<()> {
     let mut last = r.player.feet;
     for t in 0..120 * 18 {
@@ -369,11 +345,15 @@ fn steer(r: &mut Route, goal: Vec3) -> Result<()> {
         // A bank ends in a gap as often as in a step. Walking off one drops Alice out of the
         // climb, so a grounded hop crosses the space the goal is beyond.
         let wish = d.truncate().normalize_or_zero();
-        let gap = r.player.immersion.level == 0 && r.player.grounded && wish != Vec2::ZERO && {
-            let ahead = r.player.feet + wish.extend(0.) * GAP_LOOK + Vec3::Z * 16.;
-            let floor = r.world.body_trace(ahead, ahead - Vec3::Z * GAP_DROP);
-            !floor.start_solid && (floor.fraction >= 1. || floor.normal.z < 0.65)
-        };
+        let gap = r.player.immersion.level == 0
+            && r.player.grounded
+            && wish != Vec2::ZERO
+            && d.truncate().length() >= GAP_LOOK
+            && {
+                let ahead = r.player.feet + wish.extend(0.) * GAP_LOOK + Vec3::Z * 16.;
+                let floor = r.world.body_trace(ahead, ahead - Vec3::Z * GAP_DROP);
+                !floor.start_solid && (floor.fraction >= 1. || floor.normal.z < 0.65)
+            };
         r.tick(Controls {
             wish,
             swim: d.normalize_or_zero(),
