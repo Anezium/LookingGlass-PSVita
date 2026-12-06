@@ -108,6 +108,7 @@ fn extra_actor_layer_shaders_keep_three_layers_under_the_ship_cap() -> Result<()
             glow_subset: None, extra_actor_layer: extra_actor_layer(name),
         }
     };
+    assert_eq!(EXTRA_ACTOR_LAYER_SHADERS.len(), 6);
     for name in EXTRA_ACTOR_LAYER_SHADERS {
         let s = surface(name);
         assert_eq!(s.layers.len(), 3, "{name}");
@@ -115,5 +116,43 @@ fn extra_actor_layer_shaders_keep_three_layers_under_the_ship_cap() -> Result<()
     }
     let s = surface("models/characters/jabberwock/skin01");
     assert_eq!(actor_layer_cap(c, &s), 2);
+    Ok(())
+}
+
+/// A1: the King's ball and Heart staff skins are a lightmap-first world shader on a model.
+/// The skin after the dropped `$lightmap` covers the frame instead of multiplying it.
+#[test]
+fn lightmap_first_model_skins_cover_the_frame() -> Result<()> {
+    let Some((mut assets, specs)) = stock()? else { return Ok(()) };
+    let mut seen = Vec::new();
+    for model in ["prj_kingball", "prj_kingballseek", "w_kingball", "w_heartstaff"] {
+        for (surface, shader, stages) in surfaces(&mut assets, &specs, model)? {
+            let Some(shader) = shader.filter(|s| s.ends_with("king_ball/skin01") || s.ends_with("heartstaff/skin01")) else { continue };
+            assert_eq!(stages.iter().map(|s| s.blend).collect::<Vec<_>>(), [Blend::Opaque, Blend::Add], "{model} {surface}");
+            assert!(stages[0].identity && stages[0].model_unlit(), "{model} {surface}: the skin stays unlit");
+            assert!(stages[1].rgb.is_some(), "{model} {surface}: the pulsing glow keeps its wave");
+            seen.push((model, shader));
+        }
+    }
+    for model in ["prj_kingball", "prj_kingballseek", "w_kingball", "w_heartstaff"] {
+        assert!(seen.iter().any(|(m, _)| *m == model), "{model}: {seen:?}");
+    }
+    // The rule needs the opaque lightmap base: a shader that starts with its own filter keeps it.
+    let specs = crate::materials::parse("own\n{\n{\nmap a.tga\nblendfunc filter\n}\n}").unwrap();
+    assert_eq!(surface_stages(specs.get("own")).0[0].blend, Blend::Filter);
+    Ok(())
+}
+
+/// A2: the Torch Gnome lantern and the Centipede boss glow keep all three stages.
+#[test]
+fn torch_gnome_lantern_and_centipede_glow_are_cap_exceptions() -> Result<()> {
+    let Some((mut assets, specs)) = stock()? else { return Ok(()) };
+    for (model, shader) in [("c_torchgnome", "torchgnome_ball"), ("c_centipede", "models/characters/centipede/skin02")] {
+        let found = surfaces(&mut assets, &specs, model)?;
+        let (_, _, stages) = found.iter().find(|(_, s, _)| s.as_deref() == Some(shader))
+            .unwrap_or_else(|| panic!("{model}: {:?}", found.iter().map(|(a, b, _)| (a, b)).collect::<Vec<_>>()));
+        assert_eq!(stages.len(), 3, "{model} {shader}");
+        assert!(extra_actor_layer(shader), "{shader}");
+    }
     Ok(())
 }

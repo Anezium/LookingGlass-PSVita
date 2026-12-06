@@ -184,13 +184,19 @@ fn physical(name: &str, edge: bool) -> bool {
     }
 }
 pub fn capture_binding() -> Option<String> {
+    capture_binding_with(Preferences::vita_emulation(), is_key_pressed, |s| physical(s, true))
+}
+/// The Vita backend reports the left stick as W/A/S/D, and `action_with` reads those as the
+/// stick there, so an action bound to one could never fire. A rebind ignores them on the Vita.
+fn capture_binding_with(vita: bool, key: impl Fn(KeyCode) -> bool, other: impl Fn(&str) -> bool) -> Option<String> {
     KEYS.iter()
-        .find(|(_, k)| is_key_pressed(*k))
+        .filter(|(s, _)| !(vita && matches!(*s, "W" | "A" | "S" | "D")))
+        .find(|(_, k)| key(*k))
         .map(|(s, _)| (*s).to_owned())
         .or_else(|| {
             ["Mouse 1", "Mouse 2", "Mouse 3", "Wheel Up", "Wheel Down"]
                 .into_iter()
-                .find(|s| physical(s, true))
+                .find(|s| other(s))
                 .map(str::to_owned)
         })
 }
@@ -708,6 +714,18 @@ impl Input {
             || (handheld && self.focused
                 && !self.blocked.contains("Enter") && physical("Enter", false))
     }
+    /// "Retry / skip scene" on the death card. Cross confirms everywhere else on the Vita, so it
+    /// retries there too, as it skips a film (`film_skip_with`).
+    pub fn death_retry(&self, prefs: &Preferences) -> bool {
+        self.death_retry_with(prefs, Preferences::vita_emulation(), |name, edge| {
+            captured_binding(&self.frame, name, edge)
+        })
+    }
+    fn death_retry_with(&self, prefs: &Preferences, handheld: bool, physical: impl Fn(&str, bool) -> bool) -> bool {
+        self.action_with(prefs, "Enter", true, &physical) || self.pad_pressed("A")
+            || (handheld && self.focused
+                && !self.blocked.contains("Enter") && physical("Enter", true))
+    }
     pub fn film_skip_label(&self, prefs: &Preferences) -> String {
         if Preferences::vita_emulation() { format!("{} / Cross", self.label(prefs, "Enter")) }
         else if self.desktop_pad() { "A".into() }
@@ -864,6 +882,29 @@ mod tests {
         assert!(!input.film_skip_with(&prefs, true, |k, _| k == "Enter"));
         input.focused = false;
         assert!(!input.film_skip_with(&prefs, true, |_, _| true));
+    }
+    #[test]
+    fn death_retry_takes_the_bound_action_and_cross_on_the_vita() {
+        let mut prefs = Preferences::default(); prefs.apply_vita_preset();
+        let mut input = Input { focused: true, ..Default::default() };
+        for key in ["Enter", "E"] {
+            assert!(input.death_retry_with(&prefs, true, |k, edge| edge && k == key), "{key}");
+        }
+        assert!(!input.death_retry_with(&prefs, true, |k, edge| !edge && k == "Enter"), "a held Cross is no new press");
+        assert!(!input.death_retry_with(&prefs, false, |k, _| k == "Enter"), "desktop keeps the bound key only");
+        input.blocked.insert("Enter".into());
+        assert!(!input.death_retry_with(&prefs, true, |k, _| k == "Enter"));
+        input.focused = false;
+        assert!(!input.death_retry_with(&prefs, true, |_, _| true));
+    }
+    #[test]
+    fn vita_rebind_ignores_the_stick_directions() {
+        for key in [KeyCode::W, KeyCode::A, KeyCode::S, KeyCode::D] {
+            assert_eq!(capture_binding_with(true, |k| k == key, |_| false), None, "{key:?}");
+            assert!(capture_binding_with(false, |k| k == key, |_| false).is_some(), "{key:?}");
+        }
+        assert_eq!(capture_binding_with(true, |k| k == KeyCode::D || k == KeyCode::E, |_| false).as_deref(), Some("E"));
+        assert_eq!(capture_binding_with(true, |k| k == KeyCode::W, |s| s == "Mouse 1").as_deref(), Some("Mouse 1"));
     }
     #[test]
     fn radial_sticks_are_quiet_at_centre_and_preserve_analog_speed() {

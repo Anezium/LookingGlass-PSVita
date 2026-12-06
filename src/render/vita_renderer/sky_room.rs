@@ -818,6 +818,37 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// W2 (full-game bug hunt): the Wonderland Woods and Skool skies are TIKI sky props, not BSP
+    /// faces, so the world `max_layers` cap and `extra_layer_shaders` never see them. Under both
+    /// ship profiles the sky room draws every prop stage, so all three stages are kept.
+    #[test]
+    fn three_stage_sky_props_keep_every_stage_under_the_ship_profiles() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        for bytes in [&include_bytes!("../../../configs/PL-v13-ship.json")[..],
+                &include_bytes!("../../../configs/PL-v13-ship-cap30.json")[..]] {
+            let c = super::super::parse_runtime_config(bytes).unwrap().0;
+            assert!(c.sky_live && c.sky && !c.authored_sky && c.max_layers == 2);
+        }
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        for (map_name, shader) in [("wforest", "models/sky/wforestsky"), ("skool1", "models/sky/top"), ("skool2", "models/sky/top")] {
+            let map = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{map_name}.bsp"))?)?;
+            assert!(map.shaders.iter().all(|s| !s.name.eq_ignore_ascii_case(shader)), "{map_name}: {shader} is a BSP shader");
+            assert!(crate::sky::origin(&mut assets, map_name, &map)?.is_some(), "{map_name}: sky props need a sky origin");
+            let catalog = crate::decorations::Catalog::load(&mut assets, &map, map_name)?;
+            let props = catalog.placements.iter().filter(|p| p.model.surfaces.iter().any(|surface| {
+                p.model.def.skins.get(&surface.name).or_else(|| p.model.def.skins.get("all"))
+                    .is_some_and(|skin| {
+                        let name = format!("{}/{skin}", p.model.def.path).to_ascii_lowercase();
+                        name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem) == shader
+                    })
+            })).collect::<Vec<_>>();
+            assert!(!props.is_empty() && props.iter().all(|p| p.sky), "{map_name}: {shader}");
+            let layers = crate::render::world_layer_plan(shader, specs.get(shader));
+            assert_eq!(layers.len(), 3, "{map_name}: {shader}");
+        }
+        Ok(())
+    }
     /// The matrix places a sky room point exactly where the legacy per-vertex pose does.
     #[test]
     fn sky_live_pose_matches_the_legacy_portal_pose() {

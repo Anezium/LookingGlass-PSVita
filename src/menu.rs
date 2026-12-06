@@ -69,6 +69,8 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Resume,
+    /// "Safe footing": the in-game recover the desktop binds to R (`viewer.rs` `recover`).
+    Recover,
     Chapters,
     Save(Slot),
     Load(Slot),
@@ -152,6 +154,11 @@ impl Widget {
             click,
         }
     }
+}
+/// The Vita preset leaves "Safe footing" unbound (every button is taken), so the in-game main
+/// page offers it while a level runs. It sits under the stock buttons, clear of the hint line.
+fn recover_button(vita: bool, in_level: bool) -> Option<Button> {
+    (vita && in_level).then(|| Button::text(Rect::new(28., 400., 160., 35.), "Safe footing", Click::Action(Action::Recover)))
 }
 fn layout(source: &str) -> Result<Vec<Widget>> {
     ensure!(source.len() < 256 * 1024, "Menu definition too large");
@@ -807,6 +814,7 @@ impl Menu {
                 if self.post_game || self.frontend {
                     buttons.pop();
                 }
+                buttons.extend(recover_button(self.vita, !self.post_game && !self.frontend));
                 buttons
             }
             Page::Settings => {
@@ -1904,6 +1912,24 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn safe_footing_is_offered_on_the_vita_while_a_level_runs() -> Result<()> {
+        assert!(recover_button(false, true).is_none(), "desktop keeps R");
+        assert!(recover_button(true, false).is_none(), "front end and post game have no level");
+        let button = recover_button(true, true).unwrap();
+        assert_eq!(button.click, Click::Action(Action::Recover));
+        assert!(button.rect.x >= 0. && button.rect.right() <= 640. && button.rect.bottom() <= 450.,
+            "clear of the hint line at y 451");
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let main = layout(&String::from_utf8_lossy(&assets.read("ui/main.urc")?))?;
+        let stock = main.iter().filter(|w| w.kind == "Button").collect::<Vec<_>>();
+        assert_eq!(stock.len(), 5);
+        for w in stock {
+            assert!(!w.rect.overlaps(&button.rect), "{}", w.value("name"));
+        }
+        Ok(())
+    }
     #[test]
     fn vita_settings_navigation_and_touch_use_disjoint_rows() {
         let draft = Preferences::default();

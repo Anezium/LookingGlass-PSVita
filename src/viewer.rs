@@ -1734,6 +1734,8 @@ pub async fn run(
     };
     let mut menu = false;
     let mut inventory_menu = false;
+    // "Safe footing" chosen in the pause menu, read by this frame's `recover`.
+    let mut menu_recover = false;
     let mut help_until = 0.0;
     let mut fullbright = false;
     let mut selected = current;
@@ -3083,6 +3085,10 @@ pub async fn run(
                 Action::Resume => {
                     paused = false;
                 }
+                Action::Recover => {
+                    paused = false;
+                    menu_recover = true;
+                }
                 Action::Quit => { if throttle_normal { quit_after_frame = true; } else { flush_audio!("escape-quit"); break; } },
                 Action::Chapters => {
                     flush_audio!("chapter-picker");
@@ -3600,8 +3606,9 @@ pub async fn run(
                 level_choices.len(),
             );
         }
-        let inventory_opened = inventory_toggle(pressed!(KeyCode::I) && focused, menu, &mut inventory_menu);
-        if inventory_opened || (!menu && pressed!(KeyCode::I) && focused) {
+        let inventory_key = inventory_key(pressed!(KeyCode::I) && focused, inventory_menu, input.ui(KeyCode::Down));
+        let inventory_opened = inventory_toggle(inventory_key, menu, &mut inventory_menu);
+        if inventory_opened || (!menu && inventory_key) {
             menu = false;
             help_until = 0.;
             clock.pause();
@@ -3765,11 +3772,12 @@ pub async fn run(
         }
         if host_retry
             && new_campaign_memory.is_none() && pending_menu_newgame.is_none() { stats.damage(10000.); }
-        let recover = host_retry || focused
+        let chosen_recover = std::mem::take(&mut menu_recover);
+        let recover = host_retry || chosen_recover || focused
             && !menu
             && !inventory_menu
             && !console_input
-            && ((!stats.alive() && (pressed!(KeyCode::Enter) || input.pad_pressed("A")))
+            && ((!stats.alive() && input.death_retry(&preferences))
                 || (!paused && pressed!(KeyCode::R)));
         let restart =
             focused && !menu && !inventory_menu && !console_input && pressed!(KeyCode::Home);
@@ -6535,6 +6543,12 @@ pub(crate) async fn check_renderer_host(assets: &mut Assets, options: &Options) 
     Ok(())
 }
 // The chapter chooser owns Down while open; the inventory-opening edge cannot cycle.
+/// The "Inventory" action this frame. While the inventory is open, D-pad Down moves its
+/// selection; the Vita preset binds the action to that button, so the same press does not also
+/// close the screen. Escape, Circle and Start still close it.
+fn inventory_key(pressed: bool, open: bool, down: bool) -> bool {
+    pressed && !(open && down)
+}
 fn inventory_toggle(pressed: bool, menu: bool, inventory: &mut bool) -> bool {
     if pressed && !menu { *inventory = !*inventory; return *inventory; }
     false
@@ -6786,11 +6800,17 @@ mod reference_input_tests {
     #[test]
     fn inventory_down_opens_without_cycling_then_navigates() {
         let mut inventory = false;
-        let opened = inventory_toggle(true, false, &mut inventory);
+        // Vita: D-pad Down is both the "Inventory" action and menu Down.
+        let opened = inventory_toggle(inventory_key(true, inventory, true), false, &mut inventory);
         assert!(inventory && opened);
         assert_eq!(inventory_cycle(opened, false, true), (false, false));
+        // The next Down press moves the selection and keeps the screen open.
+        let key = inventory_key(true, inventory, true);
+        assert!(!key && !inventory_toggle(key, false, &mut inventory));
+        assert!(inventory);
         assert_eq!(inventory_cycle(false, false, true), (false, true));
-        assert!(!inventory_toggle(true, false, &mut inventory));
+        // A key that is not menu Down (desktop I) still closes it.
+        assert!(!inventory_toggle(inventory_key(true, inventory, false), false, &mut inventory));
         assert!(!inventory);
     }
     #[test]

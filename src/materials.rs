@@ -352,6 +352,34 @@ fn wave(t: &[String]) -> Option<Wave> {
     })
 }
 
+/// Applies one `alphaGen` line `t`. The stage holds a single alpha generator (`0x483040`
+/// overwrites the field at `+0x2b0` without a guard), so a recognised line replaces the one
+/// before it: the last line wins. Anything else changes nothing.
+fn alpha_generator(stage: &mut Stage, arg: &str, t: &[String]) {
+    if !matches!(arg, "wave" | "const" | "constant" | "vertex" | "fromentity" | "entity" | "dot" | "oneminusdot") {
+        return;
+    }
+    stage.alpha = None;
+    stage.constant_alpha = None;
+    stage.vertex_alpha = false;
+    stage.entity_alpha = false;
+    stage.dot_alpha = None;
+    stage.inverse_dot = false;
+    match arg {
+        "wave" => stage.alpha = wave(&t[2..]),
+        "const" | "constant" => stage.constant_alpha = t.get(2).and_then(|s| number(s)),
+        "vertex" | "fromentity" => stage.vertex_alpha = true,
+        "entity" => stage.entity_alpha = true,
+        _ => {
+            stage.dot_alpha = t
+                .get(2)
+                .and_then(|s| number(s))
+                .zip(t.get(3).and_then(|s| number(s)))
+                .map(|(a, b)| vec2(a, b));
+            stage.inverse_dot = arg == "oneminusdot";
+        }
+    }
+}
 pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
     let lines = lines(text);
     let mut out = BTreeMap::new();
@@ -510,9 +538,15 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
             "rgbgen" => {
                 // The generators the retail parser accepts; anything else, or a missing
                 // argument, only warns there and leaves the default.
-                stage.rgb_default &= !matches!(arg, "wave" | "colorwave" | "identity" | "identitylighting"
+                if !matches!(arg, "wave" | "colorwave" | "identity" | "identitylighting"
                     | "global" | "entity" | "fromentity" | "oneminusentity" | "vertex" | "fromclient"
-                    | "exactvertex" | "lightingdiffuse" | "oneminusvertex" | "globalcolor" | "const" | "constant");
+                    | "exactvertex" | "lightingdiffuse" | "oneminusvertex" | "globalcolor" | "const" | "constant") {
+                    continue;
+                }
+                // The stage holds one colour generator (`0x483040`): the last recognised line wins.
+                stage.rgb_default = false;
+                stage.rgb = None;
+                stage.constant_rgb = None;
                 stage.identity = arg == "identity" || arg == "identitylighting";
                 stage.entity_rgb = arg == "entity";
                 if arg == "wave" {
@@ -529,21 +563,7 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                     }
                 }
             }
-            "alphagen" => match arg {
-                "wave" => stage.alpha = wave(&t[2..]),
-                "const" | "constant" => stage.constant_alpha = t.get(2).and_then(|s| number(s)),
-                "vertex" | "fromentity" => stage.vertex_alpha = true,
-                "entity" => stage.entity_alpha = true,
-                "dot" | "oneminusdot" => {
-                    stage.dot_alpha = t
-                        .get(2)
-                        .and_then(|s| number(s))
-                        .zip(t.get(3).and_then(|s| number(s)))
-                        .map(|(a, b)| vec2(a, b));
-                    stage.inverse_dot = arg == "oneminusdot";
-                }
-                _ => {}
-            },
+            "alphagen" => alpha_generator(&mut stage, arg, &t),
             "tcgen" => {
                 stage.environment = arg == "environment";
                 if arg == "vector" {
@@ -848,5 +868,37 @@ mod tests {
             assert_eq!(material["test"].stages[0].alpha_test, mode);
             assert_eq!(material["test"].stages[0].alpha_reference, 0.3);
         }
+    }
+    /// W1: one alpha and one colour generator per stage; the last recognised line wins.
+    #[test]
+    fn the_last_generator_line_replaces_the_earlier_ones() {
+        let stage = |body: &str| parse(&format!("m\n{{\n{{\nmap a.tga\n{body}\n}}\n}}")).unwrap()["m"].stages[0].clone();
+        let s = stage("alphaGen constant .5\nalphaGen dot 0 .23");
+        assert_eq!((s.constant_alpha, s.dot_alpha), (None, Some(vec2(0., 0.23))));
+        let s = stage("alphaGen dot 0 .23\nalphaGen constant .5");
+        assert_eq!((s.constant_alpha, s.dot_alpha), (Some(0.5), None));
+        let s = stage("alphaGen oneMinusDot 0 1\nalphaGen wave sin 0 1 0 1\nalphaGen vertex");
+        assert!(s.vertex_alpha && s.alpha.is_none() && s.dot_alpha.is_none() && !s.inverse_dot);
+        let s = stage("alphaGen entity\nalphaGen portal 256");
+        assert!(s.entity_alpha, "an unknown generator leaves the earlier one");
+        let s = stage("rgbGen const ( 1 0 0 )\nrgbGen wave sin 0.5 0.5 0 1");
+        assert!(s.constant_rgb.is_none() && s.rgb.is_some() && !s.rgb_default);
+        let s = stage("rgbGen wave sin 0.5 0.5 0 1\nrgbGen identity");
+        assert!(s.rgb.is_none() && s.identity && !s.rgb_default);
+        let s = stage("rgbGen lightingDiffuse\nrgbGen bogus");
+        assert!(!s.identity && !s.rgb_default, "an unknown generator leaves the earlier one");
+    }
+    /// W1 on stock data: the light shafts keep only `alphaGen dot 0 .23`.
+    #[test]
+    fn stock_light_shafts_use_the_dot_alpha_alone() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        for name in ["textures/common/vol_light", "textures/common/vol_light_red", "textures/common/evening"] {
+            let [s] = specs[name].stages.as_slice() else { panic!("{name}") };
+            assert_eq!((s.constant_alpha, s.dot_alpha), (None, Some(vec2(0., 0.23))), "{name}");
+            assert!(s.alpha.is_none() && !s.vertex_alpha && !s.entity_alpha, "{name}");
+        }
+        Ok(())
     }
 }

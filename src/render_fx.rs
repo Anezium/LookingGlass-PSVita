@@ -151,14 +151,18 @@ fn actor_max_layers(c: &crate::render::vita_renderer::Config) -> usize {
 }
 /// DR-24 scoped exception to the actor layer cap. The Magma Man's cooling shaders draw their
 /// crust as the third stage (`alphaGen fromEntity` over the molten core and lava), so under the
-/// ship cap of 2 the body never fades to rock and pops between forms. These four shaders keep
+/// ship cap of 2 the body never fades to rock and pops between forms. The listed shaders keep
 /// one layer over the cap; every other actor surface keeps the configured cap.
 #[cfg(any(feature = "vita_renderer", test))]
-pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 4] = [
+pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 6] = [
     "models/characters/magmamen/skin01",
     "models/characters/magmamen/skin01a",
     "models/characters/magmamen/magmaskin03",
     "models/characters/magmamen/skin03a",
+    // The Torch Gnome lantern glass (`ball.tga`) and the Centipede boss glow spots are the
+    // third stage too: one surface per actor, at most four gnomes or one boss on screen.
+    "torchgnome_ball",
+    "models/characters/centipede/skin02",
 ];
 /// The actor layer cap for one surface: the configured cap, plus one for the DR-24 shaders.
 #[cfg(feature = "vita_renderer")]
@@ -1030,9 +1034,19 @@ pub(crate) fn surface_stages(spec: Option<&texture::MaterialSpec>) -> (Vec<Stage
         || stages
             .first()
             .is_some_and(|s| s.blend != Blend::Opaque && s.alpha_test == 0 && !s.depth_write);
-    let kept = stages.into_iter().filter(|s| {
+    // A world-style model shader (`king_ball/skin01`, `heartstaff/skin01`): an opaque `$lightmap`
+    // base, then the skin as `blendfunc filter`. With the lightmap gone the skin is the first
+    // layer, and drawn as authored it would multiply the frame. It covers it, as the world
+    // loader's first-layer rule does; its `rgbGen identity` keeps it unlit.
+    let lightmap_base = !transparent && stages.first().is_some_and(|s| {
+        s.blend == Blend::Opaque && s.images.iter().any(|n| n == "$lightmap")
+    });
+    let mut kept: Vec<Stage> = stages.into_iter().filter(|s| {
         !s.unsupported && !s.images.is_empty() && !s.images.iter().any(|n| n == "$lightmap")
     }).collect();
+    if let Some(first) = kept.first_mut().filter(|s| lightmap_base && s.blend == Blend::Filter) {
+        first.blend = Blend::Opaque;
+    }
     (kept, transparent)
 }
 /// The one lit layer of a surface whose shader keeps no stage, or that has no shader script.
