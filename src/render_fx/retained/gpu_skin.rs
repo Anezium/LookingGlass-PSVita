@@ -8,8 +8,8 @@ use super::super::Group;
 use crate::skeletal::{SkinSurface, Transform};
 use std::{cell::{Cell,RefCell}, rc::{Rc,Weak}, sync::Arc};
 /// Bones per surface: two vec4 each (rotation quaternion; translation and scale).
-/// Vertex uniforms: 2*60 palette + 4 Projection + SkinOrigin + SkinEye = 126 of the
-/// 128 vectors the Vita reports (the fragment uniforms are a separate budget).
+/// Vertex uniforms: 2*60 palette + 4 Projection + SkinOrigin + SkinEye + SkinCubeA/B
+/// = 128 of the 128 vectors the Vita reports (the fragment uniforms are a separate budget).
 const BONES: usize = 60;
 const VERTEX_UNIFORM_VECTORS: usize = BONES*2+4+2+2;
 const EXTRA: usize = BONES*8+4+4+8;
@@ -160,7 +160,7 @@ pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scal
     Ok(Rc::new(Occurrence {input,palette,bounds}))
 }
 fn vertex()->String {
-    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform vec4 SkinCubeA; uniform vec4 SkinCubeB; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
+    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform vec4 SkinCubeA; uniform vec4 SkinCubeB; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvec3 unpack3(float w) {{return vec3(mod(w,256.0),mod(floor(w*0.00390625),256.0),floor(w*0.0000152587890625));}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
     for (i,index) in ["Indices.x","Indices.y","Indices.z","Indices.w","Fifth"].iter().enumerate() {
         // Zero-filled unused lanes do not need dynamic bone access.
         s+=&format!("if(Offset{i}.w>0.0){{int b=int({index})*2;q=Bones[b];ts=Bones[b+1];p+=(turn(q,Offset{i}.xyz*ts.w)+ts.xyz)*Offset{i}.w;n+=turn(q,BindNormal)*Offset{i}.w;}}\n");
@@ -169,9 +169,8 @@ fn vertex()->String {
     // (Stage::view_uv) from the skinned normal and the eye. SkinOrigin.w: fullbright.
     s+="worldPosition=p+SkinOrigin.xyz;gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=vec3(0.0);n/=max(length(n),0.000001);\
 if(SkinEye.w>0.5){vec3 view=SkinEye.xyz-worldPosition;view/=max(length(view),0.000001);vec3 r=n*(2.0*dot(n,view))-view;uv=vec2(0.5+r.y*0.5,0.5-r.z*0.5);}\
-vec3 unpack3(float w){return vec3(mod(w,256.0),mod(floor(w*0.00390625),256.0),floor(w*0.0000152587890625));}\
 vec3 f0=unpack3(SkinCubeA.x);vec3 f1=unpack3(SkinCubeA.y);vec3 f2=unpack3(SkinCubeA.z);vec3 f3=unpack3(SkinCubeA.w);vec3 f4=unpack3(SkinCubeB.x);vec3 f5=unpack3(SkinCubeB.y);\
-vec3 lit3=abs(n.x)*mix(f1,f0,step(0.0,n.x))+abs(n.y)*mix(f3,f2,step(0.0,n.y))+abs(n.z)*mix(f5,f4,step(0.0,n.z));color=SkinOrigin.w>0.5?vec4(1.0):vec4(min(lit3*vec3(0.00390625),vec3(1.0)),1.0);}";
+vec3 lit3=abs(n.x)*mix(f1,f0,step(0.0,n.x))+abs(n.y)*mix(f3,f2,step(0.0,n.y))+abs(n.z)*mix(f5,f4,step(0.0,n.z));color=SkinOrigin.w>0.5?vec4(1.0):vec4(min(floor(lit3)/255.0,vec3(1.0)),1.0);}";
     s
 }
 fn skin_meta()->ShaderMeta {
@@ -582,5 +581,7 @@ mod tests {
         assert!(vertex().contains("SkinEye.w>0.5") && vertex().contains("uniform vec4 Bones[120]"));
         assert!(!vertex().contains("uniform mat4 Model"));
         let shader=vertex();assert!(shader.contains("Offset4"));assert!(shader.contains("Indices.w"));assert!(shader.contains("int(Fifth)"));
+        assert!(shader.find("vec3 unpack3(").unwrap() < shader.find("void main()").unwrap(),
+            "GLSL ES 1.00 / Cg forbid nested functions inside main()");
     }
 }

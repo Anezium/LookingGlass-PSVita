@@ -1982,9 +1982,12 @@ impl Character {
     pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
         // Retail Alice shadow radius (DR-12): model-derived from the posed frame,
-        // published for the shadow resolution that follows the draw.
-        crate::lighting::set_player_shadow_radius(crate::lighting::frame_radius(
-            &self.sim.skeleton.skin_bounds, &self.sim.actions.pose, self.sim.scale));
+        // published for the shadow resolution that follows the draw. Skip the
+        // origin fullbright visibility self-check so it cannot clobber gameplay state.
+        if !fullbright || feet != Vec3::ZERO {
+            crate::lighting::set_player_shadow_radius(crate::lighting::frame_radius(
+                &self.sim.skeleton.skin_bounds, &self.sim.actions.pose, self.sim.scale));
+        }
         let material = self.art.material.clone();
         material.draw(Appearance { ghost, ..Default::default() }, || {
             let input = self.art.body_input.take();
@@ -2819,9 +2822,10 @@ fn draw_skin_deformed(
             skinning::identity::current(),pose.len(),skinning::culling_allowed(),meshes.iter().flatten().filter(|m|crate::render_fx::skin_requires_preservation(m)).count(),skinning::mutable_reasons(),meshes.iter().flatten().count(),meshes.iter().flatten().map(|m|m.indices.len()/3).sum::<usize>(),skinning::overlap::gather_only());
     }
     // Retail `betterlighting`: one sphere-light cube sample per actor per frame
-    // (DR-08). The lean flat path and the fullbright flag keep their fixed values.
+    // (DR-08) at the posed frame-bounds centre (`0x4a3c40`).
     let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
-        crate::lighting::cube_sample(transform.translation,
+        crate::lighting::cube_sample(
+            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
             crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
     };
     skinning::with_palette(use_palette, pose, bone_scales, |palette| {

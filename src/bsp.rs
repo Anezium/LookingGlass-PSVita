@@ -208,7 +208,7 @@ fn parse_light_grid(lump: &[u8], min: Vec3, max: Vec3) -> Option<LightGrid> {
         bounds[i] = cells as usize;
     }
     let cells = bounds[0].checked_mul(bounds[1])?.checked_mul(bounds[2])?;
-    if lump.len() != cells * 8 {
+    if cells.checked_mul(8) != Some(lump.len()) {
         return None;
     }
     Some(LightGrid {
@@ -332,13 +332,6 @@ fn sky_plane_mask(planes: usize, side_planes: &[usize], side_shaders: &[usize], 
     }
     sky
 }
-fn worldspawn_vector(entity: &BTreeMap<String, String>, key: &str) -> Result<Option<Vec3>> {
-    entity
-        .get(key)
-        .map(|s| crate::interaction::vector(s).with_context(|| format!("Invalid worldspawn {key}")))
-        .transpose()
-}
-
 impl Bsp {
     pub fn world_farplane(&self) -> Result<FarPlane> {
         let Some(world) = self.entities.iter().find(|e| e.get("classname").is_some_and(|s| s == "worldspawn"))
@@ -538,16 +531,33 @@ impl Bsp {
         let worldspawn = entities.iter().find(|e| e.get("classname").is_some_and(|c| c == "worldspawn"));
         let ambient_light = worldspawn
             .and_then(|e| e.get("ambientlight"))
-            .and_then(|s| crate::interaction::vector(s))
+            .and_then(|s| match crate::interaction::vector(s) {
+                Some(v) if v.cmpge(Vec3::ZERO).all() && v.cmple(Vec3::splat(255.)).all() => Some(v),
+                _ => {
+                    eprintln!("[lg/bsp] WARNING: ignoring invalid worldspawn ambientlight {s:?}");
+                    None
+                }
+            })
             .unwrap_or(Vec3::ZERO);
-        ensure!(ambient_light.cmpge(Vec3::ZERO).all() && ambient_light.cmple(Vec3::splat(255.)).all(),
-            "Invalid worldspawn ambientlight");
         let (sun_color, sun_direction) = match worldspawn {
             Some(e) => (
-                worldspawn_vector(e, "suncolor")?.filter(|c| c.cmple(Vec3::splat(255.)).all()),
-                worldspawn_vector(e, "sundirection")?
-                    .map(|d| d.normalize_or_zero())
-                    .filter(|d| *d != Vec3::ZERO),
+                e.get("suncolor").and_then(|s| match crate::interaction::vector(s) {
+                    Some(c) if c.cmpge(Vec3::ZERO).all() && c.cmple(Vec3::splat(255.)).all() => Some(c),
+                    _ => {
+                        eprintln!("[lg/bsp] WARNING: ignoring invalid worldspawn suncolor {s:?}");
+                        None
+                    }
+                }),
+                e.get("sundirection").and_then(|s| match crate::interaction::vector(s) {
+                    Some(d) => {
+                        let d = d.normalize_or_zero();
+                        (d != Vec3::ZERO).then_some(d)
+                    }
+                    None => {
+                        eprintln!("[lg/bsp] WARNING: ignoring invalid worldspawn sundirection {s:?}");
+                        None
+                    }
+                }),
             ),
             None => (None, None),
         };

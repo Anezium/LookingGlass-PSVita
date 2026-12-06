@@ -150,7 +150,8 @@ pub(crate) fn serial_skin_current(
     let flat_cfg = false;
     let (_cull, flat) = super::visual_options(false, flat_cfg, meshes);
     let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
-        crate::lighting::cube_sample(transform.translation,
+        crate::lighting::cube_sample(
+            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
             crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
     };
     let mut wrote = false;

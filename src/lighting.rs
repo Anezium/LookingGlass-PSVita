@@ -65,6 +65,35 @@ const CUBE_AXES: [Vec3; 6] = [
 /// Retail sampling radius is `frameRadius * entityScale * tikiScale * 0.5`
 /// (`0x4a3c40`). The port reads the frame reach from the pose and the per-bone
 /// skin clouds; the half factor is the retail one.
+/// Retail actor light origin (`0x4a3c40`): the world-space centre of the posed
+/// frame bounds, so the lower cube sample points do not clip below the floor.
+pub(crate) fn light_origin(
+    skin_bounds: &[(Vec3, Vec3)],
+    pose: &[crate::skeletal::Transform],
+    transform: crate::skeletal::Transform,
+    scale: f32,
+) -> Vec3 {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (bone, (b_lo, b_hi)) in skin_bounds.iter().enumerate() {
+        if b_lo.x > b_hi.x || b_lo.y > b_hi.y || b_lo.z > b_hi.z {
+            continue;
+        }
+        if let Some(t) = pose.get(bone) {
+            let center = t.point((*b_lo + *b_hi) * 0.5);
+            let half = (*b_hi - *b_lo).abs() * 0.5;
+            lo = lo.min(center - half);
+            hi = hi.max(center + half);
+        }
+    }
+    if lo.x.is_finite() && hi.x.is_finite() {
+        transform.point((lo + hi) * 0.5 * scale)
+    } else {
+        transform.translation
+    }
+}
+
+/// Retail actor radius (`frameRadius * entityScale * tikiScale * 0.5`).
 pub(crate) fn frame_radius(
     skin_bounds: &[(Vec3, Vec3)], pose: &[crate::skeletal::Transform], scale: f32,
 ) -> f32 {
@@ -96,6 +125,11 @@ impl CubeLight {
         }
         let bytes = color.clamp(Vec3::ZERO, Vec3::splat(255.));
         [bytes.x as u8, bytes.y as u8, bytes.z as u8]
+    }
+    /// The six cube faces in axis order (`+X,-X,+Y,-Y,+Z,-Z`) for cache keys.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn faces(&self) -> [Vec3; 6] {
+        self.faces
     }
     /// Six byte faces packed three bytes per float for the GPU skin vertex program.
     #[cfg(feature = "vita_renderer")]
@@ -168,6 +202,11 @@ pub(crate) fn clear_level() {
 }
 fn level() -> Option<Arc<crate::bsp::Bsp>> {
     LEVEL.with(|level| level.borrow().clone())
+}
+fn has_level_lighting() -> bool {
+    LEVEL.with(|level| {
+        level.borrow().as_ref().is_some_and(|m| m.light_grid.is_some() || !m.sphere_lights.is_empty())
+    })
 }
 /// The retail direction decode uses a 1,024-entry sine table with a
 /// `360 / 1023` degree step (table `0x1bffef8`).
@@ -368,19 +407,23 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
             }
         }
     }
-    // Step 5: static lights from the leaf lists, duplicate-guarded per sample.
+    // Step 5: static lights from the leaf lists, duplicate-guarded per sample
+    // with an exact 1,536-bit bitset covering the 1,532 retail sphere-light cap.
     // The spot branch (`0x4a43e0`) is not recovered; spot lights use the point form.
-    let mut visited = [u16::MAX; 128];
-    let mut seen = 0;
+    let mut visited = [0u64; 24];
     for leaf in &leaves[..found] {
         for &index in map.leaf_lights.list(*leaf) {
             let index = index as usize;
-            if index >= map.sphere_lights.len() || visited[..seen].contains(&(index as u16)) {
+            if index >= map.sphere_lights.len() {
                 continue;
             }
-            if seen < visited.len() {
-                visited[seen] = index as u16;
-                seen += 1;
+            let word = index >> 6;
+            let bit = 1u64 << (index & 63);
+            if word < visited.len() {
+                if visited[word] & bit != 0 {
+                    continue;
+                }
+                visited[word] |= bit;
             }
             let light = &map.sphere_lights[index];
             let delta = light.origin - origin;
@@ -598,6 +641,10 @@ pub(crate) fn fragment_slots(source: &str, slots: usize) -> String {
     source.replace("// LIGHTS", &s)
 }
 pub fn apply(material: &Material, model: bool, enabled: bool) {
+    // When retail actor/prop vertex lighting is active, model-stream dynamic
+    // lights are already integrated into `cube_sample`/`grid_sample`; avoid
+    // adding them a second time per pixel in the fragment shader.
+    let enabled = enabled && !(model && has_level_lighting());
     LIGHTS.with(|lights| {
         let selected = lights.borrow();
         let lights = if model { &selected.models } else { &selected.world };
@@ -611,7 +658,7 @@ pub fn apply(material: &Material, model: bool, enabled: bool) {
             );
             material.set_uniform(
                 &format!("FxColor{i}"),
-                light.map_or(Vec4::ZERO, |l| l.color.extend(1.)),
+                light.map_or(Vec4::ZERO, |l| l.color.extend(if l.additive { 2. } else { 1. })),
             );
         }
     });
@@ -619,6 +666,7 @@ pub fn apply(material: &Material, model: bool, enabled: bool) {
 /// The direct actor shader receives the same selected lights and models-only mask.
 #[cfg(feature = "vita_renderer")]
 pub(crate) fn packed(model: bool, enabled: bool) -> [[f32; 4]; 16] {
+    let enabled = enabled && !(model && has_level_lighting());
     LIGHTS.with(|lights| {
         let selected = lights.borrow();
         let lights = if model { &selected.models } else { &selected.world };
@@ -629,7 +677,7 @@ pub(crate) fn packed(model: bool, enabled: bool) -> [[f32; 4]; 16] {
                 .filter(|l| enabled && (model || !l.only_models))
             {
                 result[i * 2] = l.position.extend(l.radius).to_array();
-                result[i * 2 + 1] = l.color.extend(1.).to_array();
+                result[i * 2 + 1] = l.color.extend(if l.additive { 2. } else { 1. }).to_array();
             }
         }
         result
