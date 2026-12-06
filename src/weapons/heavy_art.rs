@@ -167,14 +167,19 @@ impl BeamRig {
 /// `scale`, with a compounding `scalerate` (`Attached::retail_sprite_size`).
 /// Their fireball cards are 16-pixel images, so a card starts 80 units across,
 /// not 320. Retail's own `cg_effectdetail` burst conversion (`DR-20`) then keeps
-/// 7 of each 30 large cards and 15 of the 30 fire9 flames; every kept birth is a
-/// retail birth. The wall dust emitters spawn at a quarter of their rate, which
-/// is port tuning, not a retail constant. Host builds keep the retail data.
+/// 9 of the 30 fire9 flames and 3 of each 30 large cards; every kept birth is a
+/// retail birth. The rest is port tuning, not retail constants: burst sprites
+/// grow at most 0.4 per second (retail 1.5 compounds a card to about 9.5 times
+/// its birth width, 760 units), and the wall dust spawns at a sixteenth of its
+/// rate and grows at most 0.5 per second (retail 1.3). Host builds keep the
+/// retail data.
 const BLAST_CARD_SCALE: f32 = 2.;
-const BLAST_FLAME_DETAIL: f32 = 0.5;
-/// Applied after the flame detail: a 30-card spawn keeps 15, then 7.
-const BLAST_CARD_DETAIL: f32 = 0.5;
-const BLAST_DUST_RATE: f32 = 0.25;
+const BLAST_FLAME_DETAIL: f32 = 0.3;
+/// Applied after the flame detail: a 30-card spawn keeps 9, then 3.
+const BLAST_CARD_DETAIL: f32 = 0.4;
+const BLAST_GROWTH_CAP: f32 = 0.4;
+const BLAST_DUST_RATE: f32 = 0.0625;
+const BLAST_DUST_GROWTH_CAP: f32 = 0.5;
 const VITA_BLAST_BUDGET: bool = cfg!(feature = "vita_renderer");
 /// `widths` holds each emitter's image width, as `Attached::sprite_widths`
 /// reads it. Returns the burst sprites removed per explosion.
@@ -183,10 +188,12 @@ fn blast_budget(burst: &mut Attached, widths: &[Option<f32>]) -> u32 {
     let removed = burst.burst_detail(0., BLAST_FLAME_DETAIL)
         + burst.burst_detail(BLAST_CARD_SCALE, BLAST_CARD_DETAIL);
     burst.retail_sprite_size(widths);
+    burst.limit_growth(BLAST_GROWTH_CAP);
     removed
 }
 fn dust_budget(dust: &mut Attached) {
     dust.scale_rate(BLAST_DUST_RATE);
+    dust.limit_growth(BLAST_DUST_GROWTH_CAP);
 }
 
 pub(super) struct Art {
@@ -215,11 +222,13 @@ mod tests {
 
     /// The whole Blunderbuss explosion cloud, sampled through the real attached
     /// sampler at 30 Hz with the stock sprite images: retail, the rc8 card cut
-    /// (`2f6b6481`) and the current Vita budget. Fill is in full-screen
-    /// equivalents on the 768 x 436 target (`particles::tests::screens`).
+    /// (`2f6b6481`), rc9 (`fecc6467`) and the current Vita budget. Fill is in
+    /// full-screen equivalents on the 768 x 436 target (`particles::tests::screens`),
+    /// split into the fireball cards (`meta`, `metared`), the `fire9` flames and
+    /// the wall dust. Each part and the total keep their own peak.
     #[test]
     fn the_vita_blunderbuss_cloud_stays_inside_the_fill_budget() -> Result<()> {
-        use crate::particles::tests::{census, puff_bits, screens, sprite_images, untextured};
+        use crate::particles::tests::{census, puff_bits, screens_of, sprite_images, untextured};
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
         let mut assets = Assets::open(std::path::Path::new(&base))?;
         let specs = texture::read_materials(&mut assets)?;
@@ -239,6 +248,8 @@ mod tests {
         let tik = |assets: &mut Assets, name: &str| -> Result<String> {
             Ok(String::from_utf8_lossy(&assets.read(&format!("models/{name}.tik"))?).into_owned())
         };
+        let cards = |image: &str| image.starts_with("meta");
+        let flames = |image: &str| image.starts_with("fire9");
         let wall = tik(&mut assets, "fx_blundersplode_wall")?;
         for name in ["fx_blundersplode_stage2", "fx_blundersplode_person"] {
             let text = tik(&mut assets, name)?;
@@ -246,6 +257,7 @@ mod tests {
             let mut keys = std::collections::BTreeSet::new();
             let mut widths = vec![];
             for image in sprite_images(&retail).iter().chain(&sprite_images(&untextured(&wall, None))) {
+                assert!(cards(image) || flames(image) || image.starts_with("dustball"), "{name}: {image}");
                 let (path, width, additive) = material(&mut assets, image)?;
                 widths.push(Some(width));
                 keys.insert((path, additive));
@@ -253,40 +265,55 @@ mod tests {
             widths.truncate(sprite_images(&retail).len());
             // Material batching merges by texture and blend: four draws for the cloud.
             assert_eq!(keys.len(), 4, "{name}: {keys:?}");
-            // Arms: retail, the rc8 card cut, the Vita counts at retail size, the Vita budget.
-            let mut arms = [retail.fork(), retail.fork(), retail.fork(), retail.fork()];
-            let mut dusts = [untextured(&wall, None), untextured(&wall, None), untextured(&wall, None), untextured(&wall, None)];
+            // Arms: retail, rc8, rc9, the Vita counts at retail size, the Vita budget.
+            let mut arms = [retail.fork(), retail.fork(), retail.fork(), retail.fork(), retail.fork()];
+            let mut dusts = [(); 5].map(|_| untextured(&wall, None));
             arms[1].burst_detail(BLAST_CARD_SCALE, 0.25);
-            arms[2].burst_detail(0., BLAST_FLAME_DETAIL);
-            arms[2].burst_detail(BLAST_CARD_SCALE, BLAST_CARD_DETAIL);
-            assert_eq!(blast_budget(&mut arms[3], &widths), 5 * 23 + 15, "{name}");
-            dust_budget(&mut dusts[3]);
-            let mut peaks = [[0_f32; 4]; 4];
+            arms[2].burst_detail(0., 0.5);
+            arms[2].burst_detail(BLAST_CARD_SCALE, 0.5);
+            arms[2].retail_sprite_size(&widths);
+            dusts[2].scale_rate(0.25);
+            arms[3].burst_detail(0., BLAST_FLAME_DETAIL);
+            arms[3].burst_detail(BLAST_CARD_SCALE, BLAST_CARD_DETAIL);
+            assert_eq!(blast_budget(&mut arms[4], &widths), 5 * 27 + 21, "{name}");
+            dust_budget(&mut dusts[4]);
+            // Per arm: peak live sprites, then [cards, fire9, dust, total] at 200/400/800 u.
+            let mut sprites = [0_usize; 5];
+            let mut peaks = [[[0_f32; 4]; 3]; 5];
             for frame in 0..=90 {
                 let age = frame as f32 / 30.;
                 for (arm, (burst, dust)) in arms.iter_mut().zip(&mut dusts).enumerate() {
                     burst.sample(age, 1., pose, |_, _, _| true);
                     dust.sample(age, 1., pose, |_, t, on| on && t < 0.7);
-                    let sprites = (census(burst).0 + census(dust).0) as f32;
-                    let fill = [200., 400., 800.].map(|d| screens(burst, d) + screens(dust, d));
-                    for (peak, value) in peaks[arm].iter_mut().zip([sprites, fill[0], fill[1], fill[2]]) {
-                        *peak = peak.max(value);
+                    sprites[arm] = sprites[arm].max(census(burst).0 + census(dust).0);
+                    for (peak, distance) in peaks[arm].iter_mut().zip([200., 400., 800.]) {
+                        let part = [screens_of(burst, distance, cards), screens_of(burst, distance, flames),
+                            screens_of(dust, distance, |_| true)];
+                        let value = [part[0], part[1], part[2], part.iter().sum()];
+                        for (peak, value) in peak.iter_mut().zip(value) {
+                            *peak = peak.max(value);
+                        }
                     }
                 }
                 // Every Vita birth is a retail birth: same place, age, life and travel.
                 let all = puff_bits(&arms[0]);
-                assert!(puff_bits(&arms[2]).iter().all(|p| all.contains(p)), "{name} at {age}");
-                assert_eq!(census(&arms[2]).0, census(&arms[3]).0, "{name} at {age}");
+                assert!(puff_bits(&arms[3]).iter().all(|p| all.contains(p)), "{name} at {age}");
+                assert_eq!(census(&arms[3]).0, census(&arms[4]).0, "{name} at {age}");
             }
-            let [retail, rc8, _, vita] = peaks;
-            eprintln!("{name}: peak sprites and screens at 200/400/800 u: retail {retail:?}, rc8 {rc8:?}, vita {vita:?}");
-            // 150 cards, 30 flames and 224 dust sprites; then 35 + 15 cards and flames and 56 dust.
-            assert_eq!((retail[0], rc8[0], vita[0]), (404., 289., 106.), "{name}");
-            assert!(retail[2] > 60. && rc8[2] > 20., "{name}: {retail:?} {rc8:?}");
-            assert!(vita[1] < 14. && vita[2] < 10. && vita[3] < 10., "{name}: {vita:?}");
-            assert!(vita[1] < rc8[1] / 3. && vita[2] < rc8[2] / 2., "{name}: {vita:?} against {rc8:?}");
+            for (label, arm) in [("retail", 0), ("rc8", 1), ("rc9", 2), ("vita", 4)] {
+                let [near, mid, far] = peaks[arm].map(|p| p.map(|v| (v * 100.).round() / 100.));
+                eprintln!("{name} {label}: {} sprites; [cards, fire9, dust, total] screens 200 u {near:?}, 400 u {mid:?}, 800 u {far:?}",
+                    sprites[arm]);
+            }
+            // 150 cards, 30 flames and 224 dust sprites; then 15 cards, 9 flames and 16 dust.
+            assert_eq!(sprites, [404, 289, 106, 248, 40], "{name}");
+            let [retail, rc8, rc9, _, vita] = peaks.map(|p| p.map(|d| d[3]));
+            assert!(retail[1] > 60. && rc8[1] > 20. && rc9[0] > 10., "{name}: {retail:?} {rc8:?} {rc9:?}");
+            assert!(vita[0] <= 3.5 && vita[1] <= 2.5 && vita[2] <= 2.5, "{name}: {vita:?}");
+            assert!(vita[0] < rc9[0] / 3., "{name}: {vita:?} against {rc9:?}");
+            // The core burst keeps all three parts on screen at 200 u.
+            assert!(peaks[4][0][..3].iter().all(|&part| part > 0.5), "{name}: {:?}", peaks[4][0]);
         }
-        assert_eq!(VITA_BLAST_BUDGET, cfg!(feature = "vita_renderer"));
         Ok(())
     }
 }

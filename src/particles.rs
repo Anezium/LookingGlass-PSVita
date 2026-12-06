@@ -2135,6 +2135,7 @@ impl Attached {
     /// (`a381eca6`, `9a64065e`). `widths` holds each emitter's image width, in
     /// emitter order; a missing width keeps the 64-unit baseline.
     pub(crate) fn retail_sprite_size(&mut self, widths: &[Option<f32>]) {
+        debug_assert_eq!(self.steam.sim.emitters.len(), widths.len());
         self.persisted_spec_changed();
         let emitters = self.steam.sim.emitters.iter_mut().zip(&mut self.steam.art.emitters);
         for ((e, visual), width) in emitters.zip(widths) {
@@ -2142,6 +2143,14 @@ impl Attached {
             e.spec.size.low *= factor;
             e.spec.size.high *= factor;
             visual.spec.growth_compounds = true;
+        }
+    }
+    /// Cap every emitter's `scalerate` at `max`, so long-lived sprites stop
+    /// short of the outer halo their compounding growth would reach.
+    pub(crate) fn limit_growth(&mut self, max: f32) {
+        self.persisted_spec_changed();
+        for visual in &mut self.steam.art.emitters {
+            visual.spec.growth = visual.spec.growth.min(max);
         }
     }
     /// Each emitter's first image width, for `retail_sprite_size`.
@@ -3150,9 +3159,13 @@ pub(crate) mod tests {
     /// counts the pixels of its axis-aligned square clipped to the screen; a
     /// centre within 4 units of the eye or behind it counts nothing.
     pub(crate) fn screens(a: &Attached, distance: f32) -> f32 {
+        screens_of(a, distance, |_| true)
+    }
+    /// `screens` for the sprites whose emitter image passes `keep`.
+    pub(crate) fn screens_of(a: &Attached, distance: f32, keep: impl Fn(&str) -> bool) -> f32 {
         let (w, h) = (768_f32, 436_f32);
         let focal = w / 2.;
-        a.steam.sim.puffs.iter().map(|p| {
+        a.steam.sim.puffs.iter().filter(|p| keep(&a.steam.sim.emitters[p.emitter].spec.image)).map(|p| {
             let radius = a.steam.art.emitters[p.emitter].spec.grown(p.size, p.age);
             let depth = distance - p.position.x;
             if depth < 4. { return 0.; }
