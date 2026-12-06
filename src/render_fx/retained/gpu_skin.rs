@@ -53,7 +53,7 @@ impl Occurrence {
 pub(crate) fn available()->bool { AVAILABLE.with(|v|v.get()>0) }
 /// Why one skinned surface occurrence keeps CPU skinning (host census names).
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub(crate) enum Reason { Gpu, Program, Corpse, Translucent, Mutable, Phase, Topology, Material, Influences, Bones, Pose }
+pub(crate) enum Reason { Gpu, Program, Corpse, Translucent, Mutable, Phase, Topology, Material, Influences, Bones, Pose, Light }
 /// The immutable stream of one load-time surface, built once; a refusal is remembered.
 pub(crate) fn input(source:Arc<SkinSurface>)->Result<Rc<Input>,Reason> {
     let id=Arc::as_ptr(&source) as usize;
@@ -128,6 +128,10 @@ pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scal
     let _clock=Clock::new(0);
     // `bones` is sorted: the last one is the largest pose index this surface needs.
     if input.bones.last().is_some_and(|&b|b>=pose.len()) {return Err(Reason::Pose);}
+    // Retail swaps the vertex function when a dynamic light is kept (`0x4a5ac0`): the
+    // cube-only `0x4a5400` here, the per-vertex dlight term `0x4a4fb0` on the CPU skin.
+    // The program keeps its 128 vectors; such a draw stays CPU-skinned for that frame.
+    if light.has_dlights() {return Err(Reason::Light);}
     let cube=light.packed();
     let palette=share.0.get_or_insert_with(|| Rc::new(Palette {bones:RefCell::new(vec![None;pose.len()]),
         origin:[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)],eye,cube})).clone();
@@ -573,6 +577,9 @@ mod tests {
         assert_eq!(share.0.as_ref().unwrap().bones.borrow().iter().filter(|b|b.is_some()).count(),8,"each bone computed once, bone 4 never");
         let far=input(surface(&[2,9])).ok().unwrap();
         assert_eq!(occurrence(far,&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),crate::lighting::CubeLight::IDENTITY).err(),Some(Reason::Pose));
+        // A kept dynamic light selects the retail per-vertex function: CPU skin.
+        let lit=crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(4.,5.,6.),64.,Vec3::ONE);
+        assert_eq!(occurrence(input(surface(&[1,2,5])).ok().unwrap(),&mut Share::default(),&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),lit).err(),Some(Reason::Light));
     }
     #[test]
     fn declaration_and_uniform_budget_fit_native_contract() {

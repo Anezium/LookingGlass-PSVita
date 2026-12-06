@@ -72,18 +72,23 @@ pub struct SphereLight {
     pub origin: Vec3,
     pub color: Vec3,
     pub intensity: f32,
-    /// The retail record's home leaf and spot fields are part of the recovered
-    /// layout and the stock census; the port's sampler treats spot lights as
-    /// point lights until the spot branch (`0x4a43e0`) is recovered.
+    /// The retail record's home leaf is part of the recovered layout and the
+    /// stock census; the sampler gathers lights through the leaf lists instead.
     #[cfg_attr(not(test), allow(dead_code))]
     pub leaf: usize,
     pub needs_trace: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Spot flag (offset 36); non-zero selects the spot branch `0x4a43e0`.
     pub spot: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Spot beam direction in world space (file offset 40, unit length on all
+    /// 1,442 stock spots).
     pub spot_dir: Vec3,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub spot_param: f32,
+    /// Signed spot radius (file offset 52). Non-negative is the cone slope;
+    /// negative slides the light up to `|spot_radius|` toward the sample with
+    /// slope 1.25 (`0x4a43e0`). The G0.3 note puts this field at offset 40 and
+    /// the direction at 44, which is the order the spot branch reads its loaded
+    /// record in; the stock files store direction first (40) and radius at 52:
+    /// 76 positive slopes in 0.136..=1.25 and 1,366 negative radii.
+    pub spot_radius: f32,
     /// Intensity cap; zero means uncapped.
     pub cap: f32,
 }
@@ -217,7 +222,8 @@ fn parse_light_grid(lump: &[u8], min: Vec3, max: Vec3) -> Option<LightGrid> {
         cells: lump.chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
     })
 }
-/// Retail sphere lights (lump 17, 60 bytes) and the per-leaf lists (lump 18, int
+/// Retail sphere lights (lump 17, 60 bytes: origin 0, colour 12, intensity 24,
+/// leaf 28, trace 32, spot flag 36, spot direction 40, signed spot radius 52, cap 56) and the per-leaf lists (lump 18, int
 /// indexes, one `-1` terminator per leaf). The retail loaders skip a malformed
 /// lump and continue; the port keeps the same leniency so synthetic maps parse.
 fn parse_sphere_lights(light_lump: &[u8], list_lump: &[u8], leaf_count: usize) -> (Vec<SphereLight>, LeafLights) {
@@ -235,11 +241,11 @@ fn parse_sphere_lights(light_lump: &[u8], list_lump: &[u8], leaf_count: usize) -
             let needs_trace = i32_at(record, 32).ok();
             let spot = i32_at(record, 36).ok();
             let spot_dir = vec_at(record, 40).ok();
-            let spot_param = f32_at(record, 52).ok();
+            let spot_radius = f32_at(record, 52).ok();
             let cap = f32_at(record, 56).ok();
-            let Some((origin, color, intensity, leaf, spot_dir, spot_param, cap)) =
-                origin.zip(color).zip(intensity).zip(leaf).zip(spot_dir).zip(spot_param).zip(cap)
-                    .map(|((((((o, c), i), l), d), p), cap)| (o, c, i, l, d, p, cap))
+            let Some((origin, color, intensity, leaf, spot_dir, spot_radius, cap)) =
+                origin.zip(color).zip(intensity).zip(leaf).zip(spot_dir).zip(spot_radius).zip(cap)
+                    .map(|((((((o, c), i), l), d), r), cap)| (o, c, i, l, d, r, cap))
             else { break };
             let Some(leaf) = usize::try_from(leaf).ok().filter(|&l| l < leaf_count) else { break };
             lights.push(SphereLight {
@@ -250,7 +256,7 @@ fn parse_sphere_lights(light_lump: &[u8], list_lump: &[u8], leaf_count: usize) -
                 needs_trace: needs_trace.is_some_and(|t| t != 0),
                 spot: spot.is_some_and(|s| s != 0),
                 spot_dir,
-                spot_param,
+                spot_radius,
                 cap,
             });
         }
@@ -997,6 +1003,7 @@ mod tests {
             ("wchess2", 439, [24, 46, 13]), ("wforest", 405, [55, 43, 12]),
         ];
         let (mut lights, mut spots, mut traced, mut capped) = (0, 0, 0, 0);
+        let (mut sliding, mut sloped) = (0, 0);
         for (name, count, bounds) in expected {
             let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
             let grid = map.light_grid.as_ref().unwrap_or_else(|| panic!("{name} has no light grid"));
@@ -1010,8 +1017,16 @@ mod tests {
                 traced += usize::from(light.needs_trace);
                 capped += usize::from(light.cap != 0.);
                 if light.spot {
-                    assert!(light.spot_dir.is_finite() && light.spot_param.is_finite(),
+                    assert!(light.spot_dir.is_finite() && light.spot_radius.is_finite(),
                         "{name} spot parameters");
+                    let len = light.spot_dir.length();
+                    assert!((len - 1.).abs() < 1e-3, "{name} spot direction length {len}");
+                    if light.spot_radius < 0. {
+                        sliding += 1;
+                    } else {
+                        assert!((0.13..=1.25).contains(&light.spot_radius), "{name} spot slope");
+                        sloped += 1;
+                    }
                 }
             }
             lights += map.sphere_lights.len();
@@ -1029,6 +1044,7 @@ mod tests {
             }
         }
         assert_eq!((lights, spots, traced, capped), (10_184, 1_442, 74, 2_459));
+        assert_eq!((sliding, sloped), (1_366, 76), "signed spot radius census");
         Ok(())
     }
 }

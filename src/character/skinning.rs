@@ -146,13 +146,15 @@ fn normals(vertices: &mut [Vertex], indices: &[u16]) {
         for i in [a, b, c] { vertices[i].normal += n.extend(0.); }
     }
 }
-/// Retail per-vertex colour on the `betterlighting` path (`0x4a5400`): the cube
-/// sample's face for each axis, weighted by `|normal[axis]|`. Fullbright draws the
+/// Retail per-vertex colour on the `betterlighting` path: the cube sample's face
+/// for each axis, weighted by `|normal[axis]|` (`0x4a5400`), plus the kept dynamic
+/// lights per vertex when the sample has any (`0x4a4fb0`). Fullbright draws the
 /// identity byte, as the flagged path does.
 fn colors(vertices: &mut [Vertex], fullbright: bool, alpha: f32, light: crate::lighting::CubeLight) {
+    let dynamic = light.has_dlights();
     for v in &mut *vertices {
         let n = v.normal.truncate().normalize_or_zero();
-        let rgb = if fullbright { [255; 3] } else { light.shade(n) };
+        let rgb = if fullbright { [255; 3] } else if dynamic { light.shade_vertex(v.position, n) } else { light.shade(n) };
         v.color = [rgb[0], rgb[1], rgb[2], (alpha.clamp(0., 1.) * 255.) as u8];
     }
 }
@@ -747,7 +749,7 @@ mod tests {
                 // identity byte, the flat lean value stays fixed, everything else
                 // shades through the actor's cube sample.
                 let rgb = if p.fullbright {[255;3]} else if p.flat {[217;3]}
-                    else {p.light.shade(v.normal.truncate().normalize_or_zero())};
+                    else {p.light.shade_vertex(v.position,v.normal.truncate().normalize_or_zero())};
                 v.color=[rgb[0],rgb[1],rgb[2],(p.alpha.clamp(0.,1.)*255.) as u8];
             }
         }

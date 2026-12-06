@@ -106,24 +106,98 @@ pub(crate) fn frame_radius(
     (reach * scale * 0.5).max(1.)
 }
 
+/// Retail light constant `K` shared by the point, spot and dynamic-light terms.
+const LIGHT_K: f32 = 30000.;
+/// Dynamic lights one actor sample keeps. Retail keeps up to 32 refdef dlights
+/// (`0x4a5ac0`); the port publishes at most eight model lights (two on the Vita),
+/// so eight slots hold every published light without heap storage.
+const ACTOR_DLIGHTS: usize = 8;
+/// Retail fast inverse square root (`0x421c10`): the `0x5f3759df` estimate and
+/// one Newton step, `y = 1.5*y - 0.5*x*y^3`.
+///
+/// Port guard: callers floor `x` at 1 (one unit of distance). Retail evaluates
+/// these terms in x87 extended precision, where a sample sitting on a light stays
+/// finite; in `f32` it overflows to infinity and the cube renormalization turns
+/// that into NaN. At distances of one unit or more the floor changes nothing.
+fn rsqrt(x: f32) -> f32 {
+    let y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
+    1.5 * y - 0.5 * x * y * y * y
+}
+/// One dynamic light kept for an actor (`0x4a5ac0`), in world space. The retail
+/// entity-local frame is rigid, so world-space dot products and lengths match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActorDlight {
+    position: Vec3,
+    radius: f32,
+    color: Vec3,
+}
+const NO_DLIGHT: ActorDlight = ActorDlight { position: Vec3::ZERO, radius: 0., color: Vec3::ZERO };
+
 /// One sphere-light cube sample for a Sentient actor, six faces in cube-axis
-/// order, each face holding byte-scale colour (`betterlighting` path, 1.9).
+/// order, each face holding byte-scale colour (`betterlighting` path, 1.9), plus
+/// the dynamic lights retail adds per vertex (`0x4a4fb0`) instead of to the cube.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CubeLight {
     faces: [Vec3; 6],
+    dlights: [ActorDlight; ACTOR_DLIGHTS],
+    dlight_count: u8,
 }
 impl CubeLight {
     /// Retail fallback when the map has no sphere lights or no leaf was found:
     /// every face is the identity-light byte and the path ends there.
-    pub(crate) const IDENTITY: Self = Self { faces: [Vec3::splat(255.); 6] };
+    pub(crate) const IDENTITY: Self = Self::from_faces([Vec3::splat(255.); 6]);
+    const fn from_faces(faces: [Vec3; 6]) -> Self {
+        Self { faces, dlights: [NO_DLIGHT; ACTOR_DLIGHTS], dlight_count: 0 }
+    }
     /// Retail per-vertex colour (`0x4a5400`): the sum of `|n[axis]|` times the face
-    /// the axis sign selects, clamped to the byte range.
+    /// the axis sign selects, clamped to the byte range. This is the whole vertex
+    /// function when no dynamic light was kept; `shade_vertex` adds them.
     pub(crate) fn shade(&self, normal: Vec3) -> [u8; 3] {
+        let bytes = self.base(normal);
+        [bytes.x as u8, bytes.y as u8, bytes.z as u8]
+    }
+    /// The truncated, clamped cube sum both retail vertex functions start from.
+    fn base(&self, normal: Vec3) -> Vec3 {
         let mut color = Vec3::ZERO;
         for (axis, n) in normal.to_array().iter().enumerate() {
             color += self.faces[axis * 2 + usize::from(*n < 0.)] * n.abs();
         }
-        let bytes = color.clamp(Vec3::ZERO, Vec3::splat(255.));
+        color.clamp(Vec3::ZERO, Vec3::splat(255.)).trunc()
+    }
+    /// A copy with one extra kept dynamic light, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn with_test_dlight(mut self, position: Vec3, radius: f32, color: Vec3) -> Self {
+        self.dlights[usize::from(self.dlight_count)] = ActorDlight { position, radius, color };
+        self.dlight_count += 1;
+        self
+    }
+    /// Whether retail would pick the dynamic-light vertex function `0x4a4fb0`.
+    pub(crate) fn has_dlights(&self) -> bool {
+        self.dlight_count != 0
+    }
+    /// Retail per-vertex colour with dynamic lights (`0x4a4fb0`): the cube base
+    /// (the overbright multiply is 1 at the retail default), then for each kept
+    /// light with `n.L >= 0` the term `trunc(colour * K * radius * n.L * rsqrt(L.L)^3)`,
+    /// and a channel past 255 renormalizes the colour to 255. `position` and
+    /// `normal` are the world-space vertex and its unit normal.
+    pub(crate) fn shade_vertex(&self, position: Vec3, normal: Vec3) -> [u8; 3] {
+        let mut rgb = self.base(normal);
+        for light in &self.dlights[..usize::from(self.dlight_count)] {
+            let to_light = light.position - position;
+            let nl = normal.dot(to_light);
+            if nl >= 0. {
+                let r = rsqrt(to_light.dot(to_light).max(1.));
+                let v = LIGHT_K * light.radius * nl * (r * r * r);
+                rgb += (light.color * v).trunc();
+            }
+        }
+        // The channels are whole numbers here, so `rgb * 255 / max` lands the
+        // brightest channel on exactly 255 (`rgb * (255 / max)` can give 254.99).
+        let max = rgb.max_element();
+        if max > 255. || rgb.min_element() < 0. {
+            rgb = rgb * 255. / max;
+        }
+        let bytes = rgb.clamp(Vec3::ZERO, Vec3::splat(255.));
         [bytes.x as u8, bytes.y as u8, bytes.z as u8]
     }
     /// The six cube faces in axis order (`+X,-X,+Y,-Y,+Z,-Z`) for cache keys.
@@ -153,18 +227,58 @@ impl CubeLight {
             *face = face.clamp(Vec3::ZERO, Vec3::splat(255.));
         }
     }
-    /// One light's contribution to the six faces: `v = normalize(radius * axis +
-    /// delta)`, `cube[face] += max(0, dot(v, axis)) * intensity * colour`. C1
-    /// `additive` lights never attenuate a face, matching the additive receiver
-    /// blend that only ever adds light.
-    fn accumulate(&mut self, delta: Vec3, radius: f32, intensity: f32, color: Vec3, additive: bool) {
+    /// One point light's contribution to the six faces: `v = normalize(radius *
+    /// axis + delta)`, `cube[face] += max(0, dot(v, axis)) * intensity * colour`.
+    fn accumulate(&mut self, delta: Vec3, radius: f32, intensity: f32, color: Vec3) {
         for (face, axis) in CUBE_AXES.iter().enumerate() {
-            let weight = if additive {
-                1.
-            } else {
-                axis.dot((radius * *axis + delta).normalize_or_zero()).max(0.)
-            };
+            let weight = axis.dot((radius * *axis + delta).normalize_or_zero()).max(0.);
             self.faces[face] += color * (weight * intensity);
+        }
+    }
+    /// Retail spot light into the cube (`0x4a43e0`). `sample` is the actor light
+    /// origin and `entity_radius` its sampling radius. A non-negative spot radius
+    /// is the cone slope; a negative one slides the light toward the sample's beam
+    /// axis by at most `|radius|` and uses slope 1.25. The cone has a 32-unit soft
+    /// edge. Unlike the point branch there is no `abs` and no cap.
+    fn accumulate_spot(&mut self, light: &crate::bsp::SphereLight, sample: Vec3, entity_radius: f32) {
+        let dir = light.spot_dir;
+        let s = light.spot_radius;
+        let (source, slope) = if s >= 0. {
+            (light.origin, s)
+        } else {
+            let p = sample - light.origin;
+            let mut perp = p - p.dot(dir) * dir;
+            let len = perp.length();
+            if len > -s {
+                perp *= -s / len;
+            }
+            (light.origin + perp, 1.25)
+        };
+        let d = source - sample;
+        // One-unit port floor on the denominator, as in `rsqrt`.
+        let intensity = light.intensity * LIGHT_K / d.dot(d).max(1.);
+        if intensity < 1. {
+            return;
+        }
+        let along = -dir.dot(d);
+        if along < -entity_radius {
+            return;
+        }
+        for (face, axis) in CUBE_AXES.iter().enumerate() {
+            let w = -axis.dot(dir);
+            if w < 0. || along < 0. {
+                continue;
+            }
+            let r = (d + along * dir).length();
+            let cone = along * slope;
+            if r > cone {
+                continue;
+            }
+            let edge = if r > cone - 32. { (cone - r) / 32. } else { 1. };
+            let c = w * intensity * edge;
+            if c >= 0. {
+                self.faces[face] += light.color * c;
+            }
         }
     }
 }
@@ -414,7 +528,7 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
     if found == 0 {
         return CubeLight::IDENTITY;
     }
-    let mut cube = CubeLight { faces: [map.ambient_light; 6] };
+    let mut cube = CubeLight::from_faces([map.ambient_light; 6]);
     // Step 4: the sun reaches a face as `suncolor * max(0, dot(sunDir, axis))`.
     if let (Some(color), Some(direction)) = (map.sun_color, map.sun_direction) {
         if sun_visible(&map, origin, direction) {
@@ -425,7 +539,7 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
     }
     // Step 5: static lights from the leaf lists, duplicate-guarded per sample
     // with an exact 1,536-bit bitset covering the 1,532 retail sphere-light cap.
-    // The spot branch (`0x4a43e0`) is not recovered; spot lights use the point form.
+    // A record with the spot flag takes the spot branch (`0x4a43e0`).
     let mut visited = [0u64; 24];
     for leaf in &leaves[..found] {
         for &index in map.leaf_lights.list(*leaf) {
@@ -442,9 +556,20 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
                 visited[word] |= bit;
             }
             let light = &map.sphere_lights[index];
+            // The "needs trace" test is a pure filter, so running it after the
+            // cheap intensity checks (point branch) gives the same cube.
+            if light.spot {
+                if !(light.needs_trace && blocked(&map, light.origin, origin)) {
+                    cube.accumulate_spot(light, origin, radius);
+                }
+                continue;
+            }
+            // Point branch (`0x4a48d0`): negative intensity is negated, and the
+            // falloff uses the retail fast inverse square root (with the port's
+            // one-unit floor, see `rsqrt`).
             let delta = light.origin - origin;
-            let d = delta.length().max(1.);
-            let mut intensity = light.intensity * 30000. / (d * d);
+            let r = rsqrt(delta.dot(delta).max(1.));
+            let mut intensity = light.intensity.abs() * LIGHT_K * (r * r);
             if intensity < 1. {
                 continue;
             }
@@ -454,22 +579,27 @@ pub(crate) fn cube_sample(origin: Vec3, radius: f32) -> CubeLight {
             if light.needs_trace && blocked(&map, light.origin, origin) {
                 continue;
             }
-            cube.accumulate(delta, radius, intensity, light.color, false);
+            cube.accumulate(delta, radius, intensity, light.color);
         }
     }
-    // Step 6: dynamic lights from the published model stream (C1 Light flags:
-    // `onlylightents` lights are models-only and `additive` lights add to every face).
+    cube.finish();
+    // Step 6 (`0x4a5ac0`): dynamic lights stay out of the cube. Retail keeps every
+    // refdef dlight with `|dl - sample| <= dl.radius + entityRadius` and adds it
+    // per vertex (`shade_vertex`). The published model stream is the refdef list;
+    // the C1 `additive` flag has no counterpart on this path.
     LIGHTS.with(|lights| {
-        for published in lights.borrow().models.iter().take(32) {
-            let delta = published.position - origin;
-            let d = delta.length().max(1.);
-            if d <= published.radius {
-                cube.accumulate(delta, radius, published.radius * 30000. / (d * d),
-                    published.color, published.additive);
+        for published in lights.borrow().models.iter() {
+            if usize::from(cube.dlight_count) == ACTOR_DLIGHTS {
+                break;
+            }
+            if (published.position - origin).length() <= published.radius + radius {
+                cube.dlights[usize::from(cube.dlight_count)] = ActorDlight {
+                    position: published.position, radius: published.radius, color: published.color,
+                };
+                cube.dlight_count += 1;
             }
         }
     });
-    cube.finish();
     cube
 }
 
@@ -1104,6 +1234,11 @@ mod retail_actor_lighting_tests {
     /// the given sphere lights in leaf 0. `ambientlight` is absent, so the cube base
     /// is black, which makes every contribution measurable.
     fn synthetic_map(lights: &[(Vec3, Vec3, f32)]) -> Arc<Bsp> {
+        let spots: Vec<_> = lights.iter().map(|&(o, c, i)| (o, c, i, None)).collect();
+        synthetic_spot_map(&spots)
+    }
+    /// As `synthetic_map`, with an optional `(direction, signed radius)` spot per light.
+    fn synthetic_spot_map(lights: &[(Vec3, Vec3, f32, Option<(Vec3, f32)>)]) -> Arc<Bsp> {
         let mut b = vec![0u8; 212];
         b[..4].copy_from_slice(b"FAKK");
         b[4..8].copy_from_slice(&42i32.to_le_bytes());
@@ -1128,14 +1263,16 @@ mod retail_actor_lighting_tests {
         add(13, &[0; 40]);
         add(16, &[10, 20, 30, 100, 50, 200, 64, 64]);
         let mut lump17 = Vec::new();
-        for (origin, color, intensity) in lights {
+        for (origin, color, intensity, spot) in lights {
             lump17.extend(origin.to_array().into_iter().flat_map(f32::to_le_bytes));
             lump17.extend(color.to_array().into_iter().flat_map(f32::to_le_bytes));
             lump17.extend(intensity.to_le_bytes());
             lump17.extend(0i32.to_le_bytes()); // leaf 0
             lump17.extend(0i32.to_le_bytes()); // no trace
-            lump17.extend(0i32.to_le_bytes()); // not a spot
-            lump17.extend([0f32; 4].into_iter().flat_map(f32::to_le_bytes)); // direction and parameter
+            lump17.extend(i32::from(spot.is_some()).to_le_bytes()); // spot flag
+            let (dir, radius) = spot.unwrap_or((Vec3::ZERO, 0.));
+            lump17.extend(dir.to_array().into_iter().flat_map(f32::to_le_bytes)); // offset 40
+            lump17.extend(radius.to_le_bytes()); // offset 52
             lump17.extend(0f32.to_le_bytes()); // no cap
         }
         add(17, &lump17);
@@ -1197,42 +1334,97 @@ mod retail_actor_lighting_tests {
     }
 
     #[test]
-    fn dynamic_c1_flags_reach_both_actor_samplers() {
+    fn retail_rsqrt_matches_the_magic_constant_step() {
+        // One Newton step on the 0x5f3759df estimate: within 0.18 % of 1/sqrt(x).
+        for x in [1e-3_f32, 0.5, 1., 2., 1024., 40000., 1e7] {
+            let exact = 1. / x.sqrt();
+            assert!(((rsqrt(x) - exact) / exact).abs() < 1.8e-3, "rsqrt({x})");
+        }
+        assert_eq!(rsqrt(1024.), 1.5 * f32::from_bits(0x5f37_59df - (1024f32.to_bits() >> 1))
+            - 0.5 * 1024. * f32::from_bits(0x5f37_59df - (1024f32.to_bits() >> 1)).powi(3));
+        assert!(rsqrt(0.).is_finite());
+    }
+
+    #[test]
+    fn spot_lights_follow_the_retail_cone() {
+        let down = vec3(0., 0., -1.);
+        let intensity = 40.;
+        // Slope 1: the cone is as wide as it is deep, with a 32-unit soft edge.
+        install_level(&synthetic_spot_map(&[(vec3(0., 0., 200.), Vec3::ONE, intensity, Some((down, 1.)))]));
+        let face = |cube: CubeLight, axis: usize| cube.faces[axis].x;
+        let centre = cube_sample(Vec3::ZERO, 16.);
+        let expected = intensity * LIGHT_K / (200. * 200.);
+        assert_eq!(face(centre, 4), expected, "+Z face in the beam");
+        // Only faces turned toward the light (`-dot(axis, dir) >= 0`) receive it.
+        for axis in [0, 1, 2, 3, 5] {
+            assert_eq!(face(centre, axis), 0., "face {axis}");
+        }
+        // Inside the soft edge the contribution falls linearly over 32 units.
+        let edge = cube_sample(vec3(190., 0., 0.), 16.);
+        let d = vec3(-190., 0., 200.);
+        let soft = intensity * LIGHT_K / d.dot(d) * ((200. - 190.) / 32.);
+        assert!((face(edge, 4) - soft).abs() < 1e-3, "edge {} vs {soft}", face(edge, 4));
+        // Outside the cone nothing is added, unlike the point form.
+        assert_eq!(face(cube_sample(vec3(210., 0., 0.), 16.), 4), 0.);
+        // Below the light but behind the beam (`along < 0`) is dark too.
+        install_level(&synthetic_spot_map(&[(vec3(0., 0., 200.), Vec3::ONE, intensity, Some((-down, 1.)))]));
+        assert!(cube_sample(Vec3::ZERO, 16.).faces.iter().all(|f| *f == Vec3::ZERO));
+        // A negative radius slides the light toward the sample by at most |s|,
+        // then lights with slope 1.25.
+        install_level(&synthetic_spot_map(&[(vec3(0., 0., 200.), Vec3::ONE, intensity, Some((down, -50.)))]));
+        let slid = cube_sample(vec3(100., 0., 0.), 16.);
+        let d = vec3(50., 0., 200.) - vec3(100., 0., 0.);
+        let expected = intensity * LIGHT_K / d.dot(d);
+        assert!((face(slid, 4) - expected).abs() < 1e-3, "slid {} vs {expected}", face(slid, 4));
+        // At 300 units out the slid light is 250 off-axis: past the 1.25 cone of 250 - 32.
+        let far = cube_sample(vec3(300., 0., 0.), 16.);
+        let d = vec3(50., 0., 200.) - vec3(300., 0., 0.);
+        let expected = intensity * LIGHT_K / d.dot(d) * ((250. - 250.) / 32.);
+        assert_eq!(face(far, 4), expected);
+        clear_level();
+    }
+
+    #[test]
+    fn dynamic_lights_shade_per_vertex_and_leave_the_cube() {
         // One distant static light keeps the cube off the identity path.
         let map = synthetic_map(&[(vec3(2048., 0., 0.), Vec3::splat(1.), 1.)]);
         install_level(&map);
         fixture_lights(vec![]);
         let base = cube_sample(Vec3::ZERO, 16.);
+        assert!(!base.has_dlights());
         let plain = grid_sample(Vec3::ZERO);
-        // A regular `onlylightents` light in the models stream lights the actor
-        // directionally: the face the light sits on gains, the opposite does not.
-        fixture_lights(vec![Light {
-            position: vec3(32., 0., 0.), color: Vec3::splat(0.01), radius: 32.,
-            only_models: true, flare: false, additive: false,
-        }]);
+        let light = |position: Vec3, color: f32, additive: bool| Light {
+            position, color: Vec3::splat(color), radius: 32.,
+            only_models: true, flare: false, additive,
+        };
+        fixture_lights(vec![light(vec3(32., 0., 0.), 0.01, false)]);
         let lit = cube_sample(Vec3::ZERO, 16.);
-        let gain = 0.01 * 32. * 30000. / (32. * 32.);
-        assert!((lit.shade(Vec3::X)[0] as f32 - base.shade(Vec3::X)[0] as f32 - gain).abs() < 0.5);
-        assert_eq!(lit.shade(-Vec3::X), base.shade(-Vec3::X));
-        // The grid path takes the same light as `directed += colour * radius * 30000 / d^2`.
-        let lit_grid = grid_sample(Vec3::ZERO);
-        assert_eq!(lit_grid.directed, plain.directed + Vec3::splat(gain));
-        // A light beyond its radius reaches neither sampler.
-        fixture_lights(vec![Light {
-            position: vec3(64., 0., 0.), color: Vec3::splat(0.01), radius: 32.,
-            only_models: true, flare: false, additive: false,
-        }]);
-        assert_eq!(grid_sample(Vec3::ZERO).directed, plain.directed);
-        assert_eq!(cube_sample(Vec3::ZERO, 16.).shade(Vec3::X), base.shade(Vec3::X));
-        // An additive light never attenuates a face: every face gains equally.
-        fixture_lights(vec![Light {
-            position: vec3(0., 32., 0.), color: Vec3::splat(0.01), radius: 32.,
-            only_models: true, flare: false, additive: true,
-        }]);
-        let additive = cube_sample(Vec3::ZERO, 16.);
+        // 0x4a5ac0 selects the light; the cube faces do not change.
+        assert!(lit.has_dlights());
+        assert_eq!(lit.faces, base.faces);
+        assert_eq!(lit.shade(Vec3::X), base.shade(Vec3::X));
+        // 0x4a4fb0: `trunc(colour * K * radius * n.L * rsqrt(L.L)^3)` per vertex.
+        let r = rsqrt(1024.);
+        let gain = (0.01 * (LIGHT_K * 32. * 32. * (r * r * r))).trunc();
         let before = base.shade(Vec3::X)[0] as f32;
-        assert!((additive.shade(Vec3::X)[0] as f32 - before - gain).abs() < 0.5);
-        assert_eq!(additive.shade(-Vec3::X)[0] as f32, additive.shade(Vec3::Z)[0] as f32);
+        assert_eq!(lit.shade_vertex(Vec3::ZERO, Vec3::X)[0] as f32, before + gain);
+        // A vertex facing away (`n.L < 0`) keeps the cube colour.
+        assert_eq!(lit.shade_vertex(Vec3::ZERO, -Vec3::X), base.shade(-Vec3::X));
+        // The grid path is unchanged: `directed += colour * radius * 30000 / d^2`.
+        let lit_grid = grid_sample(Vec3::ZERO);
+        assert_eq!(lit_grid.directed, plain.directed + Vec3::splat(0.01 * 32. * 30000. / (32. * 32.)));
+        // Selection gate: `|dl - sample| <= radius + entityRadius`.
+        fixture_lights(vec![light(vec3(64., 0., 0.), 0.01, false)]);
+        assert!(!cube_sample(Vec3::ZERO, 16.).has_dlights());
+        assert!(cube_sample(Vec3::ZERO, 40.).has_dlights());
+        // The C1 additive flag has no counterpart on this path.
+        fixture_lights(vec![light(vec3(32., 0., 0.), 0.01, true)]);
+        assert_eq!(cube_sample(Vec3::ZERO, 16.), lit);
+        // A channel past 255 renormalizes the colour to 255.
+        fixture_lights(vec![Light { color: vec3(1., 0.5, 0.), ..light(vec3(32., 0., 0.), 0., false) }]);
+        let hot = cube_sample(Vec3::ZERO, 16.).shade_vertex(Vec3::ZERO, Vec3::X);
+        assert_eq!(hot[0], 255);
+        assert!(hot[1] > 100 && hot[1] < 200 && hot[2] < hot[1], "renormalized {hot:?}");
         fixture_lights(vec![]);
         clear_level();
     }
@@ -1332,14 +1524,21 @@ mod retail_actor_lighting_tests {
                 cube_sample(light.origin, 16.);
                 grid_sample(light.origin);
             }
+            // Two published dynamic lights, as the Vita selection keeps.
+            let near = map.sphere_lights[0].origin;
+            fixture_lights(vec![Light::client(near, Vec3::ONE, 300.), Light::client(near + Vec3::X * 40., Vec3::X, 200.)]);
             let scope = crate::kernel_alloc::Scope::begin();
+            let mut sum = 0u32;
             for light in map.sphere_lights.iter().take(64) {
                 cube_sample(light.origin, 16.);
-                cube_sample(light.origin + Vec3::Z * 33., 24.);
+                let cube = cube_sample(light.origin + Vec3::Z * 33., 24.);
+                sum += u32::from(cube.shade_vertex(light.origin, Vec3::Z)[0]);
                 grid_sample(light.origin);
             }
+            std::hint::black_box(sum);
             let allocations = scope.finish();
             assert_eq!(allocations, 0, "{name} steady-state sampler allocations");
+            fixture_lights(vec![]);
             clear_level();
         }
         clear_level();
