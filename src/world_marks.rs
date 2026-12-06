@@ -29,13 +29,14 @@ const MAX_FACES: usize = 4;
 const MAX_CLIPS: usize = 12;
 /// Clip scratch: room for every face plus as many replaced ones.
 const CLIP_SCRATCH: usize = 2 * MAX_FACES * MAX_CLIPS;
-/// Fan vertices of a clipped fragment (`decals::MAX_VERTICES`).
-const FRAGMENT_VERTICES: usize = 8;
-/// Seconds a mark lives. Retail `MARK_TOTAL_TIME` is 10 s (Quake III base); Alice's own
-/// value is not recovered.
+/// Fan vertices of a clipped fragment.
+const FRAGMENT_VERTICES: usize = crate::decals::MAX_VERTICES;
+/// Seconds a mark lives: `CG_AddMarks` (`0x3001e540`) frees a mark 10,000 ms after its
+/// start and fades its alpha byte over the last 1,000 ms (`decals::Decal::alpha_byte`).
 pub(crate) const LIFE: f32 = 10.;
-/// Images a contact may name, loaded once with the scene art.
-pub(crate) const IMAGES: [&str; 1] = ["card_impact_decal"];
+/// Images a contact may name, loaded once with the scene art: the four stock projectile
+/// `impactmarkshader` values (G0.3 4.5). Each draws with its material's first-stage blend.
+pub(crate) const IMAGES: [&str; 4] = ["card_impact_decal", "markShadow", "boojum_impact_decal", "acid_splat_decal"];
 /// Pending impacts kept between drains; older ones drop first. Headless runs never drain.
 pub(crate) const PENDING: usize = 32;
 
@@ -46,6 +47,9 @@ pub(crate) struct Mark {
     pub normal: Vec3,
     pub radius: f32,
     pub image: &'static str,
+    /// Roll about the normal in degrees (`impactmarkorientation`); 0 takes the retail
+    /// `vectoangles` basis.
+    pub orientation: f32,
 }
 
 /// Bounded queue for impacts produced by the simulation before the renderer drains them.
@@ -55,7 +59,7 @@ pub(crate) fn queue(pending: &mut Vec<Mark>, mark: Mark) {
 }
 
 thread_local! {
-    static ART: std::cell::RefCell<Vec<(&'static str, Texture2D)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ART: std::cell::RefCell<Vec<(&'static str, Texture2D, crate::materials::Blend)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Load the mark images with the scene art. A missing image leaves its marks undrawn.
@@ -77,13 +81,19 @@ pub(crate) fn load_art(assets: &mut crate::assets::Assets) -> anyhow::Result<()>
         };
         let texture = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
         texture.set_filter(FilterMode::Linear);
-        loaded.push((name, texture));
+        loaded.push((name, texture, blend(specs.get(&name.to_ascii_lowercase()))));
     }
     ART.with(|art| *art.borrow_mut() = loaded);
     Ok(())
 }
-fn texture(name: &str) -> Option<Texture2D> {
-    ART.with(|art| art.borrow().iter().find(|(n, _)| *n == name).map(|(_, t)| t.clone()))
+/// The draw blend of a mark shader: its first stage's `blendFunc`, alpha blend without a
+/// script. `markShadow` is `GL_ZERO GL_ONE_MINUS_SRC_COLOR`, `acid_splat_decal`
+/// `GL_DST_COLOR GL_ZERO`; the card and boojum decals blend by alpha.
+fn blend(spec: Option<&crate::texture::MaterialSpec>) -> crate::materials::Blend {
+    spec.and_then(|s| s.stages.first()).map_or(crate::materials::Blend::Alpha, |stage| stage.blend)
+}
+fn art(name: &str) -> Option<(Texture2D, crate::materials::Blend)> {
+    ART.with(|art| art.borrow().iter().find(|(n, ..)| *n == name).map(|(_, t, b)| (t.clone(), *b)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,8 +249,8 @@ impl WorldMarks {
             *slot = Face { normal: *normal, point: *centre, no_mark: *no_mark, clips: &self.clips[clips.clone()] };
         }
         self.pool.spawn_from_contact(&Contact {
-            point, faces: &faces[..self.faces.len()], radius, color: [1.; 3], alpha: 1., life: LIFE,
-            image: mark.image, actor: false,
+            point, normal, orientation: mark.orientation, faces: &faces[..self.faces.len()], radius,
+            color: [1.; 3], alpha: 1., life: LIFE, image: mark.image, actor: false,
         })
     }
 
@@ -250,7 +260,7 @@ impl WorldMarks {
         self.indices.clear();
         let mut drawn = 0;
         for decal in self.pool.active().filter(|d| d.image() == image) {
-            let alpha = (decal.alpha() * 255.) as u8;
+            let alpha = decal.alpha_byte();
             if alpha == 0 { continue; }
             let base = self.vertices.len() as u16;
             let color = decal.color.map(|c| (c.clamp(0., 1.) * 255.) as u8);
@@ -266,8 +276,8 @@ impl WorldMarks {
         drawn
     }
 
-    /// Draw every live mark: alpha blended, depth tested, no depth write, one merged
-    /// draw per mark image.
+    /// Draw every live mark with its shader's blend, depth tested, no depth write, one
+    /// merged draw per mark image.
     pub(crate) fn draw(&mut self) {
         if self.pool.is_empty() { return; }
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) { return; }
@@ -275,14 +285,13 @@ impl WorldMarks {
         for (group, image) in IMAGES.into_iter().enumerate() {
             let drawn = self.build(image);
             if drawn == 0 { continue; }
-            let Some(texture) = texture(image) else { continue };
+            let Some((texture, blend)) = art(image) else { continue };
             crate::sim_maps::count("world_mark_fragments", drawn as u64);
-            self.submit(group, texture);
+            self.submit(group, texture, blend);
         }
     }
 
-    fn submit(&mut self, group: usize, texture: Texture2D) {
-        let blend = crate::materials::Blend::Alpha;
+    fn submit(&mut self, group: usize, texture: Texture2D, blend: crate::materials::Blend) {
         #[cfg(feature = "vita_renderer")]
         if crate::render_fx::retained_active() {
             use crate::render_fx::prepared::Geometry;
@@ -329,7 +338,7 @@ mod tests {
         for b in brushes { m.surfaces.push(b.iter().copied()); }
         m
     }
-    fn mark(point: Vec3, normal: Vec3) -> Mark { Mark { point, normal, radius: 12., image: IMAGES[0] } }
+    fn mark(point: Vec3, normal: Vec3) -> Mark { Mark { point, normal, radius: 12., image: IMAGES[0], orientation: 0. } }
 
     #[test]
     fn a_wall_mark_lies_on_the_hit_face_and_stops_at_its_edge() {
@@ -381,7 +390,7 @@ mod tests {
         assert_eq!(m.spawn(&Mark { radius: 0., ..mark(vec3(8., 0., 64.), Vec3::X) }), 0);
         // Actor hits never queue a mark; the pool refuses an actor contact as well.
         let faces = [Face { normal: Vec3::X, point: Vec3::ZERO, no_mark: false, clips: &[] }];
-        assert_eq!(m.pool.spawn_from_contact(&Contact { point: Vec3::X, faces: &faces, radius: 12., color: [1.; 3],
+        assert_eq!(m.pool.spawn_from_contact(&Contact { point: Vec3::X, normal: Vec3::X, orientation: 0., faces: &faces, radius: 12., color: [1.; 3],
             alpha: 1., life: LIFE, image: IMAGES[0], actor: true }), 0);
     }
 
@@ -396,6 +405,9 @@ mod tests {
         assert!(pending.is_empty());
         assert_eq!(m.build(IMAGES[0]), PENDING);
         m.update(LIFE / 2.);
+        m.build(IMAGES[0]);
+        assert_eq!(m.vertices[0].color[3], 255, "full strength until the last second");
+        m.update(LIFE / 2. - 0.5);
         m.build(IMAGES[0]);
         assert_eq!(m.vertices[0].color[3], 127);
         m.update(LIFE);
@@ -442,7 +454,7 @@ mod tests {
             let mut m = WorldMarks::new();
             m.bind(&map);
             assert!(!m.surfaces.brushes.is_empty());
-            assert!(m.spawn(&Mark { point, normal: hit.normal, radius: 12., image: IMAGES[0] }) >= 1, "{name}");
+            assert!(m.spawn(&Mark { point, normal: hit.normal, radius: 12., image: IMAGES[0], orientation: 0. }) >= 1, "{name}");
             let d = m.pool.active().next().unwrap();
             assert!(d.normal.dot(hit.normal) >= FACING, "{name}");
             // The same visit keeps its marks; a new visit (another Arc) clears them.

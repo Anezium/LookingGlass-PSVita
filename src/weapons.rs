@@ -1577,11 +1577,25 @@ fn append_swing(vertices: &mut Vec<Vertex>, trail: &[Trail], electric: bool) {
         }
     }
 }
-/// Retail `impactmarkshader` / `impactmarkradius` of the port's projectile models
-/// (`w_playingcard.tik`: `card_impact_decal`, 12). The thrown blade and the croquet ball
-/// declare no mark.
+/// Projectile model, its TIKI, and that TIKI's `impactmarkshader` and `impactmarkradius`.
+/// Every stock projectile TIKI sets `impactmarkorientation random`; none sets a mark
+/// colour, so the `Decal` keeps white. `projectile_marks_match_the_stock_tikis` reads the
+/// TIKIs and fails on any drift. The card variants (`prj_cardmirv`, `prj_carddrunk`)
+/// share the card's mark.
+const PROJECTILE_MARKS: [(usize, &str, &str, f32); 3] = [
+    (0, "prj_knife", "markShadow", 8.),
+    (10, "w_playingcard", "card_impact_decal", 12.),
+    (11, "croquetball", "markShadow", 48.),
+];
 fn projectile_mark(model: usize) -> Option<(&'static str, f32)> {
-    (model == 10).then_some(("card_impact_decal", 12.))
+    PROJECTILE_MARKS.iter().find(|m| m.0 == model).map(|m| (m.2, m.3))
+}
+/// The `random` mark roll of the fgame `Decal` (`0x1005ea10`): `(rand & 0x7fff) / 32767 * 360`
+/// degrees. The port draws `rand` from one MSVC LCG step seeded by the impact count, so a
+/// replayed run marks the same way.
+fn random_mark_roll(impact: u32) -> f32 {
+    let r = (impact.wrapping_mul(214_013).wrapping_add(2_531_011) >> 16) & 0x7fff;
+    r as f32 / 32_767. * 360.
 }
 fn projectile_impact_sound(model: usize, flesh: bool) -> &'static str {
     match (model, flesh) {
@@ -2597,6 +2611,7 @@ impl Visuals {
                 if let Some((image, radius)) = projectile_mark(impact.model) {
                     crate::world_marks::queue(&mut self.marks, crate::world_marks::Mark {
                         point: impact.position, normal: impact.normal, radius, image,
+                        orientation: random_mark_roll(self.impacts as u32),
                     });
                 }
             }
@@ -3395,6 +3410,36 @@ pub(crate) fn test_actions_with_bones(bones: usize) -> Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projectile_marks_match_the_stock_tikis() -> Result<()> {
+        // The roll covers [0, 360] and never repeats on consecutive impacts.
+        let rolls: Vec<f32> = (0..64).map(random_mark_roll).collect();
+        assert!(rolls.iter().all(|r| (0. ..=360.).contains(r)));
+        assert!(rolls.windows(2).all(|w| w[0] != w[1]));
+        assert_eq!(projectile_mark(10), Some(("card_impact_decal", 12.)));
+        assert_eq!(projectile_mark(5), None);
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let field = |text: &str, key: &str| -> Option<String> {
+            text.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next()? == key).then(|| w.next().map(str::to_owned)).flatten()
+            })
+        };
+        for (_, tiki, shader, radius) in PROJECTILE_MARKS {
+            let text = String::from_utf8_lossy(&assets.read(&format!("models/{tiki}.tik"))?).into_owned();
+            assert_eq!(field(&text, "impactmarkshader").as_deref(), Some(shader), "{tiki}");
+            assert_eq!(field(&text, "impactmarkradius").and_then(|r| r.parse::<f32>().ok()), Some(radius), "{tiki}");
+            assert_eq!(field(&text, "impactmarkorientation").as_deref(), Some("random"), "{tiki}");
+            assert!(crate::world_marks::IMAGES.contains(&shader), "{shader} has no mark art slot");
+        }
+        for tiki in ["prj_cardmirv", "prj_carddrunk", "croquetball-toss"] {
+            let text = String::from_utf8_lossy(&assets.read(&format!("models/{tiki}.tik"))?).into_owned();
+            let shader = field(&text, "impactmarkshader").unwrap();
+            assert!(crate::world_marks::IMAGES.contains(&shader.as_str()), "{tiki}");
+        }
+        Ok(())
+    }
     fn funded(
         a: &mut Actions,
         s: &mut crate::inventory::Stats,

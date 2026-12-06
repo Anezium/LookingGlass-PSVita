@@ -11,11 +11,22 @@ pub const HOST_MARK_CAPACITY: usize = 256;
 /// Retail default capacity of the mark pool, Vita side.
 pub const VITA_MARK_CAPACITY: usize = 64;
 /// The world-unit offset along the face normal that keeps a mark out of the
-/// surface it lies on.
+/// surface it lies on. Port choice: retail adds no offset and relies on the
+/// shader's `polygonOffset`, which the port's mark draw does not apply.
 pub const MARK_SURFACE_OFFSET: f32 = 0.25;
-/// A clipped fragment never needs more vertices than a quad grown by the
-/// bounding planes of its face and one neighbouring face.
-const MAX_VERTICES: usize = 8;
+/// Vertices per clipped fragment, the retail `CG_ImpactMark` limit.
+pub(crate) const MAX_VERTICES: usize = 10;
+/// Seconds of linear fade at the end of a mark's life (`CG_AddMarks`
+/// `0x3001e540`: full strength until 1,000 ms remain).
+pub const MARK_FADE_TIME: f32 = 1.;
+/// Half depth of the projection slab: `CG_ImpactMark` projects along
+/// `dir * -32`, and the Q3 `R_MarkFragments` it calls keeps fragments within
+/// 32 units of the mark plane on either side.
+const MARK_DEPTH: f32 = 32.;
+/// Smallest `dir . face normal` a face may have to take a fragment. Q3
+/// `R_MarkFragments` skips a planar face when `normal . projectionDir > -0.5`.
+/// The FAKK renderer function was not decompiled; this assumes it kept the Q3 test.
+const MARK_MIN_FACING: f32 = 0.5;
 
 /// The platform default capacity.
 pub const fn mark_capacity() -> usize {
@@ -46,13 +57,18 @@ pub struct Face<'a> {
 pub struct Contact<'a> {
     /// World impact point.
     pub point: Vec3,
+    /// Impact direction (the hit surface normal) the mark is projected along.
+    pub normal: Vec3,
+    /// Mark rotation about `normal` in degrees; zero takes the retail
+    /// `vectoangles` basis instead of the rotated one.
+    pub orientation: f32,
     /// Faces the mark can lie on; the first is the impacted face.
     pub faces: &'a [Face<'a>],
     /// Mark radius in world units.
     pub radius: f32,
     /// Mark colour tint.
     pub color: [f32; 3],
-    /// Straight alpha at birth; the fragment fades over its lifetime.
+    /// Straight alpha at birth, held until the last second of life.
     pub alpha: f32,
     /// Lifetime in seconds.
     pub life: f32,
@@ -97,12 +113,23 @@ impl Decal {
     pub fn remaining(&self) -> f32 {
         (self.life - self.age).max(0.)
     }
-    /// Straight alpha faded linearly over the fragment's lifetime.
-    pub fn alpha(&self) -> f32 {
-        if self.life <= 0. {
-            return 0.;
+    /// The retail alpha byte (`CG_AddMarks`, alpha fade): the birth alpha until
+    /// one second remains, then `remaining_ms * 255 / 1000` in whole bytes.
+    pub fn alpha_byte(&self) -> u8 {
+        let remaining = self.life - self.age;
+        if !(remaining > 0.) {
+            return 0;
         }
-        (self.alpha * (1. - self.age / self.life)).clamp(0., 1.)
+        if remaining >= MARK_FADE_TIME {
+            return (self.alpha.clamp(0., 1.) * 255.).round() as u8;
+        }
+        let ms = (remaining * 1000.) as u32;
+        (ms * 255 / 1000).min(255) as u8
+    }
+    /// `alpha_byte` as a straight alpha.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn alpha(&self) -> f32 {
+        f32::from(self.alpha_byte()) / 255.
     }
     fn alive(&self) -> bool {
         self.age < self.life
@@ -264,12 +291,13 @@ impl DecalPool {
         {
             return 0;
         }
+        let Some(axes) = mark_axes(contact.normal, contact.orientation) else { return 0 };
         let mut stored = 0;
         for face in contact.faces {
             if face.no_mark {
                 continue;
             }
-            let Some(fragment) = clip_fragment(contact, face) else { continue };
+            let Some(fragment) = clip_fragment(contact, face, axes) else { continue };
             let index = if self.free != NONE {
                 let idx = self.free;
                 self.free = self.entries[idx].next;
@@ -316,10 +344,98 @@ struct Fragment {
     vertex_count: u8,
 }
 
-/// Project the contact's decal quad onto one face and clip it against that
-/// face's bounding planes. The fragment is offset along the face normal so it
-/// never z-fights with the surface it lies on.
-fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
+/// Sutherland-Hodgman against one keep-side plane `n . p + d >= 0`. The convex
+/// polygon grows by at most one vertex per cut; `None` when it would overflow
+/// `MAX_VERTICES` or fall below a triangle.
+fn clip_polygon(polygon: &mut [Vec3; MAX_VERTICES], count: usize, n: Vec3, d: f32) -> Option<usize> {
+    let inside = |p: Vec3| n.dot(p) + d >= 0.;
+    let mut next = [Vec3::ZERO; MAX_VERTICES];
+    let mut next_count = 0;
+    let mut push = |p: Vec3| {
+        if next_count >= MAX_VERTICES {
+            return false;
+        }
+        next[next_count] = p;
+        next_count += 1;
+        true
+    };
+    for i in 0..count {
+        let current = polygon[i];
+        let previous = polygon[(i + count - 1) % count];
+        if inside(current) != inside(previous) {
+            let edge = current - previous;
+            let denominator = n.dot(edge);
+            if denominator.abs() > 1e-8 && !push(previous + edge * (-(n.dot(previous) + d) / denominator)) {
+                return None;
+            }
+        }
+        if inside(current) && !push(current) {
+            return None;
+        }
+    }
+    if next_count < 3 {
+        return None;
+    }
+    *polygon = next;
+    Some(next_count)
+}
+/// Q3 `PerpendicularVector`: the unit axis of `src`'s smallest component,
+/// projected onto the plane normal to `src`.
+fn perpendicular(src: Vec3) -> Vec3 {
+    let mut pos = 0;
+    let mut min = 1_f32;
+    for i in 0..3 {
+        if src[i].abs() < min {
+            pos = i;
+            min = src[i].abs();
+        }
+    }
+    let mut temp = Vec3::ZERO;
+    temp[pos] = 1.;
+    (temp - src * (temp.dot(src) / src.dot(src))).normalize_or_zero()
+}
+/// Q3 `vectoangles`, degrees in `[0, 360)`: (pitch, yaw).
+fn vectoangles(v: Vec3) -> (f32, f32) {
+    if v.x == 0. && v.y == 0. {
+        return (if v.z > 0. { -90. } else { -270. }, 0.);
+    }
+    let mut yaw = v.y.atan2(v.x).to_degrees();
+    if yaw < 0. {
+        yaw += 360.;
+    }
+    let mut pitch = v.z.atan2(v.x.hypot(v.y)).to_degrees();
+    if pitch < 0. {
+        pitch += 360.;
+    }
+    (-pitch, yaw)
+}
+/// `CG_ImpactMark` axes 1 and 2 (`0x3001e030`). Orientation zero takes
+/// `AnglesToAxis(vectoangles(-dir.x, -dir.y, dir.z))` with axis 2 negated;
+/// otherwise axis 1 is `PerpendicularVector(dir)` turned `orientation`
+/// degrees about `dir` and axis 2 is `dir x axis1`.
+fn mark_axes(dir: Vec3, orientation: f32) -> Option<(Vec3, Vec3)> {
+    let dir = dir.try_normalize()?;
+    if !orientation.is_finite() {
+        return None;
+    }
+    if orientation == 0. {
+        let (pitch, yaw) = vectoangles(vec3(-dir.x, -dir.y, dir.z));
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let (sy, cy) = yaw.to_radians().sin_cos();
+        // AnglesToAxis: axis 1 is minus the Q3 right vector, axis 2 is up.
+        Some((vec3(-sy, cy, 0.), -vec3(sp * cy, sp * sy, cp)))
+    } else {
+        let axis1 = Quat::from_axis_angle(dir, orientation.to_radians()) * perpendicular(dir);
+        Some((axis1, dir.cross(axis1)))
+    }
+}
+
+/// Project the mark box (`origin -/+ axis1 * r -/+ axis2 * r`) along the impact
+/// direction onto one face and clip it against that face's bounding planes.
+/// Texture coordinates come from the mark axes around the impact origin, so a
+/// mark across an inside corner stays continuous. The fragment is offset along
+/// the face normal so it never z-fights with the surface it lies on.
+fn clip_fragment(contact: &Contact, face: &Face, (axis1, axis2): (Vec3, Vec3)) -> Option<Fragment> {
     let normal = face.normal.normalize_or_zero();
     if normal.length_squared() < 0.5 {
         return None;
@@ -328,71 +444,35 @@ fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
     if !signed_dist.is_finite() || signed_dist.abs() > contact.radius {
         return None;
     }
-    // Centre: the impact projected onto this face's plane.
-    let center = contact.point - normal * signed_dist;
-    // The quad's axes lie in the face plane; winding is CCW about +normal.
-    let right = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-    let up = normal.cross(right);
+    let dir = contact.normal.normalize_or_zero();
+    let along = dir.dot(normal);
+    if !(along >= MARK_MIN_FACING) {
+        return None;
+    }
     let radius = contact.radius;
+    let onto_face = |p: Vec3| p - dir * ((p - face.point).dot(normal) / along);
     let mut polygon = [Vec3::ZERO; MAX_VERTICES];
     polygon[..4].copy_from_slice(&[
-        center - right * radius - up * radius,
-        center + right * radius - up * radius,
-        center + right * radius + up * radius,
-        center - right * radius + up * radius,
+        onto_face(contact.point - axis1 * radius - axis2 * radius),
+        onto_face(contact.point + axis1 * radius - axis2 * radius),
+        onto_face(contact.point + axis1 * radius + axis2 * radius),
+        onto_face(contact.point - axis1 * radius + axis2 * radius),
     ]);
+    // Wind counter-clockwise about the face normal.
+    if (polygon[1] - polygon[0]).cross(polygon[2] - polygon[1]).dot(normal) < 0. {
+        polygon[..4].reverse();
+    }
     let mut count = 4;
-    for &(raw_normal, raw_distance) in face.clips {
+    // The projection slab: retail keeps fragments within `MARK_DEPTH` of the
+    // mark plane on either side, along the impact direction.
+    let depth = contact.point.dot(dir);
+    let slab = [(dir, MARK_DEPTH - depth), (-dir, MARK_DEPTH + depth)];
+    for &(raw_normal, raw_distance) in slab.iter().chain(face.clips) {
         let len = raw_normal.length();
         if !len.is_finite() || len < 1e-6 {
             continue;
         }
-        let plane_normal = raw_normal / len;
-        let distance = raw_distance / len;
-        // Sutherland-Hodgman against one keep-side plane; the convex polygon
-        // grows by at most one vertex per cut.
-        let mut next = [Vec3::ZERO; MAX_VERTICES];
-        let mut next_count = 0;
-        for i in 0..count {
-            let current = polygon[i];
-            let previous = polygon[(i + count - 1) % count];
-            let inside = |p: Vec3| plane_normal.dot(p) + distance >= 0.;
-            if inside(current) {
-                if !inside(previous) {
-                    let edge = current - previous;
-                    let denominator = plane_normal.dot(edge);
-                    if denominator.abs() > 1e-8 {
-                        let t = -(plane_normal.dot(previous) + distance) / denominator;
-                        if next_count >= MAX_VERTICES {
-                            return None;
-                        }
-                        next[next_count] = previous + edge * t;
-                        next_count += 1;
-                    }
-                }
-                if next_count >= MAX_VERTICES {
-                    return None;
-                }
-                next[next_count] = current;
-                next_count += 1;
-            } else if inside(previous) {
-                let edge = current - previous;
-                let denominator = plane_normal.dot(edge);
-                if denominator.abs() > 1e-8 {
-                    let t = -(plane_normal.dot(previous) + distance) / denominator;
-                    if next_count >= MAX_VERTICES {
-                        return None;
-                    }
-                    next[next_count] = previous + edge * t;
-                    next_count += 1;
-                }
-            }
-        }
-        if next_count < 3 {
-            return None;
-        }
-        polygon = next;
-        count = next_count;
+        count = clip_polygon(&mut polygon, count, raw_normal / len, raw_distance / len)?;
     }
     if count < 3 {
         return None;
@@ -403,8 +483,8 @@ fn clip_fragment(contact: &Contact, face: &Face) -> Option<Fragment> {
     for (i, vertex) in polygon[..count].iter().enumerate() {
         vertices[i] = *vertex + normal * MARK_SURFACE_OFFSET;
         uvs[i] = vec2(
-            0.5 + (*vertex - center).dot(right) / (2. * radius),
-            0.5 + (*vertex - center).dot(up) / (2. * radius),
+            0.5 + (*vertex - contact.point).dot(axis1) * 0.5 / radius,
+            0.5 + (*vertex - contact.point).dot(axis2) * 0.5 / radius,
         );
     }
     Some(Fragment { vertices, uvs, vertex_count: count as u8 })
@@ -422,6 +502,8 @@ mod tests {
     fn contact_with<'a>(faces: &'a [Face<'a>]) -> Contact<'a> {
         Contact {
             point: vec3(0., 0., 64.),
+            normal: Vec3::X,
+            orientation: 0.,
             faces,
             radius: 8.,
             color: [0.5, 0.1, 0.1],
@@ -443,7 +525,8 @@ mod tests {
         let d = pool.active().next().unwrap();
         assert_eq!(d.vertices().len(), 4);
         assert_eq!(d.image(), "blood");
-        assert!((d.alpha() - 0.9).abs() < 1e-6);
+        // Retail colour bytes: round(0.9 * 255).
+        assert_eq!(d.alpha_byte(), 230);
         // The fragment lies on the wall plane, offset along its normal.
         for v in d.vertices() {
             assert!((v.x - MARK_SURFACE_OFFSET).abs() < 1e-5, "offset off the face");
@@ -458,14 +541,15 @@ mod tests {
     fn corner_contact_spans_two_faces_clipped_at_the_shared_edge() {
         let mut pool = pool();
         // Wall x = 0 facing +X (keep y >= 0 towards the corner) and wall
-        // y = 0 facing +Y (keep x >= 0): a mark near the shared edge shows on
-        // both faces, each fragment cut at the edge.
+        // y = 0 facing +Y (keep x >= 0): a mark shot into the corner shows on
+        // both faces, each fragment cut at the edge, with one texture basis.
         let faces = [
             Face { normal: Vec3::X, point: Vec3::ZERO, no_mark: false, clips: &[(Vec3::Y, 0.)] },
             Face { normal: Vec3::Y, point: Vec3::ZERO, no_mark: false, clips: &[(Vec3::X, 0.)] },
         ];
         let mut contact = contact_with(&faces);
         contact.point = vec3(0., 4., 32.);
+        contact.normal = vec3(1., 1., 0.).normalize();
         assert_eq!(pool.spawn_from_contact(&contact), 2);
         let fragments: Vec<_> = pool.active().collect();
         assert_eq!(fragments.len(), 2);
@@ -515,10 +599,77 @@ mod tests {
             assert!((fan_area2 * 0.5 - expected_area).abs() < 1e-2,
                 "expected area {expected_area}, got {} (sum {area2})", fan_area2 * 0.5);
         };
-        // Wall X: contact y=4, r=8 clipped to y>=0 -> y in [0, 12], z in [24, 40] -> 12 * 16 = 192.
-        check_convex(on_wall_x[0], 192.);
-        // Wall Y: contact x=0, r=8 clipped to x>=0 -> x in [0, 8], z in [24, 40] -> 8 * 16 = 128.
-        check_convex(on_wall_y[0], 128.);
+        // Orientation 0 at dir (1, 1, 0)/sqrt 2 gives axis 1 = (1, -1, 0)/sqrt 2
+        // and axis 2 = -Z. Wall X: |y - 4| <= 8 sqrt 2 clipped to y >= 0, z in
+        // [24, 40]. Wall Y: |x + 4| <= 8 sqrt 2 clipped to x >= 0.
+        let half = 8. * 2_f32.sqrt();
+        check_convex(on_wall_x[0], (4. + half) * 16.);
+        check_convex(on_wall_y[0], (half - 4.) * 16.);
+        // One basis for the whole mark: both fragments share the texture
+        // coordinates along the shared edge.
+        let edge_uvs = |d: &Decal| -> Vec<(i32, Vec2)> {
+            let mut out: Vec<_> = d
+                .vertices()
+                .iter()
+                .zip(d.uvs())
+                .filter(|(v, _)| v.x.max(v.y) < MARK_SURFACE_OFFSET + 1e-4)
+                .map(|(v, uv)| (v.z.round() as i32, *uv))
+                .collect();
+            out.sort_by_key(|(z, _)| *z);
+            out
+        };
+        let (a, b) = (edge_uvs(on_wall_x[0]), edge_uvs(on_wall_y[0]));
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        for ((za, ua), (zb, ub)) in a.iter().zip(&b) {
+            assert_eq!(za, zb);
+            assert!((*ua - *ub).length() < 1e-4, "texture restarts at the corner: {ua} vs {ub}");
+        }
+    }
+
+    #[test]
+    fn faces_turned_away_from_the_projection_take_no_fragment() {
+        let mut pool = pool();
+        // Wall Y is parallel to the impact direction X.
+        let faces = [
+            wall(),
+            Face { normal: Vec3::Y, point: Vec3::ZERO, no_mark: false, clips: &[] },
+        ];
+        let mut contact = contact_with(&faces);
+        contact.point = vec3(0., 4., 64.);
+        assert_eq!(pool.spawn_from_contact(&contact), 1);
+        assert!(pool.active().all(|d| d.normal == Vec3::X));
+    }
+
+    #[test]
+    fn retail_mark_axes_and_orientation() {
+        // Orientation 0 on a wall facing +X: vectoangles(-1, 0, 0) is yaw 180,
+        // so axis 1 is -Y and axis 2 is -Z.
+        let (a1, a2) = mark_axes(Vec3::X, 0.).unwrap();
+        assert!((a1 - Vec3::NEG_Y).length() < 1e-6, "{a1}");
+        assert!((a2 - Vec3::NEG_Z).length() < 1e-6, "{a2}");
+        // A floor mark (dir +Z): vectoangles(0, 0, 1) is pitch -90.
+        let (a1, a2) = mark_axes(Vec3::Z, 0.).unwrap();
+        assert!((a1 - Vec3::Y).length() < 1e-6, "{a1}");
+        assert!((a2 - Vec3::X).length() < 1e-6, "{a2}");
+        // A nonzero orientation turns PerpendicularVector(dir) about dir.
+        // PerpendicularVector(+X) is +Y (the first smallest component wins).
+        let (a1, a2) = mark_axes(Vec3::X, 90.).unwrap();
+        assert!((a1 - Vec3::Z).length() < 1e-6, "{a1}");
+        assert!((a2 - Vec3::NEG_Y).length() < 1e-6, "{a2}");
+        assert!(mark_axes(Vec3::ZERO, 0.).is_none());
+        assert!(mark_axes(Vec3::X, f32::NAN).is_none());
+        // The orientation rotates the texture on the wall.
+        let faces = [wall()];
+        let mut pool = pool();
+        let mut contact = contact_with(&faces);
+        contact.orientation = 90.;
+        pool.spawn_from_contact(&contact);
+        let d = pool.active().next().unwrap();
+        for (v, uv) in d.vertices().iter().zip(d.uvs()) {
+            let expected = vec2(0.5 + (v.z - 64.) / 16., 0.5 - v.y / 16.);
+            assert!((*uv - expected).length() < 1e-5, "{v} {uv}");
+        }
     }
 
     #[test]
@@ -663,16 +814,24 @@ mod tests {
     }
 
     #[test]
-    fn fragments_fade_out_linearly_and_expire_on_update() {
+    fn fragments_hold_then_fade_over_the_last_second_and_expire() {
         let mut pool = pool();
         let faces = [wall()];
-        pool.spawn_from_contact(&contact_with(&faces));
-        assert!((pool.active().next().unwrap().alpha() - 0.9).abs() < 1e-6);
+        let mut contact = contact_with(&faces);
+        contact.alpha = 1.;
+        pool.spawn_from_contact(&contact);
+        let mark = |pool: &DecalPool| pool.active().next().unwrap().alpha_byte();
+        assert_eq!(mark(&pool), 255);
         pool.update(5.);
-        assert!((pool.active().next().unwrap().alpha() - 0.45).abs() < 1e-6);
+        assert_eq!(mark(&pool), 255, "full strength for the first 9 s");
         assert!((pool.active().next().unwrap().remaining() - 5.).abs() < 1e-6);
+        pool.update(3.75);
+        assert_eq!(mark(&pool), 255);
+        // 500 ms left: 500 * 255 / 1000 = 127 in whole bytes.
+        pool.update(0.75);
+        assert_eq!(mark(&pool), 127);
         assert_eq!(pool.len(), 1);
-        pool.update(5.);
+        pool.update(0.5);
         assert!(pool.is_empty(), "the mark expired after its lifetime");
         assert_eq!(pool.len(), 0);
         // An expired slot is reused by the next contact.
