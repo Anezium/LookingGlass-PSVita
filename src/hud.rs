@@ -38,6 +38,96 @@ pub fn air(breath: &crate::water::Breath, ui: &crate::ui::Ui) {
 pub(crate) enum HudOp {
     Announce(Cow<'static, str>),
     Tick(f32),
+    /// Alice's health after the frame's simulation. A drop is the damage the
+    /// retail damage handler accumulates for the screen flash.
+    Health(f32),
+}
+
+/// Retail damage flash (fgame `0x100a9700` feedback, `0x100a92b0` blend):
+/// constants at `0x1015c7d8` (gain), `0x1015ca68` (floor), `0x101660d0`
+/// (ceiling), `0x1015c1d8` (minimum count) and `0x101733b0` (decay).
+const FLASH_GAIN: f32 = 0.001;
+const FLASH_FLOOR: f32 = 0.2;
+const FLASH_CEILING: f32 = 0.6;
+const FLASH_MIN_COUNT: f32 = 10.;
+const FLASH_DECAY: f32 = 0.06;
+/// The decay runs once per server frame. 20 Hz is assumed, not re-read from
+/// the binary (G0.2 section 5.1).
+const SERVER_FRAME: f32 = 0.05;
+
+/// Server-side damage flash state. The client draws `alpha()` as one red
+/// full-screen quad in blend mode 0 (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`).
+#[derive(Debug, Default)]
+struct DamageFlash {
+    health: Option<f32>,
+    blood: f32,
+    alpha: f32,
+    shown: f32,
+    clock: f32,
+}
+
+impl DamageFlash {
+    fn observe(&mut self, health: f32) {
+        if !health.is_finite() {
+            return;
+        }
+        if let Some(before) = self.health.filter(|&before| health < before) {
+            self.blood += before - health;
+        }
+        self.health = Some(health);
+        if health <= 0. {
+            *self = Self { health: Some(health), ..Self::default() };
+        }
+    }
+
+    fn advance(&mut self, dt: f32) {
+        if !(dt > 0.) {
+            return;
+        }
+        // A long stall cannot owe more than one second of server frames.
+        self.clock = (self.clock + dt).min(1.);
+        // Summed frame times land a few ulps short of 50 ms; count those.
+        while self.clock >= SERVER_FRAME - 1e-6 {
+            self.clock -= SERVER_FRAME;
+            self.server_frame();
+        }
+    }
+
+    /// Feedback, then the blend: retail bumps the alpha by the frame's
+    /// damage, decays it by 0.06 and publishes the decayed value.
+    fn server_frame(&mut self) {
+        if self.blood != 0. {
+            let count = self.blood.max(FLASH_MIN_COUNT);
+            self.alpha = (self.alpha.max(0.) + count * FLASH_GAIN).clamp(FLASH_FLOOR, FLASH_CEILING);
+            self.blood = 0.;
+        }
+        if self.alpha > 0. {
+            self.alpha = (self.alpha - FLASH_DECAY).max(0.);
+        }
+        self.shown = self.alpha;
+    }
+
+    fn alpha(&self) -> f32 {
+        self.shown
+    }
+}
+
+/// Retail letterbox (`alice.exe 0x459ee0`): two opaque black bars of
+/// `H * frac` over an unchanged picture. Viewport, scissor and FOV stay put.
+pub(crate) fn letterbox_bars(width: f32, height: f32, fraction: f32) -> Option<[Rect; 2]> {
+    if !(fraction > 0.) || !(width > 0.) || !(height > 0.) {
+        return None;
+    }
+    let bar = height * fraction.min(1.);
+    Some([Rect::new(0., 0., width, bar), Rect::new(0., height - bar, width, bar)])
+}
+
+pub(crate) fn draw_letterbox(fraction: f32) {
+    if let Some(bars) = letterbox_bars(screen_width(), screen_height(), fraction) {
+        for bar in bars {
+            draw_rectangle(bar.x, bar.y, bar.w, bar.h, BLACK);
+        }
+    }
 }
 
 const _: fn() = || {
@@ -68,6 +158,7 @@ impl Notice {
             match op {
                 HudOp::Announce(text) => self.announce(text),
                 HudOp::Tick(dt) => self.update(dt),
+                HudOp::Health(_) => {}
             }
         }
     }
@@ -125,9 +216,120 @@ pub struct Hud {
     riser: crate::tan::Model,
     back: crate::tan::Model,
     back_texture: Texture2D,
-    liquids: [Texture2D; 2],
+    /// `ui/ui_health` and `ui/ui_mana` stages, drawn on the riser surface.
+    fluids: [Vec<FluidLayer>; 2],
+    additive: Material,
+    /// Shader time for the meter stages: the sum of HUD ticks.
+    clock: f32,
+    scratch: std::cell::RefCell<TanScratch>,
+    flash: DamageFlash,
     notice: Notice,
 }
+
+/// One authored meter stage: pulse (`rgbGen wave`), scroll and scale
+/// (`tcMod`), and an opaque base or an additive (`GL_ONE GL_ONE`) layer.
+struct FluidLayer {
+    texture: Texture2D,
+    stage: FluidStage,
+}
+
+struct FluidStage {
+    stage: crate::materials::Stage,
+    additive: bool,
+}
+
+impl FluidStage {
+    /// Retail clamps `rgbGen wave` to 0..1 and wraps the scroll offset.
+    fn color(&self, time: f32) -> Color {
+        let v = self.stage.rgb.as_ref().map_or(1., |wave| wave.sample(time).clamp(0., 1.));
+        Color::new(v, v, v, 1.)
+    }
+    fn uv(&self, uv: Vec2, shift: Vec2, time: f32) -> Vec2 {
+        self.stage.uv(uv, Vec3::ZERO, time) - shift
+    }
+    /// Whole-texel wrap of the stage offset; the textures repeat, so the
+    /// picture is unchanged while the coordinates stay small.
+    fn shift(&self, time: f32) -> Vec2 {
+        self.stage.uv(Vec2::ZERO, Vec3::ZERO, time).floor()
+    }
+}
+
+/// Reused HUD mesh buffers. Each frame rebuilds the geometry in place, so the
+/// HUD meters and cards add no heap allocations once the buffers have grown.
+#[derive(Default)]
+struct TanScratch {
+    positions: Vec<Vec3>,
+    triangles: Vec<[u16; 3]>,
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+    fluid: [FluidMesh; 2],
+}
+
+/// The riser at the meter's current level (`base`, authored UVs) and the
+/// copy each stage draws with its own texture coordinates and colour.
+#[derive(Default)]
+struct FluidMesh {
+    base: Vec<Vertex>,
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+}
+
+const FLUID_VERTEX: &str = r#"#version 100
+attribute vec3 position; attribute vec2 texcoord; attribute vec4 color0;
+uniform mat4 Model; uniform mat4 Projection;
+varying lowp vec4 color; varying mediump vec2 uv;
+void main(){gl_Position=Projection*Model*vec4(position,1.0);uv=texcoord;color=color0/255.0;}
+"#;
+const FLUID_FRAGMENT: &str = r#"#version 100
+precision mediump float;
+varying lowp vec4 color; varying mediump vec2 uv;
+uniform sampler2D Texture;
+void main(){gl_FragColor=texture2D(Texture,uv)*color;}
+"#;
+
+fn additive_material() -> Result<Material> {
+    use macroquad::miniquad::{BlendFactor, BlendState, Equation, PipelineParams, ShaderSource};
+    crate::frame_profile::load_material(
+        ShaderSource::Glsl { vertex: FLUID_VERTEX, fragment: FLUID_FRAGMENT },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("HUD meter material: {e:?}"))
+}
+
+/// The meter shader's stages, or the flat liquid texture when the shader is
+/// absent from the data.
+fn fluid_layers(
+    assets: &mut Assets,
+    specs: &std::collections::BTreeMap<String, texture::MaterialSpec>,
+    shader: &str,
+    flat: &str,
+) -> Result<Vec<FluidLayer>> {
+    let mut layers = Vec::new();
+    for stage in specs.get(shader).map_or(&[][..], |spec| &spec.stages[..]) {
+        let Some(image) = stage.images.first() else { continue };
+        let ftx = image.strip_suffix(".tga").map(|stem| format!("{stem}.ftx"));
+        let texture = match ftx.as_deref().map(|path| texture::decode_upload_shared_tiling(assets, path)) {
+            Some(Ok(texture)) => texture,
+            _ => texture::decode_upload_shared_tiling(assets, image)?,
+        };
+        let additive = stage.blend == crate::materials::Blend::Add;
+        layers.push(FluidLayer { texture, stage: FluidStage { stage: stage.clone(), additive } });
+    }
+    if layers.is_empty() {
+        layers.push(FluidLayer {
+            texture: texture::decode_upload_shared_tiling(assets, flat)?,
+            stage: FluidStage { stage: Default::default(), additive: false },
+        });
+    }
+    Ok(layers)
+}
+
 fn load(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let image = texture::decode(assets, path)?;
     let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
@@ -175,10 +377,14 @@ impl Hud {
             riser: crate::tan::Model::parse(&assets.read("models/ui/hud/riser/rising.tan")?)?,
             back: crate::tan::Model::parse(&assets.read("models/ui/hud/back/notmoving.tan")?)?,
             back_texture: load(assets, "models/ui/pieces/main/skin_back01.ftx")?,
-            liquids: [
-                load(assets, "models/ui/pieces/main/skin_health02.ftx")?,
-                load(assets, "models/ui/pieces/main/skin_mana01.ftx")?,
+            fluids: [
+                fluid_layers(assets, &specs, "ui/ui_health", "models/ui/pieces/main/skin_health02.ftx")?,
+                fluid_layers(assets, &specs, "ui/ui_mana", "models/ui/pieces/main/skin_mana01.ftx")?,
             ],
+            additive: additive_material()?,
+            clock: 0.,
+            scratch: Default::default(),
+            flash: DamageFlash::default(),
             notice: Notice::default(),
         })
     }
@@ -186,14 +392,34 @@ impl Hud {
         self.notice.announce(text);
     }
     pub(crate) fn apply(&mut self, ops: &mut Vec<HudOp>) {
-        let dt: f32 = ops.iter().filter_map(|op| match op {
-            HudOp::Tick(dt) => Some(*dt),
-            _ => None,
-        }).sum();
+        let mut dt = 0.;
+        let mut health = None;
+        for op in ops.iter() {
+            match op {
+                HudOp::Tick(step) => dt += *step,
+                HudOp::Health(value) => health = Some(*value),
+                HudOp::Announce(_) => {}
+            }
+        }
         for state in self.fold_states.get_mut().iter_mut() {
             state.advance(dt, self.fold_duration);
         }
+        if let Some(health) = health {
+            self.flash.observe(health);
+        }
+        self.flash.advance(dt);
+        if dt.is_finite() && dt > 0. {
+            // Wrapped well past any stage period so the pulse stays precise.
+            self.clock = (self.clock + dt) % 3600.;
+        }
         self.notice.apply(ops);
+    }
+    /// The retail damage flash, drawn over the 3D view before the HUD.
+    pub(crate) fn draw_damage_flash(&self) {
+        let alpha = self.flash.alpha();
+        if alpha > 0. {
+            draw_rectangle(0., 0., screen_width(), screen_height(), Color::new(1., 0., 0., alpha));
+        }
     }
     pub fn draw_notice(&self, view: &HudView, prefs: &crate::preferences::Preferences) {
         if self.notice.remaining > 0. && !self.notice.message.is_empty() {
@@ -218,55 +444,52 @@ impl Hud {
             r.x + (r.w - (max.x - min.x) * scale) * 0.5,
             r.y + (r.h - (max.y - min.y) * scale) * 0.5,
         );
-        tan_picture(
-            model,
-            frame,
-            texture,
-            base,
-            min,
-            max,
-            scale,
-            mirror,
-            color,
-        );
+        tan_picture(model, frame, texture, base, min, max, scale, mirror, color, &mut self.scratch.borrow_mut());
     }
-    fn meter(&self, index: usize, value: f32, x: f32, y: f32, scale: f32) {
+    /// Both meters, layer by layer: backs, the fluid stages, then the frames.
+    /// The meters sit on opposite edges and never overlap, so drawing a stage
+    /// for both before the next keeps one draw call per stage texture.
+    fn meters(&self, values: [f32; 2], origins: [Vec2; 2], scale: f32) {
         let (min, max) = bounds(&self.bar.surfaces[0].frames[0]);
-        let base = vec2(x, y);
         let scale = scale * METER_SCALE;
-        tan_picture(
-            &self.back,
-            0.,
-            &self.back_texture,
-            base,
-            min,
-            max,
-            scale,
-            index == 1,
-            WHITE,
-        );
-        tan_picture(
-            &self.riser,
-            riser_frame(value, self.riser.surfaces[0].frames.len()),
-            &self.liquids[index],
-            base,
-            min,
-            max,
-            scale,
-            index == 1,
-            WHITE,
-        );
-        tan_picture(
-            &self.bar,
-            0.,
-            &self.meters[index],
-            base,
-            min,
-            max,
-            scale,
-            index == 1,
-            WHITE,
-        );
+        let mut scratch = self.scratch.borrow_mut();
+        let scratch = &mut *scratch;
+        for (index, base) in origins.into_iter().enumerate() {
+            tan_picture(&self.back, 0., &self.back_texture, base, min, max, scale, index == 1, WHITE, scratch);
+        }
+        for (index, (value, base)) in values.into_iter().zip(origins).enumerate() {
+            let TanScratch { positions, triangles, fluid, .. } = scratch;
+            let mesh = &mut fluid[index];
+            mesh.base.clear();
+            mesh.indices.clear();
+            let frame = riser_frame(value, self.riser.surfaces[0].frames.len());
+            tan_geometry(&self.riser, frame, base, min, max, scale, index == 1, WHITE,
+                positions, triangles, &mut mesh.base, &mut mesh.indices);
+        }
+        let layers = self.fluids.iter().map(Vec::len).max().unwrap_or(0);
+        for layer in 0..layers {
+            for (index, fluid) in self.fluids.iter().enumerate() {
+                let Some(FluidLayer { texture, stage }) = fluid.get(layer) else { continue };
+                let mesh = &mut scratch.fluid[index];
+                let (color, shift) = (stage.color(self.clock).into(), stage.shift(self.clock));
+                mesh.vertices.clear();
+                mesh.vertices.extend(mesh.base.iter().map(|v| Vertex {
+                    uv: stage.uv(v.uv, shift, self.clock),
+                    color,
+                    ..*v
+                }));
+                if stage.additive {
+                    gl_use_material(&self.additive);
+                }
+                draw_buffers(&mut mesh.vertices, &mut mesh.indices, texture);
+                if stage.additive {
+                    gl_use_default_material();
+                }
+            }
+        }
+        for (index, base) in origins.into_iter().enumerate() {
+            tan_picture(&self.bar, 0., &self.meters[index], base, min, max, scale, index == 1, WHITE, scratch);
+        }
     }
     fn meter_icon_rect(&self, x: f32, y: f32, scale: f32, mirror: bool) -> Rect {
         // Bar and foldout use the same authored origin. Keep the hinge attached
@@ -358,8 +581,7 @@ impl Hud {
             );
         }
         // The handles cover the cards' hinges on both sides.
-        self.meter(0, stats.sanity(), 24. * s, y, s);
-        self.meter(1, stats.will(), w - 48. * s, y, s);
+        self.meters([stats.sanity(), stats.will()], [vec2(24. * s, y), vec2(w - 48. * s, y)], s);
         if !stats.alive() {
             let r = Rect::new(
                 (w - 440. * text_scale).max(16. * text_scale) * 0.5,
@@ -665,41 +887,200 @@ fn tan_picture(
     scale: f32,
     mirror: bool,
     color: Color,
+    scratch: &mut TanScratch,
 ) {
     for surface in &model.surfaces {
-        let f = frame.clamp(0., (surface.frames.len() - 1) as f32);
-        let lo = f.floor() as usize;
-        let hi = (lo + 1).min(surface.frames.len() - 1);
-        let positions = surface.frames[lo]
-            .iter()
-            .zip(&surface.frames[hi])
-            .map(|(a, b)| a.lerp(*b, f.fract()))
-            .collect::<Vec<_>>();
-        let mut triangles = surface.indices.chunks_exact(3).collect::<Vec<_>>();
-        triangles.sort_by(|a, b| {
-            let depth = |t: &&[u16]| t.iter().map(|&i| positions[i as usize].x).sum::<f32>();
-            depth(a).total_cmp(&depth(b))
-        });
-        let indices = triangles.into_iter().flatten().copied().collect();
-        let vertices = positions
-            .iter()
-            .zip(&surface.uv)
-            .map(|(p, &uv)| {
-                let x = if mirror { max.x - p.y } else { p.y - min.x };
-                Vertex {
-                    position: vec3(base.x + x * scale, base.y + (max.y - p.z) * scale, 0.),
-                    uv,
-                    color: color.into(),
-                    normal: Vec4::ZERO,
-                }
-            })
-            .collect();
-        crate::sim_maps::count("imm_hud_mesh", 1);
-        draw_mesh(&Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
-            vertices,
-            indices,
-            texture: Some(texture.clone()),
-        }));
+        let TanScratch { positions, triangles, vertices, indices, .. } = scratch;
+        vertices.clear();
+        indices.clear();
+        surface_geometry(surface, frame, base, min, max, scale, mirror, color, positions, triangles, vertices, indices);
+        draw_buffers(vertices, indices, texture);
+    }
+}
+
+/// Every surface of one model frame, appended to the given buffers.
+#[allow(clippy::too_many_arguments)]
+fn tan_geometry(
+    model: &crate::tan::Model,
+    frame: f32,
+    base: Vec2,
+    min: Vec2,
+    max: Vec2,
+    scale: f32,
+    mirror: bool,
+    color: Color,
+    positions: &mut Vec<Vec3>,
+    triangles: &mut Vec<[u16; 3]>,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+) {
+    for surface in &model.surfaces {
+        surface_geometry(surface, frame, base, min, max, scale, mirror, color, positions, triangles, vertices, indices);
+    }
+}
+
+/// Interpolate one surface, sort its triangles back to front along the
+/// authored depth axis and append it in screen space.
+#[allow(clippy::too_many_arguments)]
+fn surface_geometry(
+    surface: &crate::tan::Surface,
+    frame: f32,
+    base: Vec2,
+    min: Vec2,
+    max: Vec2,
+    scale: f32,
+    mirror: bool,
+    color: Color,
+    positions: &mut Vec<Vec3>,
+    triangles: &mut Vec<[u16; 3]>,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+) {
+    let f = frame.clamp(0., (surface.frames.len() - 1) as f32);
+    let lo = f.floor() as usize;
+    let hi = (lo + 1).min(surface.frames.len() - 1);
+    positions.clear();
+    positions.extend(surface.frames[lo].iter().zip(&surface.frames[hi]).map(|(a, b)| a.lerp(*b, f.fract())));
+    triangles.clear();
+    triangles.extend(surface.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
+    let depth = |t: &[u16; 3]| t.iter().map(|&i| positions[i as usize].x).sum::<f32>();
+    triangles.sort_by(|a, b| depth(a).total_cmp(&depth(b)));
+    let Ok(offset) = u16::try_from(vertices.len()) else { return };
+    indices.extend(triangles.iter().flatten().map(|&i| i + offset));
+    vertices.extend(positions.iter().zip(&surface.uv).map(|(p, &uv)| {
+        let x = if mirror { max.x - p.y } else { p.y - min.x };
+        Vertex {
+            position: vec3(base.x + x * scale, base.y + (max.y - p.z) * scale, 0.),
+            uv,
+            color: color.into(),
+            normal: Vec4::ZERO,
+        }
+    }));
+}
+
+/// Draw reused buffers without giving them up: the mesh borrows their
+/// storage for the call and hands it back.
+fn draw_buffers(vertices: &mut Vec<Vertex>, indices: &mut Vec<u16>, texture: &Texture2D) {
+    crate::sim_maps::count("imm_hud_mesh", 1);
+    let mesh = Mesh::new(crate::mesh::MeshData {
+        upload_identity: None,
+        surface: None,
+        vertices: std::mem::take(vertices),
+        indices: std::mem::take(indices),
+        texture: Some(texture.clone()),
+    });
+    draw_mesh(&mesh);
+    let data = mesh.into_data();
+    *vertices = data.vertices;
+    *indices = data.indices;
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    fn flash_after_hit(damage: f32) -> Vec<f32> {
+        let mut flash = DamageFlash::default();
+        flash.observe(10000.);
+        flash.observe(10000. - damage);
+        (0..12).map(|_| {
+            flash.advance(SERVER_FRAME);
+            flash.alpha()
+        }).collect()
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn damage_flash_follows_the_retail_alpha_law() {
+        // Small hits count as 10: max(0, 0) + 10 * 0.001 clamps to the 0.2
+        // floor, then one 0.06 decay before the frame is published.
+        let small = flash_after_hit(3.);
+        assert!(close(small[0], 0.14), "{small:?}");
+        assert!(close(small[1], 0.08) && close(small[2], 0.02), "{small:?}");
+        assert_eq!(small[3], 0.);
+        // 250 damage: 0.25, decayed to 0.19.
+        assert!(close(flash_after_hit(250.)[0], 0.19));
+        // The ceiling holds whatever the hit.
+        assert!(close(flash_after_hit(5000.)[0], 0.54));
+        // Decay is 0.06 per 50 ms server frame, 1.2 alpha per second.
+        let big = flash_after_hit(5000.);
+        assert!(close(big[0] - big[1], FLASH_DECAY) && close(big[8], 0.06), "{big:?}");
+        // Float decay leaves a residue of a few 1e-9 for one more frame.
+        assert!(big[9] < 1e-6 && big[10] == 0., "{big:?}");
+    }
+
+    #[test]
+    fn damage_flash_stacks_runs_on_server_frames_and_clears_on_death() {
+        let mut flash = DamageFlash::default();
+        flash.observe(100.);
+        flash.observe(70.);
+        flash.advance(0.03);
+        assert_eq!(flash.alpha(), 0., "no server frame has run yet");
+        flash.advance(0.02);
+        assert!(close(flash.alpha(), 0.14));
+        // A second hit adds to the decayed alpha before clamping.
+        flash.observe(10.);
+        flash.advance(SERVER_FRAME);
+        assert!(close(flash.alpha(), (0.14_f32 + 0.06).clamp(0.2, 0.6) - 0.06));
+        // Healing never flashes; death zeroes the state.
+        flash.observe(100.);
+        flash.observe(0.);
+        flash.advance(SERVER_FRAME);
+        assert_eq!(flash.alpha(), 0.);
+        // Paused frames hold the flash.
+        let mut held = DamageFlash::default();
+        held.observe(50.);
+        held.observe(20.);
+        held.advance(SERVER_FRAME);
+        held.advance(0.);
+        assert!(close(held.alpha(), 0.14));
+    }
+
+    #[test]
+    fn letterbox_bars_cover_the_unchanged_picture() {
+        assert_eq!(letterbox_bars(960., 544., 0.), None);
+        let fraction = 4095. / 32767.;
+        let [top, bottom] = letterbox_bars(960., 544., fraction).unwrap();
+        assert!((top.h - 68.).abs() < 0.05, "68 px per bar at 544");
+        assert_eq!((top.x, top.y, top.w), (0., 0., 960.));
+        assert_eq!((bottom.x, bottom.w, bottom.h), (0., 960., top.h));
+        assert!((bottom.y + bottom.h - 544.).abs() < 1e-4);
+        // Halfway through `letterbox 1` the bars are half height.
+        let [half, _] = letterbox_bars(960., 544., fraction * 0.5).unwrap();
+        assert!((half.h - 34.).abs() < 0.05);
+    }
+
+    #[test]
+    fn meter_stages_pulse_scroll_and_layer_as_authored() {
+        let specs = crate::materials::parse(
+            "ui/ui_health\n{\nsort decal\ncull disable\n{\nnodepthtest\nmap models/ui/pieces/main/skin_health02.tga\n\
+             rgbGen wave sin 1 .4 0 .1\ntcMod scroll -0.2 -0.2\n}\n{\nnodepthtest\nmap textures/liquid/grey1.tga\n\
+             blendfunc gl_one gl_one\ntcmod scale .5 1.5\ntcmod scroll .3 .3\n}\n}\n",
+        ).unwrap();
+        let stages = &specs["ui/ui_health"].stages;
+        assert_eq!(stages.len(), 2);
+        let layer = |stage: &crate::materials::Stage| FluidStage {
+            stage: stage.clone(),
+            additive: stage.blend == crate::materials::Blend::Add,
+        };
+        let (pulse, liquid) = (layer(&stages[0]), layer(&stages[1]));
+        assert!(!pulse.additive && liquid.additive);
+        // rgbGen wave sin 1 .4 0 .1, clamped to 0..1: a 10 s pulse down to 0.6.
+        assert_eq!(pulse.color(0.).r, 1.);
+        assert!(close(pulse.color(7.5).r, 0.6));
+        assert_eq!(pulse.color(2.5).r, 1., "the crest clamps at 1");
+        assert_eq!(liquid.color(3.).r, 1.);
+        // Scale, then scroll, wrapped to whole texels.
+        let t = 10.;
+        let shift = liquid.shift(t);
+        assert_eq!(shift, vec2(3., 3.));
+        let uv = liquid.uv(vec2(1., 1.), shift, t);
+        assert!((uv - vec2(0.5, 1.5)).length() < 1e-5, "{uv:?}");
+        let base = pulse.uv(vec2(0.25, 0.5), pulse.shift(t), t);
+        assert!((base - vec2(0.25, 0.5)).length() < 1e-5, "-0.2 * 10 is a whole wrap: {base:?}");
     }
 }
 
