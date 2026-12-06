@@ -105,6 +105,24 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// The world programs' 2x-clamped lightmap sample (`legacy_2x`). Retail multiplies the texture by
+/// the authored lightmap bytes, `b x L` with overbright bits 0 (`0x491df0`, DR-01); the G0.1 quiet
+/// wall measured k = 1.0004 against that prediction.
+pub(crate) const LEGACY_LIGHTMAP_SAMPLE: &str = "min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0)";
+pub(crate) const PC_LIGHTMAP_SAMPLE: &str = "texture2D(LightAtlas,sampleUV).rgb";
+/// Whether the world programs keep the legacy 2x lightmap. Only a `vita_renderer` config can ask
+/// for it; every other build draws the retail 1x response.
+pub(crate) fn legacy_lightmap() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { vita_renderer::config().world_lightmap_mode == vita_renderer::WorldLightmapMode::Legacy2x }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+/// `source` with its lightmap sample in the selected response.
+pub(crate) fn host_lightmap_fragment(source: &str, legacy: bool) -> String {
+    assert_eq!(source.matches(LEGACY_LIGHTMAP_SAMPLE).count(), 1);
+    if legacy { source.into() } else { source.replace(LEGACY_LIGHTMAP_SAMPLE, PC_LIGHTMAP_SAMPLE) }
+}
 /// PC BSP upload normalization, before atlas filtering. Legacy and PC b=0 both upload
 /// authored bytes. On overflow, use the same divisor for all channels, truncating once.
 fn normalize_lightmap_rgb(rgb: [u8; 3], overbright: u8) -> [u8; 3] {
@@ -568,7 +586,20 @@ fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
         texture: mesh.texture.clone(),
     })
 }
+/// The world image sampler. Retail sets `r_textureMode GL_LINEAR_MIPMAP_NEAREST` (`0x46e5ab`,
+/// DR-07): linear in a level, the nearest level. A `nomipmaps` shader keeps one level, sampled
+/// linearly.
+fn world_min_filter(mipmaps: bool) -> macroquad::miniquad::MipmapFilterMode {
+    if mipmaps { macroquad::miniquad::MipmapFilterMode::Nearest } else { macroquad::miniquad::MipmapFilterMode::None }
+}
+/// The texture cache key of a world image: a `nomipmaps` upload is a different texture.
+fn world_image_key(path: &str, mipmaps: bool) -> String {
+    if mipmaps { path.to_owned() } else { format!("{path}\u{1}nomipmaps") }
+}
 fn upload(image: texture::RgbaImage) -> Texture2D {
+    upload_sampled(image, true)
+}
+fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
     let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
     t.set_filter(FilterMode::Linear);
     // World UVs tile. Use the sampler's wrap instead of fract() in the shader:
@@ -580,12 +611,13 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
             macroquad::miniquad::TextureWrap::Repeat,
             macroquad::miniquad::TextureWrap::Repeat,
         );
-        gl.quad_context
-            .texture_generate_mipmaps(t.raw_miniquad_id());
+        if mipmaps {
+            gl.quad_context.texture_generate_mipmaps(t.raw_miniquad_id());
+        }
         gl.quad_context.texture_set_min_filter(
             t.raw_miniquad_id(),
             FilterMode::Linear,
-            macroquad::miniquad::MipmapFilterMode::Linear,
+            world_min_filter(mipmaps),
         );
     }
     t
@@ -676,7 +708,8 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
             if let Some(owner)=&owner { owner.borrow_mut().insert(index,material.clone()); }
             return Ok(material);
         }
-        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
+        let fragment = crate::lighting::fragment(&crate::environment::fragment(
+            &host_lightmap_fragment(FRAGMENT, legacy_lightmap())));
         let mut uniforms = vec![
             UniformDesc::new("AtlasGrid", UniformType::Float2),
             UniformDesc::new("Fullbright", UniformType::Float1),
@@ -737,6 +770,8 @@ fn load_layers(
             .any(|p| p.images.iter().any(|i| i == "$lightmap"))
     });
     let stages = world_layer_stages(name, spec);
+    let mipmaps = !spec.is_some_and(|s| s.nomipmaps);
+    let fog = stage_fog(spec);
     let mut prep = prep;
     let mut layers = Vec::new();
     for (index, mut stage) in stages.into_iter().enumerate() {
@@ -755,23 +790,23 @@ fn load_layers(
             }
             let path = world_layer_path(assets, image, name, specs);
             let tex = if let Some(path) = path {
-                if let Some(tex) = cache.get(&path) {
+                if let Some(tex) = cache.get(&world_image_key(&path, mipmaps)) {
                     tex.clone()
                 } else {
                     let result = if let Some(prep) = prep.as_deref_mut() {
-                        prep.upload(assets, &path)
+                        prep.upload(assets, &path, mipmaps)
                     } else {
                         texture::decode(assets, &path).map(|img| {
                             #[cfg(not(target_os = "vita"))]
                             if crate::startup::in_phase() {
                                 texture_prep::host_serial_dxt(&path, &img);
                             }
-                            upload(img)
+                            upload_sampled(img, mipmaps)
                         })
                     };
                     match result {
                         Ok(tex) => {
-                            cache.insert(path, tex.clone());
+                            cache.insert(world_image_key(&path, mipmaps), tex.clone());
                             tex
                         }
                         Err(e) => {
@@ -788,6 +823,7 @@ fn load_layers(
             textures.push(tex);
         }
         let lit = index == 0 && !spec.is_some_and(|s| s.unlit) && (lightmapped || !stage.identity);
+        stage.fog = fog(&stage);
         layers.push(Layer {
             material: blend_index(stage.blend)
                 + if stage.depth_equal && index > 0 {
@@ -801,6 +837,23 @@ fn load_layers(
         });
     }
     Ok(layers)
+}
+/// The far-plane fog of a shader's stages (G0.2 3.3). A shader whose first authored stage is
+/// opaque gets the appended fog pass, which the per-blend modes approximate per layer. When the
+/// first stage is blended the pass is dropped: `(ONE, ONE)`, `(SRC_ALPHA, ONE)` and
+/// `(ZERO, ONE_MINUS_SRC_COLOR)` stages are scaled by `1 - f`, and a multiplicative
+/// `(DST_COLOR, ZERO)` stage is not fogged. The remaining blended pairs keep their mode.
+fn stage_fog(spec: Option<&texture::MaterialSpec>) -> impl Fn(&Stage) -> crate::materials::StageFog {
+    use crate::materials::StageFog;
+    let blended_first = spec.and_then(|s| s.stages.first()).is_some_and(|s| {
+        !matches!(s.blend, Blend::Opaque | Blend::Invisible) && !s.images.iter().any(|i| i == "$lightmap")
+    });
+    move |stage: &Stage| match stage.blend {
+        _ if !blended_first => StageFog::Blend,
+        Blend::Filter => StageFog::None,
+        Blend::Add | Blend::AlphaAdd | Blend::Factors(0, 3) => StageFog::Fade,
+        _ => StageFog::Blend,
+    }
 }
 fn world_layer_stages(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     let mut stages = world_stages(spec);
@@ -1360,7 +1413,7 @@ fn draw_batch(
             .as_ref()
             .map(|w| w.sample(time))
             .unwrap_or(1.)
-            .clamp(0., 2.);
+            .clamp(0., 1.);
         let rgb = layer.spec.constant_rgb.unwrap_or(Vec3::ONE) * gain;
         material.set_uniform(
             "Gain",
@@ -1377,8 +1430,10 @@ fn draw_batch(
         );
         material.set_uniform(
             "FogMode",
-            if backdrop || batch.sky {
+            if backdrop || batch.sky || layer.spec.fog == crate::materials::StageFog::None {
                 -1_f32
+            } else if layer.spec.fog == crate::materials::StageFog::Fade {
+                1.
             } else {
                 match layer.spec.blend {
                     Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
@@ -1887,10 +1942,11 @@ impl Scene {
         let (retained_world, overbright) = (false, 0);
         #[cfg(feature = "vita_renderer")]
         let overbright = if retained_world { vita_renderer::config().atlas_overbright() } else { 0 };
-        let count = map.lightmaps.len() / 49152;
-        let cols = 8usize;
-        let rows = count.div_ceil(cols).max(1);
-        anyhow::ensure!(rows * 128 <= 8192, "Lightmap atlas too large");
+        let page = texture::LIGHTMAP_PAGE;
+        let count = map.lightmaps.len() / (page * page * 3);
+        let (width, height) = texture::lightmap_atlas_size(count);
+        let (cols, rows) = (width / page, height / page);
+        anyhow::ensure!(height <= texture::VITA_GPU_MAX_DIM, "Lightmap atlas too large");
         let mut atlas = vec![255u8; cols * 128 * rows * 128 * 4];
         for i in 0..count {
             for y in 0..128 {
@@ -1902,7 +1958,7 @@ impl Scene {
                 }
             }
         }
-        let atlas = crate::texture::upload_rgba8((cols * 128) as u16, (rows * 128) as u16, &atlas);
+        let atlas = crate::texture::upload_lightmap_atlas((cols * 128) as u16, (rows * 128) as u16, &atlas);
         atlas.set_filter(FilterMode::Linear);
         let fallback = crate::texture::upload_rgba8(
             2,
@@ -3495,6 +3551,36 @@ mod billboard_tests {
         assert_eq!(normalize_lightmap_rgb([127, 128, 0], 1), [253, 255, 0]);
     }
 
+    #[test]
+    fn world_lightmap_is_retail_1x_unless_legacy_is_selected() {
+        let pc = host_lightmap_fragment(FRAGMENT, false);
+        assert!(pc.contains("lighting=texture2D(LightAtlas,sampleUV).rgb;") && !pc.contains("*2.0"));
+        assert_eq!(host_lightmap_fragment(FRAGMENT, true), FRAGMENT);
+        #[cfg(not(feature = "vita_renderer"))]
+        assert!(!legacy_lightmap());
+    }
+    #[test]
+    fn world_images_use_the_retail_mip_filter_and_keep_nomipmaps_single_level() {
+        use macroquad::miniquad::MipmapFilterMode;
+        assert_eq!(world_min_filter(true), MipmapFilterMode::Nearest, "GL_LINEAR_MIPMAP_NEAREST");
+        assert_eq!(world_min_filter(false), MipmapFilterMode::None);
+        assert_ne!(world_image_key("a.tga", true), world_image_key("a.tga", false));
+        assert_eq!(world_image_key("a.tga", true), "a.tga");
+    }
+    #[test]
+    fn blended_first_shaders_take_the_retail_fog_adjust() {
+        use crate::materials::StageFog;
+        let specs = crate::materials::parse("shadow\n{\n{\nmap s\nblendfunc filter\n}\n{\nmap g\nblendfunc add\n}\n{\nmap b\nblendfunc blend\n}\n}\n\
+            glow\n{\n{\nmap g\nblendfunc GL_SRC_ALPHA GL_ONE\n}\n{\nmap n\nblendfunc GL_ZERO GL_ONE_MINUS_SRC_COLOR\n}\n}\n\
+            wall\n{\n{\nmap w\n}\n{\nmap $lightmap\nblendfunc filter\n}\n{\nmap d\nblendfunc filter\n}\n{\nmap g\nblendfunc add\n}\n}\n\
+            lit\n{\n{\nmap $lightmap\n}\n{\nmap w\nblendfunc filter\n}\n}").unwrap();
+        let fog = |name: &str| { let f = stage_fog(specs.get(name)); specs[name].stages.iter().map(|s| f(s)).collect::<Vec<_>>() };
+        assert_eq!(fog("shadow"), [StageFog::None, StageFog::Fade, StageFog::Blend]);
+        assert_eq!(fog("glow"), [StageFog::Fade, StageFog::Fade]);
+        assert!(fog("wall").iter().all(|f| *f == StageFog::Blend), "an opaque first stage takes the appended pass");
+        assert!(fog("lit").iter().all(|f| *f == StageFog::Blend), "a leading lightmap is opaque");
+        assert_eq!(stage_fog(None)(&Stage::default()), StageFog::Blend);
+    }
     #[test]
     fn leading_lightmap_keeps_opaque_destination_before_clock_detail_and_glow() {
         let specs = crate::materials::parse("clock\n{\nsurfaceparm nolightmap\n{\nmap $lightmap\nrgbGen identity\n}\n{\nmap detail\nblendfunc GL_DST_COLOR GL_SRC_COLOR\n}\n{\nmap face\nblendfunc filter\n}\n{\nmap face\nblendfunc add\n}\n}\nstone\n{\n{\nmap $lightmap\n}\n{\nmap stone\nblendfunc filter\n}\n}").unwrap();

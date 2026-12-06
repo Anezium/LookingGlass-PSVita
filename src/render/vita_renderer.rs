@@ -23,7 +23,7 @@ mod water_probe;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod interop_check;
 use super::Scene;
-use crate::materials::{Blend, Deform, FaceSide, Stage, TcMod};
+use crate::materials::{Blend, Deform, FaceSide, Stage, StageFog, TcMod};
 use anyhow::{ensure, Context, Result};
 use macroquad::{miniquad::*, prelude::*};
 use std::{
@@ -52,13 +52,16 @@ pub enum Clocks {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorldLightmapMode {
-    #[default]
     #[serde(rename = "legacy_2x")]
     Legacy2x,
+    /// Retail `b x L` with overbright bits 0 (`0x491df0`, DR-01). The default since the G0.1
+    /// quiet-wall capture (k = 1.0004) and the owner's approval.
+    #[default]
     PcLm,
 }
 impl WorldLightmapMode {
     fn is_legacy(&self) -> bool { *self == Self::Legacy2x }
+    fn is_default(&self) -> bool { *self == Self::default() }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -243,8 +246,9 @@ pub struct Config {
     /// Coalesce certified adjacent opaque ranges and reuse uninterrupted world-alpha state.
     /// Never changes the order of world groups or crosses an actor/FX callback. Default off.
     pub world_adjacent_batch: bool,
-    /// Opt-in direct world atlas sampling, with the original 2x clamp as the control.
-    #[serde(skip_serializing_if = "WorldLightmapMode::is_legacy")]
+    /// World lightmap response: `pc_lm` (default, retail 1x) or `legacy_2x`, the earlier 2x clamp
+    /// kept for A/B. Printed only when it differs from the default.
+    #[serde(skip_serializing_if = "WorldLightmapMode::is_default")]
     pub world_lightmap_mode: WorldLightmapMode,
     /// PC BSP overbright bits for pc_lm. Zero preserves the authored bytes.
     #[serde(skip_serializing_if = "is_zero_u8")]
@@ -618,6 +622,12 @@ pub struct Config {
     pub flat_actor_light: bool,
     pub max_texture_dimension: Option<u16>,
     pub draw_distance_cap: Option<f32>,
+    /// DR-16: on a map with an active far plane whose `farplane_cull` is on, skip world groups
+    /// that lie wholly beyond the plane along the view axis. The planar fog is complete there and
+    /// the clear is the fog colour, so the cut is not visible. Vertex-moving groups are kept.
+    /// Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_farplane_cull: bool,
     pub simple_fog: bool,
     pub simple_dynamic_lights: bool,
     pub gpu_state_probe: bool,
@@ -950,7 +960,7 @@ impl Default for Config {
             world_material_sort: false,
             world_static_merge: false,
             world_adjacent_batch: false,
-            world_lightmap_mode: WorldLightmapMode::Legacy2x,
+            world_lightmap_mode: WorldLightmapMode::PcLm,
             world_lightmap_overbright_bits: 0,
             world_dlight: false,
             world_uniform_persist: false,
@@ -1045,7 +1055,7 @@ impl Default for Config {
             packet_frustum_cull: false, prop_frustum_cull: false, packet_min_pixels: 0., world_min_pixels: 0., world_texture_sort: false,
             water_stage_merge: "off".into(), world_alpha_lite: false, water_draw_join: false, alpha_model_pvs: false, fx_lite: false, fx_unlit_exact: false, fx_add_lean: false, fx_add_fog_free: false, fx_add_zero_alpha_cut: false, fx_add_max_area: 0.,
             flat_actor_light: false, max_texture_dimension: None,
-            draw_distance_cap: None, simple_fog: false, simple_dynamic_lights: false,
+            draw_distance_cap: None, world_farplane_cull: false, simple_fog: false, simple_dynamic_lights: false,
             gpu_state_probe: false,
             gpu_index_dedupe: false, gpu_uniform_dedupe: false,
             startup_splash:false,
@@ -2075,7 +2085,7 @@ pub struct Renderer {
     /// Boxed: `finish_fx` trades this field through a take/put-back pair every
     /// frame, and the box keeps those moves one pointer wide.
     fx_gpu: Option<Box<crate::render_fx::retained::Gpu>>,
-    visibility_key: Option<[u32; 26]>,
+    visibility_key: Option<[u32; 27]>,
     visibility_generation: u64,
     visibility: Vec<(u64, Option<(f32, Mat4)>)>,
     models: Vec<Option<Mat4>>,
@@ -2144,6 +2154,19 @@ fn approximated_blend(blend: Blend) -> bool {
 fn exact_fog_mode(blend: Blend) -> f32 {
     match blend {
         Blend::ColorAdd | Blend::AlphaColor => 1.,
+        _ => 0.,
+    }
+}
+/// The `fogged` mode of one world stage (`Alpha.z`): its blend class's mode, unless the shader's
+/// blended first stage changes it (`StageFog`, G0.2 3.3). -1 leaves the stage unfogged.
+fn fog_mode(s: &Stage, blend_class: usize) -> f32 {
+    match (s.fog, blend_class) {
+        (StageFog::None, _) => -1.,
+        (StageFog::Fade, _) => 1.,
+        (_, 2) => 1.,
+        (_, 3) => 2.,
+        (_, 4) => 3.,
+        (_, b) if b >= WORLD_BLEND_CLASSES => exact_fog_mode(s.blend),
         _ => 0.,
     }
 }
@@ -3260,11 +3283,13 @@ impl Renderer {
         let mut model_pvs = (alpha && config().alpha_model_pvs).then(|| std::mem::take(&mut self.model_pvs));
         self.alpha_order.clear();
         let reuse = config().world_view_reuse;
-        let mut key = [0u32; 26];
+        let far = farplane_cull_distance(config(), &scene.atmosphere);
+        let mut key = [0u32; 27];
         key[..16].copy_from_slice(&projection.to_cols_array().map(f32::to_bits));
         key[16..19].copy_from_slice(&eye.to_array().map(f32::to_bits));
         key[19..25].copy_from_slice(&crate::render_fx::depth_view_bits());
         key[25] = u32::from(crate::render_fx::retained_active());
+        key[26] = far.map_or(u32::MAX, f32::to_bits);
         if self.visibility_key != Some(key) {
             self.visibility_key = Some(key);
             self.visibility_generation = self.visibility_generation.wrapping_add(1);
@@ -3299,7 +3324,8 @@ impl Renderer {
                 let result = model_matrix(&g.recipe, time, transforms).and_then(|model| {
                     tests += 1;
                     let m = projection * model;
-                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)).then(|| {
+                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)
+                        && !far_culled(far, g, m)).then(|| {
                         let depth = if crate::render_fx::retained_active() {
                             crate::render_fx::group_depth(model.transform_point3(g.center))
                         } else { (model.transform_point3(g.center) - eye).length_squared() };
@@ -3341,7 +3367,8 @@ impl Renderer {
                 let result = if hidden { None } else { model.and_then(|model| {
                     tests += 1;
                     let m = projection * model;
-                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)).then(|| {
+                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)
+                        && !far_culled(far, g, m)).then(|| {
                         let depth = if crate::render_fx::retained_active() {
                             crate::render_fx::group_depth(model.transform_point3(g.center))
                         } else { (model.transform_point3(g.center) - eye).length_squared() };
@@ -4461,6 +4488,32 @@ fn model_matrix(recipe: &Recipe, time: f32, transforms: &[(usize, Vec3, Quat)]) 
 fn in_frustum(m: Mat4, min: Vec3, max: Vec3) -> bool {
     !super::outside_matrix(m, min, max)
 }
+/// DR-16: the distance this view culls world groups at. Retail places a fifth frustum plane at the
+/// far-plane distance along the view axis when the distance is nonzero and the cull flag is set
+/// (`0x472f90`, G0.2 3.1). Retail turns both off in a sky portal view; here the sky room and the
+/// sky cube are drawn by their own passes, never by `draw`. A camera portal view draws with the
+/// scene's atmosphere, so its fog and its cull agree.
+fn farplane_cull_distance(c: &Config, atmosphere: &crate::environment::Atmosphere) -> Option<f32> {
+    let distance = atmosphere.distance.w;
+    (c.world_farplane_cull && atmosphere.far_cull && distance.is_finite() && distance > 0.).then_some(distance)
+}
+/// Every corner of the box lies beyond `far` along the view axis. Under a perspective projection
+/// the clip-space w is the planar eye depth, so `m = projection * model` places moved boxes too.
+fn beyond_farplane(m: Mat4, min: Vec3, max: Vec3, far: f32) -> bool {
+    let w = m.row(3);
+    (0..8).all(|i| {
+        let corner = vec3(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z });
+        w.dot(corner.extend(1.)) > far
+    })
+}
+/// The far-plane test of one group. A group whose vertices a deform moves keeps its draw: its
+/// load-time bounds do not enclose the moved surface.
+fn far_culled(far: Option<f32>, g: &Group, m: Mat4) -> bool {
+    let culled = far.is_some_and(|d| g.recipe.deform.is_none() && beyond_farplane(m, g.min, g.max, d));
+    if culled { count("vita_world_farplane_culled", 1); }
+    culled
+}
 /// `alpha_model_pvs`: one group's last answer. The key is the camera cluster and the model matrix
 /// the tested bounds were placed with; a moving model or a new cluster recomputes.
 #[derive(Clone, Copy, Default)]
@@ -4590,13 +4643,7 @@ fn uniforms(
         alpha: [
             s.alpha_reference,
             f32::from(s.vertex_alpha),
-            match recipe.blend {
-                2 => 1.,
-                3 => 2.,
-                4 => 3.,
-                b if b >= WORLD_BLEND_CLASSES => exact_fog_mode(s.blend),
-                _ => 0.,
-            },
+            fog_mode(s, recipe.blend),
             0.,
         ],
         dot_alpha: s
@@ -4653,7 +4700,7 @@ fn uniforms(
 }
 fn stage_gain(s: &Stage, time: f32) -> [f32;4] {
     let gain = s.constant_rgb.unwrap_or(Vec3::ONE)
-        * s.rgb.as_ref().map_or(1., |w| w.sample(time)).clamp(0., 2.);
+        * s.rgb.as_ref().map_or(1., |w| w.sample(time)).clamp(0., 1.);
     gain.extend(s.alpha.as_ref().map(|w| w.sample(time)).or(s.constant_alpha)
         .unwrap_or(1.).clamp(0., 1.)).to_array()
 }
@@ -4998,7 +5045,7 @@ mod tests {
             assert!(rejected.is_none());
             let (new, rejected) = parse_runtime_config(new).unwrap();
             assert!(rejected.is_none());
-            let mut expected = serde_json::to_value(old).unwrap();
+            let mut expected = serde_json::to_value(&old).unwrap();
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
                         "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
@@ -5006,6 +5053,12 @@ mod tests {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
+            // Wave 4a R1 picture keys: the lost-stage allowlist (DR-04) and the far-plane cull
+            // (DR-16). Host-qualified; device qualification is pending. The 1x lightmap (DR-01) is
+            // the new default, so it changes no serialized key.
+            assert!(new.extra_layer_shaders.starts_with(&old.extra_layer_shaders));
+            expected["extra_layer_shaders"] = serde_json::to_value(&new.extra_layer_shaders).unwrap();
+            expected["world_farplane_cull"] = true.into();
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
         }
     }
@@ -6364,11 +6417,15 @@ mod tests {
     #[test]
     fn world_lighting_flags_are_independent_opt_ins_and_overbright_is_bounded() {
         let def = Config::default();
-        assert_eq!(def.world_lightmap_mode, WorldLightmapMode::Legacy2x);
+        assert_eq!(def.world_lightmap_mode, WorldLightmapMode::PcLm, "DR-01: retail 1x by default");
         assert_eq!(def.atlas_overbright(), 0);
         assert!(!def.world_dlight);
+        let legacy = parse_runtime_config(br#"{"world_lightmap_mode":"legacy_2x"}"#).unwrap().0;
+        assert_eq!(legacy.world_lightmap_mode, WorldLightmapMode::Legacy2x, "the A/B control stays selectable");
+        assert!(config_log_lines(&legacy)[0].contains(r#""world_lightmap_mode":"legacy_2x""#));
+        assert!(!config_log_lines(&def)[0].contains("world_lightmap_mode"));
         let rel = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;
-        assert_eq!(rel.world_lightmap_mode, WorldLightmapMode::Legacy2x);
+        assert_eq!(rel.world_lightmap_mode, WorldLightmapMode::PcLm);
         assert_eq!(rel.atlas_overbright(), 0);
         assert!(rel.world_dlight);
         for bits in 0..=2 {
@@ -7484,6 +7541,99 @@ mod tests {
             assert!(Config { extra_layer_shaders: bad, ..Config::default() }.validate().is_err());
         }
         assert!(Config { extra_layer_shaders: vec!["a".repeat(63); 32], ..Config::default() }.validate().is_ok());
+    }
+    #[test]
+    fn farplane_cull_needs_the_key_an_active_plane_and_the_worldspawn_flag() {
+        let atmosphere = |w: f32, far_cull| crate::environment::Atmosphere {
+            distance: vec4(0., 0.082, 0.169, w), far_cull, ..Default::default() };
+        let on = Config { world_farplane_cull: true, ..Config::default() };
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(2500., true)), Some(2500.));
+        assert_eq!(farplane_cull_distance(&Config::default(), &atmosphere(2500., true)), None, "key off by default");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(2500., false)), None, "farplane_cull 0");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(0., true)), None, "no plane: sky portal views and fog off");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(f32::NAN, true)), None);
+        assert!(!serde_json::to_value(Config::default()).unwrap().as_object().unwrap().contains_key("world_farplane_cull"));
+    }
+    #[test]
+    fn farplane_cull_drops_only_boxes_wholly_beyond_the_plane() {
+        let eye = vec3(0., 0., 64.);
+        let view = Mat4::look_at_rh(eye, eye + Vec3::X, Vec3::Z);
+        let projection = Mat4::perspective_rh_gl(75_f32.to_radians(), 960. / 544., 2., 30000.) * view;
+        let far = 2500.;
+        // A wall at 3000 straight ahead, and one off axis whose radial distance is larger
+        // than its planar depth: the plane is planar.
+        assert!(beyond_farplane(projection, vec3(3000., -100., 0.), vec3(3010., 100., 200.), far));
+        assert!(!beyond_farplane(projection, vec3(2400., 1200., 0.), vec3(2410., 1300., 200.), far),
+            "planar depth 2400 is in front of the plane though the radial distance exceeds it");
+        // An oblique wall crossing the plane keeps its draw.
+        assert!(!beyond_farplane(projection, vec3(2000., -300., 0.), vec3(3000., 300., 200.), far));
+        // Behind the eye nothing is culled by the far plane (the frustum test handles it).
+        assert!(!beyond_farplane(projection, vec3(-3000., -10., 0.), vec3(-2990., 10., 10.), far));
+        // A moving model is placed by its matrix: the same box near the eye, moved past the plane.
+        let near_box = (vec3(100., -10., 0.), vec3(110., 10., 10.));
+        assert!(!beyond_farplane(projection, near_box.0, near_box.1, far));
+        let moved = projection * Mat4::from_translation(vec3(3000., 0., 0.));
+        assert!(beyond_farplane(moved, near_box.0, near_box.1, far));
+        // Exactly on the plane is kept: fog reaches 1 there and nothing is gained.
+        assert!(!beyond_farplane(projection, vec3(2500., -1., 0.), vec3(2600., 1., 1.), far));
+    }
+    #[test]
+    fn blended_first_stages_take_the_retail_fog_adjust() {
+        let stage = |blend, fog| Stage { blend, fog, ..Default::default() };
+        assert_eq!(fog_mode(&stage(Blend::Filter, StageFog::None), 3), -1.);
+        assert_eq!(fog_mode(&stage(Blend::Factors(0, 3), StageFog::Fade), WORLD_BLEND_CLASSES), 1.);
+        assert_eq!(fog_mode(&stage(Blend::Factors(0, 3), StageFog::Blend), WORLD_BLEND_CLASSES), 0.);
+        for (class, mode) in [(0, 0.), (1, 0.), (2, 1.), (3, 2.), (4, 3.)] {
+            assert_eq!(fog_mode(&stage(Blend::Opaque, StageFog::Blend), class), mode);
+        }
+    }
+    #[test]
+    fn rgb_wave_gain_clamps_at_one() {
+        // G0.2 2.4: `rgbGen wave` clamps to [0, 1] (`0x499c30`), `alphaGen wave` likewise.
+        let wave = |base| crate::materials::Wave { kind: "square".into(), values: [base, 0.5, 0., 1.] };
+        let s = Stage { rgb: Some(wave(1.5)), alpha: Some(wave(1.5)), ..Default::default() };
+        assert_eq!(stage_gain(&s, 0.1), [1., 1., 1., 1.]);
+        let s = Stage { rgb: Some(wave(-0.4)), ..Default::default() };
+        assert_eq!(stage_gain(&s, 0.6), [0., 0., 0., 1.]);
+    }
+    #[test]
+    fn stock_world_shaders_keep_every_non_detail_stage_in_the_ship_profiles() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        let maps = assets.names().filter(|n| n.starts_with("maps/") && n.ends_with(".bsp"))
+            .map(str::to_owned).collect::<Vec<_>>();
+        for (profile, bytes) in [("ship", &include_bytes!("../../configs/PL-v13-ship.json")[..]),
+                ("cap30", &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..])] {
+            let ship = parse_runtime_config(bytes).unwrap().0;
+            // Shader name -> (BSP surface records, stages dropped per batch, maps).
+            let mut lost = std::collections::BTreeMap::<String, (usize, usize, std::collections::BTreeSet<String>)>::new();
+            let mut census = std::collections::BTreeMap::<String, usize>::new();
+            for name in &maps {
+                let map = crate::bsp::Bsp::parse(&assets.read(name)?)?;
+                for surface in &map.surfaces {
+                    let shader = map.shaders[surface.shader].name.to_ascii_lowercase();
+                    let spec = specs.get(&shader);
+                    if spec.is_some_and(|s| s.hidden || s.sky) { continue; }
+                    let stages = super::super::world_layer_stages(&shader, spec);
+                    let dropped = |cap| stages.iter().zip(stage_ranks(&ship, stages.iter(), cap))
+                        .filter(|(s, rank)| rank.is_none() && s.blend != Blend::Invisible && !s.detail).count();
+                    if dropped(ship.max_layers) > 0 { *census.entry(shader.clone()).or_default() += 1; }
+                    let lost_here = dropped(layer_cap(&ship, std::iter::once(shader.as_str())));
+                    if lost_here > 0 {
+                        let entry = lost.entry(shader).or_default();
+                        entry.0 += 1;
+                        entry.1 = lost_here;
+                        entry.2.insert(name.trim_start_matches("maps/").trim_end_matches(".bsp").into());
+                    }
+                }
+            }
+            eprintln!("[dr-04] {profile} shaders past max_layers before the allowlist: {census:?}");
+            assert!(lost.is_empty(), "{profile}: non-detail stages still dropped: {lost:?}");
+            assert!(census.keys().all(|shader| ship.extra_layer_shaders.contains(shader)));
+            assert!(census.contains_key("textures/chess_red/bw_window"), "{census:?}");
+        }
+        Ok(())
     }
     #[test]
     fn extra_layer_cap_applies_to_listed_shaders_only() {

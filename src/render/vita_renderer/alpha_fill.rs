@@ -51,7 +51,7 @@ varying highp vec3 worldPosition;
 float wave(float x,float kind){
  x=fract(x);
  if(kind<0.5)return sin(x*6.28318530718);
- if(kind<1.5)return 1.0-4.0*abs(x-0.5);
+ if(kind<1.5)return 1.0-4.0*abs(fract(x+0.25)-0.5);
  if(kind<2.5)return x<0.5?1.0:-1.0;
  if(kind<3.5)return x;
  if(kind<4.5)return 1.0-x;
