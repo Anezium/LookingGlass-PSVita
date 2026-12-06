@@ -788,8 +788,10 @@ pub(crate) fn fragment_slots(source: &str, slots: usize) -> String {
 }
 pub fn apply(material: &Material, model: bool, enabled: bool) {
     // When retail actor/prop vertex lighting is active, model-stream dynamic
-    // lights are already integrated into `cube_sample`/`grid_sample`; avoid
-    // adding them a second time per pixel in the fragment shader.
+    // lights already reach the vertices: `cube_sample` keeps them beside the
+    // cube and the CPU skin adds the retail per-vertex term (a GPU skin draw
+    // with one falls back to the CPU skin). Avoid adding them a second time
+    // per pixel in the fragment shader.
     let enabled = enabled && !(model && has_level_lighting());
     LIGHTS.with(|lights| {
         let selected = lights.borrow();
