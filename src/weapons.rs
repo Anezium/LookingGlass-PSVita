@@ -1580,17 +1580,18 @@ fn append_swing(vertices: &mut Vec<Vertex>, trail: &[Trail], electric: bool) {
 /// Projectile model, its TIKI, and that TIKI's `impactmarkshader` and `impactmarkradius`.
 /// Every stock projectile TIKI sets `impactmarkorientation random`.
 /// `projectile_marks_match_the_stock_tikis` reads the TIKIs and fails on any drift. The card
-/// variants (`prj_cardmirv`, `prj_carddrunk`) share the card's mark.
+/// variants (`prj_cardmirv`, `prj_carddrunk`) share the card's mark, and the tossed
+/// croquet ball (`croquetball-toss`) has the same `markShadow` 48 as the thrown one.
 ///
-/// Only the card mark ships. The knife (`prj_knife`, `markShadow`, radius 8) and the croquet
-/// ball (`croquetball`, `markShadow`, radius 48) stay off until two open questions close:
-/// the colour default of the fgame `Decal` constructor (`0x1005e790`), which no TIKI
-/// overrides and which the port would otherwise assume white, and how retail fades a
-/// `GL_ZERO GL_ONE_MINUS_SRC_COLOR` mark, since that blend ignores the alpha byte the last
-/// second fades. Either a recovered default or one PC capture of a croquet ball impact
-/// settles it.
-const PROJECTILE_MARKS: [(usize, &str, &str, f32); 1] = [
+/// The knife and croquet `markShadow` marks use the fgame `Decal` default colour, white
+/// (`0x1005e790`, binary verification #8). Their `GL_ZERO GL_ONE_MINUS_SRC_COLOR` blend
+/// with `rgbGen exactVertex` reads only that colour, so they hold full strength through
+/// the last-second alpha fade and vanish when the 10 s mark is freed
+/// (`world_marks::tests::shadow_marks_keep_full_strength_until_removed`).
+const PROJECTILE_MARKS: [(usize, &str, &str, f32); 3] = [
+    (0, "prj_knife", "markShadow", 8.),
     (10, "w_playingcard", "card_impact_decal", 12.),
+    (11, "croquetball", "markShadow", 48.),
 ];
 fn projectile_mark(model: usize) -> Option<(&'static str, f32)> {
     PROJECTILE_MARKS.iter().find(|m| m.0 == model).map(|m| (m.2, m.3))
@@ -3477,9 +3478,8 @@ mod tests {
         assert!(rolls.windows(2).all(|w| w[0] != w[1]));
         assert_eq!(projectile_mark(10), Some(("card_impact_decal", 12.)));
         assert_eq!(projectile_mark(5), None);
-        // `markShadow` marks stay off until the `Decal` colour and fade are known.
-        assert_eq!(projectile_mark(0), None, "knife");
-        assert_eq!(projectile_mark(11), None, "croquet ball");
+        assert_eq!(projectile_mark(0), Some(("markShadow", 8.)), "knife");
+        assert_eq!(projectile_mark(11), Some(("markShadow", 48.)), "croquet ball");
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
         let mut assets = Assets::open(std::path::Path::new(&base))?;
         let field = |text: &str, key: &str| -> Option<String> {

@@ -451,6 +451,29 @@ mod tests {
     }
 
     #[test]
+    fn shadow_marks_keep_full_strength_until_removed() {
+        // `markShadow` (knife 8, croquet 48) blends `GL_ZERO GL_ONE_MINUS_SRC_COLOR` with
+        // `rgbGen exactVertex`: only the white `Decal` colour darkens, so the alpha fade of
+        // the last second must never scale the RGB (binary verification #8).
+        let mut m = marks(&[cube(vec3(-16., -64., 0.), vec3(0., 64., 128.), 0)]);
+        for radius in [8., 48.] {
+            assert!(m.spawn(&Mark { image: "markShadow", radius, ..mark(vec3(8., 0., 64.), Vec3::X) }) > 0);
+        }
+        let fragments = m.build("markShadow");
+        assert!(fragments >= 2);
+        let mut age = 0.;
+        for step in [LIFE - 1.5, 1., 0.49, 0.005] {
+            m.update(step);
+            age += step;
+            assert_eq!(m.build("markShadow"), fragments, "age {age}");
+            assert!(m.vertices.iter().all(|v| v.color[..3] == [255; 3]), "age {age}");
+        }
+        assert!(m.vertices[0].color[3] < 255, "the alpha byte still fades");
+        m.update(0.01);
+        assert!(m.pool.is_empty(), "freed at 10 s");
+    }
+
+    #[test]
     fn warm_marks_spawn_age_and_build_without_allocating() {
         let mut m = marks(&[cube(vec3(-16., -64., 0.), vec3(0., 64., 128.), 0)]);
         let mut pending = Vec::with_capacity(PENDING);
