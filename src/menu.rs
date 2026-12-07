@@ -1706,7 +1706,11 @@ impl Menu {
                 // The pause menu inside a level never carries the front-end track.
                 audio.stop_frontend_music();
             }
-            audio.update(0., listener, yaw, true, true);
+            if !self.frontend && !self.post_game && focused {
+                audio.update_pause_menu(get_frame_time(), listener, yaw);
+            } else {
+                audio.update(0., listener, yaw, true, true);
+            }
             if page == Page::Credits {
                 self.credits.tick(get_time());
             }

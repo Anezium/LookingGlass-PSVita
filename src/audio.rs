@@ -2257,12 +2257,33 @@ impl Audio {
         paused: bool,
         voice_paused: bool,
     ) {
+        self.update_mix(dt, world_dt, listener, yaw, paused, voice_paused, false);
+    }
+
+    /// The in-game pause menu freezes world sounds and speech, not the score.
+    pub(crate) fn update_pause_menu(&mut self, dt: f32, listener: Vec3, yaw: f32) {
+        self.update_mix(dt, 0., listener, yaw, true, true, true);
+    }
+
+    fn update_mix(
+        &mut self,
+        dt: f32,
+        world_dt: f32,
+        listener: Vec3,
+        yaw: f32,
+        paused: bool,
+        voice_paused: bool,
+        keep_level_music: bool,
+    ) {
         game_stage(1);
         let _stage=UpdateStage;
+        let music_paused = !self.scene_presented || (paused && !keep_level_music);
         let paused = paused || !self.scene_presented;
-        let dt = if paused { 0. } else { dt.clamp(0., 0.25) };
+        let dt = dt.clamp(0., 0.25);
+        let music_dt = if music_paused { 0. } else { dt };
+        let dt = if paused { 0. } else { dt };
         let world_dt = world_dt.clamp(0., dt);
-        self.fade_elapsed += dt;
+        self.fade_elapsed += music_dt;
         self.reaction_gate.tick(dt);
         let master = if self.settings.muted { 0. } else { 1. };
         // The front-end track and menu one-shots ignore `paused`: the menu loop pauses the level.
@@ -2272,7 +2293,7 @@ impl Audio {
             sink.set_volume(master * self.settings.effects);
         }
         if let Some((sink, music)) = &self.music {
-            set_paused(sink, paused);
+            set_paused(sink, music_paused);
             let fade = if music.fade > 0. {
                 (self.fade_elapsed / music.fade).min(1.)
             } else {
@@ -2281,8 +2302,8 @@ impl Audio {
             sink.set_volume(master * self.settings.music * music.volume * fade * self.director.gain());
         }
         for old in &mut self.retiring {
-            old.elapsed += dt;
-            set_paused(&old.sink, paused);
+            old.elapsed += music_dt;
+            set_paused(&old.sink, music_paused);
             old.sink.set_volume(
                 master
                     * self.settings.music
@@ -4309,6 +4330,38 @@ mod tests {
         audio.scene_presented();
         audio.update(0.1, Vec3::ZERO, 0., false, false);
         assert!(!audio.music.as_ref().unwrap().0.is_paused());
+        assert_eq!(audio.fade_elapsed, 0.1);
+    }
+    #[test]
+    fn in_game_menu_keeps_presented_music_live_but_freezes_world_audio() {
+        #[cfg(feature="native_timing")]
+        let _music_serial = output::native_music_test_guard();
+        let mut audio = Audio::new(true, None);
+        let (old, _old_queue) = Sink::new_idle();
+        old.append(rodio::buffer::SamplesBuffer::new(1, 22050, vec![0.2f32; 22050]));
+        let cue = Music { path: "fixture.mp3".into(), volume: 1., fade: 1., looping: true, restart: false, interrupt: false };
+        audio.music = Some((old, cue.clone()));
+        audio.fade_elapsed = 1.;
+        audio.retire_music();
+        let (music, _music_queue) = Sink::new_idle();
+        audio.music = Some((music, cue));
+        audio.fade_elapsed = 0.;
+        let (swim, _swim_queue) = Sink::new_idle();
+        audio.swim_bed = Some(swim);
+        audio.scene_presented = false;
+        audio.update_pause_menu(0.1, Vec3::ZERO, 0.);
+        assert!(audio.music.as_ref().unwrap().0.is_paused());
+        assert!(audio.retiring[0].sink.is_paused());
+        assert_eq!(audio.fade_elapsed, 0.);
+        audio.scene_presented();
+        audio.update_pause_menu(0.1, Vec3::ZERO, 0.);
+        assert!(!audio.music.as_ref().unwrap().0.is_paused());
+        assert!(!audio.retiring[0].sink.is_paused());
+        assert!(audio.swim_bed.as_ref().unwrap().is_paused());
+        assert_eq!(audio.fade_elapsed, 0.1);
+        assert_eq!(audio.retiring[0].elapsed, 0.1);
+        audio.update(0.1, Vec3::ZERO, 0., true, true);
+        assert!(audio.music.as_ref().unwrap().0.is_paused());
         assert_eq!(audio.fade_elapsed, 0.1);
     }
     #[test]
