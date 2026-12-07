@@ -298,12 +298,19 @@ pub(crate) enum Request {
 
 /// Requests held between two drains; more in one step are dropped.
 pub(crate) const PENDING: usize = 16;
+/// Room blood never takes, so a splash or a poof in a busy fight frame still lands.
+const RESERVED: usize = 4;
 
-/// Queue a request, bounded by `PENDING`.
+/// Queue a request, bounded by `PENDING`. Blood stops at `PENDING - RESERVED`
+/// queued sprays; a splash or a poof may use the whole queue.
 pub(crate) fn queue(pending: &mut Vec<Request>, request: Request) {
-    if pending.len() < PENDING {
-        pending.push(request);
+    let blood = |r: &Request| matches!(r, Request::Blood { .. });
+    if pending.len() >= PENDING
+        || blood(&request) && pending.iter().filter(|r| blood(r)).count() >= PENDING - RESERVED
+    {
+        return;
     }
+    pending.push(request);
 }
 
 impl Bursts {
@@ -501,7 +508,13 @@ mod tests {
         for i in 0..PENDING + 4 {
             queue(&mut pending, Request::Blood { victim: i as u64, spray: Kind::Blood, at: Vec3::ZERO, means: DamageKind::Knife });
         }
+        assert_eq!(pending.len(), PENDING - RESERVED);
+        // A full fight frame still takes a splash and a poof, up to the hard bound.
+        for _ in 0..RESERVED + 2 {
+            queue(&mut pending, Request::Spawn { kind: Kind::Splash, at: Vec3::Z });
+        }
         assert_eq!(pending.len(), PENDING);
+        assert_eq!(pending.iter().filter(|r| matches!(r, Request::Spawn { .. })).count(), RESERVED);
         pending.truncate(2);
         queue(&mut pending, Request::Spawn { kind: Kind::Splash, at: Vec3::Z });
         let mut b = Bursts::with_capacity();

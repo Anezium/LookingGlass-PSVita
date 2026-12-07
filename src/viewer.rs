@@ -1877,6 +1877,9 @@ pub async fn run(
             environment_clock = level.environment_clock;
             pickup_clock = level.pickup_clock;
             power_art.clear_effects();
+            // A restore, same map included, starts with no bursts, as a retail load does.
+            crate::bursts::clear();
+            pending_bursts.clear();
             pickups = inventory::pickups_for_visit(
                 &scene.map,
                 &maps[current],
@@ -2274,6 +2277,8 @@ pub async fn run(
             // The marks pool drops its brush index and map handle with the scene.
             world_marks.unbind();
             crate::bursts::clear();
+            // Requests from the old map's last tick must not start in the next one.
+            alice.drain_bursts(&mut pending_bursts);
             pending_bursts.clear();
             let resources = (level_art, npcs, steam, Loaded { scene, world });
             if crate::transition_memory::legacy_overlap() { Some(resources) } else {
