@@ -2,10 +2,14 @@
 use super::*;
 
 /// Separate windows keep the small corner probes from scanning the body's wider corridor.
+/// The windows hold spatial candidates only and the mask filter runs per query, but the
+/// cache still remembers the mask it served: a query under another mask clears both windows,
+/// so player and actor sweeps never share an entry.
 #[derive(Default)]
 pub(crate) struct NavSweepCache {
     point: Window,
     body: Window,
+    mask: Option<QueryMask>,
 }
 
 pub(super) struct Window {
@@ -28,6 +32,10 @@ impl NavSweepCache {
         self.body.region = None;
     }
     #[cfg(test)]
+    pub(crate) fn mask(&self) -> Option<QueryMask> {
+        self.mask
+    }
+    #[cfg(test)]
     pub(crate) fn has_candidates(&self) -> bool {
         self.body.len > 0 && self.point.len > 0
     }
@@ -39,8 +47,13 @@ impl NavSweepCache {
         end: Vec3,
         half: Vec3,
         query: &SweepBounds,
+        mask: QueryMask,
     ) -> Option<(Trace, u32, u32)> {
         let hierarchy = geometry.sah.as_ref()?;
+        if self.mask != Some(mask) {
+            self.clear();
+            self.mask = Some(mask);
+        }
         let window = if half == Vec3::ZERO {
             &mut self.point
         } else {
@@ -48,8 +61,12 @@ impl NavSweepCache {
         };
         let mut counts = sah::Counts::default();
         let timer = crate::phase_census::static_traversal();
-        let result =
-            hierarchy.trace_in_window(geometry, start, end, half, query, window, &mut counts);
+        let result = hierarchy
+            .trace_in_window(geometry, start, end, half, query, window, &mut counts, geometry.skip_for(mask))
+            .map(|mut trace| {
+                geometry.clip_actor_clips(start, end, half, query, mask, &mut trace);
+                trace
+            });
         timer.finish(
             counts.nodes,
             counts.tested,
@@ -64,8 +81,10 @@ impl NavSweepCache {
             static VERIFY: OnceLock<bool> = OnceLock::new();
             if *VERIFY.get_or_init(|| std::env::var_os("LOOKING_GLASS_NAV_SWEEP_VERIFY").is_some())
             {
-                let expected =
-                    geometry.trace_inner(start, end, half, query, &mut sah::Counts::default());
+                let mut expected = geometry.trace_inner_mask(
+                    start, end, half, query, &mut sah::Counts::default(), mask,
+                );
+                geometry.clip_actor_clips(start, end, half, query, mask, &mut expected);
                 crate::sim_maps::count("nav_window_verified", 1);
                 assert_eq!(
                     bits(trace),
@@ -125,7 +144,7 @@ mod tests {
         let query = SweepBounds::new(a, b, half);
         let hierarchy = geometry.sah.as_ref().expect("SAH fixture");
         let mut counts = sah::Counts::default();
-        let cached = hierarchy.trace_in_window(geometry, a, b, half, &query, window, &mut counts);
+        let cached = hierarchy.trace_in_window(geometry, a, b, half, &query, window, &mut counts, &[]);
         let reference = geometry.trace_inner(a, b, half, &query, &mut sah::Counts::default());
         if let Some(hit) = cached {
             assert_eq!(bits(hit), bits(reference), "{a} {b} {half}");

@@ -955,6 +955,8 @@ pub(crate) fn walk_body_liquids(
     walk_body_with_navigation(world, feet, delta, half, allowed, None)
 }
 
+/// Every static sweep here uses the actor mask (solid and monster clip, not the player's
+/// clips). Bodies and mutable geometry are the same as for Alice.
 pub(crate) fn walk_body_with_navigation(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
@@ -962,15 +964,15 @@ pub(crate) fn walk_body_with_navigation(
     let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let up = world.sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return feet;
     }
     let raised = center.lerp(center + lift, up.fraction);
-    if world.sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
+    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
         return feet;
     }
-    let down = world.sweep_with_navigation(
+    let down = world.actor_sweep_with_navigation(
         raised + delta, raised + delta - Vec3::Z * 34., half, nav.as_deref_mut(),
     );
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
@@ -982,7 +984,7 @@ pub(crate) fn walk_body_with_navigation(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = world.sweep_with_navigation(
+            let support = world.actor_sweep_with_navigation(
                 p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
             );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {

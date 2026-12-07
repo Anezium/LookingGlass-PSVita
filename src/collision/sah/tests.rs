@@ -329,6 +329,10 @@ fn retry_collision_reuses_only_static_data() {
         let retry = World::from_bsp_retry(&map, Some(reuse)).unwrap();
         assert!(std::sync::Arc::ptr_eq(&geometry, &retry.static_geometry));
         assert!(crate::collision::same_bits(&fresh.static_geometry.hulls, &retry.static_geometry.hulls));
+        // The reused geometry still answers actor queries: monster clips and the player-clip filter.
+        assert!(crate::collision::same_bits(&fresh.static_geometry.actor_clips, &retry.static_geometry.actor_clips));
+        assert_eq!(fresh.static_geometry.actor_skip, retry.static_geometry.actor_skip);
+        assert_eq!(retry.query_mask(), crate::collision::QueryMask::Player);
         assert_eq!((fresh.brush_count, fresh.patch_count), (retry.brush_count, retry.patch_count));
         assert_eq!(fresh.liquids.len(), retry.liquids.len());
         for ((contents, a), (other, b)) in fresh.liquids.iter().zip(&retry.liquids) {
