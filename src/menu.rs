@@ -485,7 +485,8 @@ fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
     let language = displayed_language(&draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
-        rect: Rect::new(65., y, 226., if vita { 24. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
+        // A one-unit gap keeps adjacent Vita touch hitboxes disjoint at their edges.
+        rect: Rect::new(65., y, 226., if vita { 23. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
         text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
         art: String::new(),
         hover: String::new(),
@@ -1527,7 +1528,7 @@ impl Menu {
                     }
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 48., 26.)
                 } else if matches!(b.click, Click::Row(_)) {
-                    Rect::new(b.rect.x, b.rect.y, b.rect.w, if page == Page::Game && self.vita { b.rect.h } else { 26. })
+                    Rect::new(b.rect.x, b.rect.y, b.rect.w, if page == Page::Game && self.vita { 24. } else { 26. })
                 } else if b.art == "ui/buttons/apply" {
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 30., b.rect.h)
                 } else {
