@@ -42,7 +42,7 @@ pub fn drive(r: &mut Route) -> Result<()> {
             for frame in 0..200 {
                 let wish = (target - probe.feet.truncate()).normalize_or_zero();
                 if let Some(rope) = probe.swings.available(&r.world, &probe, wish, true) {
-                    if probe.swings.mount(&r.world, rope, &mut probe.feet).is_some() { return true; }
+                    if probe.swings.mount(&r.world, rope, &mut probe.feet, probe.velocity).is_some() { return true; }
                 }
                 probe.tick(&r.world, crate::movement::Controls { wish, run: true,
                     jump: frame == launch, ..Default::default() });

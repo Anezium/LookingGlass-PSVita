@@ -229,14 +229,24 @@ impl Swings {
             .map(|(r, _)| r)
     }
 
-    pub(crate) fn mount(&mut self, world: &World, r: &Rope, feet: &mut Vec3) -> Option<f32> {
+    /// Grab `r`. Alice's horizontal velocity at the grab becomes swing rate
+    /// once, here: the held step never reads her velocity back as drive.
+    pub(crate) fn mount(
+        &mut self,
+        world: &World,
+        r: &Rope,
+        feet: &mut Vec3,
+        velocity: Vec3,
+    ) -> Option<f32> {
         let span = (r.anchor.z - (feet.z + GRIP_HEIGHT)).clamp(32., r.length);
         let target = r.anchor + self.direction(r.id) * span - Vec3::Z * GRIP_HEIGHT;
         let tr = world.body_trace(*feet, target);
         if tr.start_solid || tr.fraction < 1. || !world.body_clear(target) {
             return None;
         }
-        self.ropes.entry(r.id).or_default().span = span;
+        let entry = self.ropes.entry(r.id).or_default();
+        entry.span = span;
+        entry.rate += grab_rate(velocity, span);
         self.held = Some(r.id);
         *feet = target;
         Some(span)
@@ -298,7 +308,10 @@ impl Swings {
             *feet = target;
         }
         let old = swing.angle;
-        let drive = velocity.truncate() + input.wish * 100.;
+        // Only the stick pumps the swing. `velocity` is written below from the
+        // pendulum's own motion, so feeding it back here turned the 400x
+        // feedback gain into a runaway that saturated at the angle limit.
+        let drive = input.wish * 100.;
         let cos = vec2(old.x.cos(), old.y.cos());
         let feedback = (0.2 * cos * drive / *span).clamp(Vec2::splat(-0.017), Vec2::splat(0.017));
         swing.advance(feedback, true, dt);
@@ -313,6 +326,15 @@ impl Swings {
             *feet = target;
         }
     }
+}
+
+/// Angular rate (radians per 20 Hz think) for a horizontal grab velocity on a
+/// rope of `span` units: v / span in rad/s, over 20 thinks per second. The
+/// clamp keeps a fall onto a short rope from starting near the angle limit.
+const GRAB_RATE_LIMIT: f32 = 0.08;
+fn grab_rate(velocity: Vec3, span: f32) -> Vec2 {
+    (velocity.truncate() / (20. * span.max(1.)))
+        .clamp(Vec2::splat(-GRAB_RATE_LIMIT), Vec2::splat(GRAB_RATE_LIMIT))
 }
 
 /// The checked Cartesian pendulum already carries tangential swing velocity.
@@ -634,7 +656,7 @@ mod tests {
         let start = Vec3::Z * 100.;
         let mut feet = start;
         let mut swings = Swings::default();
-        let mut span = swings.mount(&world, r, &mut feet).unwrap();
+        let mut span = swings.mount(&world, r, &mut feet, Vec3::ZERO).unwrap();
         swings.ropes.get_mut(&id).unwrap().rate = Vec2::X;
         let mut velocity = Vec3::ZERO;
         swings.step(&world, r, &mut feet, &mut span, &mut velocity, Default::default(), 0.05);
@@ -647,6 +669,104 @@ mod tests {
         swings.free_step(&world, 0.05);
         assert_eq!(swings.ropes[&id].angle, Vec2::ZERO);
         assert_eq!(swings.ropes[&id].rate, Vec2::X * (0.95 * -0.5));
+    }
+
+    fn open_rope_world() -> (World, crate::entity::Id) {
+        let mut world = World::fixture(&[]);
+        let id = crate::entity::Id(1);
+        world.traversal.ropes.push(Rope {
+            id, model: 1, enabled: true, origin: Vec3::Z * 150.,
+            anchor: Vec3::Z * 300., length: 300.,
+        });
+        (world, id)
+    }
+
+    /// Mechanical energy per unit mass in think units: kinetic from the
+    /// angular rate, potential from the same restoring term `advance` uses.
+    fn swing_energy(s: &Swing) -> f32 {
+        let k = 40. / s.span;
+        0.5 * s.rate.length_squared() + k * (2. - s.angle.x.cos() - s.angle.y.cos())
+    }
+
+    #[test]
+    fn neutral_stick_damps_a_running_grab_instead_of_feeding_it() {
+        let (world, id) = open_rope_world();
+        let r = &world.traversal.ropes[0];
+        let mut feet = Vec3::Z * 100.;
+        let mut velocity = vec3(200., 0., 0.);
+        let mut swings = Swings::default();
+        let mut span = swings.mount(&world, r, &mut feet, velocity).unwrap();
+        let grabbed = swings.ropes[&id].clone();
+        // One-shot grab impulse: v / span rad/s over 20 thinks per second.
+        assert!((grabbed.rate.x - 200. / (20. * span)).abs() < 1e-6, "{grabbed:?}");
+        assert_eq!(grabbed.rate.y, 0.);
+        let initial = swing_energy(&grabbed);
+        let mut peak = 0_f32;
+        let mut last = feet;
+        for _ in 0..360 {
+            swings.step(&world, r, &mut feet, &mut span, &mut velocity,
+                crate::movement::Controls::default(), 1. / 120.);
+            peak = peak.max(swings.ropes[&id].angle.length());
+            assert!(feet.distance(last) < 4., "grip jumped {last:?} -> {feet:?}");
+            last = feet;
+        }
+        let end = &swings.ropes[&id];
+        println!("neutral 3 s: peak {peak}, final {:?}, energy {initial} -> {}", end.angle,
+            swing_energy(end));
+        assert!(peak < 0.3, "a neutral grab ran away to {peak} rad");
+        assert!(end.angle.length() < 0.3, "{end:?}");
+        // 0.99 per think over 60 thinks leaves about 0.55 of the rate.
+        assert!(swing_energy(end) < initial * 0.75, "{} !< {initial}", swing_energy(end));
+        // The grip still follows the pendulum and leaves its tangential speed
+        // in `velocity` for a jump-off.
+        assert!(velocity.length() < 200.);
+    }
+
+    #[test]
+    fn stick_pumping_in_phase_still_builds_a_smooth_swing() {
+        let (world, id) = open_rope_world();
+        let r = &world.traversal.ropes[0];
+        let mut feet = Vec3::Z * 100.;
+        let mut velocity = Vec3::ZERO;
+        let mut swings = Swings::default();
+        let mut span = swings.mount(&world, r, &mut feet, velocity).unwrap();
+        let mut last = swings.ropes[&id].angle;
+        let mut peak = 0_f32;
+        for _ in 0..600 {
+            // Push the way the swing is already moving, as a player pumps.
+            let rate = swings.ropes[&id].rate.x;
+            let wish = if rate < 0. { -Vec2::X } else { Vec2::X };
+            swings.step(&world, r, &mut feet, &mut span, &mut velocity,
+                crate::movement::Controls { wish, ..Default::default() }, 1. / 120.);
+            let angle = swings.ropes[&id].angle;
+            // At the 1.5 rad limit the peak rate is about 0.84 per think, so a
+            // 1/120 s slice moves at most about 0.14 rad.
+            assert!((angle - last).length() < 0.15, "swing stepped {last:?} -> {angle:?}");
+            last = angle;
+            peak = peak.max(angle.x.abs());
+        }
+        println!("pumped 5 s: peak {peak}");
+        assert!(peak > 0.5, "pumping only reached {peak} rad");
+        // A steady lean, by contrast, settles instead of growing.
+        let mut held = 0_f32;
+        let (world, id) = open_rope_world();
+        let r = &world.traversal.ropes[0];
+        let mut feet = Vec3::Z * 100.;
+        let mut swings = Swings::default();
+        let mut span = swings.mount(&world, r, &mut feet, Vec3::ZERO).unwrap();
+        for _ in 0..600 {
+            swings.step(&world, r, &mut feet, &mut span, &mut velocity,
+                crate::movement::Controls { wish: Vec2::X, ..Default::default() }, 1. / 120.);
+            held = held.max(swings.ropes[&id].angle.x.abs());
+        }
+        println!("held 5 s: peak {held}");
+        assert!(held < 0.3, "a held stick ran away to {held} rad");
+    }
+
+    #[test]
+    fn grab_impulse_is_clamped_on_short_ropes() {
+        assert_eq!(grab_rate(vec3(5000., -5000., 0.), 32.), vec2(0.08, -0.08));
+        assert_eq!(grab_rate(vec3(0., 0., -900.), 200.), Vec2::ZERO);
     }
 
     #[test]

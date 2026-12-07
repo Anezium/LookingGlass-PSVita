@@ -714,7 +714,7 @@ impl Player {
         }
         if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none() {
             if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
-                if let Some(length) = self.swings.mount(world, r, &mut self.feet) {
+                if let Some(length) = self.swings.mount(world, r, &mut self.feet, self.velocity) {
                     self.rope = Some(RopeGrip { id: r.id, length, rise: 0. });
                 }
             }

@@ -741,7 +741,7 @@ impl Pandemonium {
             && player.knockback_time <= 0. && player.ledge.is_none() && !player.climbing() {
             if let Some(r) = player.swings.available(world, player, player.facing_vector(input.wish), true) {
                 if let Some(index) = self.rope_ids.iter().position(|&id| id == r.id) {
-                    if let Some(length) = player.swings.mount(world, r, &mut player.feet) {
+                    if let Some(length) = player.swings.mount(world, r, &mut player.feet, player.velocity) {
                         self.state.grip = Some(Grip { index, length, hand: player.rope_hand(), velocity: player.velocity, angular: true });
                     }
                 }
