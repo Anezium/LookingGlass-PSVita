@@ -36,11 +36,12 @@ impl State {
     pub(crate) fn sample(self) -> Option<Sample> {
         self.0.map(|t| Sample {
             warp: (WARP_ON..WARP_OFF).contains(&t),
-            // Style 2 uses the inverted white fade as its vertex modulation.
+            // fgamex86 100a9603 writes the fade amount into all four style-2
+            // color channels. alice.exe 45a406 passes that RGBA to the renderer.
             tint: if (WARP_ON..BUILD).contains(&t) {
-                Some((t - WARP_ON) / 0.6)
+                Some(1. - (t - WARP_ON) / 0.6)
             } else if (BUILD..WARP_OFF).contains(&t) && t > BUILD {
-                Some(1. - (t - BUILD) / 10.)
+                Some((t - BUILD) / 10.)
             } else {
                 None
             },
@@ -338,10 +339,10 @@ mod tests {
 
         let at = |t| State(Some(t)).sample().unwrap();
         assert!(at(WARP_ON).warp);
-        assert_eq!(at(WARP_ON).tint, Some(0.));
+        assert_eq!(at(WARP_ON).tint, Some(1.));
         assert!((at(0.4).tint.unwrap() - 0.5).abs() < 1e-6);
         assert!(at(BUILD).tint.is_none());
-        assert!((at(1.6).tint.unwrap() - 0.9).abs() < 1e-6);
+        assert!((at(1.6).tint.unwrap() - 0.1).abs() < 1e-6);
         assert!(at(WARP_OFF - 0.001).warp);
         assert!(!at(WARP_OFF).warp);
         assert_eq!(at(WARP_OFF).black, 1.);
