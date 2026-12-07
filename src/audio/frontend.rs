@@ -1,0 +1,320 @@
+//! The front-end soundtrack. Retail switches the soundtrack to `sound/music/intro.mus` whenever
+//! the client is not in an active game (`alice.exe` `0x40b337`, `0x40b38b`, `0x44d83f`: start
+//! `intro` unless the connection state is 8, `CA_ACTIVE`). The soundtrack only changes when its
+//! name changes, so moving between menu pages never restarts it.
+//!
+//! The track has its own slot, outside the level music, the director and `retiring`: the menu
+//! loop pauses level audio every frame (`update(.., paused = true, ..)`), and this track must keep
+//! playing through it. `alice.mp3` is 8,947,840 bytes and the music path keeps the whole file in
+//! memory, so [`FrontEnd::stop`] drops the sink and waits until the mixer has released the
+//! decoder and its buffer. Callers stop the track before any level load or film starts.
+use super::{sink::Sink, Music};
+use rodio::Source;
+use std::{
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+pub(super) const SOUNDTRACK: &str = "sound/music/intro.mus";
+/// The mood `0x429600` loads; intro.mus defines only `normal`.
+pub(super) const MOOD: &str = "normal";
+/// Upper bound on the wait for the mixer to drop a stopped track. The mixer polls its sink
+/// controls once per block and the music decoder thread drops a closed stream within one pass,
+/// so the release normally takes a few milliseconds.
+pub(super) const RELEASE_WAIT: Duration = Duration::from_millis(500);
+
+/// A source that keeps `token` alive exactly as long as the decoder, and so the MP3 buffer it
+/// owns, is alive. The track holds only a `Weak` of the token.
+pub(super) struct Held<S> {
+    inner: S,
+    _token: Arc<()>,
+}
+impl<S> Held<S> {
+    pub(super) fn new(inner: S) -> (Self, Weak<()>) {
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        (Self { inner, _token: token }, weak)
+    }
+}
+impl<S: Iterator> Iterator for Held<S> {
+    type Item = S::Item;
+    fn next(&mut self) -> Option<S::Item> {
+        self.inner.next()
+    }
+}
+impl<S: Source> Source for Held<S>
+where
+    S::Item: rodio::Sample,
+{
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+struct Track {
+    sink: Sink,
+    volume: f32,
+    fade: f32,
+    started: Instant,
+    held: Weak<()>,
+}
+
+/// What [`FrontEnd::stop`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stopped {
+    /// The decoder and its buffer were dropped before `stop` returned.
+    pub released: bool,
+    pub waited: Duration,
+}
+
+#[derive(Default)]
+pub(super) struct FrontEnd {
+    track: Option<Track>,
+    /// Tracks started since creation; only a start that found no live track counts.
+    pub(super) starts: u32,
+}
+impl FrontEnd {
+    pub(super) fn playing(&self) -> bool {
+        self.track.is_some()
+    }
+    /// Starts `sink` as the front-end track unless one is already live. The cue is the `.mus`
+    /// row: its `volume` (0.6) and `fadetime` (5 s) apply; the music setting is the caller's.
+    pub(super) fn start(&mut self, sink: Sink, cue: &Music, held: Weak<()>, now: Instant) -> bool {
+        if self.track.is_some() {
+            return false;
+        }
+        sink.set_volume(0.);
+        sink.play();
+        self.track = Some(Track { sink, volume: cue.volume, fade: cue.fade, started: now, held });
+        self.starts += 1;
+        true
+    }
+    /// The cue gain at `now`: `volume × fade-in`, before the music setting and mute.
+    pub(super) fn gain(&self, now: Instant) -> Option<f32> {
+        self.track.as_ref().map(|t| t.volume * fade_in(t.fade, now.saturating_duration_since(t.started)))
+    }
+    /// Applies `scale × gain` and keeps the track playing whatever the menu's pause state.
+    pub(super) fn update(&self, scale: f32, now: Instant) {
+        if let (Some(track), Some(gain)) = (&self.track, self.gain(now)) {
+            track.sink.set_volume(scale * gain);
+            track.sink.play();
+        }
+    }
+    /// Interrupt semantics: no fade and no retirement. The sink is stopped and dropped at once,
+    /// then this waits up to `wait` for the mixer to drop the decoder and its buffer. `None`
+    /// when no track was live.
+    pub(super) fn stop(&mut self, wait: Duration) -> Option<Stopped> {
+        let track = self.track.take()?;
+        let Track { sink, held, .. } = track;
+        sink.stop();
+        drop(sink);
+        let start = Instant::now();
+        while held.strong_count() > 0 && start.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Some(Stopped { released: held.strong_count() == 0, waited: start.elapsed() })
+    }
+}
+
+fn fade_in(fade: f32, elapsed: Duration) -> f32 {
+    if fade > 0. {
+        (elapsed.as_secs_f32() / fade).min(1.)
+    } else {
+        1.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn intro_cue() -> Music {
+        super::super::music_cues(
+            "path sound/music/final\nnormal alice.mp3\n!normal loop\n!normal fadetime 5\n!normal volume .6\n",
+        )
+        .unwrap()
+        .remove(MOOD)
+        .unwrap()
+    }
+
+    /// A stand-in for the mixer: pulls the sink's output on its own thread, as the device
+    /// callback does, until told to stop.
+    fn mixer(mut output: super::super::sink::Output) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let run = Arc::new(AtomicBool::new(true));
+        let flag = run.clone();
+        let worker = std::thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                for _ in 0..64 {
+                    std::hint::black_box(output.next());
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        (run, worker)
+    }
+
+    fn looped_track() -> (Held<rodio::source::Repeat<rodio::buffer::SamplesBuffer<f32>>>, Weak<()>) {
+        Held::new(rodio::buffer::SamplesBuffer::new(2, 44100, vec![0.1f32; 4096]).repeat_infinite())
+    }
+
+    #[test]
+    fn intro_cue_is_the_retail_row() {
+        let cue = intro_cue();
+        assert_eq!(cue.path, "sound/music/final/alice.mp3");
+        assert!(cue.looping && !cue.restart && !cue.interrupt);
+        assert!((cue.volume - 0.6).abs() < 1e-6);
+        assert!((cue.fade - 5.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fade_in_reaches_the_cue_volume_after_five_seconds() {
+        let cue = intro_cue();
+        let mut front = FrontEnd::default();
+        let (sink, _output) = Sink::new_idle();
+        let (_source, held) = looped_track();
+        let t0 = Instant::now();
+        assert!(front.start(sink, &cue, held, t0));
+        assert_eq!(front.gain(t0), Some(0.));
+        let half = front.gain(t0 + Duration::from_millis(2500)).unwrap();
+        assert!((half - 0.3).abs() < 1e-3, "{half}");
+        assert!((front.gain(t0 + Duration::from_secs(5)).unwrap() - 0.6).abs() < 1e-6);
+        assert!((front.gain(t0 + Duration::from_secs(60)).unwrap() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_second_start_never_restarts_the_live_track() {
+        let cue = intro_cue();
+        let mut front = FrontEnd::default();
+        let (sink, _output) = Sink::new_idle();
+        let (_source, held) = looped_track();
+        let t0 = Instant::now();
+        assert!(front.start(sink, &cue, held, t0));
+        // Main, Settings, Load/Save, Quit and Credits: every page change asks again.
+        for _ in 0..5 {
+            let (again, _o) = Sink::new_idle();
+            let (_s, h) = looped_track();
+            assert!(!front.start(again, &cue, h, t0 + Duration::from_secs(3)));
+        }
+        assert_eq!(front.starts, 1);
+        // The fade keeps its original clock: no restart from silence.
+        assert!((front.gain(t0 + Duration::from_secs(5)).unwrap() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stop_drops_the_sink_and_waits_until_the_mixer_frees_the_buffer() {
+        let cue = intro_cue();
+        let mut front = FrontEnd::default();
+        let (sink, output) = Sink::new_idle();
+        let (source, held) = looped_track();
+        let probe = held.clone();
+        sink.append(source);
+        let (run, worker) = mixer(output);
+        assert!(front.start(sink, &cue, held, Instant::now()));
+        // The mixer owns the decoder now; the track holds only a weak handle to it.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(probe.strong_count(), 1);
+        let stopped = front.stop(RELEASE_WAIT).expect("a live track");
+        // The buffer is gone by the time `stop` returns, before any load can begin.
+        assert!(stopped.released, "{stopped:?}");
+        assert_eq!(probe.strong_count(), 0);
+        assert!(!front.playing());
+        assert_eq!(front.stop(RELEASE_WAIT), None, "a second stop has nothing to do");
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    /// An `Audio` with no device, holding a live front-end track that a stand-in mixer plays.
+    fn audio_with_track() -> (super::super::Audio, Weak<()>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let mut audio = super::super::Audio::new(true, None);
+        let (sink, output) = Sink::new_idle();
+        let (source, held) = looped_track();
+        let probe = held.clone();
+        sink.append(source);
+        let (run, worker) = mixer(output);
+        assert!(audio.frontend.start(sink, &intro_cue(), held, Instant::now()));
+        std::thread::sleep(Duration::from_millis(20));
+        (audio, probe, run, worker)
+    }
+    fn menu_frame(audio: &mut super::super::Audio) {
+        audio.update(0., macroquad::prelude::Vec3::ZERO, 0., true, true);
+    }
+
+    #[test]
+    fn the_level_load_boundary_frees_the_track_before_returning() {
+        let (mut audio, probe, run, worker) = audio_with_track();
+        menu_frame(&mut audio);
+        assert!(audio.frontend.playing() && probe.strong_count() == 1);
+        // `release_level` opens every level build (`Audio::load`, `release_scene`).
+        audio.release_level();
+        assert_eq!(probe.strong_count(), 0, "the 9 MB buffer is gone before the loader runs");
+        assert!(!audio.frontend.playing() && audio.retiring.is_empty() && audio.music.is_none());
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_film_or_menu_exit_stops_with_interrupt_semantics() {
+        let (mut audio, probe, run, worker) = audio_with_track();
+        audio.stop_frontend_music();
+        assert_eq!(probe.strong_count(), 0);
+        assert!(audio.retiring.is_empty(), "nothing fades: the track is not retired");
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn menu_frames_keep_one_track_and_the_pause_menu_starts_none() {
+        let (mut audio, probe, run, worker) = audio_with_track();
+        // Front-end page changes: menu frames with level audio paused, no new start, no stop.
+        for _ in 0..10 {
+            menu_frame(&mut audio);
+        }
+        assert_eq!(audio.frontend.starts, 1);
+        assert!(audio.frontend.playing() && probe.strong_count() == 1);
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+        // The in-game pause menu: frames with nothing that starts the track.
+        let mut paused = super::super::Audio::new(true, None);
+        for _ in 0..10 {
+            menu_frame(&mut paused);
+        }
+        assert!(!paused.frontend.playing());
+        assert_eq!(paused.frontend.starts, 0);
+        // Without an output device a start request does nothing either.
+        let base = std::env::var_os("ALICE_BASE_DIR");
+        if let Some(mut assets) = base.and_then(|b| crate::assets::Assets::open(std::path::Path::new(&b)).ok()) {
+            paused.start_frontend_music(&mut assets);
+            assert!(!paused.frontend.playing());
+            // The stock soundtrack is the retail row.
+            let text = assets.read(SOUNDTRACK).unwrap();
+            let cues = super::super::music_cues(&String::from_utf8_lossy(&text)).unwrap();
+            assert_eq!(cues[MOOD].path, intro_cue().path);
+            assert!((cues[MOOD].volume - 0.6).abs() < 1e-6 && (cues[MOOD].fade - 5.).abs() < 1e-6 && cues[MOOD].looping);
+            assert_eq!(assets.read(&cues[MOOD].path).unwrap().len(), 8_947_840);
+        }
+    }
+
+    #[test]
+    fn stop_reports_a_buffer_the_mixer_still_holds() {
+        let cue = intro_cue();
+        let mut front = FrontEnd::default();
+        let (sink, output) = Sink::new_idle();
+        let (source, held) = looped_track();
+        sink.append(source);
+        assert!(front.start(sink, &cue, held, Instant::now()));
+        // No mixer thread: the queued source cannot be dropped, so the wait times out and says so.
+        let stopped = front.stop(Duration::from_millis(5)).unwrap();
+        assert!(!stopped.released);
+        drop(output);
+    }
+}

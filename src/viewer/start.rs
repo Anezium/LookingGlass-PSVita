@@ -9,8 +9,28 @@ pub enum Start {
     Quit,
 }
 
+/// The front end, with its soundtrack. Every way out stops the track and frees its buffer
+/// before returning, so no level load or film starts with it resident.
 pub async fn choose(
     options: &mut Options,
+    assets: &mut Assets,
+    menu: &mut Menu,
+    preferences: &mut crate::preferences::Preferences,
+    input: &mut crate::input::Input,
+    audio: &mut Audio,
+    store: &Store,
+    deletion_allowed: bool,
+    maps: &[String],
+) -> Start {
+    let start = choose_inner(options, assets, menu, preferences, input, audio, store, deletion_allowed, maps).await;
+    audio.stop_frontend_music();
+    start
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn choose_inner(
+    options: &mut Options,
+    assets: &mut Assets,
     menu: &mut Menu,
     preferences: &mut crate::preferences::Preferences,
     input: &mut crate::input::Input,
@@ -21,6 +41,11 @@ pub async fn choose(
 ) -> Start {
     menu.frontend = true;
     menu.open(Page::Main, preferences, audio.settings);
+    if crate::transition_memory::host_start_chapter().is_none()
+        && crate::menu::frontend_music_wanted(menu.frontend, menu.post_game)
+    {
+        audio.start_frontend_music(assets);
+    }
     loop {
         let probe = crate::transition_memory::host_start_chapter();
         let action = if probe.is_some() { Action::Chapters } else {
@@ -67,7 +92,11 @@ pub async fn choose(
                 Ok(loaded)
             }) {
                 Ok(loaded) => return Start::Load(Box::new(loaded)),
-                Err(e) => menu.message = format!("Load failed: {e:#}"),
+                Err(e) => {
+                    menu.message = format!("Load failed: {e:#}");
+                    // The menu stopped the track when it returned Load; it stays in the front end.
+                    audio.start_frontend_music(assets);
+                }
             },
             Action::Quit => return Start::Quit,
             Action::Save(_) | Action::Resume | Action::Recover => unreachable!("No game exists at the front end"),
