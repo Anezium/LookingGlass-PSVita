@@ -74,7 +74,7 @@ build_std = "std,panic_unwind"
 vita_make_fself_flags = ["-s"]
 # APP_VER is the version LiveArea shows. vita-mksfoex writes title_name to both TITLE (128-byte
 # field) and STITLE (52-byte field, the name under the LiveArea bubble), each with its NUL.
-vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00"]
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.10"]
 
 [package.metadata.vita.profile.release]
 # vita-elf-create reads sceUserMainThreadStackSize by name; strip-unneeded removes it.

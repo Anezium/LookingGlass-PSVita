@@ -5109,8 +5109,8 @@ mod tests {
         for own_atmosphere in [false, true] {
             assert_eq!(view_pvs_origin(eye, Some(RemoteView { pvs, own_atmosphere })), pvs);
         }
-        // The flag stays off in the default config and in the qualified ship profiles until
-        // a device run qualifies DR-18.
+        // The flag stays off in the default config; the ship profiles turn it on after the
+        // D41b device run qualified DR-18.
         assert!(!Config::default().vita_camera_portals);
     }
     #[test]
@@ -5348,10 +5348,14 @@ mod tests {
                 expected[key] = true.into();
             }
             // Wave 4b integration (DR-25): the per-map render-scale tiers. Host-qualified;
-            // device qualification is pending. The camera portals (DR-18) stay off.
+            // device qualification is pending.
             assert!(expected.get("per_map_render_scale").is_none());
             expected["per_map_render_scale"] = true.into();
-            assert!(!new.vita_camera_portals);
+            // DR-18: the camera portals, device-qualified by D41b on four maps under the
+            // shipping sky.
+            assert!(expected.get("vita_camera_portals").is_none());
+            expected["vita_camera_portals"] = true.into();
+            assert!(new.vita_camera_portals);
             // v1.4 Battle Royale end fight: grounds2 joins the GPU skin list. Host-qualified;
             // device qualification is pending.
             let mut maps = old.gpu_skin_actor_maps.clone().unwrap();

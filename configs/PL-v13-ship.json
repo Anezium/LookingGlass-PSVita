@@ -290,5 +290,6 @@
   "world_dlight_retail": true,
   "world_detail_single_pass": true,
   "per_map_render_scale": true,
+  "vita_camera_portals": true,
   "world_lightmap_mode": "pc_lm"
 }

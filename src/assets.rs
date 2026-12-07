@@ -149,6 +149,7 @@ impl PackLanguage {
             "base_f" => return Some(("French", Windows1252)),
             "base_g" => return Some(("German", Windows1252)),
             "base_s" => return Some(("Spanish", Windows1252)),
+            "base_d" => return Some(("Dutch", Windows1252)),
             "base_i" => return Some(("Italian", Windows1252)),
             "base_j" => return Some(("Japanese", Windows1252)),
             _ => {}
@@ -790,7 +791,7 @@ mod tests {
             ("French", "base_f french"),
             ("German", "base_g german"),
             ("Spanish", "base_s spanish"),
-            ("Dutch", "pak5_dutch2 dutch base_nl nl"),
+            ("Dutch", "pak5_dutch2 dutch base_d base_nl nl"),
             ("Italian", "pak5_italiano-v2 italian italiano base_i it"),
             ("Czech", "czech cestina base_cs cs"),
             ("Hungarian", "hungarian magyar hun base_hu hu"),

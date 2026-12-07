@@ -213,7 +213,8 @@ keeps both settings selectable.
 
 The Wave 4 integration adds `per_map_render_scale` to both profiles: the
 per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
-`vita_camera_portals` (DR-18) stays off in both.
+`vita_camera_portals` (DR-18) is on in both since the D41b device run
+(fortress1, skool2, hatter1 and keep under the shipping sky).
 
 On Vita, the selected embedded profile is used when the private renderer
 file is missing, rejected, or unreadable. Host missing-file defaults,
