@@ -173,12 +173,14 @@ fn position_terms(normal: bool) -> String {
     s
 }
 pub(in crate::render_fx) fn shadow_vertex() -> String {
-    let mut s = format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform mat4 Camera, Flatten;\nvarying highp vec2 ground;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvoid main() {{vec3 p=vec3(0.0);vec4 q,ts;\n", BONES * 2);
+    let mut s = format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform mat4 Project; uniform vec4 PlaneX, PlaneY;\nvarying highp vec2 ground;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvoid main() {{vec3 p=vec3(0.0);vec4 q,ts;\n", BONES * 2);
     s += &position_terms(false);
-    s += "vec4 world=Flatten*vec4(p+SkinOrigin.xyz,1.0);ground=world.xy;gl_Position=Camera*world;}";
+    s += "vec4 world=vec4(p+SkinOrigin.xyz,1.0);ground=vec2(dot(PlaneX,world),dot(PlaneY,world));gl_Position=Project*world;}";
     s
 }
 pub(in crate::render_fx) fn shadow_stride() -> i32 { std::mem::size_of::<Vertex>() as i32 }
+// Position-only shadow: 120 palette + 4 transform + 2 receiver rows + 1 origin.
+const _: () = assert!(BONES * 2 + 4 + 2 + 1 <= 128);
 pub(in crate::render_fx) fn shadow_layout(uniforms: &mut Vec<UniformDesc>) -> Vec<VertexAttribute> {
     uniforms.extend([UniformDesc::new("Bones", UniformType::Float4).array(BONES * 2),
         UniformDesc::new("SkinOrigin", UniformType::Float4)]);
@@ -339,12 +341,13 @@ impl Gpu {
             });
         }
     }
-    pub(super) fn draw_shadow(&self, occurrence: &Occurrence, base: &[f32; 36]) {
+    pub(super) fn draw_shadow(&self, occurrence: &Occurrence, base: &[f32; crate::render_fx::silhouette::DRAW_WORDS]) {
+        use crate::render_fx::silhouette::DRAW_WORDS;
         let b = &self.buffers[&(Rc::as_ptr(&occurrence.input) as usize)];
-        let mut data = [0.; 36 + BONES * 8 + 4];
-        data[..36].copy_from_slice(base);
-        occurrence.bones_into(&mut data[36..]);
-        data[36 + BONES * 8..].copy_from_slice(&occurrence.palette.origin);
+        let mut data = [0.; DRAW_WORDS + BONES * 8 + 4];
+        data[..DRAW_WORDS].copy_from_slice(base);
+        occurrence.bones_into(&mut data[DRAW_WORDS..]);
+        data[DRAW_WORDS + BONES * 8..].copy_from_slice(&occurrence.palette.origin);
         let ctx = unsafe { get_internal_gl() }.quad_context;
         ctx.apply_pipeline(&super::super::silhouette::pipeline_for(true));
         unsafe { gl::glDepthMask(0); }

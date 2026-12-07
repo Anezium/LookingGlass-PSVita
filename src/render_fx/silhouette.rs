@@ -65,12 +65,16 @@ pub(super) struct Draw {
     pub(super) group: usize,
     receiver: Receiver,
 }
+pub(super) const DRAW_WORDS: usize = 28;
 impl Draw {
-    pub(super) fn uniforms(&self, camera: Mat4) -> [f32; 36] {
-        let mut data = [0.; 36];
-        data[..16].copy_from_slice(&camera.to_cols_array());
-        data[16..32].copy_from_slice(&self.receiver.flatten.to_cols_array());
-        data[32..].copy_from_slice(&self.receiver.square.to_array());
+    pub(super) fn uniforms(&self, camera: Mat4) -> [f32; DRAW_WORDS] {
+        let mut data = [0.; DRAW_WORDS];
+        // Compose once on the CPU. Two extra rows recover receiver XY for
+        // clipping without exceeding the Vita's 128-vector skin limit.
+        data[..16].copy_from_slice(&(camera * self.receiver.flatten).to_cols_array());
+        data[16..20].copy_from_slice(&self.receiver.flatten.row(0).to_array());
+        data[20..24].copy_from_slice(&self.receiver.flatten.row(1).to_array());
+        data[24..].copy_from_slice(&self.receiver.square.to_array());
         data
     }
 }
@@ -214,12 +218,13 @@ void main() {
 }";
 const CPU_VERTEX: &str = "#version 100
 attribute vec3 position;
-uniform mat4 Camera, Flatten;
+uniform mat4 Project;
+uniform vec4 PlaneX, PlaneY;
 varying highp vec2 ground;
 void main() {
-    vec4 p = Flatten * vec4(position, 1.0);
-    ground = p.xy;
-    gl_Position = Camera * p;
+    vec4 p = vec4(position, 1.0);
+    ground = vec2(dot(PlaneX, p), dot(PlaneY, p));
+    gl_Position = Project * p;
 }";
 
 struct Programs { cpu: Option<mq::Pipeline>, skin: Option<mq::Pipeline> }
@@ -237,8 +242,9 @@ fn pipeline(ctx: &mut dyn RenderingBackend, vertex: &str, skin: bool) -> Option<
     let _name = crate::shader_cache::Name::new(if skin { "silhouette-skin" } else { "silhouette-body" });
     crate::frame_profile::shader_creation();
     let mut uniforms = vec![
-        UniformDesc::new("Camera", UniformType::Mat4),
-        UniformDesc::new("Flatten", UniformType::Mat4),
+        UniformDesc::new("Project", UniformType::Mat4),
+        UniformDesc::new("PlaneX", UniformType::Float4),
+        UniformDesc::new("PlaneY", UniformType::Float4),
         UniformDesc::new("ShadowSquare", UniformType::Float4),
     ];
     let attrs = if skin {
@@ -276,7 +282,7 @@ pub(super) fn pipeline_for(skin: bool) -> mq::Pipeline {
     })
 }
 
-pub(super) fn draw_cpu(vertex: mq::BufferId, index: mq::BufferId, indices: i32, uniforms: &[f32; 36]) {
+pub(super) fn draw_cpu(vertex: mq::BufferId, index: mq::BufferId, indices: i32, uniforms: &[f32; DRAW_WORDS]) {
     let ctx = unsafe { get_internal_gl() }.quad_context;
     ctx.apply_pipeline(&pipeline_for(false));
     unsafe { gl::glDepthMask(0); }
