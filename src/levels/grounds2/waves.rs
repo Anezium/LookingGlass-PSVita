@@ -160,6 +160,11 @@ impl Royale {
                         if live < 2 {
                             self.saved.actors[offset + g.count]
                                 .launch(self.data.launches[k], world);
+                            let i = offset + g.count;
+                            world.sync_target_body(BASE + i, || {
+                                let a = &self.saved.actors[i];
+                                (a.body.health > 0.).then(|| a.body.target(BASE + i))
+                            });
                             g.count += 1;
                             g.wait = 1.1;
                             // Retail `SpawnerNN` sends `$spawnbadNN.attackplayer()` once per
@@ -186,23 +191,23 @@ impl Royale {
                 a.electric = (a.electric - dt).max(0.);
                 a.body.notarget = c.notarget;
                 a.body.opponents.summon = c.summon;
+                let id = BASE + i;
+                let mover = (a.body.health > 0.).then(|| world.body_mover_scope(id));
                 if a.flight.is_some() {
                     a.fly(world);
                     a.hazards(world);
-                    continue;
+                } else if !self.rig.settled(&a.body) {
+                    self.rig.step_with_navigation(
+                        &mut a.body,
+                        world,
+                        eye,
+                        out,
+                        self.nav.get_mut(i),
+                    );
+                    a.hazards(world);
                 }
-                // A settled corpse's step and hazards change nothing.
-                if self.rig.settled(&a.body) {
-                    continue;
-                }
-                self.rig.step_with_navigation(
-                    &mut a.body,
-                    world,
-                    eye,
-                    out,
-                    self.nav.get_mut(i),
-                );
-                a.hazards(world);
+                drop(mover);
+                world.sync_target_body(id, || (a.body.health > 0.).then(|| a.body.target(id)));
             }
         }
     }

@@ -235,6 +235,7 @@ impl Graph {
     pub(super) fn grounded_route(
         &self, world: &World, from: Vec3, goal: Vec3, half: Vec3, path: &mut Vec<Vec3>,
     ) {
+        let _no_bodies = world.without_body_mover();
         #[cfg(test)]
         let _route = burst::RouteCount::begin();
         path.clear();

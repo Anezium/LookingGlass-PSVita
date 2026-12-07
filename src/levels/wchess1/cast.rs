@@ -39,6 +39,11 @@ pub(super) struct Actor {
     pub piece: CombatPiece,
 }
 impl Actor {
+    fn body_target(&self) -> Option<Target> {
+        (!self.white && self.damageable && self.floor == 0. && self.piece.active && self.piece.health > 0.)
+            .then(|| self.piece.target(self.id()))
+    }
+
     pub fn id(&self) -> usize {
         BASE + self.entity * 4 + self.instance
     }
@@ -334,6 +339,10 @@ impl Realm {
             .map(|a| a.piece.target(a.id()))
             .collect()
     }
+    pub(super) fn cast_body_targets(&self) -> Vec<Target> {
+        if self.scripted() { return Vec::new(); }
+        self.saved.cast.iter().filter_map(Actor::body_target).collect()
+    }
     pub(super) fn cast_hit(&mut self, mut h: Hit) -> Option<&'static str> {
         let a = self
             .saved
@@ -347,6 +356,7 @@ impl Realm {
         if c.dt <= 0. || self.scripted() {
             return Feedback::default();
         }
+        let _actor_queries = c.world.solid_actor_bodies().then(|| c.world.cast_queries());
         let dt = c.dt.min(0.1);
         let mut out = Feedback {
             damage: std::mem::take(&mut self.saved.damage),
@@ -370,125 +380,135 @@ impl Realm {
             .is_some_and(|a| a.piece.health < Kind::Rook.health());
         let mut hits = Vec::new();
         for a in &mut self.saved.cast {
-            if a.walk.is_some() {
-                continue;
-            }
-            if a.piece.active && a.piece.health > 0. {
-                let body = a.piece.target(a.id());
-                let pad = self.data.pads.iter().find(|pad| {
-                    pad.volume
-                        .trace(body.center, body.center, body.half)
-                        .start_solid
-                });
-                if let Some(pad) = pad {
-                    if a.pad != Some(pad.id) {
-                        a.pad = Some(pad.id);
-                        a.flight = Some(Flight {
-                            velocity: pad.velocity,
-                            time: 0.,
-                        });
-                    }
-                } else {
-                    a.pad = None;
+            let id = a.id();
+            let mover = (c.world.solid_actor_bodies() && a.body_target().is_some() && a.walk.is_none())
+                .then(|| c.world.body_mover_scope(id));
+            'step: {
+                if a.walk.is_some() {
+                    break 'step;
                 }
-                if let Some(f) = &mut a.flight {
-                    f.time += dt;
-                    f.velocity.z -= 800. * dt;
-                    let trace =
-                        c.world
-                            .sweep(body.center, body.center + f.velocity * dt, body.half);
-                    if !trace.start_solid {
-                        a.piece.feet += f.velocity * dt * trace.fraction;
-                    }
-                    a.piece.time += dt;
-                    if trace.start_solid || trace.fraction < 1. || f.time >= 10. {
-                        a.flight = None;
+                if a.piece.active && a.piece.health > 0. {
+                    let body = a.piece.target(a.id());
+                    let pad = self.data.pads.iter().find(|pad| {
+                        pad.volume
+                            .trace(body.center, body.center, body.half)
+                            .start_solid
+                    });
+                    if let Some(pad) = pad {
+                        if a.pad != Some(pad.id) {
+                            a.pad = Some(pad.id);
+                            a.flight = Some(Flight {
+                                velocity: pad.velocity,
+                                time: 0.,
+                            });
+                        }
                     } else {
-                        continue;
+                        a.pad = None;
                     }
-                }
-            }
-            let forced = a
-                .foe
-                .as_ref()
-                .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
-            // The Bishop's authored pathnode targets t94 across a one-way drop.
-            // A direct ground chase rejects the 192-unit seam in either direction.
-            if let Some((_, _, _, target, _)) = forced.filter(|f| f.0 == "rook_guard1") {
-                if a.name == "red_bishop2" && a.piece.active && a.piece.health > 0.
-                    && self.data.points.get("red_bishop2_dest1").is_some_and(|node|
-                        a.piece.feet.truncate().distance(node.translation.truncate()) < 192.)
-                {
-                    if let Some(landing) = self.data.points.get("t94").map(|n| n.translation)
-                        .filter(|&p| target.center.z < p.z + 128.)
-                    {
-                        let sight = c.world.npc_sight(a.piece.target(a.id()).center, target.center);
-                        if (rook_hit || sight.start_solid || sight.fraction < 1.)
-                            && a.piece.follow_drop(c.world, landing, dt,
-                                self.data.speed(Kind::Bishop.model(), "walk_1") * a.piece.scale)
-                        {
-                            continue;
+                    if let Some(f) = &mut a.flight {
+                        f.time += dt;
+                        f.velocity.z -= 800. * dt;
+                        let trace =
+                            c.world
+                                .sweep(body.center, body.center + f.velocity * dt, body.half);
+                        if !trace.start_solid {
+                            a.piece.feet += f.velocity * dt * trace.fraction;
+                        }
+                        a.piece.time += dt;
+                        if trace.start_solid || trace.fraction < 1. || f.time >= 10. {
+                            a.flight = None;
+                        } else {
+                            break 'step;
                         }
                     }
                 }
-            }
-            let candidates: Vec<_> = roster.iter()
-                .filter(|r| r.1 != a.white && r.2 && r.4)
-                .map(|r| r.3)
-                .collect();
-            a.piece.white = a.white;
-            a.piece.notarget = c.notarget || a.white;
-            a.piece.opponents.summon = if a.white { None } else { c.summon };
-            a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
-            let mut f = Feedback::default();
-            a.piece.update_duel(
-                dt,
-                c.world,
-                c.player.eye(),
-                &candidates,
-                forced.map(|f| f.3),
-                &self.data,
-                &mut f,
-            );
-            hits.extend(f.actor_hits);
-            if !a.white {
-                out.damage += f.damage;
-                out.impulse += f.impulse;
-                out.summon_hits.extend(f.summon_hits);
-                out.player_hits.extend(f.player_hits);
-            }
-            out.sounds.extend(f.sounds);
-            out.spatial_sounds.extend(f.spatial_sounds);
-            if a.counted && a.piece.active && a.piece.health > 0. && !a.piece.script_wait {
-                let target = forced.map_or(c.player.eye(), |f| f.3.center);
-                let sight = c
-                    .world
-                    .sweep(a.piece.target(a.id()).center, target, Vec3::splat(0.5));
-                if sight.start_solid || sight.fraction < 1. || target.distance(a.piece.feet) > 800.
-                {
-                    a.unseen = (a.unseen + dt).min(10.);
-                } else {
-                    a.unseen = 0.;
+                let forced = a
+                    .foe
+                    .as_ref()
+                    .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
+                // The Bishop's authored pathnode targets t94 across a one-way drop.
+                // A direct ground chase rejects the 192-unit seam in either direction.
+                if let Some((_, _, _, target, _)) = forced.filter(|f| f.0 == "rook_guard1") {
+                    if a.name == "red_bishop2" && a.piece.active && a.piece.health > 0.
+                        && self.data.points.get("red_bishop2_dest1").is_some_and(|node|
+                            a.piece.feet.truncate().distance(node.translation.truncate()) < 192.)
+                    {
+                        if let Some(landing) = self.data.points.get("t94").map(|n| n.translation)
+                            .filter(|&p| target.center.z < p.z + 128.)
+                        {
+                            let sight = c.world.npc_sight(a.piece.target(a.id()).center, target.center);
+                            if (rook_hit || sight.start_solid || sight.fraction < 1.)
+                                && a.piece.follow_drop(c.world, landing, dt,
+                                    self.data.speed(Kind::Bishop.model(), "walk_1") * a.piece.scale)
+                            {
+                                break 'step;
+                            }
+                        }
+                    }
                 }
-                // The native callback runs after enemy loss in combat mode (2).
-                // PVS only refreshes the separate idle mode (1); it does not block this callback.
-                if a.unseen >= 10. {
-                    a.idle = (a.idle + dt).min(5.);
-                } else {
-                    a.idle = 0.;
+                let candidates: Vec<_> = roster.iter()
+                    .filter(|r| r.1 != a.white && r.2 && r.4)
+                    .map(|r| r.3)
+                    .collect();
+                a.piece.white = a.white;
+                a.piece.notarget = c.notarget || a.white;
+                a.piece.opponents.summon = if a.white { None } else { c.summon };
+                a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
+                let mut f = Feedback::default();
+                a.piece.update_duel(
+                    dt,
+                    c.world,
+                    c.player.eye(),
+                    &candidates,
+                    forced.map(|f| f.3),
+                    &self.data,
+                    &mut f,
+                );
+                hits.extend(f.actor_hits);
+                if !a.white {
+                    out.damage += f.damage;
+                    out.impulse += f.impulse;
+                    out.summon_hits.extend(f.summon_hits);
+                    out.player_hits.extend(f.player_hits);
                 }
-                if a.idle >= 5. {
-                    a.piece.hit(Hit {
-                        id: a.id(),
-                        damage: 1000.,
-                        kind: DamageKind::Other,
-                        knockback: Vec3::ZERO,
-                    });
+                out.sounds.extend(f.sounds);
+                out.spatial_sounds.extend(f.spatial_sounds);
+                if a.counted && a.piece.active && a.piece.health > 0. && !a.piece.script_wait {
+                    let target = forced.map_or(c.player.eye(), |f| f.3.center);
+                    let sight = c
+                        .world
+                        .shot_sweep(a.piece.target(a.id()).center, target, Vec3::splat(0.5));
+                    if sight.start_solid || sight.fraction < 1. || target.distance(a.piece.feet) > 800.
+                    {
+                        a.unseen = (a.unseen + dt).min(10.);
+                    } else {
+                        a.unseen = 0.;
+                    }
+                    // The native callback runs after enemy loss in combat mode (2).
+                    // PVS only refreshes the separate idle mode (1); it does not block this callback.
+                    if a.unseen >= 10. {
+                        a.idle = (a.idle + dt).min(5.);
+                    } else {
+                        a.idle = 0.;
+                    }
+                    if a.idle >= 5. {
+                        a.piece.hit(Hit {
+                            id: a.id(),
+                            damage: 1000.,
+                            kind: DamageKind::Other,
+                            knockback: Vec3::ZERO,
+                        });
+                    }
                 }
             }
+            drop(mover);
+            c.world.sync_target_body(id, || a.body_target());
         }
         for h in hits {
+            let id = h.id;
             self.cast_hit(h);
+            c.world.sync_target_body(id, || self.saved.cast.iter()
+                .find(|a| a.id() == id).and_then(Actor::body_target));
         }
         let deaths = self
             .saved

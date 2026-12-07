@@ -226,7 +226,7 @@ impl Recoil {
             return Vec3::ZERO;
         }
         let delta = self.velocity * dt;
-        let trace = world.sweep(body.center, body.center + delta, body.half);
+        let trace = world.mover_sweep(body.center, body.center + delta, body.half);
         if trace.start_solid {
             self.velocity = Vec3::ZERO;
             return Vec3::ZERO;
@@ -614,10 +614,14 @@ impl Guard {
         }
     }
     pub fn target(&self, id: usize) -> Target {
+        self.target_for_rule(id, crate::collision::BodyRule::configured().solid)
+    }
+    fn target_for_rule(&self, id: usize, retail: bool) -> Target {
+        let width = if retail { 32. } else { 24. };
         Target {
             id,
             center: self.feet + Vec3::Z * 40. * self.scale,
-            half: vec3(24., 24., 40.) * self.scale,
+            half: vec3(width, width, 40.) * self.scale,
         }
     }
     pub fn diamond(feet: Vec3, yaw: f32, scale: f32) -> Self {
@@ -728,7 +732,7 @@ impl Guard {
         if self.placed {
             return;
         }
-        let body = self.target(0);
+        let body = self.target_for_rule(0, world.solid_actor_bodies());
         if let Some(feet) =
             world.actor_footing(self.feet, body.center - self.feet, body.half, 1024.)
         {
@@ -745,7 +749,7 @@ impl Guard {
         if let Some(burst) = &mut self.burst {
             burst.step(dt, world);
         }
-        self.feet += self.recoil.step(dt, world, self.target(0));
+        self.feet += self.recoil.step(dt, world, self.target_for_rule(0, world.solid_actor_bodies()));
         self.time += dt;
         self.cooldown = (self.cooldown - dt).max(0.);
         let bodies = self.opponents.bodies(eye);
@@ -756,7 +760,7 @@ impl Guard {
         let _gravity_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
         let _npc_gravity = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         self.falling = (self.falling + 800. * dt).min(800.);
-        let body = self.target(0);
+        let body = self.target_for_rule(0, world.solid_actor_bodies());
         let down = world.sweep(
             body.center,
             body.center - Vec3::Z * self.falling * dt,
@@ -821,6 +825,12 @@ impl Guard {
             Vec3::ZERO
         };
         let distance = delta.truncate().length();
+        let retail_club = !self.ranged && world.solid_actor_bodies();
+        let victim_body = if retail_club { bodies.iter().find(|t| t.id == victim) } else { None };
+        let within_club_range = |target: &Target| {
+            self.target(0).center.distance_squared(target.center) < (100. * self.scale).powi(2)
+        };
+        let club_in_range = victim_body.is_some_and(within_club_range);
         let aware = !notarget
             && delta.length_squared()
                 < if self.ranged {
@@ -873,15 +883,23 @@ impl Guard {
                         });
                         self.attacks += 1;
                     }
-                    if (!self.ranged || self.diamond_melee)
-                        && visible
-                        && distance <= (if self.diamond_melee { 110. } else { 78. }) * self.scale + reach.x
-                        && delta.z.abs() < 55. * self.scale + reach.z
-                        && delta
-                            .truncate()
-                            .normalize_or_zero()
-                            .dot(vec2(self.yaw.cos(), self.yaw.sin()))
-                            > 0.5
+                    let melee_contact = if retail_club {
+                        let start = self.target(0).center;
+                        let forward = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
+                        victim_body.is_some_and(|target| {
+                            // Retail's melee event checks the target box along the
+                            // facing segment, independent of the RANGE state gate.
+                            let end = start + forward * (100. * self.scale);
+                            let wall = world.shot_sweep(start, end, Vec3::ZERO);
+                            !wall.start_solid &&
+                                segment_box(start, start.lerp(end, wall.fraction), target.center, target.half).is_some()
+                        })
+                    } else {
+                        distance <= (if self.diamond_melee { 110. } else { 78. }) * self.scale + reach.x
+                            && delta.z.abs() < 55. * self.scale + reach.z
+                            && delta.truncate().normalize_or_zero().dot(vec2(self.yaw.cos(), self.yaw.sin())) > 0.5
+                    };
+                    if (!self.ranged || self.diamond_melee) && visible && melee_contact
                     {
                         out.strike(victim, if self.diamond_melee { 15. } else { 12. }, Vec3::ZERO, DamageKind::Other);
                     }
@@ -895,8 +913,11 @@ impl Guard {
                 if !aware {
                     self.set_state(State::Idle);
                 } else if (self.ranged && distance < 600.)
-                    || (distance < 60. * self.scale + reach.x
-                        && delta.z.abs() < 55. * self.scale + reach.z)
+                    || if retail_club {
+                        club_in_range && delta.z.abs() < 55. * self.scale + reach.z
+                    } else {
+                        distance < 60. * self.scale + reach.x && delta.z.abs() < 55. * self.scale + reach.z
+                    }
                 {
                     if self.cooldown <= 0. {
                         self.set_state(State::Attack);
@@ -959,8 +980,21 @@ impl Bolt {
 }
 /// Local steering only: checked headroom, body clearance and floor support.
 fn walk(world: &World, feet: Vec3, delta: Vec3, scale: f32) -> Walk {
-    let half = vec3(24., 24., 40.) * scale;
-    walk_body_result(world, feet, delta, half, 0, None, world.npc_ground())
+    let width = if world.solid_actor_bodies() { 32. } else { 24. };
+    steer_body(world, feet, delta, vec3(width, width, 40.) * scale)
+}
+/// Keep the usual all-or-nothing world move. Only an actor obstruction
+/// gets the short sidestep fan already used by the Heart and Spade.
+fn steer_body(world: &World, feet: Vec3, delta: Vec3, half: Vec3) -> Walk {
+    let step = |delta| walk_body_result(world, feet, delta, half, 0, None, world.npc_ground());
+    let direct = step(delta);
+    if direct.outcome == MoveOutcome::BlockedBody {
+        for angle in [0.65, -0.65, 1.1, -1.1] {
+            let alternative = step(Quat::from_rotation_z(angle) * delta);
+            if alternative.moved() { return alternative; }
+        }
+    }
+    direct
 }
 /// One ground step for a resident family, under the world's ground rule (`World::npc_ground`).
 pub(crate) fn walk_body(world: &World, feet: Vec3, delta: Vec3, half: Vec3) -> Vec3 {
@@ -1007,6 +1041,8 @@ pub(crate) enum MoveOutcome {
     Liquid,
     /// The body starts inside solid.
     Stuck,
+    /// A living body blocks this step, not a navigation obstacle.
+    BlockedBody,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Walk {
@@ -1066,22 +1102,28 @@ fn walk_legacy(
 ) -> Walk {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
+    world.clip_mover_bodies(center, center + lift, half, &mut up);
     let raised = center.lerp(center + lift, up.fraction);
     if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
         return Walk::stay(feet, MoveOutcome::Blocked);
     }
-    let down = world.actor_sweep_with_navigation(
-        raised + delta, raised + delta - Vec3::Z * 34., half, nav.as_deref_mut(),
-    );
+    if world.clip_mover_bodies(raised, raised + delta, half, &mut Default::default()) {
+        return Walk::stay(feet, MoveOutcome::BlockedBody);
+    }
+    let (from, to) = (raised + delta, raised + delta - Vec3::Z * 34.);
+    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
-    let next =
-        (raised + delta).lerp(raised + delta - Vec3::Z * 34., down.fraction) - Vec3::Z * half.z;
+    let mut body_down = down;
+    if world.clip_mover_bodies(from, to, half, &mut body_down) {
+        return Walk::stay(feet, MoveOutcome::BlockedBody);
+    }
+    let next = from.lerp(to, down.fraction) - Vec3::Z * half.z;
     for x in [-half.x + 1., half.x - 1.] {
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
@@ -1111,10 +1153,11 @@ fn walk_retail(
     use retail_walk::*;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let lift = Vec3::Z * STEP;
-    let up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
+    world.clip_mover_bodies(center, center + lift, half, &mut up);
     let mut raised = center.lerp(center + lift, up.fraction);
     if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
         // Retail moves from the unlifted origin when the lifted start is solid (AUDIT-02 §1.2
@@ -1131,16 +1174,22 @@ fn walk_retail(
     // quarter unit for the trace skin both floors carry: the feet may end up STEP below the
     // start, and a 32-unit drop still fails.
     let drop = Vec3::Z * ((raised.z - center.z) + STEP + 0.1 + 0.25);
-    let down = world.actor_sweep_with_navigation(
-        raised + delta, raised + delta - drop, half, nav.as_deref_mut(),
-    );
+    if world.clip_mover_bodies(raised, raised + delta, half, &mut Default::default()) {
+        return Walk::stay(feet, MoveOutcome::BlockedBody);
+    }
+    let (from, to) = (raised + delta, raised + delta - drop);
+    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
     if down.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
     if down.fraction >= 1. || down.normal.z <= WALK_NORMAL {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
-    let next = (raised + delta).lerp(raised + delta - drop, down.fraction) - Vec3::Z * half.z;
+    let mut body_down = down;
+    if world.clip_mover_bodies(from, to, half, &mut body_down) {
+        return Walk::stay(feet, MoveOutcome::BlockedBody);
+    }
+    let next = from.lerp(to, down.fraction) - Vec3::Z * half.z;
     let liquid = world.liquid_at(next + Vec3::Z) & !allowed;
     if liquid & (LAVA | SLIME) != 0
         || world.liquid_at(next + Vec3::Z * (2. * half.z * SUBMERGED)) & WATER & !allowed != 0
@@ -1194,6 +1243,49 @@ mod walk_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn club_retail_box_and_attack_cover_axis_and_diagonal_contact() {
+        let mut world = floor();
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        for angle in [0_f32, std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_2] {
+            let mut guard = Guard::new(Vec3::Z * 0.1, angle, 1.);
+            let dir = vec3(angle.cos(), angle.sin(), 0.);
+            let body = guard.target_for_rule(7, true);
+            assert_eq!(body.half, vec3(32., 32., 40.));
+            guard.state = State::Chase;
+            let distance = 48. / dir.x.abs().max(dir.y.abs());
+            let eye = Vec3::Z * 52. + dir * distance;
+            let mut damage = 0.;
+            for _ in 0..120 {
+                damage += guard.advance(1. / 120., &world, eye, timing()).damage;
+            }
+            assert!(damage > 0., "no Club hit at {angle}");
+            let alice = eye - Vec3::Z * 20.;
+            assert!(segment_box(alice, alice - dir * 40., body.center, body.half + vec3(15., 15., 15.)).is_some());
+        }
+    }
+
+    #[test]
+    fn sentient_bodies_block_npc_sides_and_cannot_be_used_as_steps() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = floor();
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let half = Vec3::splat(12.);
+        let feet = Vec3::Z * 0.1;
+        let delta = Vec3::X * 30.;
+        for rule in [NpcGround::Legacy, NpcGround::Retail] {
+            for height in [10., 80.] {
+                let other = BodyObstacle { id: 2, min: vec3(25., -12., 0.), max: vec3(48., 12., height) };
+                world.set_actor_bodies([other]);
+                let _mover = world.body_mover_scope(1);
+                let result = walk_body_result(&world, feet, delta, half, 0, None, rule);
+                assert_eq!(result.outcome, MoveOutcome::BlockedBody, "height {height} {rule:?}");
+                let _plan = world.without_body_mover();
+                assert!(walk_body_result(&world, feet, delta, half, 0, None, rule).moved());
+            }
+        }
+    }
+
     #[test]
     fn guards_retaliate_at_demons_without_redirecting_old_shots_to_alice() {
         let world = floor();

@@ -118,6 +118,8 @@ pub(super) struct Object {
     pub hazard: bool,
     pub collider: Collider,
     pub volume: Collider,
+    pub actor_fence: Option<Collider>,
+    pub actor_only_solid: bool,
     /// `mover_hull_cache` shapes for `collider` and `volume`, built at the first change.
     pub shapes: [Option<crate::collision::ModelShape>; 2],
 }
@@ -150,6 +152,10 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
                 hazard: false,
                 collider: Collider::model(map, model, base.translation, base.rotation, true)?,
                 volume: Collider::model(map, model, base.translation, base.rotation, false)?,
+                actor_fence: if crate::collision::BodyRule::configured().solid {
+                    Collider::monster_fence(map, model, base.translation, base.rotation)?
+                } else { None },
+                actor_only_solid: false,
                 shapes: [None, None],
             })
         })
@@ -205,6 +211,25 @@ fn kind_index(name: &str) -> usize {
         10
     }
 }
+// These commands execute before each named move in the stock puzzle scripts.
+const PUZZLE_FENCES: [&str; 7] = [
+    "bishop11_clip", "bishop17_clip", "bishop20_clip", "bishop21_clip",
+    "bishop27_clip", "square5_clip", "square18_clip",
+];
+pub(super) fn disabled_actor_fences(thread: &str) -> u8 {
+    match thread {
+        "bishop_5_11_thread" | "bishop_15_11_thread" | "bishop_16_11_thread" => 1,
+        "bishop_12_17_thread" | "bishop_13_17_thread" | "bishop_22_17_thread" | "bishop_23_17_thread" => 2,
+        "bishop_14_20_thread" | "bishop_15_20_thread" | "bishop_24_20_thread" | "bishop_25_20_thread" => 4,
+        "bishop_15_21_thread" | "bishop_16_21_thread" | "bishop_25_21_thread" | "bishop_26_21_thread" => 8,
+        "bishop_22_27_thread" | "bishop_23_27_thread" | "bishop_32_27_thread" | "bishop_33_27_thread" => 16,
+        "knight_2_5_thread" | "knight_4_5_thread" | "knight_6_4_thread" | "knight_7_5_thread" | "knight_11_5_thread" => 32,
+        "knight_13_18_thread" | "knight_22_13_thread" | "knight_22_18_thread" | "knight_26_18_thread" => 64,
+        "knight_28_31_thread" => 96,
+        _ => 0,
+    }
+}
+
 impl Realm {
     pub(super) fn rebuild(&mut self, map: &Bsp) -> Result<()> {
         crate::sim_maps::count("mover_rebuild_calls", 1);
@@ -220,6 +245,7 @@ impl Realm {
             o.solid = true;
             o.liquid = false;
             o.hazard = false;
+            o.actor_only_solid = false;
             match n {
                 "skycamera" | "bishop_actor_clips" | "knight_actor_clips" => {
                     o.draw = false;
@@ -377,6 +403,11 @@ impl Realm {
                 {
                     o.draw = false;
                     o.solid = false;
+                    if let Some(i) = PUZZLE_FENCES.iter().position(|&name| name == n) {
+                        let piece = if i < 5 { Piece::Bishop } else { Piece::Knight };
+                        o.actor_only_solid = self.saved.board.as_ref().is_some_and(|b| b.piece == piece)
+                            && self.saved.actor_fences_disabled & (1 << i) == 0;
+                    }
                 }
                 "t98" | "t99" | "t100" | "t101" => {
                     o.draw = false;
@@ -407,6 +438,9 @@ impl Realm {
                 }
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
                 crate::sim_maps::probe::mover_pose(&o.name, o.pose.translation, o.pose.rotation);
+                if o.actor_fence.is_some() {
+                    o.actor_fence = Collider::monster_fence(map, o.model, o.pose.translation, o.pose.rotation)?;
+                }
                 let cached = crate::sim_maps::mover_hull_cache();
                 if cached {
                     let [solid, volume] = &mut o.shapes;

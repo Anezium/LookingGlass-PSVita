@@ -1136,6 +1136,9 @@ impl Interactions {
                 .chain(self.levels.iter().flat_map(|l| l.ctl.colliders()))
                 .collect(),
         );
+        if world.solid_actor_bodies() {
+            world.set_actor_fences(self.levels.iter().flat_map(|l| l.ctl.actor_fences()).collect());
+        }
         if !self.levels.is_empty() {
             world.set_dynamic_liquids(self.levels.iter().flat_map(|l| l.ctl.liquids()).collect());
         }

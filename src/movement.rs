@@ -101,9 +101,23 @@ fn default_air_speed() -> f32 {
 struct JumpRequest {
     remaining: u8,
     running: bool,
+    #[serde(serialize_with = "serialize_jump_support")]
     support: crate::collision::SupportKey,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     from_slide: bool,
+}
+
+// A pending jump on a live actor may be discarded after restore, but must
+// not introduce a support variant that older save readers cannot load.
+fn serialize_jump_support<S: serde::Serializer>(
+    support: &crate::collision::SupportKey, serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::collision::SupportKey;
+    use serde::Serialize as _;
+    match support {
+        SupportKey::Body(_) => SupportKey::World.serialize(serializer),
+        other => other.serialize(serializer),
+    }
 }
 
 fn jump_delay(run: bool) -> u8 {
@@ -1655,6 +1669,7 @@ pub struct FixedClock {
 }
 impl FixedClock {
     pub fn advance(&mut self, seconds: f64, world: &World, player: &mut Player, input: Controls) {
+        let _player_bodies = world.player_body_scope();
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
         let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
         let _sweep_memo = world.sweep_memo_scope();
@@ -1688,6 +1703,7 @@ impl FixedClock {
     /// Diagnostic replay resolves timestamped controls at each ordinary physics tick.
     #[cfg(feature="vita_renderer")]
     pub fn advance_route(&mut self,seconds:f64,world:&World,player:&mut Player,mut input:impl FnMut(&Player)->Controls) {
+        let _player_bodies = world.player_body_scope();
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
         let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
         #[cfg(target_os="vita")]
@@ -1782,6 +1798,37 @@ pub fn check_map(map: &crate::bsp::Bsp) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alice_stands_and_jumps_on_hostile_bodies_only_when_enabled() {
+        use crate::collision::{BodyObstacle, BodyRule, SupportKey};
+        let body = BodyObstacle { id: 4, min: vec3(-32., -32., 0.), max: vec3(32., 32., 80.) };
+        for tops in [false, true] {
+            let mut world = World::fixture(&[]);
+            world.set_body_rule(BodyRule { solid: true, tops });
+            world.set_actor_bodies([body]);
+            let feet = Vec3::Z * (body.max.z + crate::collision::SKIN);
+            let mut p = Player::new(feet);
+            p.retail_motion = true;
+            let mut clock = FixedClock::default();
+            let end = feet - Vec3::Z * 0.25;
+            {
+                let _scope = world.player_body_scope();
+                let t = world.body_trace(feet, end);
+                assert_eq!(world.body_support(feet, end, t), tops.then_some(SupportKey::Body(body.id)));
+            }
+            clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
+            assert_eq!(p.grounded, tops);
+            if tops {
+                let pending = p.jump_request.unwrap();
+                assert_eq!(serde_json::to_value(pending).unwrap()["support"], "World");
+                for _ in 0..42 { clock.advance(1. / 120., &world, &mut p, Controls::default()); }
+                assert!(p.feet.z > feet.z && !p.grounded);
+            } else {
+                assert!(p.feet.z <= feet.z);
+            }
+        }
+    }
+
     #[test]
     fn stock_bsp_seven_reported_jump_pairs_and_standing_crossings() -> anyhow::Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };

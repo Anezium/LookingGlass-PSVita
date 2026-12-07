@@ -41,6 +41,11 @@ pub(super) struct Actor {
     pub piece: CombatPiece,
 }
 impl Actor {
+    fn body_target(&self) -> Option<Target> {
+        (!self.white && self.damageable && self.floor == 0. && self.piece.active && self.piece.health > 0.)
+            .then(|| self.piece.target(self.id()))
+    }
+
     pub fn id(&self) -> usize {
         BASE + self.entity * 4 + self.instance
     }
@@ -341,6 +346,10 @@ impl Castle {
             .map(|a| a.piece.target(a.id()))
             .collect()
     }
+    pub(super) fn cast_body_targets(&self) -> Vec<Target> {
+        if self.scripted() { return Vec::new(); }
+        self.saved.cast.iter().filter_map(Actor::body_target).collect()
+    }
     pub(super) fn cast_hit(&mut self, mut h: Hit) -> Option<&'static str> {
         let a = self
             .saved
@@ -354,6 +363,7 @@ impl Castle {
         if c.dt <= 0. || self.scripted() {
             return Feedback::default();
         }
+        let _actor_queries = c.world.solid_actor_bodies().then(|| c.world.cast_queries());
         let dt = c.dt.min(0.1);
         let mut out = Feedback {
             damage: std::mem::take(&mut self.saved.damage),
@@ -375,47 +385,57 @@ impl Castle {
             .collect();
         let mut hits = Vec::new();
         for a in &mut self.saved.cast {
-            if a.walk.is_some() {
-                continue;
+            let id = a.id();
+            let mover = (c.world.solid_actor_bodies() && a.body_target().is_some() && a.walk.is_none())
+                .then(|| c.world.body_mover_scope(id));
+            'step: {
+                if a.walk.is_some() {
+                    break 'step;
+                }
+                let forced = a
+                    .foe
+                    .as_ref()
+                    .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2))
+                    .map(|r| r.3)
+                    .or_else(|| (a.attack_player && !c.notarget).then_some(Target {
+                        id: crate::dice::ALICE, center: c.player.eye(), half: crate::collision::PLAYER_HALF,
+                    }));
+                let candidates: Vec<_> = roster.iter()
+                    .filter(|r| r.1 != a.white && r.2 && r.4)
+                    .map(|r| r.3)
+                    .collect();
+                a.piece.white = a.white;
+                a.piece.notarget = c.notarget || a.white;
+                a.piece.opponents.summon = if a.white { None } else { c.summon };
+                a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
+                let mut f = Feedback::default();
+                a.piece.update_duel(
+                    dt,
+                    c.world,
+                    c.player.eye(),
+                    &candidates,
+                    forced,
+                    &self.data,
+                    &mut f,
+                );
+                hits.extend(f.actor_hits);
+                if !a.white {
+                    out.damage += f.damage;
+                    out.impulse += f.impulse;
+                    out.summon_hits.extend(f.summon_hits);
+                    out.player_hits.extend(f.player_hits);
+                }
+                out.sounds.extend(f.sounds);
+                out.spatial_sounds.extend(f.spatial_sounds);
             }
-            let forced = a
-                .foe
-                .as_ref()
-                .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2))
-                .map(|r| r.3)
-                .or_else(|| (a.attack_player && !c.notarget).then_some(Target {
-                    id: crate::dice::ALICE, center: c.player.eye(), half: crate::collision::PLAYER_HALF,
-                }));
-            let candidates: Vec<_> = roster.iter()
-                .filter(|r| r.1 != a.white && r.2 && r.4)
-                .map(|r| r.3)
-                .collect();
-            a.piece.white = a.white;
-            a.piece.notarget = c.notarget || a.white;
-            a.piece.opponents.summon = if a.white { None } else { c.summon };
-            a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
-            let mut f = Feedback::default();
-            a.piece.update_duel(
-                dt,
-                c.world,
-                c.player.eye(),
-                &candidates,
-                forced,
-                &self.data,
-                &mut f,
-            );
-            hits.extend(f.actor_hits);
-            if !a.white {
-                out.damage += f.damage;
-                out.impulse += f.impulse;
-                out.summon_hits.extend(f.summon_hits);
-                out.player_hits.extend(f.player_hits);
-            }
-            out.sounds.extend(f.sounds);
-            out.spatial_sounds.extend(f.spatial_sounds);
+            drop(mover);
+            c.world.sync_target_body(id, || a.body_target());
         }
         for h in hits {
+            let id = h.id;
             self.cast_hit(h);
+            c.world.sync_target_body(id, || self.saved.cast.iter()
+                .find(|a| a.id() == id).and_then(Actor::body_target));
         }
         out
     }

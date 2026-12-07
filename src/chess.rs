@@ -208,10 +208,11 @@ impl Piece {
         }
     }
     pub fn target(&self, id: usize) -> Target {
-        let half = if self.white && self.kind == Kind::Pawn {
-            vec3(16., 16., 32.)
-        } else {
-            self.kind.half()
+        let half = match (self.white, self.kind) {
+            (true, Kind::Pawn) => vec3(16., 16., 32.),
+            (true, Kind::Knight) if crate::collision::BodyRule::configured().solid => vec3(30., 30., 40.),
+            (true, Kind::Rook) if crate::collision::BodyRule::configured().solid => vec3(20., 20., 44.),
+            _ => self.kind.half(),
         } * self.scale;
         Target {
             id,
@@ -635,7 +636,7 @@ impl Piece {
         };
         let delta = (landing - self.feet).truncate();
         let stride = delta.clamp_length_max(speed * dt).extend(0.);
-        let across = world.sweep(body.center, body.center + stride, body.half);
+        let across = world.mover_sweep(body.center, body.center + stride, body.half);
         if across.start_solid || (across.fraction == 0. && self.falling == 0.) {
             return false;
         }

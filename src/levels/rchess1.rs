@@ -171,6 +171,7 @@ struct Encounter {
     saved: Saved,
     poses: Vec<(usize, Vec3, Quat)>,
     shapes: Vec<Collider>,
+    actor_fences: Vec<Collider>,
     alive: bool,
 }
 impl Encounter {
@@ -197,6 +198,7 @@ impl Encounter {
             saved,
             poses: vec![],
             shapes: vec![],
+            actor_fences: vec![],
             alive: true,
         };
         o.rebuild(map)?;
@@ -346,11 +348,18 @@ impl LevelController for Encounter {
                 }
             }
         }
-        for (id, p) in &mut self.saved.pieces {
-            p.notarget = c.notarget;
-            p.opponents.summon = c.summon;
-            p.threatened((c.threatens)(&p.target(BASE + 100 + *id)));
-            p.update(c.dt, c.world, c.player.eye(), &self.data, &mut out);
+        {
+            let _actor_queries = c.world.solid_actor_bodies().then(|| c.world.cast_queries());
+            for (id, p) in &mut self.saved.pieces {
+                let id = BASE + 100 + *id;
+                let mover = (p.active && !p.suppressed && p.health > 0.).then(|| c.world.body_mover_scope(id));
+                p.notarget = c.notarget;
+                p.opponents.summon = c.summon;
+                p.threatened((c.threatens)(&p.target(id)));
+                p.update(c.dt, c.world, c.player.eye(), &self.data, &mut out);
+                drop(mover);
+                c.world.sync_target_body(id, || (p.active && !p.suppressed && p.health > 0.).then(|| p.target(id)));
+            }
         }
         if self.saved.phase == Phase::Fight {
             self.saved.remainder += f64::from(c.dt.min(0.1));
@@ -387,6 +396,12 @@ impl LevelController for Encounter {
                 .map(|(i, p)| p.target(BASE + 100 + i)),
         );
         t
+    }
+    fn bodies(&self) -> Vec<Target> {
+        if self.scripted() { return Vec::new(); }
+        self.saved.pieces.iter()
+            .filter_map(|(id, p)| (p.active && !p.suppressed && p.health > 0.)
+                .then(|| p.target(BASE + 100 + id))).collect()
     }
     fn blood_model(&self, id: usize) -> Option<&str> {
         if id == BASE {
@@ -523,6 +538,9 @@ impl LevelController for Encounter {
     }
     fn colliders(&self) -> Vec<Collider> {
         self.shapes.clone()
+    }
+    fn actor_fences(&self) -> Vec<Collider> {
+        self.actor_fences.clone()
     }
     fn snapshot(&self) -> serde_json::Value {
         state::save(&self.saved)

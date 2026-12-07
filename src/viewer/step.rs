@@ -84,6 +84,18 @@ pub(super) struct StepState<'a> {
     pub(super) played: &'a mut bool,
 }
 
+fn publish_actor_bodies(sim: &StepState<'_>, include_alice: bool) {
+    use crate::collision::BodyObstacle;
+    if !sim.world.solid_actor_bodies() { return; }
+    let alice = include_alice.then(|| BodyObstacle::alice(sim.player.feet));
+    // Reserve Alice's slot even when a crowd exceeds the hostile budget.
+    let hostiles = sim.npcs.hostile_body_targets()
+        .chain(sim.interactions.encounters.iter().flat_map(|owner| owner.bodies()))
+        .chain(sim.interactions.school2.iter().flat_map(|owner| owner.bodies()))
+        .chain(sim.interactions.levels.iter().flat_map(|level| level.ctl.bodies()));
+    sim.world.set_actor_bodies(alice.into_iter().chain(hostiles.map(BodyObstacle::from_target)));
+}
+
 impl SimState {
     fn borrow_step(&mut self) -> StepState<'_> {
         StepState {
@@ -783,6 +795,7 @@ pub(super) fn step_a_in_place(
                     }
                     drop(control_hooks.take());
                     sim.world.set_weapon_obstacles(sim.alice.ice_targets());
+                    publish_actor_bodies(sim, false);
                     #[cfg(feature = "vita_renderer")]
                     if let Some(route) = route_control {
                         sim.clock
@@ -1046,6 +1059,8 @@ pub(super) fn step_a_in_place(
                     audio_step.effect(sound, None);
                 }
             }
+            // The school updates here, earlier than the other combat owners.
+            if sim.interactions.school2.is_some() { publish_actor_bodies(sim, true); }
             if let Some(s) = &mut sim.interactions.school2 {
                 s.summon(sim.alice.ally_target());
                 s.notarget(
@@ -1379,6 +1394,7 @@ pub(super) fn step_b_in_place(
             crate::frame_profile::set_owner(crate::frame_profile::Owner::Combat);
         }
         sim.interactions.activate_enemies();
+        publish_actor_bodies(sim, true);
         let scripted_motion = sim.interactions.scripted();
         if let Some(s) = &mut sim.interactions.encounters {
             s.summon(sim.alice.ally_target());
@@ -1472,6 +1488,7 @@ pub(super) fn step_b_in_place(
                 .chess_threats(|t| sim.alice.threatens(&sim.world, *t));
         }
         sim.npcs.level_patrols(&sim.interactions.levels);
+        publish_actor_bodies(sim, true);
         let feedback = sim.npcs.update(
             if active
                 && !sim.story.busy()
@@ -1604,6 +1621,7 @@ pub(super) fn step_b_in_place(
         if let Some(message) = sim.alice.take_weapon_notice() {
             hud_ops.push(HudOp::Announce(message.into()));
         }
+        let mut actor_contacts = false;
         for contact in sim.alice.take_contacts() {
             use crate::combat::HitOutcome;
             let mut hit = contact.hit();
@@ -1634,6 +1652,7 @@ pub(super) fn step_b_in_place(
                 sim.alice.hit_summon(hit);
                 continue;
             }
+            actor_contacts = true;
             if hit.kind.is_demon() {
                 sim.npcs.provoke_summon(hit.id);
                 if let Some(s) = &mut sim.interactions.encounters {
@@ -1731,6 +1750,8 @@ pub(super) fn step_b_in_place(
                 score(sim.alice, audio_step, &outcome);
             }
         }
+        // A killed target stops blocking this frame, before the next player tick.
+        if actor_contacts { publish_actor_bodies(sim, true); }
         sim.world.set_weapon_obstacles(sim.alice.ice_targets());
         if active && loot_visit == save::visit_key(map_name, sim.entry_spawn.as_deref()) {
             let mut after = sim.interactions.loot_sources();

@@ -79,6 +79,9 @@ struct Saved {
     lever_started: [Option<f32>; 2],
     #[serde(default)]
     knight_opened: Option<f32>,
+    // Named solid/notsolid commands persist for the current board lesson.
+    #[serde(default, skip_serializing_if = "no_disabled_fences")]
+    actor_fences_disabled: u8,
     version: u8,
     age: f32,
     intro: bool,
@@ -102,6 +105,7 @@ struct Saved {
     retry: Option<Piece>,
     refusal: Option<f32>,
 }
+fn no_disabled_fences(bits: &u8) -> bool { *bits == 0 }
 impl state::State for Saved {
     const VERSION: u8 = 1;
     fn version(&self) -> u8 {
@@ -109,6 +113,7 @@ impl state::State for Saved {
     }
     fn validate(&self, _: state::Visit) -> Result<()> {
         state::clock("chess age", self.age, 1e7)?;
+        ensure!(self.actor_fences_disabled & 0x80 == 0, "Invalid chess actor fence bits");
         for t in [
             self.bell,
             self.water,
@@ -205,6 +210,7 @@ impl Realm {
         let data = data::Data::load(a, map)?;
         let saved = Saved {
             knight_opened: None,
+            actor_fences_disabled: 0,
             pull: None,
             lever_started: [None, None],
             version: 1,
@@ -255,6 +261,9 @@ impl Realm {
         let Some(n) = b.piece.nodes()[b.node].next[d] else {
             return;
         };
+        if crate::collision::BodyRule::configured().solid {
+            self.saved.actor_fences_disabled |= motion::disabled_actor_fences(b.piece.nodes()[n].name);
+        }
         let mut from = p.feet;
         let mut path = Vec::new();
         for (&square, &heading) in b.piece.nodes()[n]
@@ -702,6 +711,10 @@ impl LevelController for Realm {
             .map(|o| o.collider.clone())
             .collect()
     }
+    fn actor_fences(&self) -> Vec<Collider> {
+        self.objects.iter().filter(|o| o.solid || o.actor_only_solid)
+            .filter_map(|o| o.actor_fence.clone()).collect()
+    }
     fn liquids(&self) -> Vec<crate::collision::Liquid> {
         self.objects
             .iter()
@@ -715,6 +728,7 @@ impl LevelController for Realm {
     fn targets(&self) -> Vec<crate::combat::Target> {
         self.cast_targets()
     }
+    fn bodies(&self) -> Vec<crate::combat::Target> { self.cast_body_targets() }
     fn hostile_target(&self, id: usize) -> bool {
         self.saved.cast.iter().any(|a| a.id() == id && !a.white)
     }

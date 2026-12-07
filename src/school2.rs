@@ -852,6 +852,15 @@ impl School2 {
         }
         result
     }
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = Target> + '_ {
+        let combat = !self.cinematic();
+        let rescue = combat && self.quest.stage == Stage::Rescue;
+        let dice = combat && self.dice_guards;
+        self.guards.iter().enumerate()
+            .filter_map(move |(i, g)| (rescue && g.health > 0.).then(|| g.target(ENEMY_BASE + 100 + i)))
+            .chain(self.reinforcements.iter().enumerate()
+                .filter_map(move |(i, g)| (dice && g.health > 0.).then(|| g.target(ENEMY_BASE + 200 + i))))
+    }
     pub fn hit(&mut self, id: usize, damage: f32) -> Option<&'static str> {
         self.hit_kind(id, damage, crate::combat::DamageKind::Other)
     }
@@ -1017,7 +1026,11 @@ impl School2 {
                 } else {
                     self.lab + Vec3::Z * 48.
                 };
+                let id = ENEMY_BASE + 100 + i;
+                let mover = world.body_mover_scope(id);
                 let f = g.advance(dt, world, target, self.guard_timing);
+                drop(mover);
+                world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
                 feedback.player_hits.extend(f.player_hits);
                 if self.guard_angry[i] {
@@ -1030,8 +1043,12 @@ impl School2 {
             }
         }
         if self.dice_guards {
-            for g in &mut self.reinforcements {
+            for (i, g) in self.reinforcements.iter_mut().enumerate() {
+                let id = ENEMY_BASE + 200 + i;
+                let mover = (g.health > 0.).then(|| world.body_mover_scope(id));
                 let f = g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
+                drop(mover);
+                world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
                 feedback.player_hits.extend(f.player_hits);
                 feedback.damage += f.damage;

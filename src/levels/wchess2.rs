@@ -418,6 +418,7 @@ impl LevelController for Castle {
     fn targets(&self) -> Vec<crate::combat::Target> {
         self.cast_targets()
     }
+    fn bodies(&self) -> Vec<Target> { self.cast_body_targets() }
     fn hostile_target(&self, id: usize) -> bool {
         self.saved.cast.iter().any(|a| a.id() == id && !a.white)
     }

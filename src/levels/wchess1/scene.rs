@@ -371,6 +371,7 @@ impl Realm {
                     .data
                     .point(&format!("alice_{}_puzzle_dest2", piece.name()));
                 from.translation.z = start.z;
+                self.saved.actor_fences_disabled = 0;
                 self.saved.board = Some(Board {
                     piece,
                     node: 0,

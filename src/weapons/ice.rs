@@ -27,6 +27,45 @@ mod tests {
     use super::*;
     use crate::collision::World;
     #[test]
+    fn alice_stands_and_jumps_on_rising_wall_and_falls_at_melt() {
+        use crate::{collision::{BodyRule, SupportKey}, movement::{Controls, FixedClock, Player}};
+        let mut world = World::fixture(&[(vec3(-100., -100., -20.), vec3(100., 100., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let data = Data { idle: 0.25, rise: 1., death: 1. };
+        let mut s = State::default();
+        s.walls.push(Wall { id: 0, origin: Vec3::ZERO, yaw: 0., age: 0.5, health: 100., melt_at: None });
+        let feet = Vec3::Z * (118. + crate::collision::SKIN);
+        let mut p = Player::legacy(feet);
+        let mut clock = FixedClock::default();
+        for dt in [0., 1.] {
+            s.advance(dt, false, &data);
+            world.set_weapon_obstacles(s.targets());
+            let to = feet - Vec3::Z * 0.25;
+            let contact = world.body_trace(feet, to);
+            assert_eq!(world.body_support(feet, to, contact), Some(SupportKey::Weapon(WALL_BASE)));
+            clock.advance(1. / 120., &world, &mut p, Controls::default());
+            assert!(p.grounded);
+        }
+        // A restored overlap may leave; entering the same hull still hits.
+        let escape_from = vec3(0., 0., 48.);
+        let escape_to = escape_from + Vec3::X * 80.;
+        assert_eq!(world.sweep(escape_from, escape_to, Vec3::splat(15.)).fraction, 1.);
+        assert!(world.sweep(escape_to, escape_from, Vec3::splat(15.)).fraction < 1.);
+        {
+            let _actor = world.cast_queries();
+            assert_eq!(world.sweep(escape_from, escape_to, Vec3::splat(15.)).fraction, 1.);
+        }
+        clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
+        assert!(p.feet.z > feet.z && !p.grounded);
+        p = Player::legacy(feet);
+        s.advance(9.8, false, &data);
+        assert!(s.targets().is_empty() && s.walls.len() == 1, "melt animation is still present");
+        world.set_weapon_obstacles(s.targets());
+        clock.advance(1. / 30., &world, &mut p, Controls::default());
+        assert!(p.feet.z < feet.z && !p.grounded);
+    }
+
+    #[test]
     fn dry_ice_sweep_can_hit_the_terminal_wall_entity_not_alice() {
         let mut world = World::fixture(&[]);
         let ice = Target { id: WALL_BASE, center: Vec3::X * 100., half: Vec3::splat(8.) };

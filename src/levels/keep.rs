@@ -578,6 +578,7 @@ impl LevelController for Keep {
             .map(|a| a.guard.target(BASE + a.entity))
             .collect()
     }
+    fn bodies(&self) -> Vec<Target> { self.targets() }
     fn blood_model(&self, id: usize) -> Option<&str> {
         Some(self.saved.spawned.iter().find(|a| BASE + a.entity == id)?.guard.model())
     }

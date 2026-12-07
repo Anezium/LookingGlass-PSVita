@@ -361,6 +361,7 @@ impl LevelController for Royale {
             .map(|(i, a)| a.body.target(BASE + i))
             .collect()
     }
+    fn bodies(&self) -> Vec<Target> { self.targets() }
     fn blood_model(&self, id: usize) -> Option<&str> {
         Some(self.saved.actors.get(id.checked_sub(BASE)?)?.body.kind.model())
     }
