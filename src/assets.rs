@@ -227,7 +227,7 @@ fn split_base_packs(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
         p.file_name().unwrap_or_default().to_ascii_lowercase(),
         p.file_name().unwrap_or_default().to_owned(),
     ));
-    let mut retail = [None; RETAIL_PACKS.len()];
+    let mut retail: [Option<(usize, bool)>; RETAIL_PACKS.len()] = [None; RETAIL_PACKS.len()];
     for (i, path) in paths.iter().enumerate() {
         let name = path.file_name().unwrap_or_default().to_ascii_lowercase();
         let canonical = RETAIL_PACKS.iter().position(|name_on_disk| name == *name_on_disk);

@@ -531,7 +531,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
                 ensure!(dropped == 0, "Flora effect budget exceeded");
                 set_default_camera();
                 if phase == Phase::Reveal {
-                    story.draw("E", crate::preferences::SubtitleFont::Original, &ui);
+                    story.draw("E", false, crate::preferences::SubtitleFont::Original, &ui);
                 }
                 if frame == 2 {
                     crate::viewer::save_capture(std::path::Path::new(&format!(
