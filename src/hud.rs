@@ -834,7 +834,7 @@ pub(crate) async fn check_presentation(assets: &mut Assets) -> Result<()> {
                     boss_meter(&hud.ui, "Encounter", 0.6);
                     crate::story::draw_subtitle(
                         "The path winds through the room. Look around carefully, then choose where to go next.",
-                        "Alice", "E", 1., 8., &hud.ui);
+                        "Alice", "E", 1., 8., prefs.subtitle_font, &hud.ui);
                 }
                 if frame == 2 {
                     crate::viewer::save_capture(&output.join(format!("{width}x{height}-{page}.png")))?;

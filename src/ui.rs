@@ -15,7 +15,11 @@ pub const PAPER_TEXT: Color = Color::new(0.94, 0.89, 0.78, 1.);
 /// Keep gameplay lettering readable above the original reference resolution,
 /// while leaving enough horizontal space in small or narrow windows.
 pub fn overlay_scale() -> f32 {
-    (screen_height() / 900.).max(1.).min(screen_width() / 900.).clamp(0.6, 4.)
+    overlay_scale_for(screen_width(), screen_height())
+}
+
+pub(crate) fn overlay_scale_for(width: f32, height: f32) -> f32 {
+    (height / 900.).max(1.).min(width / 900.).clamp(0.6, 4.)
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +177,14 @@ impl FontMetrics {
         }
         None
     }
+
+    pub(crate) fn width(&self, fallback: Option<&Self>, text: &str, size: f32) -> f32 {
+        text.chars().map(|c| match self.resolve_glyph(fallback, c) {
+            Some((FontFace::Primary, glyph)) => glyph.w * 1.,
+            Some((FontFace::Fallback, glyph)) => glyph.w * (self.height / fallback.unwrap().height),
+            None => 0.,
+        }).sum::<f32>() * size / self.height
+    }
 }
 
 /// Windows-1251 bytes 0x80..=0xff paired with the character each decodes to, sorted by
@@ -260,24 +272,22 @@ impl BitmapFont {
         }
     }
 
-    fn advance(&self, c: char) -> f32 {
-        let (_, glyph, scale) = self.glyph(c);
-        glyph.w * scale
-    }
-
     pub(crate) fn height(&self) -> f32 { self.metrics.height }
 
     pub fn width(&self, text: &str, size: f32) -> f32 {
-        text.chars().map(|c| self.advance(c)).sum::<f32>() * size / self.metrics.height
+        self.metrics.width(self.fallback.as_deref().map(|font| &font.metrics), text, size)
     }
     pub fn left(&self, text: &str, x: f32, y: f32, size: f32, color: Color) {
+        self.left_bounded(text, x, y, size, f32::INFINITY, color);
+    }
+    pub(crate) fn left_bounded(&self, text: &str, x: f32, y: f32, size: f32, width: f32, color: Color) {
         self.draw(
             Canvas {
                 scale: 1.,
                 offset: Vec2::ZERO,
             },
             text,
-            Rect::new(x, y - size, self.width(text, size), size),
+            Rect::new(x, y - size, self.width(text, size).min(width), size),
             size,
             color,
         );

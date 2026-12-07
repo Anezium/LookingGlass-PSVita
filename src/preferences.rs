@@ -230,6 +230,30 @@ pub fn system_language() -> Option<PackLanguage> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleFont {
+    #[default]
+    Original,
+    Clean,
+}
+
+impl SubtitleFont {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Clean => "Clean",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Clean,
+            Self::Clean => Self::Original,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -242,6 +266,7 @@ pub struct Preferences {
     pub camera_distance: f32,
     pub always_run: bool,
     pub subtitles: bool,
+    pub subtitle_font: SubtitleFont,
     pub language: LanguageChoice,
     /// Unset keeps the built-in profile or an existing diagnostic override.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,6 +288,7 @@ impl Default for Preferences {
             camera_distance: crate::camera::DEFAULT_DISTANCE,
             always_run: false,
             subtitles: true,
+            subtitle_font: SubtitleFont::default(),
             language: LanguageChoice::Auto,
             vita_cap_30: None,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
@@ -456,6 +482,20 @@ mod tests {
             let saved = Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
             assert_eq!(saved.bindings[row], "H");
             assert_eq!(saved.run(true), !always_run);
+        }
+    }
+
+    #[test]
+    fn subtitle_font_roundtrips_and_old_preferences_keep_original() {
+        let old = Preferences::parse(br#"{"subtitles":false,"always_run":true}"#).unwrap();
+        assert_eq!(old.subtitle_font, SubtitleFont::Original);
+        assert!(!old.subtitles && old.always_run);
+        for (subtitle_font, name) in [(SubtitleFont::Original, "original"), (SubtitleFont::Clean, "clean")] {
+            let mut p = Preferences { subtitle_font, ..old.clone() };
+            p.apply_vita_preset();
+            let value = serde_json::to_value(&p).unwrap();
+            assert_eq!(value["subtitle_font"], name);
+            assert_eq!(Preferences::parse(&serde_json::to_vec(&value).unwrap()).unwrap(), p);
         }
     }
 

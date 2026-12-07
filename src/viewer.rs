@@ -5835,9 +5835,9 @@ interactions
                 if preferences.subtitles {
                     if let Some(snapshot) = &hud_snapshot {
                         if let Some(subtitle) = &snapshot.subtitle {
-                            subtitle.draw(&hud_view.label(&preferences, "E"), &ui);
+                            subtitle.draw(&hud_view.label(&preferences, "E"), preferences.subtitle_font, &ui);
                         }
-                    } else { story.draw(&hud_view.label(&preferences, "E"), &ui); }
+                    } else { story.draw(&hud_view.label(&preferences, "E"), preferences.subtitle_font, &ui); }
                 }
                 if let Some(snapshot) = &hud_snapshot {
                     for command in &snapshot.level { command.draw(); }

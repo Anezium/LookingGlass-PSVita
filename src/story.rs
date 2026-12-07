@@ -1,5 +1,6 @@
 //! Selected dialogue beats read from the user's archives. Never executes game scripts.
 use crate::{assets::{Assets, LegacyTextEncoding}, audio::step::VoiceRequest, bsp::Bsp};
+use crate::preferences::SubtitleFont;
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 use std::borrow::Cow;
@@ -919,52 +920,91 @@ impl Story {
             elapsed: self.current.as_ref().unwrap().elapsed, duration: line.duration,
         })
     }
-    pub fn draw(&self, use_key: &str, ui: &crate::ui::Ui) {
+    pub fn draw(&self, use_key: &str, subtitle_font: SubtitleFont, ui: &crate::ui::Ui) {
         let Some(line) = self.line() else {
             return;
         };
         draw_subtitle(&line.text, speaker(&line.path), use_key,
-            self.current.as_ref().unwrap().elapsed, line.duration, ui);
+            self.current.as_ref().unwrap().elapsed, line.duration, subtitle_font, ui);
     }
 }
 
-pub(crate) fn draw_subtitle(text: &str, speaker_name: &str, use_key: &str, elapsed: f32, duration: f32, ui: &crate::ui::Ui) {
-        let s = crate::ui::overlay_scale();
-        let width = (screen_width() - 180. * s).clamp(220. * s, 850. * s);
-        let font = (screen_height() / (32. * s)).clamp(16., 23.) * s;
-        let rows = wrap(text, width - 36. * s, |s| ui.body.width(s, font));
-        // Paginate unusually long lines instead of obscuring the play area.
-        let pages = rows.len().div_ceil(3).max(1);
-        let page = ((elapsed / duration.max(1.) * pages as f32) as usize).min(pages - 1);
-        let rows = &rows[(page * 3).min(rows.len())..((page + 1) * 3).min(rows.len())];
-        let height = 46. * s + rows.len() as f32 * (font + 4. * s);
-        let x = (screen_width() - width) / 2.;
-        let y = screen_height() - 95. * s - height;
-        ui.dialog(Rect::new(x, y, width, height));
-        ui.label(
-            speaker_name,
-            x + 18. * s,
-            y + 25. * s,
-            20. * s,
-            Color::from_hex(0xf3d6a0),
-        );
-        let hint = format!("{use_key}  next line");
-        ui.body.left(
-            &hint,
-            x + width - ui.body.width(&hint, 16. * s) - 18. * s,
-            y + 24. * s,
-            16. * s,
-            WHITE,
-        );
-        for (i, row) in rows.iter().enumerate() {
-            ui.body.left(
-                row,
-                x + 18. * s,
-                y + 49. * s + i as f32 * (font + 4. * s),
-                font,
-                WHITE,
-            );
+const SUBTITLE_ROWS_PER_PAGE: usize = 3;
+
+struct SubtitleLayout {
+    scale: f32,
+    screen_height: f32,
+    width: f32,
+    x: f32,
+    line_height: f32,
+    text_size: f32,
+}
+
+impl SubtitleLayout {
+    fn new(w: f32, h: f32, font: SubtitleFont) -> Self {
+        let s = crate::ui::overlay_scale_for(w, h);
+        let width = (w - 180. * s).clamp(220. * s, 850. * s);
+        let original_size = (h / (32. * s)).clamp(16., 23.) * s;
+        // The baseline already uses stock Verdana for dialogue. Clean gives
+        // its glyphs 3 more pixels at native size, within the original row pitch.
+        let text_size = match font {
+            SubtitleFont::Original => original_size,
+            SubtitleFont::Clean => original_size + 3. * s,
+        };
+        Self { scale: s, screen_height: h, width, x: (w - width) / 2.,
+            line_height: original_size + 4. * s, text_size }
+    }
+
+    fn wrap_width(&self) -> f32 {
+        self.width - 36. * self.scale
+    }
+
+    fn panel(&self, rows: usize) -> Rect {
+        let height = 46. * self.scale + rows as f32 * self.line_height;
+        Rect::new(self.x, self.screen_height - 95. * self.scale - height, self.width, height)
+    }
+
+    fn row_bottom(&self, panel: Rect, row: usize) -> f32 {
+        panel.y + 49. * self.scale + row as f32 * self.line_height
+    }
+}
+
+pub(crate) fn draw_subtitle(text: &str, speaker_name: &str, use_key: &str, elapsed: f32, duration: f32, font: SubtitleFont, ui: &crate::ui::Ui) {
+    let layout = SubtitleLayout::new(screen_width(), screen_height(), font);
+    let s = layout.scale;
+    let wrap_width = layout.wrap_width();
+    let rows = wrap(text, wrap_width, |row| ui.body.width(row, layout.text_size));
+    // Paginate unusually long lines instead of obscuring the play area.
+    let pages = rows.len().div_ceil(SUBTITLE_ROWS_PER_PAGE).max(1);
+    let page = ((elapsed / duration.max(1.) * pages as f32) as usize).min(pages - 1);
+    let start = page * SUBTITLE_ROWS_PER_PAGE;
+    let rows = &rows[start.min(rows.len())..(start + SUBTITLE_ROWS_PER_PAGE).min(rows.len())];
+    let panel = layout.panel(rows.len());
+    ui.dialog(panel);
+    let text_x = panel.x + 18. * s;
+    ui.label(
+        speaker_name,
+        text_x,
+        panel.y + 25. * s,
+        20. * s,
+        Color::from_hex(0xf3d6a0),
+    );
+    let hint = format!("{use_key}  next line");
+    ui.body.left(
+        &hint,
+        panel.x + panel.w - ui.body.width(&hint, 16. * s) - 18. * s,
+        panel.y + 24. * s,
+        16. * s,
+        WHITE,
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let bottom = layout.row_bottom(panel, i);
+        match font {
+            SubtitleFont::Original => ui.body.left(row, text_x, bottom, layout.text_size, WHITE),
+            // A single unbreakable word can exceed the wrapping width in a custom pack.
+            SubtitleFont::Clean => ui.body.left_bounded(row, text_x, bottom, layout.text_size, wrap_width, WHITE),
         }
+    }
 }
 pub(crate) fn load_line(
     assets: &mut Assets,
@@ -1569,6 +1609,102 @@ mod tests {
         assert_eq!(rows, vec!["one two", "three", "four"]);
         assert_eq!(rows.join(" "), "one two three four");
     }
+
+    fn assert_subtitle_rows_fit(
+        layout: &SubtitleLayout,
+        text: &str,
+        measure: impl Fn(&str) -> f32,
+        source: &str,
+    ) -> (usize, f32) {
+        let rows = wrap(text, layout.wrap_width(), &measure);
+        assert_eq!(rows.join(" "), text.split_whitespace().collect::<Vec<_>>().join(" "), "{source}");
+        let mut widest = 0_f32;
+        for page in rows.chunks(SUBTITLE_ROWS_PER_PAGE) {
+            let panel = layout.panel(page.len());
+            assert!(panel.x >= 0. && panel.right() <= 960. && panel.y >= 0. && panel.bottom() <= 544.);
+            for (i, row) in page.iter().enumerate() {
+                let width = measure(row);
+                widest = widest.max(width);
+                assert!(width <= layout.wrap_width(), "{source}: {width} exceeds wrap width");
+                let bottom = layout.row_bottom(panel, i);
+                assert!(bottom - layout.text_size >= panel.y + 25. * layout.scale);
+                if i > 0 {
+                    assert!(bottom - layout.text_size >= layout.row_bottom(panel, i - 1));
+                }
+                assert!(bottom <= panel.bottom());
+            }
+        }
+        (rows.len(), widest)
+    }
+
+    #[test]
+    fn clean_subtitles_resolve_real_french_german_and_spanish_accents() -> Result<()> {
+        use crate::ui::{FontFace, FontMetrics};
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else {
+            eprintln!("Skipping stock subtitle font check without ALICE_BASE_DIR");
+            return Ok(());
+        };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let verdana = FontMetrics::load(&mut assets, "verdana-12")?;
+        let courier = FontMetrics::load(&mut assets, "courier-14")?;
+        let layout = SubtitleLayout::new(960., 544., SubtitleFont::Clean);
+        let primary: String = (0x20..=0xff).map(char::from).filter(|&c| verdana.glyph(c).is_some()).collect();
+        assert_eq!(primary, (b' '..=b'~').map(char::from).collect::<String>());
+        for (locale, text) in [
+            ("FR", "Écoute, François. Le château est près d'ici, déjà couvert de neige."),
+            ("DE", "Grüße aus dem großen Wald. Hinter den Bäumen führt ein schmaler Weg."),
+            ("ES", "¡Sí, señor! Mañana el pájaro dormirá detrás del árbol."),
+        ] {
+            for c in text.chars().filter(|&c| !c.is_ascii() && c.is_alphabetic()) {
+                assert!(verdana.glyph(c).is_none());
+                let exact = courier.glyph(c).with_context(|| format!("{locale}: missing Courier {c:?}"))?;
+                assert!(exact.w > 0. && exact.h > 0.);
+                assert_eq!(verdana.resolve_glyph(Some(&courier), c), Some((FontFace::Fallback, exact)));
+            }
+            assert_subtitle_rows_fit(&layout, text, |s| verdana.width(Some(&courier), s, layout.text_size), locale);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stock_subtitle_corpus_fits_both_styles_at_vita_resolution() -> Result<()> {
+        use crate::ui::FontMetrics;
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else {
+            eprintln!("Skipping stock subtitle layout check without ALICE_BASE_DIR");
+            return Ok(());
+        };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let verdana = FontMetrics::load(&mut assets, "verdana-12")?;
+        let courier = FontMetrics::load(&mut assets, "courier-14")?;
+        let files = assets.names().filter(|name| name.starts_with("dialog/") && name.ends_with(".tlk"))
+            .map(str::to_owned).collect::<Vec<_>>();
+        let original = SubtitleLayout::new(960., 544., SubtitleFont::Original);
+        let clean = SubtitleLayout::new(960., 544., SubtitleFont::Clean);
+        assert_eq!(original.line_height, clean.line_height);
+        assert_eq!(original.wrap_width(), clean.wrap_width());
+        assert_eq!(clean.text_size - original.text_size, 3.);
+        let (mut count, mut widest_row) = (0, 0_f32);
+        let mut longest = Vec::new();
+        for file in &files {
+            for (path, text) in read_subtitles(&mut assets, file)? {
+                if text.is_empty() { continue; }
+                count += 1;
+                let measure = |s: &str| verdana.width(Some(&courier), s, clean.text_size);
+                let (rows, max_width) = assert_subtitle_rows_fit(&clean, &text, measure, &path);
+                widest_row = widest_row.max(max_width);
+                longest.push((measure(&text), rows, format!("{file} {path}")));
+                assert_subtitle_rows_fit(&original, &text,
+                    |s| verdana.width(Some(&courier), s, original.text_size), &path);
+            }
+        }
+        longest.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert!(count > 0 && longest.iter().any(|entry| entry.1 > SUBTITLE_ROWS_PER_PAGE),
+            "The stock corpus should exercise pagination");
+        println!("{} TLKs, {count} lines, widest Clean row {widest_row:.1}/{} px; longest by advance: {:?}",
+            files.len(), clean.wrap_width(), &longest[..longest.len().min(5)]);
+        Ok(())
+    }
+
     #[test]
     fn recovery_replays_interrupted_dialogue_but_cancels_exit() {
         let mut s = story();

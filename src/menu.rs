@@ -391,23 +391,23 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
 
 #[derive(Clone, Copy)]
 enum GameRow {
-    Look, InvertLook, Camera, AlwaysRun, Subtitles, Touch, InvertTouch, Deadzone, Language, FrameLimit,
+    Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit,
 }
 use GameRow::*;
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        &[(Look, 72.), (InvertLook, 99.), (Camera, 126.), (AlwaysRun, 153.),
-          (Subtitles, 180.), (Touch, 207.), (InvertTouch, 234.), (Deadzone, 261.),
-          (Language, 288.), (FrameLimit, 315.)]
+        &[(Look, 66.), (InvertLook, 91.), (Camera, 116.), (AlwaysRun, 141.),
+          (Subtitles, 166.), (SubtitleStyle, 191.), (Touch, 216.), (InvertTouch, 241.),
+          (Deadzone, 266.), (Language, 291.), (FrameLimit, 316.)]
     } else {
-        &[(Look, 80.), (InvertLook, 130.), (Camera, 168.), (AlwaysRun, 222.),
-          (Subtitles, 267.), (Language, 293.)]
+        &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
+          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
     }
 }
 
 impl GameRow {
-    fn label(self, vita: bool, language: &LanguageChoice, cap_30: bool) -> String {
+    fn label(self, vita: bool, draft: &Preferences, language: &LanguageChoice, cap_30: bool) -> String {
         match self {
             Look if vita => "Stick Sensitivity",
             InvertLook if vita => "Invert Look",
@@ -416,6 +416,7 @@ impl GameRow {
             Camera => "Camera Distance",
             AlwaysRun => "Always Run",
             Subtitles => "Subtitles",
+            SubtitleStyle => return format!("Subtitle Font: {}", draft.subtitle_font.label()),
             Touch => "Touch Sensitivity",
             InvertTouch => "Invert Touch",
             Deadzone => "Stick Deadzone",
@@ -464,6 +465,7 @@ impl GameRow {
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
             Subtitles => draft.subtitles = !draft.subtitles,
+            SubtitleStyle => draft.subtitle_font = draft.subtitle_font.next(),
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
             FrameLimit => draft.vita_cap_30 = Some(!draft.vita_cap_30.unwrap_or(false)),
         }
@@ -481,8 +483,8 @@ fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
     let language = displayed_language(&draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
-        rect: Rect::new(65., y, 226., if !vita && row.slider(draft, vita).is_some() { 45. } else { 26. }),
-        text: row.label(vita, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
+        rect: Rect::new(65., y, 226., if vita { 24. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
+        text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
         art: String::new(),
         hover: String::new(),
         click: Click::Row(i),
@@ -2047,11 +2049,11 @@ mod tests {
         assert_eq!(controls[0].click, Click::Row(0));
         assert_eq!(game_buttons(false, &draft, &[], false)[0].text, "Sensitivity");
         assert_eq!(game[0].text, "Stick Sensitivity");
-        assert_eq!(game[5].text, "Touch Sensitivity");
-        assert_eq!(game[6].text, "Invert Touch");
-        assert_eq!(game[7].text, "Stick Deadzone");
-        assert_eq!(game[8].text, "Language: Auto");
-        assert_eq!(game[9].text, "Frame Limit: Off");
+        assert_eq!(game[6].text, "Touch Sensitivity");
+        assert_eq!(game[7].text, "Invert Touch");
+        assert_eq!(game[8].text, "Stick Deadzone");
+        assert_eq!(game[9].text, "Language: Auto");
+        assert_eq!(game[10].text, "Frame Limit: Off");
         assert!(!game_buttons(false, &draft, &[], false).iter().any(|b| b.text.starts_with("Frame Limit")));
         let check_layout = |buttons: &[Button]| {
             for (i, button) in buttons.iter().enumerate() {
@@ -2064,6 +2066,7 @@ mod tests {
             }
         };
         check_layout(&game);
+        check_layout(&game_buttons(false, &draft, &[], false));
         for page in 0..BINDINGS.len().div_ceil(8) {
             let buttons = controls_buttons(true, false, page);
             check_layout(&buttons);
@@ -2079,6 +2082,24 @@ mod tests {
             assert!(rect.contains(vec2(bar.x, bar.y)) && rect.contains(vec2(bar.right() + 8., bar.y + 15.)));
             assert_eq!(slider_pointer(true, rect, vec2(bar.right(), bar.center().y)), Some(1.));
             assert_eq!(slider_pointer(true, rect, rect.center()), None);
+        }
+    }
+
+    #[test]
+    fn game_subtitle_font_follows_subtitles_and_cycles_in_both_layouts() {
+        for vita in [false, true] {
+            let mut draft = Preferences::default();
+            let index = game_rows(vita).iter().position(|(row, _)| matches!(row, SubtitleStyle)).unwrap();
+            let row = game_rows(vita)[index].0;
+            let buttons = game_buttons(vita, &draft, &[], false);
+            assert_eq!(buttons[index - 1].text, "Subtitles");
+            assert_eq!(buttons[index].text, "Subtitle Font: Original");
+            assert_eq!(buttons[index].click, Click::Row(index));
+            for (direction, expected) in [(1., "Subtitle Font: Clean"), (-1., "Subtitle Font: Original")] {
+                row.adjust(&mut draft, vita, direction, &[]);
+                assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, expected);
+                assert!(draft.subtitles);
+            }
         }
     }
 
@@ -2107,7 +2128,7 @@ mod tests {
         }
         assert_eq!(settings_saved(&LanguageChoice::Auto, &draft.language, false), "Settings saved - restart for language");
         assert_eq!(settings_saved(&LanguageChoice::French, &draft.language, false), "Settings saved");
-        assert_eq!(game_buttons(true, &draft, &[], false)[8].text, "Language: English");
+        assert_eq!(game_buttons(true, &draft, &[], false)[9].text, "Language: English");
         assert_eq!(draft.language, LanguageChoice::French);
         draft.language = LanguageChoice::Auto;
         for choice in [LanguageChoice::English, LanguageChoice::Auto] {
@@ -2127,26 +2148,26 @@ mod tests {
         ])).unwrap();
         for expected in ["English", "French", "Custom Pack", "Czech", "Dutch", "Italian", "Auto"] {
             Language.adjust(&mut draft, true, 1., &available);
-            assert_eq!(game_buttons(true, &draft, &available, false)[8].text, format!("Language: {expected}"));
+            assert_eq!(game_buttons(true, &draft, &available, false)[9].text, format!("Language: {expected}"));
         }
         Language.adjust(&mut draft, false, -1., &available);
-        assert_eq!(game_buttons(false, &draft, &available, false)[5].text, "Language: Italian");
+        assert_eq!(game_buttons(false, &draft, &available, false)[6].text, "Language: Italian");
         assert_eq!(settings_saved(&LanguageChoice::Auto, &draft.language, false), "Settings saved - restart for language");
-        assert_eq!(game_buttons(false, &draft, &available[..4], false)[5].text, "Language: English");
+        assert_eq!(game_buttons(false, &draft, &available[..4], false)[6].text, "Language: English");
         assert_eq!(draft.language.label(), "Italian");
     }
 
     #[test]
     fn vita_frame_limit_row_cycles_and_requests_restart() {
         let mut draft = Preferences::default();
-        assert_eq!(game_buttons(true, &draft, &[], true)[9].text, "Frame Limit: 30 FPS");
+        assert_eq!(game_buttons(true, &draft, &[], true)[10].text, "Frame Limit: 30 FPS");
         FrameLimit.adjust(&mut draft, true, 1., &[]);
         assert_eq!(draft.vita_cap_30, Some(true));
-        assert_eq!(game_buttons(true, &draft, &[], false)[9].text, "Frame Limit: 30 FPS");
+        assert_eq!(game_buttons(true, &draft, &[], false)[10].text, "Frame Limit: 30 FPS");
         assert_eq!(settings_saved(&draft.language, &draft.language, true), "Settings saved - restart to apply");
         FrameLimit.adjust(&mut draft, true, -1., &[]);
         assert_eq!(draft.vita_cap_30, Some(false));
-        assert_eq!(game_buttons(true, &draft, &[], true)[9].text, "Frame Limit: Off");
+        assert_eq!(game_buttons(true, &draft, &[], true)[10].text, "Frame Limit: Off");
     }
 
     const OFF: VideoPolicy = VideoPolicy { hide_pc: false, gamma: false };

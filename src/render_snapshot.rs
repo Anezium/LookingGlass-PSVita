@@ -9,8 +9,8 @@ pub(crate) struct Subtitle {
     pub duration: f32,
 }
 impl Subtitle {
-    pub fn draw(&self, key: &str, ui: &crate::ui::Ui) {
-        crate::story::draw_subtitle(&self.text, &self.speaker, key, self.elapsed, self.duration, ui);
+    pub fn draw(&self, key: &str, font: crate::preferences::SubtitleFont, ui: &crate::ui::Ui) {
+        crate::story::draw_subtitle(&self.text, &self.speaker, key, self.elapsed, self.duration, font, ui);
     }
 }
 

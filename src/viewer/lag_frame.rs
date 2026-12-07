@@ -274,7 +274,7 @@ impl FrameTail {
             }
             if preferences.subtitles {
                 if let Some(subtitle) = &input.subtitle {
-                    subtitle.draw(&view.label(preferences, "E"), ui);
+                    subtitle.draw(&view.label(preferences, "E"), preferences.subtitle_font, ui);
                 }
             }
             for command in &input.level {
