@@ -957,10 +957,23 @@ pub(crate) struct Prop {
     geometry: Arc<PropGeometry>,
     meshes: Vec<Mesh>,
     occurrences: PropOccurrences,
+    /// The ordinary scratch mesh is also valid for another view in this frame.
+    mirror_frame: Option<(u64, [u32; 11])>,
     /// Model-space box of every vertex of every frame, for `prop_frustum_cull`.
     bounds: (Vec3, Vec3),
     /// The last draw_frame was cut by `prop_frustum_cull`: no mesh holds this frame's vertices.
     culled: bool,
+}
+thread_local! {
+    static MIRROR_PROP_FRAME: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+pub(crate) fn with_mirror_prop_frame<T>(view: (u64, bool), draw: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u64, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { MIRROR_PROP_FRAME.with(|scope| scope.set(self.0)); }
+    }
+    let _restore = Restore(MIRROR_PROP_FRAME.with(|scope| scope.replace(Some(view))));
+    draw()
 }
 struct PropGeometry {
     model: crate::assets::Parsed<tan::Model>,
@@ -1241,12 +1254,14 @@ impl Prop {
             _material_layers: material_layers,
             meshes,
             occurrences: PropOccurrences::default(),
+            mirror_frame: None,
         })
     }
     pub(crate) fn reset_render_cache(&mut self) {
         // Every draw that uses the scratch meshes animates them first.
-        let Self { _material_layers, geometry: _, meshes: _, occurrences, bounds: _, culled } = self;
+        let Self { _material_layers, geometry: _, meshes: _, occurrences, bounds: _, culled, mirror_frame } = self;
         *occurrences = PropOccurrences::default();
+        *mirror_frame = None;
         *culled = false;
         for layer in _material_layers {
             layer.reset_actor_cache();
@@ -1275,6 +1290,11 @@ impl Prop {
         looping: bool,
     ) {
         if crate::character::skinning::overlap::gather_only() { return; }
+        let shared_view = MIRROR_PROP_FRAME.with(std::cell::Cell::get);
+        if shared_view.is_some_and(|(_, reflected)| reflected) && self.bounds.0.cmple(self.bounds.1).all() {
+            let (lo, hi) = placed_box(self.bounds, self.geometry.scale * scale, attachment);
+            if crate::render::outside_bounds(lo, hi) { return; }
+        }
         #[cfg(feature="vita_renderer")]
         {
             self.culled = self.outside_view(attachment, scale);
@@ -1282,6 +1302,20 @@ impl Prop {
                 crate::sim_maps::count("prop_draws_cut_outside", 1);
                 return;
             }
+        }
+        if let Some((frame, _)) = shared_view.filter(|_| scale > 0.) {
+            let [x, y, z] = attachment.translation.to_array().map(f32::to_bits);
+            let [qx, qy, qz, qw] = attachment.rotation.to_array().map(f32::to_bits);
+            let key = (frame, [x, y, z, qx, qy, qz, qw, scale.to_bits(), time.to_bits(),
+                u32::from(fullbright), u32::from(looping)]);
+            if self.mirror_frame != Some(key) {
+                self.animate(attachment, scale, fullbright, time, looping);
+                self.mirror_frame = Some(key);
+            }
+            // Same map light grid, transform and frame. tcMods and fog are
+            // prepared afresh by each view's render_fx::skin.
+            for mesh in &self.meshes { crate::render_fx::skin(mesh); }
+            return;
         }
         #[cfg(feature="vita_renderer")]
         if self.draw_occurrence(attachment, scale, fullbright, time, looping) { return; }
@@ -1385,6 +1419,7 @@ impl Prop {
             return &mut self.meshes[..0];
         }
         self.culled = false;
+        self.mirror_frame = None;
         animate_meshes(&self.geometry, &mut self.meshes, attachment, scale, fullbright, time, looping);
         self.occurrences.last = None;
         &mut self.meshes
@@ -2691,11 +2726,19 @@ impl Visuals {
         }
     }
     pub(crate) fn extract_held(&self, actions: &Actions, anchors: &[Transform; 3], out: &mut HeldInput) {
+        self.extract_held_at(actions, anchors, self.view_scale, out);
+    }
+    pub(crate) fn in_first_person(&self) -> bool { self.first_person }
+    pub(crate) fn extract_mirror_held(&self, actions: &Actions, anchors: &[Transform; 3], out: &mut HeldInput) {
+        let anchors = if self.first_person { &self.combat_anchors } else { anchors };
+        self.extract_held_at(actions, anchors, 1., out);
+    }
+    fn extract_held_at(&self, actions: &Actions, anchors: &[Transform; 3], view_scale: f32, out: &mut HeldInput) {
         out.commands.clear(); out.cannon=None; out.wand=None; out.mist=None; out.returning=None;
-        out.eye=self.eye; out.view_scale=self.view_scale;
+        out.eye=self.eye; out.view_scale=view_scale;
         let (index, scale) = actions.equipment();
         if index == UNARMED { return; }
-        let size=scale*self.view_scale;
+        let size=scale*view_scale;
         if index == 8 && actions.playing.as_ref().is_some_and(|p| p.clip==19 && p.time>=0.05 && p.time<1.10) {
             out.cannon=Some((anchors[0],size,actions.playing.as_ref().unwrap().time-0.05));
         } else if index==4 && actions.playing.as_ref().is_some_and(|p|p.clip==12) {
@@ -2774,10 +2817,13 @@ impl VisualArt {
             prop.reset_render_cache();
         }
     }
-    pub(crate) fn draw_held_input(&mut self, input: &HeldInput, fullbright: bool) {
+    pub(crate) fn draw_held_models(&mut self, input: &HeldInput, fullbright: bool) {
         if let Some((at,size,time))=input.cannon { self.heavy_art.cannon(at,size,time,fullbright); }
         if let Some((at,size,time))=input.wand { self.ice_art.wand(at,size,time,fullbright); }
         for &(slot,at,size,time,looping) in &input.commands { self.props[slot].draw_frame(at,size,fullbright,time,looping); }
+    }
+    pub(crate) fn draw_held_input(&mut self, input: &HeldInput, fullbright: bool) {
+        self.draw_held_models(input, fullbright);
         if let Some((at,age))=input.returning { crate::render::depth_read_only(||self.draw_return_input(at,age,input.eye,input.view_scale)); }
         if let Some((at,size,time))=input.mist { self.ice_art.held_mist(at,size,time,input.eye); }
     }
@@ -4514,7 +4560,7 @@ mod prop_occurrence_tests {
         let meshes = model.surfaces.iter().map(|s| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: s.uv.iter().map(|&uv| Vertex { position: Vec3::ZERO, uv, color: [255; 4], normal: Vec4::ZERO }).collect(),
             indices: s.indices.clone(), texture: Some(base.clone()) })).collect();
-        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model: crate::assets::Parsed::Owned(model), scale: 1.25, rigid: Vec::new() }), meshes, occurrences: PropOccurrences::default() }, vec![keep, swapped])
+        (Prop { _material_layers: Vec::new(), bounds: model_bounds(&model), culled: false, geometry: Arc::new(PropGeometry { model: crate::assets::Parsed::Owned(model), scale: 1.25, rigid: Vec::new() }), meshes, occurrences: PropOccurrences::default(), mirror_frame: None }, vec![keep, swapped])
     }
     fn at(x: f32) -> Transform { Transform { translation: vec3(x, 2., 3.), rotation: Quat::from_rotation_z(x * 0.1) } }
     #[test]

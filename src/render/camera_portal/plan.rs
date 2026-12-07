@@ -417,6 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_mirror_reflects_the_camera_about_its_transformed_plane() {
+        let mut mirror = aperture_fixture(true);
+        mirror.model = 1;
+        let center = vec3(120., 20., 80.);
+        let roll = Quat::from_rotation_z(0.7);
+        let normal = roll * mirror.normal;
+        let side = roll * Vec3::X;
+        let camera = camera_at(center + normal * 200. + side * 30. + Vec3::Z * 40., center);
+        let views = [mirror.view()];
+        let result = plan(&views, &camera, &[(1, center, roll)], None, 16. / 9.,
+            budget_target(16. / 9.), 0);
+        let view = &result[0];
+        assert!(view.eye.distance(center - normal * 200. + side * 30. + Vec3::Z * 40.) < 0.001);
+        assert!((view.direction.dot(normal) - 200.).abs() < 0.001);
+        assert!((view.direction.dot(side) + 30.).abs() < 0.001);
+        assert!(view.up.distance(Vec3::Z) < 0.001);
+        assert!(view.plane.dot(center.extend(1.)).abs() < 0.001);
+        assert!(view.pvs.distance(center + normal * 2.) < 0.001);
+    }
+
+    #[test]
     fn retail_portal_maps_discover_apertures_and_plan_one_level() -> anyhow::Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;

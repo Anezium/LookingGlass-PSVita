@@ -14,6 +14,25 @@ use macroquad::camera::Camera;
 mod presentation_tests;
 pub(crate) mod plan;
 
+pub(crate) struct MirrorAlice<'a> {
+    pub actor: &'a mut crate::character::Character,
+    pub frame: &'a mut Option<crate::character::MirrorAliceFrame>,
+    pub feet: Vec3,
+    pub ghost: bool,
+}
+
+fn mirror_settings() -> (bool, bool) {
+    #[cfg(feature = "vita_renderer")]
+    let c = vita_renderer::config();
+    #[cfg(not(feature = "vita_renderer"))]
+    let c = crate::config_input::mirror_settings();
+    (c.mirror_alice, c.render_draw_timing)
+}
+
+fn reflect_alice(enabled: bool, mirror: bool) -> bool {
+    enabled && mirror
+}
+
 pub(super) struct Portal {
     pub surface: usize,
     model: usize,
@@ -169,6 +188,25 @@ fn clipped_projection(projection: Mat4, view: Mat4, plane: Vec4) -> Mat4 {
     p.z_axis.z = clip.z - p.z_axis.w;
     p.w_axis.z = clip.w - p.w_axis.w;
     p
+}
+/// Narrow the culling frustum to the projected aperture. Its rectangular
+/// bound is conservative even for a non-rectangular aperture. When part of
+/// the aperture crosses the virtual eye, retain the full clipped frustum.
+fn aperture_culling_matrix(matrix: Mat4, points: impl Iterator<Item = Vec3>) -> Mat4 {
+    let mut lo = Vec2::ONE;
+    let mut hi = -Vec2::ONE;
+    for point in points {
+        let clip = matrix * point.extend(1.);
+        if !clip.is_finite() || clip.w <= 0. { return matrix; }
+        let p = (clip.truncate() / clip.w).truncate().clamp(-Vec2::ONE, Vec2::ONE);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let span = hi - lo;
+    if span.min_element() <= 0.0001 { return matrix; }
+    let center = (hi + lo) * 0.5;
+    Mat4::from_scale((Vec2::splat(2.) / span).extend(1.))
+        * Mat4::from_translation((-center).extend(0.)) * matrix
 }
 struct View {
     matrix: Mat4,
@@ -456,9 +494,23 @@ impl Scene {
         fullbright: bool,
         transforms: &[(usize, Vec3, Quat)],
     ) {
+        self.prepare_camera_portals_with_alice(world, camera, time, fullbright, transforms, None, None);
+    }
+
+    pub(crate) fn prepare_camera_portals_with_alice(
+        &mut self,
+        world: &World,
+        camera: &Camera3D,
+        time: f32,
+        fullbright: bool,
+        transforms: &[(usize, Vec3, Quat)],
+        frame_id: Option<u64>,
+        mut alice: Option<MirrorAlice<'_>>,
+    ) {
         if self.camera_portals.is_empty() {
             return;
         }
+        let (mirror_alice, measure) = mirror_settings();
         let cluster = self.map.visibility.cluster(camera.position, &self.map.planes);
         let faces = self.face_mask_cache.faces(&self.map.visibility, cluster);
         let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
@@ -504,6 +556,12 @@ impl Scene {
         };
         for planned in plans {
             if budget && Some(planned.aperture) != chosen {
+                if measure && planned.mirror {
+                    if let Some(frame) = frame_id {
+                        let surface = portals[planned.aperture].surface;
+                        println!("[lg/portal] mirror_alice frame={frame} surface={surface} refreshed=false draws=0 vertices=0");
+                    }
+                }
                 continue;
             }
             let portal = &mut portals[planned.aperture];
@@ -531,9 +589,12 @@ impl Scene {
             };
             set_camera(&view);
             clear_background(BLACK);
-            let atmosphere = Atmosphere::default();
+            let add_alice = reflect_alice(mirror_alice, planned.mirror) && alice.is_some();
+            // Legacy apertures keep their historical atmosphere. Retained
+            // mirrors already draw world geometry with this room's atmosphere.
+            let default_atmosphere = Atmosphere::default();
             crate::lighting::select(Vec::new(), eye, world);
-            crate::render_fx::begin(eye, direction, time, &atmosphere, fullbright);
+            crate::render_fx::begin(eye, direction, time, &default_atmosphere, fullbright);
             crate::render_fx::set_projection(view.matrix);
             let reflected:Vec<_> = transforms.iter().filter(|t| !planned.mirror || !portal.hide.contains(&t.0)).cloned().chain(portal.extra.iter().cloned()).collect();
             #[cfg(feature = "vita_renderer")]
@@ -547,7 +608,7 @@ impl Scene {
             if !budget {
                 self.bind_atlas();
                 for m in &self.bound_materials {
-                    atmosphere.apply(m, eye);
+                    default_atmosphere.apply(m, eye);
                     m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
                     m.set_uniform("SkyFade", 0_f32);
                 }
@@ -586,10 +647,34 @@ impl Scene {
                     .draw_frame(pupil.pose(time), pupil.scale, fullbright, time, true);
             }
             if let (Some(cat), Some(actor)) = (&mut portal.cat, portal.actor) {
-                cat.atmosphere(&atmosphere,eye);
+                cat.atmosphere(&default_atmosphere,eye);
                 cat.draw_dissolving("sit_talk1",actor.time,true,actor.pose,1.,fullbright,1.-actor.alpha);
             }
+            if let Some(alice) = alice.as_mut().filter(|_| add_alice) {
+                let atmosphere = if budget { &self.atmosphere } else { &default_atmosphere };
+                let (origin, rotation) = portal.transform(transforms).expect("planned aperture transform");
+                let culling = aperture_culling_matrix(view.matrix,
+                    portal.local.iter().map(|p| origin + rotation * *p));
+                crate::render_fx::set_projection(culling);
+                let draw = || {
+                    alice.actor.atmosphere(atmosphere, eye);
+                    alice.actor.draw_mirror(alice.feet, fullbright, alice.ghost,
+                        alice.frame.get_or_insert_with(crate::character::MirrorAliceFrame::new));
+                };
+                // The legacy model pipelines are double sided, so the host's
+                // flipped projection needs no index or normal rewrite. DR-18
+                // never flips the draw winding; it mirrors U at aperture read.
+                crate::render_fx::draw_mirror_alice(atmosphere, measure && frame_id.is_some(), draw);
+                crate::render_fx::set_projection(view.matrix);
+            }
             crate::render_fx::finish();
+            if measure && planned.mirror {
+                if let Some(frame) = frame_id {
+                    let cost = crate::render_fx::take_mirror_alice_submissions();
+                    println!("[lg/portal] mirror_alice frame={frame} surface={} refreshed=true draws={} vertices={}",
+                        portal.surface, cost.draws, cost.vertices);
+                }
+            }
             gl_use_default_material();
             portal.ready = true;
             portal.age = 0;
@@ -653,6 +738,86 @@ fn log_views(portals: &mut [Portal]) {
         p.logged = p.drawn;
         p.logged_at = Some(now);
     }
+}
+
+/// Staged host evidence. The flag and world renderer come from the normal
+/// config, so separate processes exercise the same path as play.
+#[cfg(not(target_os = "vita"))]
+pub(crate) async fn check_mirror_alice(assets: &mut Assets, out: &std::path::Path) -> Result<()> {
+    let (enabled, _) = mirror_settings();
+    for name in ["hatter1", "keep"] {
+        let Loaded { mut scene, world } = Scene::load(assets, name)?;
+        let registration = crate::levels::serving(name, None).next().context("missing mirror visit")?;
+        let level = (registration.load)(assets, &scene.map, name, None)?;
+        let transforms = level.transforms();
+        let (extra, hide) = level.reflection();
+        scene.set_reflection(extra, hide);
+        scene.set_reflection_actor(level.reflection_actor());
+        if let Some(origin) = level.sky_origin() { scene.set_sky_origin(origin); }
+
+        let portal = scene.camera_portals.iter().find(|p| p.mirror && p.transform(&transforms).is_some())
+            .context("missing planar mirror with a brush transform")?;
+        let (origin, rotation) = portal.transform(&transforms).unwrap();
+        let center = origin + rotation * portal.center;
+        let normal = rotation * portal.normal;
+        let right = normal.cross(Vec3::Z).normalize();
+        let surface = portal.surface;
+        let camera = Camera3D {
+            position: center + normal * 292. - right * 58.,
+            target: center - Vec3::Z * 10.,
+            up: Vec3::Z,
+            fovy: 62_f32.to_radians(), z_near: 2., z_far: 20000.,
+            ..Default::default()
+        };
+        let start = center + normal * 110. + right * 44.;
+        let feet = world.actor_footing(start, Vec3::Z * 20., Vec3::splat(18.), 160.)
+            .or_else(|| world.actor_footing(start - Vec3::Z * 35., Vec3::Z * 20., Vec3::splat(18.), 160.))
+            .unwrap_or(start - Vec3::Z * 32.);
+        let aim = -normal;
+        let mut alice = crate::character::Character::load(assets)?;
+        for (case_index, (case, feet, weapon)) in [
+            ("held", feet, 1),
+            ("unarmed", feet, crate::weapons::UNARMED),
+            ("outside", feet + right * 1200., 1),
+        ].into_iter().enumerate() {
+            let mut player = crate::movement::Player::new(feet);
+            player.grounded = true;
+            alice.reset(&player, aim.y.atan2(aim.x));
+            let context = crate::combat::Context { world: &world, targets: &[] };
+            for _ in 0..96 {
+                alice.update(1. / 120., &player, false,
+                    crate::weapons::WeaponInput { selected: weapon, aim, ..Default::default() }, &context);
+            }
+            let frozen = serde_json::to_vec(&alice.snapshot())?;
+            for sample in 0..2 {
+                clear_background(BLACK);
+                #[cfg(feature = "vita_renderer")]
+                vita_renderer::prepare_3d(BLACK);
+                let mut frame = None;
+                scene.prepare_camera_portals_with_alice(&world, &camera, 0., false, &transforms,
+                    Some((case_index * 2 + sample) as u64),
+                    Some(MirrorAlice { actor: &mut alice, frame: &mut frame, feet, ghost: false }));
+                ensure!(scene.camera_portals.iter().any(|p| p.surface == surface && p.ready),
+                    "{name}: staged mirror did not draw");
+                crate::lighting::select(Vec::new(), camera.position, &world);
+                scene.begin_fx_view(&camera, 0., false, true);
+                scene.draw(camera.position, 0., false, false, &transforms);
+                alice.atmosphere(&scene.atmosphere, camera.position);
+                alice.draw_ghost_in_frame(feet, false, false, frame.as_mut());
+                super::depth_read_only(|| scene.draw(camera.position, 0., false, true, &transforms));
+                scene.finish_fx(true);
+                set_default_camera();
+                #[cfg(feature = "vita_renderer")]
+                vita_renderer::present_3d();
+                crate::viewer::save_capture(&out.join(format!("{name}-{case}.png")))?;
+                next_frame().await;
+            }
+            ensure!(serde_json::to_vec(&alice.snapshot())? == frozen, "{name}: rendering changed Alice's pose or simulation");
+            println!("PASS mirror Alice map={name} case={case} enabled={enabled} surface={surface} eye={:?} target={:?} feet={feet:?}",
+                camera.position, camera.target);
+        }
+    }
+    Ok(())
 }
 
 pub async fn check(assets: &mut Assets) -> Result<()> {
@@ -838,6 +1003,46 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alice_is_opted_in_only_for_planar_mirrors() {
+        assert!(!reflect_alice(false, false));
+        assert!(!reflect_alice(false, true));
+        assert!(!reflect_alice(true, false));
+        assert!(reflect_alice(true, true));
+    }
+
+    #[test]
+    fn reflected_actor_winding_and_aperture_cull_match_the_two_read_paths() {
+        let eye = vec3(0., -200., 40.);
+        let view = Mat4::look_at_rh(eye, vec3(0., 0., 40.), Vec3::Z);
+        let p = Mat4::perspective_rh_gl(1.2, 16. / 9., REMOTE_NEAR, 20000.);
+        let plane = Vec3::Y.extend(0.);
+        let host = clipped_projection(Mat4::from_scale(vec3(-1., 1., 1.)) * p, view, plane) * view;
+        let retained = clipped_projection(p, view, plane) * view;
+        let actor = [vec3(-12., 50., 20.), vec3(12., 50., 21.), vec3(0., 50., 70.)];
+        let area = |m: Mat4| {
+            let [a, b, c] = actor.map(|p| {
+                let clip = m * p.extend(1.);
+                (clip.truncate() / clip.w).truncate()
+            });
+            (b - a).perp_dot(c - a)
+        };
+        assert!(area(retained).abs() > 0.001);
+        // The host rasterizes double-sided. The retained target doesn't flip
+        // winding until the mirror texture is read, and the final signs match.
+        assert!((area(host) + area(retained)).abs() < 1e-6);
+        let aperture = [vec3(-32., 0., 15.), vec3(32., 0., 15.), vec3(32., 0., 75.), vec3(-32., 0., 75.)];
+        let outside = |m, center| crate::render::outside_matrix(m,
+            center - Vec3::splat(4.), center + Vec3::splat(4.));
+        for m in [host, retained] {
+            let cropped = aperture_culling_matrix(m, aperture.into_iter());
+            assert!(!outside(cropped, vec3(0., 50., 42.)));
+            assert!(!outside(m, vec3(100., 50., 42.)));
+            assert!(outside(cropped, vec3(100., 50., 42.)));
+            assert!(outside(cropped, vec3(0., -30., 42.)));
+        }
+    }
+
     #[test]
     fn mirror_flip_preserves_clipping_at_oblique_angles() {
         let flip = Mat4::from_scale(vec3(-1., 1., 1.));

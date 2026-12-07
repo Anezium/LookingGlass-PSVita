@@ -105,6 +105,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/character/skinning.rs:470` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
 | `src/character.rs:2100` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/character.rs:2104` | `SKIN_MATERIAL` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 2107. |
+| `src/character.rs:661` | `thread_local!` | cache | The presentation owner scopes held-prop reuse to the mirror and main draws of one frame. |
+| `src/character.rs:661` | `NEXT` | counter | Owner-thread frame token for mirror prop reuse. No simulation or worker reads it. |
+| `src/config_input.rs:33` | `SETTINGS` | state | The legacy renderer reads immutable mirror options once. Presentation only. |
 | `src/character/skinning/timing.rs:5` | `ROWS` | diagnostic | Skin timing rows and family registry use mutexes. The active kind is scoped to the calling thread. |
 | `src/character/skinning/timing.rs:6` | `KINDS` | diagnostic | Skin timing rows and family registry use mutexes. The active kind is scoped to the calling thread. |
 | `src/character/skinning/timing.rs:7` | `LEAVES` | diagnostic | Skin timing rows and family registry use mutexes. The active kind is scoped to the calling thread. |
@@ -760,6 +763,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/vita_sim.rs:74` | `CONFIG` | cache | Step and renderer read configured simulation levers. Share initialized configuration. See line 76. |
 | `src/weapons.rs:1042` | `PROP_REUSE_TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 3969. |
 | `src/weapons.rs:1042` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
+| `src/weapons.rs:967` | `thread_local!` | cache | Alice's mirror and main model draws borrow the owner-thread prop scope. |
+| `src/weapons.rs:968` | `MIRROR_PROP_FRAME` | cache | The current frame token and reflected-view bit. Restored at scope exit, including unwind. Not read by simulation. |
 | `src/world_marks.rs:62` | `ART` | cache | World impact-mark textures and their material blends, uploaded once on the first scene load and read by the draw on the graphics owner. Never written during a frame. |
 | `src/world_marks.rs:61` | `thread_local!` | state | TLS block. World impact-mark textures, graphics owner only. |
 | `src/viewer/sim_audit.rs:147` | `thread_local!` | diagnostic | The worker owns stack-depth samples. The owner never reads or changes this thread's sampler. |

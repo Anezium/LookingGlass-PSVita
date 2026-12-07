@@ -5210,8 +5210,24 @@ interactions
         let draw_world = !crate::frame_profile::mode().no_world();
         #[cfg(not(target_os = "vita"))]
         let draw_world = true;
+        let school_hides_alice = interactions.school.as_ref().is_some_and(|s| s.cinematic());
+        let (draw_alice_body, alice_feet, alice_ghost) = if snapshot_enabled {
+            (dynamic_input.alice_visible, dynamic_input.alice_feet, dynamic_input.alice_ghost)
+        } else {
+            (show_alice && !school_hides_alice, player.feet, stats.invisible > 0.)
+        };
+        let mut mirror_frame = None;
         if draw_world {
-            scene.prepare_camera_portals(&world, &world_camera, environment_clock, fullbright, &transforms);
+            // Tight/first-person cameras suppress only the main-camera body.
+            // A scripted replacement, by contrast, must not reflect live Alice.
+            let mirror_actor = !world_only && !interactions.level_hides_player()
+                && (scripted_camera.is_none() || show_alice)
+                && !school_hides_alice
+                && player.fatal_fall_scale() > 0.;
+            scene.prepare_camera_portals_with_alice(&world, &world_camera, environment_clock, fullbright, transforms, Some(frame as u64),
+                mirror_actor.then_some(crate::render::MirrorAlice {
+                    actor: &mut alice, frame: &mut mirror_frame, feet: alice_feet, ghost: alice_ghost,
+                }));
         }
         {
             #[cfg(target_os = "vita")]
@@ -5260,8 +5276,8 @@ interactions
                 if draw_world && (if snapshot_enabled {dynamic_input.alice_shadow} else {show_alice && stats.invisible<=0.}) { if let Some(input)=&shadow_input {crate::lighting::draw_shadow_input(input);}else{crate::lighting::shadow(&world,player.feet,22.);} }
                 alice.atmosphere(&scene.atmosphere, camera);
             }
-            if (if snapshot_enabled {dynamic_input.alice_visible} else {show_alice && !interactions.school.as_ref().is_some_and(|s|s.cinematic())}) {
-                alice.draw_ghost(if snapshot_enabled {dynamic_input.alice_feet}else{player.feet}, fullbright, if snapshot_enabled {dynamic_input.alice_ghost}else{stats.invisible>0.});
+            if draw_alice_body {
+                alice.draw_ghost_in_frame(alice_feet, fullbright, alice_ghost, mirror_frame.as_mut());
             }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherNpcs);
             npcs.draw(camera, (target-camera).normalize_or_zero(), &scene.atmosphere, fullbright, snapshot_world_free);
@@ -5343,8 +5359,8 @@ interactions
         }
         {
             let _characters_profile = crate::frame_profile::span("characters_alice");
-            if (if snapshot_enabled {dynamic_input.alice_visible} else {show_alice && !interactions.school.as_ref().is_some_and(|s| s.cinematic())}) {
-                alice.draw_ghost(if snapshot_enabled {dynamic_input.alice_feet}else{player.feet}, fullbright, if snapshot_enabled {dynamic_input.alice_ghost}else{stats.invisible>0.});
+            if draw_alice_body {
+                alice.draw_ghost_in_frame(alice_feet, fullbright, alice_ghost, mirror_frame.as_mut());
             }
         }
         {

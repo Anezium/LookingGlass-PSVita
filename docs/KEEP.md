@@ -37,6 +37,7 @@ Checks:
 - `LOOKING_GLASS_SAVE_CASE=keep-` with `--save-check-write`, then
   `--save-check-read` in a fresh process: seven native persistence fixtures.
 
-The mirror currently reflects the map and puzzle brushes; other animated actors
-are not drawn into it. The isolated test desktop has no audio output, so sound
+The mirror reflects the map and puzzle brushes. The `mirror_alice` renderer
+option adds Alice and her held models, but not the other live actors. The
+isolated test desktop has no audio output, so sound
 assets and event timing are checked without claiming an audible listening test.

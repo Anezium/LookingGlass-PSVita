@@ -283,6 +283,9 @@ pub struct Config {
     /// wchess1; builds without this renderer always draw it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rage_box_light: bool,
+    /// Reflect the live protagonist and held models in planar mirrors only.
+    #[serde(skip_serializing_if = "crate::config_input::mirror_alice_is_default")]
+    pub mirror_alice: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -1020,6 +1023,7 @@ impl Default for Config {
             per_map_render_scale: false,
             vita_camera_portals: false,
             rage_box_light: false,
+            mirror_alice: crate::config_input::mirror_alice_default(),
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -5343,6 +5347,25 @@ mod tests {
         let config = parse_runtime_config(br#"{"load_fast_r3":true}"#).unwrap().0;
         assert!(config.load_fast_r3);
         assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r3"], true);
+    }
+
+    #[test]
+    fn mirror_alice_defaults_by_platform_and_accepts_explicit_kill_switch() {
+        let default = parse_runtime_config(b"{}").unwrap().0;
+        assert_eq!(default.mirror_alice, !cfg!(target_os = "vita"));
+        assert!(serde_json::to_value(&default).unwrap().get("mirror_alice").is_none());
+        for value in [true, false] {
+            let raw = format!(r#"{{"mirror_alice":{value}}}"#);
+            let explicit = parse_runtime_config(raw.as_bytes()).unwrap().0;
+            assert_eq!(explicit.mirror_alice, value);
+            assert_eq!(serde_json::from_value::<Config>(serde_json::to_value(explicit).unwrap()).unwrap().mirror_alice, value);
+        }
+        assert!(parse_runtime_config(br#"{"mirror_alice":1}"#).is_err());
+        for bytes in [include_bytes!("../../configs/PL-v12-ship.json").as_slice(),
+            include_bytes!("../../configs/PL-v12-ship-cap30.json"), RELEASE_RENDERER_PROFILE] {
+            let ship = parse_runtime_config(bytes).unwrap().0;
+            assert_eq!(ship.mirror_alice, !cfg!(target_os = "vita"));
+        }
     }
 
     #[test]

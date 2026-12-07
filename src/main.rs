@@ -665,6 +665,11 @@ fn run() -> Result<()> {
             "--render-check" => mode = "render",
             "--fidelity-check" => mode = "fidelity",
             "--fidelity-render-check" => mode = "fidelity-render",
+            #[cfg(not(target_os = "vita"))]
+            "--mirror-alice-render-check" => {
+                mode = "mirror-alice-render";
+                water_view_dir = Some(args.next().context("--mirror-alice-render-check requires an output folder")?.into());
+            }
             "--water-render-check" => mode = "water-render",
             "--water-view-capture" => {
                 mode = "water-view";
@@ -1641,6 +1646,21 @@ fn run() -> Result<()> {
         macroquad::Window::from_config(conf, async move {
             if let Err(e) = render::capture_fog_views(&mut assets, &out).await {
                 eprintln!("Fog view capture failed: {e:#}");
+                std::process::exit(1);
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(not(target_os = "vita"))]
+    if mode == "mirror-alice-render" {
+        let out = water_view_dir.context("--mirror-alice-render-check requires an output folder")?;
+        let mut conf = viewer::config();
+        conf.miniquad_conf.window_width = 960;
+        conf.miniquad_conf.window_height = 544;
+        conf.miniquad_conf.high_dpi = false;
+        macroquad::Window::from_config(conf, async move {
+            if let Err(e) = render::check_mirror_alice(&mut assets, &out).await {
+                eprintln!("Mirror Alice check failed: {e:#}");
                 std::process::exit(1);
             }
         });

@@ -194,6 +194,15 @@ pub(super) fn shade(mesh: &mut Mesh, flat: bool, fullbright: bool, alpha: f32,
     let timer = crate::frame_profile::characters_span("characters_skinning_shading");
     colors(&mut mesh.vertices, fullbright, alpha, light); drop(timer);
 }
+/// A second view has the same positions and normals but can select different lights.
+pub(super) fn recolor(mesh: &mut Mesh, flat: bool, fullbright: bool, light: crate::lighting::CubeLight) {
+    if flat {
+        let value = if fullbright { 255 } else { 217 };
+        for v in &mut mesh.vertices { v.color = [value, value, value, 255]; }
+    } else {
+        colors(&mut mesh.vertices, fullbright, 1., light);
+    }
+}
 // A persistent thread borrows only plain CPU arrays. Stack closure lives until wait.
 thread_local! { static WORKERS: std::cell::RefCell<Vec<crate::skin_worker::Worker>> = const { std::cell::RefCell::new(Vec::new()) }; }
 pub(crate) mod overlap;

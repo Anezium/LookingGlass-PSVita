@@ -646,6 +646,75 @@ pub struct Character {
     art: AliceArt,
 }
 
+/// One presentation frame. Created lazily by the first planned mirror, never
+/// carried into the next frame. The transformed vertices stay in AliceArt's
+/// meshes; each view still supplies its own light, fog and material layers.
+pub(crate) struct MirrorAliceFrame {
+    live_pose: Option<std::rc::Rc<[Transform]>>,
+    bounds: Option<Option<(Vec3, Vec3)>>,
+    skinned: bool,
+    prop_frame: u64,
+}
+
+impl MirrorAliceFrame {
+    pub(crate) fn new() -> Self {
+        thread_local! { static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        let prop_frame = NEXT.with(|next| {
+            let id = next.get().wrapping_add(1);
+            next.set(id);
+            id
+        });
+        Self { live_pose: None, bounds: None, skinned: false, prop_frame }
+    }
+
+    fn body_visible(&mut self, skeleton: &Skeleton, pose: &[Transform], root: Transform, scale: f32) -> bool {
+        scale > 0. && !self.bounds.get_or_insert_with(|| {
+            skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose, &[],
+                skinning::rotation(root.rotation), root.translation, scale)
+        }).is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi))
+    }
+
+    /// Keep the mirror and the ordinary body on the same posed positions. A
+    /// mirror is a view transform, not a second reflected world-space model.
+    fn draw_skin(&mut self, skeleton: &Skeleton, meshes: &mut [Option<Mesh>],
+        pose: &[Transform], root: Transform, scale: f32, fullbright: bool) {
+        #[cfg(feature = "vita_renderer")]
+        let (palette, flat) = {
+            let c = crate::render::vita_renderer::config();
+            (c.bone_palette, skinning::visual_options(false, c.flat_actor_light, meshes).1)
+        };
+        #[cfg(not(feature = "vita_renderer"))]
+        let (palette, flat) = (false, false);
+        let light = if fullbright || flat { crate::lighting::CubeLight::IDENTITY } else {
+            crate::lighting::cube_sample(
+                crate::lighting::light_origin(&skeleton.skin_bounds, pose, root, scale),
+                crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
+        };
+        if !self.skinned {
+            skinning::with_palette(palette, pose, &[], |palette| {
+                let params = skinning::Params { pose, scales: &[], palette, transform: root,
+                    scale, flat, fullbright, alpha: 1., light };
+                for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
+                    if let Some(mesh) = mesh {
+                        let data = &mut **mesh;
+                        skinning::kernel(&mut skinning::Job { input: &surface.vertices,
+                            vertices: &mut data.vertices, indices: &data.indices }, params);
+                    }
+                }
+            });
+            crate::frame_profile::skinned_draw(false);
+            self.skinned = true;
+        } else {
+            for mesh in meshes.iter_mut().flatten() {
+                skinning::recolor(mesh, flat, fullbright, light);
+            }
+        }
+        for mesh in meshes.iter().flatten() {
+            crate::render_fx::skin(mesh);
+        }
+    }
+}
+
 pub(crate) struct AliceSim {
     body_arena: BodyInput,
     body_scratch: Vec<Transform>,
@@ -1307,7 +1376,7 @@ impl AliceArt {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
         let material = self.material.clone();
         material.draw(Appearance { ghost, ..Default::default() }, || {
-            self.with_body(|art, input| art.draw(input, fullbright, ghost));
+            self.with_body(|art, input| art.draw(input, fullbright, ghost, None, false, None));
         });
         if !skinning::overlap::gather_only() { gl_use_default_material(); }
     }
@@ -1329,155 +1398,108 @@ impl AliceArt {
         self.power_art.atmosphere(camera);
     }
 
-    fn draw_live(&mut self, sim: &AliceSim, feet: Vec3, fullbright: bool, ghost: bool) {
+    fn draw_live(&mut self, sim: &AliceSim, feet: Vec3, fullbright: bool, ghost: bool,
+        mut shared: Option<&mut MirrorAliceFrame>, reflected: bool, world_held: Option<&crate::weapons::HeldInput>) {
         self.power_art.remaining(sim.power_remaining);
         let _identity = self.skin_identity.scope();
         let _skin_kind = skinning::timing::kind("protagonist");
         #[cfg(feature="vita_renderer")]
         let _gpu_skin_family = crate::render_fx::retained::gpu_skin::census::family("protagonist");
         let feet = feet + Vec3::Z * sim.animator.offset;
-        let prepared = skinning::prepared::pose(
-            (Arc::as_ptr(&self.skeleton) as usize, &sim.face as *const _ as usize),
-            &sim.actions.pose, sim.mouth, &[],
-            || (sim.face.pose(&self.skeleton, &sim.actions.pose, sim.mouth, None), Vec::new()),
-        );
-        let pose = &prepared.pose;
-        self.power_art
-            .skin(&mut self.meshes, &sim.power_pose.state);
-        if sim.power_pose.state.skin().is_none() {
-            self.face.blink(
-                &mut self.meshes,
-                sim.face_time,
-                sim.animator.motion != Motion::Death,
+        let prepare = || sim.face.pose(&self.skeleton, &sim.actions.pose, sim.mouth, None);
+        let cached;
+        let prepared;
+        let pose = if let Some(frame) = shared.as_deref_mut() {
+            cached = frame.live_pose.get_or_insert_with(|| prepare().into()).clone();
+            &*cached
+        } else {
+            prepared = skinning::prepared::pose(
+                (Arc::as_ptr(&self.skeleton) as usize, &sim.face as *const _ as usize),
+                &sim.actions.pose, sim.mouth, &[], || (prepare(), Vec::new()),
             );
-        }
-        let mut hidden = Vec::new();
-        for (i, surface) in self.skeleton.surfaces.iter().enumerate() {
-            if sim.power_pose.state.hidden(&surface.name) {
-                hidden.push((i, self.meshes[i].take()));
-            }
-        }
-        let rotation = Quat::from_rotation_z(sim.facing);
+            &prepared.pose
+        };
+        let root = Transform { translation: feet, rotation: Quat::from_rotation_z(sim.facing) };
+        let scale = sim.scale * sim.animator.fall_scale;
+        let visible = !reflected || shared.as_deref_mut().unwrap().body_visible(&self.skeleton, pose, root, scale);
         let _skin_guard = skinning::CullGuard::preserve(sim.visuals.ice_locked()
             || sim.power_pose.state.form == Some(crate::power_pose::Form::Rage));
-        let skin_visible = draw_skin(
-            &self.skeleton,
-            &mut self.meshes,
-            &pose,
-            Transform {
-                translation: feet,
-                rotation,
-            },
-            sim.scale * sim.animator.fall_scale,
-            fullbright,
-        );
-        if skinning::overlap::gather_only() {
-            for (i, mesh) in hidden { self.meshes[i] = mesh; }
-            return;
+        if visible {
+            self.draw_body_skin(&sim.power_pose.state, sim.face_time, sim.animator.motion != Motion::Death,
+                sim.visuals.ice_locked(), pose, root, scale, fullbright, shared, reflected);
         }
-        if skin_visible {
-            self.visual_art.frozen_body_input(&self.meshes, sim.visuals.ice_locked());
-            self.power_art.surface_effects(&self.meshes, &sim.power_pose.state);
-        }
-        for (i, mesh) in hidden {
-            self.meshes[i] = mesh;
-        }
-        self.power_art.draw(
-            &sim.power_pose.state,
-            &pose,
-            Transform {
-                translation: feet,
-                rotation,
-            },
-            sim.scale * sim.animator.fall_scale,
-            fullbright,
-        );
-        self.material.bind_appearance(Appearance {
-            ghost,
-            ..Default::default()
-        });
-        self.acting.draw(
-            &sim.acting,
-            &self.skeleton,
-            &pose,
-            Transform {
-                translation: feet,
-                rotation,
-            },
-            sim.scale * sim.animator.fall_scale,
-            fullbright,
-        );
-        if sim.animator.motion != Motion::Death {
-            self.water_art.draw_input(
-                sim.water.render_state(),
-                &pose,
-                Transform {
-                    translation: feet,
-                    rotation,
-                },
-                sim.scale,
-                sim.animator.time,
-                fullbright,
-            );
+        if skinning::overlap::gather_only() { return; }
+        self.power_art.draw(&sim.power_pose.state, pose, root, scale, fullbright);
+        self.material.bind_appearance(Appearance { ghost, ..Default::default() });
+        self.acting.draw(&sim.acting, &self.skeleton, pose, root, scale, fullbright);
+        if !reflected && sim.animator.motion != Motion::Death {
+            self.water_art.draw_input(sim.water.render_state(), pose, root, sim.scale,
+                sim.animator.time, fullbright);
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
-        if !matches!(
-            sim.animator.motion,
-            Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship
-        ) && !sim.acting.hide_weapon()
-            && !sim.power_pose.state.performing
-        {
-            self.visual_art
-                .draw_held(&sim.visuals, &sim.actions, &sim.anchors, fullbright);
+        if !matches!(sim.animator.motion, Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship)
+            && !sim.acting.hide_weapon() && !sim.power_pose.state.performing {
+            if let Some(input) = world_held {
+                self.visual_art.draw_held_models(input, fullbright);
+            } else {
+                self.visual_art.draw_held(&sim.visuals, &sim.actions, &sim.anchors, fullbright);
+            }
         }
         gl_use_default_material();
     }
 
-    fn draw(&mut self, input: &BodyInput, fullbright: bool, ghost: bool) {
-        self.power_art.remaining(input.power_remaining);
-        let _identity = self.skin_identity.scope();
-        let pose = &input.pose;
-        let feet = input.transform.translation;
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body_skin(&mut self, power: &crate::power_pose::State, face_time: f32, alive: bool,
+        frozen: bool, pose: &[Transform], root: Transform, scale: f32, fullbright: bool,
+        shared: Option<&mut MirrorAliceFrame>, reflected: bool) {
         self.power_art
-            .skin(&mut self.meshes, &input.power);
-        if input.power.skin().is_none() {
-            self.face.blink(
-                &mut self.meshes,
-                input.face_time,
-                input.alive,
-            );
+            .skin(&mut self.meshes, power);
+        if power.skin().is_none() {
+            self.face.blink(&mut self.meshes, face_time, alive);
         }
         let mut hidden = Vec::new();
         for (i, surface) in self.skeleton.surfaces.iter().enumerate() {
-            if input.power.hidden(&surface.name) {
+            if power.hidden(&surface.name) {
                 hidden.push((i, self.meshes[i].take()));
             }
         }
-        let rotation = input.transform.rotation;
-        let _skin_guard = skinning::CullGuard::preserve(input.frozen
-            || input.power.form == Some(crate::power_pose::Form::Rage));
-        let skin_visible = draw_skin(
-            &self.skeleton,
-            &mut self.meshes,
-            &pose,
-            Transform {
-                translation: feet,
-                rotation,
-            },
-            input.scale,
-            fullbright,
-        );
-        if skinning::overlap::gather_only() {
-            for (i, mesh) in hidden { self.meshes[i] = mesh; }
-            return;
-        }
-        if skin_visible {
-            self.visual_art.frozen_body_input(&self.meshes, input.frozen);
-            self.power_art.surface_effects(&self.meshes, &input.power);
+        let skin_visible = if let Some(frame) = shared.filter(|frame| reflected || frame.skinned) {
+            #[cfg(feature = "vita_renderer")]
+            let main_culls = !reflected && skinning::visual_options(
+                crate::render::vita_renderer::config().skin_frustum_cull, false, &self.meshes).0;
+            #[cfg(not(feature = "vita_renderer"))]
+            let main_culls = false;
+            let visible = !main_culls || frame.body_visible(&self.skeleton, pose, root, scale);
+            if visible && !skinning::overlap::gather_only() {
+                frame.draw_skin(&self.skeleton, &mut self.meshes, pose, root, scale, fullbright);
+            }
+            visible
+        } else {
+            draw_skin(&self.skeleton, &mut self.meshes, pose, root, scale, fullbright)
+        };
+        if skin_visible && !skinning::overlap::gather_only() {
+            self.visual_art.frozen_body_input(&self.meshes, frozen);
+            self.power_art.surface_effects(&self.meshes, power);
         }
         for (i, mesh) in hidden {
             self.meshes[i] = mesh;
         }
+    }
+
+    fn draw(&mut self, input: &BodyInput, fullbright: bool, ghost: bool,
+        mut shared: Option<&mut MirrorAliceFrame>, reflected: bool, world_held: Option<&crate::weapons::HeldInput>) {
+        self.power_art.remaining(input.power_remaining);
+        let _identity = self.skin_identity.scope();
+        let pose = &input.pose;
+        let feet = input.transform.translation;
+        let rotation = input.transform.rotation;
+        let _skin_guard = skinning::CullGuard::preserve(input.frozen
+            || input.power.form == Some(crate::power_pose::Form::Rage));
+        if !reflected || shared.as_deref_mut().unwrap().body_visible(&self.skeleton, pose, input.transform, input.scale) {
+            self.draw_body_skin(&input.power, input.face_time, input.alive, input.frozen,
+                pose, input.transform, input.scale, fullbright, shared, reflected);
+        }
+        if skinning::overlap::gather_only() { return; }
         self.power_art.draw(
             &input.power,
             &pose,
@@ -1493,7 +1515,7 @@ impl AliceArt {
             ..Default::default()
         });
         self.acting.draw_attachments(&input.attachments, pose, input.transform, input.scale, fullbright);
-        if input.alive {
+        if input.alive && !reflected {
             self.water_art.draw_input(
                 input.water, &pose,
                 Transform {
@@ -1506,7 +1528,13 @@ impl AliceArt {
             );
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
-        if input.show_held { self.visual_art.draw_held_input(&input.held, fullbright); }
+        if input.show_held {
+            if reflected {
+                self.visual_art.draw_held_models(world_held.unwrap_or(&input.held), fullbright);
+            } else {
+                self.visual_art.draw_held_input(&input.held, fullbright);
+            }
+        }
         gl_use_default_material();
     }
 
@@ -2016,6 +2044,11 @@ impl Character {
     }
 
     pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
+        self.draw_ghost_in_frame(feet, fullbright, ghost, None);
+    }
+
+    pub(crate) fn draw_ghost_in_frame(&mut self, feet: Vec3, fullbright: bool, ghost: bool,
+        frame: Option<&mut MirrorAliceFrame>) {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
         // Retail Alice shadow radius (DR-12): model-derived from the posed frame,
         // published for the shadow resolution that follows the draw. Skip the
@@ -2024,17 +2057,39 @@ impl Character {
             crate::lighting::set_player_shadow_radius(crate::lighting::frame_radius(
                 &self.sim.skeleton.skin_bounds, &self.sim.actions.pose, self.sim.scale));
         }
+        self.draw_body_view(feet, fullbright, ghost, frame, false);
+    }
+
+    pub(crate) fn draw_mirror(&mut self, feet: Vec3, fullbright: bool, ghost: bool,
+        frame: &mut MirrorAliceFrame) {
+        if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
+        // Do not publish a second gameplay shadow or tick water/emitter history.
+        self.draw_body_view(feet, fullbright, ghost, Some(frame), true);
+    }
+
+    fn draw_body_view(&mut self, feet: Vec3, fullbright: bool, ghost: bool,
+        frame: Option<&mut MirrorAliceFrame>, reflected: bool) {
         let material = self.art.material.clone();
-        material.draw(Appearance { ghost, ..Default::default() }, || {
+        let prop_view = frame.as_ref().map(|frame| (frame.prop_frame, reflected));
+        let draw = || material.draw(Appearance { ghost, ..Default::default() }, || {
             let input = self.art.body_input.take();
+            let mut world_held = crate::weapons::HeldInput::default();
+            if reflected { self.sim.visuals.extract_mirror_held(&self.sim.actions, &self.sim.anchors, &mut world_held); }
             if let Some(input) = input.as_ref().filter(|input| self.art.valid_body_input(input)) {
-                self.art.draw(input, fullbright, ghost);
+                let held = (reflected && self.sim.visuals.in_first_person()).then_some(&world_held);
+                self.art.draw(input, fullbright, ghost, frame, reflected, held);
             } else {
                 self.art.assert_live_fallback();
-                self.art.draw_live(&self.sim, feet, fullbright, ghost);
+                self.art.draw_live(&self.sim, feet, fullbright, ghost, frame, reflected,
+                    reflected.then_some(&world_held));
             }
             self.art.body_input = input;
         });
+        if let Some(scope) = prop_view {
+            crate::weapons::with_mirror_prop_frame(scope, draw);
+        } else {
+            draw();
+        }
         if !skinning::overlap::gather_only() { gl_use_default_material(); }
     }
 

@@ -90,6 +90,11 @@ struct Group {
     passes: Vec<Pass>,
 }
 #[derive(Default)]
+pub(crate) struct MirrorAliceSubmissions {
+    pub draws: usize,
+    pub vertices: usize,
+}
+#[derive(Default)]
 struct Frame {
     active: bool,
     #[cfg(feature = "vita_renderer")]
@@ -115,6 +120,11 @@ struct Frame {
     dropped: usize,
     retained: Vec<(Rc<Material>, Option<Texture2D>)>,
     projection: Option<Mat4>,
+    drawing_mirror_alice: bool,
+    measure_mirror_alice: bool,
+    mirror_alice_atmosphere: Option<Atmosphere>,
+    mirror_alice_groups: std::ops::Range<usize>,
+    mirror_alice_submissions: MirrorAliceSubmissions,
 }
 thread_local! {
     static FRAME: RefCell<Frame> = RefCell::default();
@@ -341,13 +351,43 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
 fn outside(points: [Vec4; 3]) -> bool {
     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
 }
-fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
+/// Remember the actor's view atmosphere until its alpha layers are emitted by
+/// the normal transparent sort. The rest of the aperture is unchanged.
+pub(crate) fn draw_mirror_alice(atmosphere: &Atmosphere, measure: bool, draw: impl FnOnce()) {
+    let start = FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        f.drawing_mirror_alice = true;
+        f.measure_mirror_alice = measure;
+        f.mirror_alice_atmosphere = Some(atmosphere.clone());
+        f.groups.len()
+    });
+    draw();
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        f.drawing_mirror_alice = false;
+        f.mirror_alice_groups = start..f.groups.len();
+    });
+}
+pub(crate) fn take_mirror_alice_submissions() -> MirrorAliceSubmissions {
+    FRAME.with(|f| std::mem::take(&mut f.borrow_mut().mirror_alice_submissions))
+}
+
+fn draw_pass(p: &Pass, indices: Option<&[u16]>, mirror_alice: bool) {
     #[cfg(target_os = "vita")]
     let _world_submit = p.world_static.map(|static_batch| crate::frame_profile::world_span("world_submit", static_batch));
     FRAME.with(|f| {
-        let f = f.borrow();
+        let mut f = f.borrow_mut();
+        if mirror_alice && f.measure_mirror_alice {
+            let (draws, vertices) = match indices {
+                Some(indices) => (indices.len().div_ceil(65532), indices.len()),
+                None => (usize::from(!p.mesh.indices.is_empty()), p.mesh.vertices.len()),
+            };
+            f.mirror_alice_submissions.draws += draws;
+            f.mirror_alice_submissions.vertices += if draws == 0 { 0 } else { vertices };
+        }
         let m = p.material.as_ref().expect("legacy pass material");
-        f.atmosphere.apply(m, f.camera);
+        let atmosphere = if mirror_alice { f.mirror_alice_atmosphere.as_ref() } else { None };
+        atmosphere.unwrap_or(&f.atmosphere).apply(m, f.camera);
         let [fullbright, lit, fx_model] = lighting_words(p, f.fullbright);
         m.set_uniform("Fullbright", fullbright);
         m.set_uniform("Lit", lit);
@@ -458,8 +498,9 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         return;
     }
     if !transparent {
+        let reflected = FRAME.with(|f| f.borrow().drawing_mirror_alice);
         for p in &passes {
-            draw_pass(p, None);
+            draw_pass(p, None, reflected);
         }
         FRAME.with(|f| {
             f.borrow_mut()
@@ -488,7 +529,7 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
     });
 }
 pub fn finish() -> (usize, usize) {
-    let (groups, camera, direction, dropped, projection) = FRAME.with(|f| {
+    let (groups, camera, direction, dropped, projection, mirror_alice_groups) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         (
             std::mem::take(&mut f.groups),
@@ -496,6 +537,7 @@ pub fn finish() -> (usize, usize) {
             f.direction,
             f.dropped,
             f.projection,
+            std::mem::take(&mut f.mirror_alice_groups),
         )
     });
     // Sorting triangles rather than whole objects fixes effects on opposite sides
@@ -554,6 +596,7 @@ pub fn finish() -> (usize, usize) {
             crate::frame_profile::counts(&[("transparent_segments", 1)]);
 
             let group = order[start].1;
+            let mirror_alice = mirror_alice_groups.contains(&group);
             let mut end = start + 1;
             let passes = &groups[group].passes;
             if passes.len() == 1 {
@@ -561,6 +604,7 @@ pub fn finish() -> (usize, usize) {
                 while end < order.len()
                     && end - start < 20000
                     && groups[order[end].1].passes.len() == 1
+                    && mirror_alice_groups.contains(&order[end].1) == mirror_alice
                     && same_style(p, &groups[order[end].1].passes[0])
                 {
                     end += 1;
@@ -632,6 +676,7 @@ pub fn finish() -> (usize, usize) {
                         unlit_white: p.unlit_white,
                     },
                     None,
+                    mirror_alice,
                 );
                 start = end;
                 continue;
@@ -649,7 +694,7 @@ pub fn finish() -> (usize, usize) {
                 #[cfg(target_os = "vita")]
                 let _submit_profile = crate::frame_profile::span("transparent_submit");
                 for p in passes {
-                    draw_pass(p, Some(&indices));
+                    draw_pass(p, Some(&indices), mirror_alice);
                 }
             }
             start = end;

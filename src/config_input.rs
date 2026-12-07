@@ -2,6 +2,58 @@
 //! and non-NotFound errors never depend on the missing-file policy.
 use std::{borrow::Cow, io, path::Path};
 
+pub(crate) const fn mirror_alice_default() -> bool {
+    !cfg!(target_os = "vita")
+}
+
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn mirror_alice_is_default(value: &bool) -> bool {
+    *value == mirror_alice_default()
+}
+
+// The build without the retained renderer still accepts these two shared
+// renderer settings. Ignore the retained-only keys in the same file.
+#[cfg(not(feature = "vita_renderer"))]
+#[derive(serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct MirrorSettings {
+    pub mirror_alice: bool,
+    pub render_draw_timing: bool,
+}
+
+#[cfg(not(feature = "vita_renderer"))]
+impl Default for MirrorSettings {
+    fn default() -> Self {
+        Self { mirror_alice: mirror_alice_default(), render_draw_timing: false }
+    }
+}
+
+#[cfg(not(feature = "vita_renderer"))]
+pub(crate) fn mirror_settings() -> &'static MirrorSettings {
+    static SETTINGS: std::sync::OnceLock<MirrorSettings> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let path = if cfg!(target_os = "vita") {
+            "ux0:data/alice/private/vita_renderer.json"
+        } else {
+            "private/vita_renderer.json"
+        };
+        match read(Path::new(path), MissingFile::OriginalDefaults, &[]) {
+            Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("[lg/portal] invalid mirror settings in {path}: {error}");
+                    MirrorSettings::default()
+                }
+            },
+            Ok(None) => MirrorSettings::default(),
+            Err(error) => {
+                eprintln!("[lg/portal] cannot read mirror settings in {path}: {error}");
+                MirrorSettings::default()
+            }
+        }
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissingFile {
     OriginalDefaults,
@@ -58,4 +110,17 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[cfg(all(test, not(feature = "vita_renderer")))]
+#[test]
+fn legacy_renderer_accepts_mirror_flag_and_diagnostics() {
+    let defaults: MirrorSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaults.mirror_alice, mirror_alice_default());
+    assert!(!defaults.render_draw_timing);
+    let off: MirrorSettings = serde_json::from_str(
+        r#"{"mirror_alice":false,"render_draw_timing":true,"renderer":"legacy"}"#).unwrap();
+    assert!(!off.mirror_alice);
+    assert!(off.render_draw_timing);
+    assert!(serde_json::from_str::<MirrorSettings>(r#"{"mirror_alice":1}"#).is_err());
 }
