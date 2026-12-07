@@ -1595,6 +1595,30 @@ const PROJECTILE_MARKS: [(usize, &str, &str, f32); 1] = [
 fn projectile_mark(model: usize) -> Option<(&'static str, f32)> {
     PROJECTILE_MARKS.iter().find(|m| m.0 == model).map(|m| (m.2, m.3))
 }
+/// Marks of the projectiles whose owners live outside the generic projectile list (Eye
+/// Staff, Blunderbuss, Jackbombs and their breath, the demons' bolts): TIKI,
+/// `impactmarkshader`, `impactmarkradius`, and the radius the Vita build draws.
+///
+/// Only the Blunderbuss differs on Vita (AUDIT-04 R7). Its 600-unit mark is a 1,200-unit
+/// quad: at 200 units it covers the whole view on top of the 2.75-screen explosion
+/// budget. 150 keeps it within about three quarters of a screen at that range
+/// (estimated from the view width, not measured on device). The pool side of the budget
+/// needs no extra cap: one contact clips into at most `world_marks::MAX_FACES` (4)
+/// fragments, so a shot can take at most 4 of the 64 Vita slots.
+const TIKI_MARKS: [(&str, &str, f32, f32); 8] = [
+    ("prj_blunderbuss", "card_impact_decal", 600., 150.),
+    ("fx_eyestaff_spiral", "card_impact_decal", 300., 300.),
+    ("prj_eyestaff_comet", "card_impact_decal", 300., 300.),
+    ("prj_jackbomb", "card_impact_decal", 300., 300.),
+    ("prj_jackalt", "card_impact_decal", 300., 300.),
+    ("prj_jackbomb_breath", "card_impact_decal", 100., 100.),
+    ("prj_fireball", "card_impact_decal", 100., 100.),
+    ("fx_demonking_icebreath", "boojum_impact_decal", 32., 32.),
+];
+const VITA_MARKS: bool = cfg!(any(feature = "vita_renderer", target_os = "vita"));
+fn tiki_mark(tiki: &str) -> Option<(&'static str, f32)> {
+    TIKI_MARKS.iter().find(|m| m.0 == tiki).map(|m| (m.1, if VITA_MARKS { m.3 } else { m.2 }))
+}
 /// The `random` mark roll of the fgame `Decal` (`0x1005ea10`): `(rand & 0x7fff) / 32767 * 360`
 /// degrees. The port draws `rand` from one MSVC LCG step seeded by the impact count, so a
 /// replayed run marks the same way.
@@ -1711,6 +1735,22 @@ impl Visuals {
     /// Hand the queued world marks to the renderer.
     pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
         for mark in self.marks.drain(..) { crate::world_marks::queue(into, mark); }
+    }
+    /// Queue the world mark of a projectile TIKI from `TIKI_MARKS`.
+    fn queue_tiki_marks(&mut self, marks: impl IntoIterator<Item = (&'static str, Vec3, Vec3)>) {
+        for (tiki, point, normal) in marks {
+            if let Some((image, radius)) = tiki_mark(tiki) {
+                crate::world_marks::queue(&mut self.marks, crate::world_marks::Mark {
+                    point, normal, radius, image, orientation: random_mark_roll(self.impacts as u32),
+                });
+                self.impacts += 1;
+            }
+        }
+    }
+    /// Report the weapon explosions' and the Demon King's `earthquake` calls.
+    pub(crate) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed, player: Vec3) {
+        self.heavy.earthquakes(feed, player);
+        self.dice.earthquakes(feed);
     }
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
@@ -2143,6 +2183,7 @@ impl Visuals {
         self.hits.extend(dice_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         sounds.extend(dice_events.sounds);
         self.spatial_sounds.extend(dice_events.spatial_sounds);
+        self.queue_tiki_marks(dice_events.marks);
         let mut cursor = 0.;
         let mut timeline: Vec<_> = events
             .emissions
@@ -2510,6 +2551,7 @@ impl Visuals {
         self.hits.extend(e.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         self.spatial_sounds.extend(e.sounds);
         self.impacts += e.impacts;
+        self.queue_tiki_marks(e.marks);
         self.spatial_sounds.extend(
             self.ice.advance_clocks(
                 dt,
@@ -2527,6 +2569,7 @@ impl Visuals {
         let bomb_events = self.bombs.advance(dt, context, owner, &self.bomb_data);
         self.hits.extend(bomb_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Projectile)));
         self.spatial_sounds.extend(bomb_events.sounds);
+        self.queue_tiki_marks(bomb_events.marks);
         for blast in bomb_events.blasts {
             let at = blast.origin;
             self.hits.extend(blast.damage(context, owner, None).into_iter().map(|h| {
@@ -3434,7 +3477,8 @@ mod tests {
                 (w.next()? == key).then(|| w.next().map(str::to_owned)).flatten()
             })
         };
-        for (_, tiki, shader, radius) in PROJECTILE_MARKS {
+        let owned = TIKI_MARKS.iter().map(|&(tiki, shader, radius, _)| (0, tiki, shader, radius));
+        for (_, tiki, shader, radius) in PROJECTILE_MARKS.into_iter().chain(owned) {
             let text = String::from_utf8_lossy(&assets.read(&format!("models/{tiki}.tik"))?).into_owned();
             assert_eq!(field(&text, "impactmarkshader").as_deref(), Some(shader), "{tiki}");
             assert_eq!(field(&text, "impactmarkradius").and_then(|r| r.parse::<f32>().ok()), Some(radius), "{tiki}");

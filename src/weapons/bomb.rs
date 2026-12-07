@@ -149,7 +149,15 @@ pub(super) struct Flame {
     pub velocity: Vec3,
     pub age: f64,
     pub id: u32,
+    /// The flame already touched the world once and left (or skipped) its mark.
+    #[serde(default)]
+    pub marked: bool,
 }
+/// Breath flames that leave a `prj_jackbomb_breath` mark: every one on host, one in
+/// eight on Vita. A pass births 22 flames, so the retail rate would stack about 46
+/// radius-100 marks round the box within four seconds: most of the 64-fragment Vita
+/// pool and many overlapping alpha layers. Port deviation (AUDIT-04 R7), not retail.
+const BREATH_MARK_STRIDE: u32 = if cfg!(any(feature = "vita_renderer", target_os = "vita")) { 8 } else { 1 };
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
     pub bombs: Vec<Bomb>,
@@ -161,6 +169,8 @@ pub(super) struct Events {
     pub hits: Vec<Hit>,
     pub blasts: Vec<Blast>,
     pub sounds: Vec<(&'static str, Vec3)>,
+    /// World marks: projectile TIKI, point, normal.
+    pub marks: Vec<(&'static str, Vec3, Vec3)>,
 }
 impl State {
     fn id(&mut self) -> u32 {
@@ -235,6 +245,16 @@ impl State {
                     );
                     blast.age = remaining as f32;
                     out.blasts.push(blast);
+                    // A box at rest marks the floor under it. One that bursts in
+                    // the air has no surface (assumed; the retail mark site for
+                    // bouncing projectiles was not read).
+                    if b.resting {
+                        out.marks.push((
+                            if b.alternate { "prj_jackalt" } else { "prj_jackbomb" },
+                            b.position,
+                            Vec3::Z,
+                        ));
+                    }
                     out.sounds.push((EXPLODE, b.position));
                     b.age = 11.;
                     break;
@@ -257,6 +277,7 @@ impl State {
                             velocity: dir * speed,
                             age: 0.,
                             id: 0,
+                            marked: false,
                         },
                         remaining,
                     ));
@@ -314,11 +335,11 @@ impl State {
         }
         self.bombs.retain(|b| b.age < b.life());
         for f in &mut self.flames {
-            advance_flame(f, dt, ctx, owner, &mut out.hits);
+            advance_flame(f, dt, ctx, owner, &mut out.hits, &mut out.marks);
         }
         for (mut flame, remaining) in births {
             flame.id = self.id();
-            advance_flame(&mut flame, remaining, ctx, owner, &mut out.hits);
+            advance_flame(&mut flame, remaining, ctx, owner, &mut out.hits, &mut out.marks);
             self.flames.push(flame);
         }
         self.flames.retain(|f| f.age < 3.);
@@ -369,7 +390,14 @@ fn motion(
         None
     }
 }
-fn advance_flame(f: &mut Flame, dt: f64, ctx: &Context<'_>, owner: Target, hits: &mut Vec<Hit>) {
+fn advance_flame(
+    f: &mut Flame,
+    dt: f64,
+    ctx: &Context<'_>,
+    owner: Target,
+    hits: &mut Vec<Hit>,
+    marks: &mut Vec<(&'static str, Vec3, Vec3)>,
+) {
     let mut targets = ctx.targets.to_vec();
     if !targets.iter().any(|t| t.id == owner.id) {
         targets.push(owner);
@@ -405,6 +433,14 @@ fn advance_flame(f: &mut Flame, dt: f64, ctx: &Context<'_>, owner: Target, hits:
                 });
                 f.age = 4.;
                 return;
+            }
+            // The first world touch marks; later bounces of the same flame do not
+            // (assumed: one mark per projectile, as for the touch-exploding shots).
+            if !f.marked {
+                f.marked = true;
+                if f.id % BREATH_MARK_STRIDE == 0 {
+                    marks.push(("prj_jackbomb_breath", f.position, normal));
+                }
             }
             f.velocity = (f.velocity - normal * (2. * f.velocity.dot(normal))) * 0.85;
             if normal.z > 0. && f.velocity.z < 45. {
@@ -452,6 +488,28 @@ mod tests {
             id: crate::dice::ALICE,
             center: vec3(-5000., 0., 0.),
             half: Vec3::ONE,
+        }
+    }
+    #[test]
+    fn resting_bombs_mark_the_floor_and_breath_marks_stay_within_budget() {
+        let world = World::fixture(&[(vec3(-5000., -5000., -20.), vec3(5000., 5000., 0.))]);
+        let ctx = Context { world: &world, targets: &[] };
+        let data = data();
+        for alt in [false, true] {
+            let mut s = State::default();
+            s.launch(vec3(0., 0., 40.), Vec3::X, Vec3::ZERO, alt);
+            let mut marks = vec![];
+            for _ in 0..60 * 11 { marks.extend(s.advance(1. / 60., &ctx, owner(), &data).marks); }
+            let bomb: Vec<_> = marks.iter().filter(|m| m.0 != "prj_jackbomb_breath").collect();
+            assert_eq!(bomb.len(), 1, "alt {alt}");
+            assert_eq!((bomb[0].0, bomb[0].2), (if alt { "prj_jackalt" } else { "prj_jackbomb" }, Vec3::Z));
+            let breath = marks.len() - 1;
+            if alt {
+                // 46 flames, each marks at most once, and only one in the stride.
+                assert!(breath >= 1 && breath as u32 <= 46_u32.div_ceil(BREATH_MARK_STRIDE), "{breath}");
+            } else {
+                assert_eq!(breath, 0);
+            }
         }
     }
     #[test]
@@ -545,8 +603,10 @@ mod tests {
                 velocity: Vec3::X * 300.,
                 age: 0.,
                 id: 1,
+                marked: false,
             };
-            advance_flame(&mut flame, 0.2, &ctx, owner, &mut hits);
+            let mut marks = vec![];
+            advance_flame(&mut flame, 0.2, &ctx, owner, &mut hits, &mut marks);
             if blocked {
                 assert!(hits.is_empty());
                 assert!(flame.velocity.x < 0.);
@@ -554,7 +614,7 @@ mod tests {
                 assert_eq!(hits.len(), 1);
                 assert_eq!((hits[0].id, hits[0].damage), (owner.id, 10.));
                 assert!((hits[0].knockback.length() - 20.).abs() < 0.001);
-                advance_flame(&mut flame, 0.5, &ctx, owner, &mut hits);
+                advance_flame(&mut flame, 0.5, &ctx, owner, &mut hits, &mut marks);
                 assert_eq!(hits.len(), 1);
             }
         }
@@ -602,6 +662,6 @@ impl Clone for Bomb {
 }
 
 impl Clone for Flame {
-    fn clone(&self)->Self { Self {trail:self.trail.clone(),position:self.position.clone(),velocity:self.velocity.clone(),age:self.age.clone(),id:self.id.clone()} }
-    fn clone_from(&mut self,other:&Self) {self.trail.clone_from(&other.trail);self.position.clone_from(&other.position);self.velocity.clone_from(&other.velocity);self.age.clone_from(&other.age);self.id.clone_from(&other.id);}
+    fn clone(&self)->Self { Self {trail:self.trail.clone(),position:self.position.clone(),velocity:self.velocity.clone(),age:self.age.clone(),id:self.id.clone(),marked:self.marked} }
+    fn clone_from(&mut self,other:&Self) {self.trail.clone_from(&other.trail);self.position.clone_from(&other.position);self.velocity.clone_from(&other.velocity);self.age.clone_from(&other.age);self.id.clone_from(&other.id);self.marked=other.marked;}
 }

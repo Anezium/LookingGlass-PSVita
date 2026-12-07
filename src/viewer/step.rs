@@ -1945,6 +1945,7 @@ pub(super) fn step_b_in_place(
     for s in sim.interactions.levels.iter() {
         s.ctl.earthquakes(&mut quake_feed);
     }
+    sim.alice.earthquakes(&mut quake_feed, sim.player.feet);
     let quake = sim.camera_handoff.quakes.step(if active { dt } else { 0. }, &quake_feed);
     // C4: publish the scene state the renderer will draw from in Phase 2.
     // Nothing below reads it for the picture yet.

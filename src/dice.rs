@@ -330,6 +330,9 @@ pub struct State {
     accumulator: f64,
     #[serde(default)]
     world_accumulator: f64,
+    /// The latest Demon King `earthquake` call (AUDIT-04 #3).
+    #[serde(default)]
+    quake: crate::camera::quake::Shot,
 }
 impl Default for State {
     fn default() -> Self {
@@ -353,6 +356,7 @@ impl Default for State {
             transform_at: None,
             accumulator: 0.,
             world_accumulator: 0.,
+            quake: Default::default(),
         }
     }
 }
@@ -362,6 +366,21 @@ pub struct Feedback {
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
     pub refund: f32,
+    /// World impacts that leave their projectile TIKI's mark: TIKI, point, normal.
+    pub marks: Vec<(&'static str, Vec3, Vec3)>,
+}
+/// Server `earthquake` events of `c_demon_king.tik`: clip, frame and the four
+/// call arguments. The port drives the King's walk with `walk` and his charge
+/// with `run_attack1b`/`run_attack1c`; it never plays his `run` clip, so that
+/// clip's `0 earthquake 0.5 1 2000 1` has no row here.
+pub(crate) const KING_QUAKES: [(&str, u32, crate::camera::scene::Earthquake); 3] = [
+    ("walk", 0, crate::camera::scene::Earthquake::new(0.15, 1., Some(2000.), true)),
+    ("run_attack1b", 0, crate::camera::scene::Earthquake::new(0.5, 1., Some(2000.), true)),
+    ("run_attack1c", 1, crate::camera::scene::Earthquake::new(1.5, 0.5, Some(2000.), true)),
+];
+/// Projectile TIKIs of the demons' world-hitting bolts, by element.
+fn bolt_tiki(ice: bool) -> &'static str {
+    if ice { "fx_demonking_icebreath" } else { "prj_fireball" }
 }
 fn eligible(t: &Target) -> bool {
     crate::weapons::enemy_candidate(t)
@@ -422,8 +441,13 @@ impl State {
         self.portal_light.as_ref().map(|p| (p.origin, p.age))
     }
 
+    /// Report the King's latest `earthquake` call to the global quake state.
+    pub(crate) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        feed.shot(crate::camera::quake::owner("c_demon_king"), &self.quake);
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.ignition.valid(), "Invalid saved Demon ignition");
+        ensure!(self.quake.valid(), "Invalid saved Demon King earthquake");
         ensure!(self.portal_light.as_ref().is_none_or(|p| p.origin.is_finite()
             && (0. ..5.).contains(&p.age)), "Invalid saved Demon Dice rift light");
         ensure!(
@@ -614,6 +638,7 @@ impl State {
     ) {
         if real_active {
             self.cooldown = (self.cooldown - STEP).max(0.);
+            self.quake.advance(STEP);
         }
         if world_active {
             if let Some(portal) = &mut self.portal_light {
@@ -661,6 +686,9 @@ impl State {
                     .position
                     .lerp(end, contact.map(|(_, f)| f).unwrap_or(wall.fraction));
                 b.position = after;
+                if contact.is_none() && !wall.start_solid && wall.fraction < 1. {
+                    out.marks.push((bolt_tiki(b.ice), after, wall.normal));
+                }
                 if let Some((id, _)) = contact {
                     out.hits.push(Hit {
                         knockback: Vec3::ZERO,
@@ -802,6 +830,24 @@ impl State {
                         if let Some(&path) = SOUNDS.iter().find(|&&p| p == path) {
                             out.spatial_sounds.push((path, d.center()));
                         }
+                    }
+                }
+            }
+            if d.kind == 2 {
+                let (clip, looping) = d.clip();
+                let span = crate::animation_events::Span {
+                    start: d.time - STEP,
+                    end: d.time,
+                    duration: timing.duration,
+                    frame_time: timing.frame,
+                    looping,
+                    entered: d.time <= STEP,
+                };
+                for (name, frame, quake) in KING_QUAKES {
+                    if name == clip && crate::animation_events::Model::frame_crossed(frame, span) {
+                        // `Entity::Earthquake` measures origin to player origin.
+                        let player = alice.center - Vec3::Z * alice.half.z;
+                        self.quake.fire(quake, d.feet.distance(player));
                     }
                 }
             }
@@ -1752,6 +1798,77 @@ mod tests {
     }
     fn encoded(s: &State) -> serde_json::Value {
         serde_json::to_value(s).unwrap()
+    }
+    #[test]
+    fn king_walk_fires_its_tiki_earthquake_and_survives_a_save() {
+        let world = floor();
+        let ctx = Context { world: &world, targets: &[] };
+        let eye = Vec3::Z * 60.;
+        let mut s = demon(2);
+        s.demon.as_mut().unwrap().set(Phase::Move);
+        s.advance(STEP, &ctx, eye, &data());
+        let mut feed = crate::camera::quake::Feed::default();
+        s.earthquakes(&mut feed);
+        assert!(!feed.is_empty(), "walk frame 0 calls earthquake 0.15 1 2000 1");
+        let restored: State = serde_json::from_value(encoded(&s)).unwrap();
+        restored.validate().unwrap();
+        let mut again = crate::camera::quake::Feed::default();
+        restored.earthquakes(&mut again);
+        assert_eq!(feed, again);
+        let mut quakes = crate::camera::quake::Quakes::default();
+        let shake = quakes.step(0.05, &feed);
+        // 0.15 at about 10 units: pitch and yaw within 2m, roll within 3m.
+        assert!(shake != Vec3::ZERO && shake.abs().cmple(vec3(0.3, 0.3, 0.45)).all(), "{shake:?}");
+        // Lesser and normal demons have no earthquake events.
+        for kind in [0, 1] {
+            let mut s = demon(kind);
+            s.demon.as_mut().unwrap().set(Phase::Move);
+            s.advance(STEP, &ctx, eye, &data());
+            let mut feed = crate::camera::quake::Feed::default();
+            s.earthquakes(&mut feed);
+            assert!(feed.is_empty(), "kind {kind}");
+        }
+    }
+    #[test]
+    fn demon_bolts_mark_the_wall_they_hit() {
+        let world = World::fixture(&[(vec3(200., -500., -500.), vec3(240., 500., 500.))]);
+        let ctx = Context { world: &world, targets: &[] };
+        for ice in [false, true] {
+            let mut s = State::default();
+            s.bolts.push(Bolt { position: Vec3::Z * 50., velocity: Vec3::X * 700., age: 0., hostile: true, ice, id: 1 });
+            let mut marks = vec![];
+            for _ in 0..60 { marks.extend(s.advance(STEP, &ctx, Vec3::Z * 2000., &data()).marks); }
+            assert_eq!(marks.len(), 1, "ice {ice}");
+            let (tiki, point, normal) = marks[0];
+            assert_eq!(tiki, if ice { "fx_demonking_icebreath" } else { "prj_fireball" });
+            assert_eq!(normal, -Vec3::X);
+            assert!((point.x - 196.).abs() < 1., "{point:?}");
+            assert!(s.bolts.is_empty());
+        }
+    }
+    #[test]
+    fn king_quake_table_matches_the_stock_tiki() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).unwrap();
+        let text = String::from_utf8_lossy(&assets.read("models/c_demon_king.tik").unwrap()).into_owned();
+        // (clip, frame, magnitude, time) for every `earthquake` line, by its enclosing clip.
+        let mut clip = String::new();
+        let mut calls = vec![];
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.len() == 2 && words[1].ends_with(".ska") { clip = words[0].to_owned(); }
+            if words.get(1) == Some(&"earthquake") {
+                let n = |i: usize| words[i].parse::<f32>().unwrap();
+                assert_eq!((n(4), n(5)), (2000., 1.), "{line}");
+                calls.push((clip.clone(), n(0) as u32, n(2), n(3)));
+            }
+        }
+        let table: Vec<_> = KING_QUAKES.iter()
+            .map(|(c, f, q)| (c.to_string(), *f, q.magnitude, q.time))
+            .collect();
+        let played: Vec<_> = calls.iter().filter(|c| c.0 != "run").cloned().collect();
+        assert_eq!(played, table);
+        assert_eq!(calls.len(), table.len() + 1, "only `run` is left out");
     }
     /// D23 + D21: one fire hit on Alice and her demon starts two independent
     /// burns. The demon's waits through Deadtime; Alice's does not.

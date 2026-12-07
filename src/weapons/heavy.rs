@@ -25,6 +25,25 @@ pub(super) enum Kind {
     Cannon,
 }
 impl Kind {
+    /// The projectile TIKI, the owner of this shot's `impactmarkshader`.
+    pub(super) fn tiki(self) -> &'static str {
+        match self {
+            Self::Spiral => "fx_eyestaff_spiral",
+            Self::Comet => "prj_eyestaff_comet",
+            Self::Cannon => "prj_blunderbuss",
+        }
+    }
+    /// The `earthquake` its `explosionmodel` calls on spawn: `fx_blunderboom_wall`
+    /// `0 earthquake 1 0.5 2000 1`, `fx_eyestaff_splode` `0 earthquake 0.25 0.5 2000 1`.
+    pub(super) fn explosion_quake(self) -> (&'static str, crate::camera::scene::Earthquake) {
+        use crate::camera::scene::Earthquake;
+        match self {
+            Self::Cannon => ("fx_blunderboom_wall", Earthquake::new(1., 0.5, Some(2000.), true)),
+            Self::Spiral | Self::Comet => {
+                ("fx_eyestaff_splode", Earthquake::new(0.25, 0.5, Some(2000.), true))
+            }
+        }
+    }
     /// D21: `fx_eyestaff_spiral` (`ignore_deadtime 0`), `prj_eyestaff_comet`
     /// and `prj_blunderbuss` all opt out of the Deadtime shift.
     pub(super) fn deadtime(self) -> crate::powerups::Deadtime {
@@ -137,6 +156,8 @@ pub(super) struct Events {
     pub hits: Vec<Hit>,
     pub sounds: Vec<(&'static str, Vec3)>,
     pub impacts: u64,
+    /// World hits that leave the projectile TIKI's mark: TIKI, point, normal.
+    pub marks: Vec<(&'static str, Vec3, Vec3)>,
 }
 fn valid_pose(p: Transform) -> bool {
     p.translation.is_finite()
@@ -144,6 +165,16 @@ fn valid_pose(p: Transform) -> bool {
         && (p.rotation.length_squared() - 1.).abs() < 0.01
 }
 impl State {
+    /// Each fresh explosion's `earthquake` call, measured from the explosion
+    /// entity (36 units back along the shot) to the player origin.
+    pub(super) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed, player: Vec3) {
+        for p in &self.impacts {
+            let (model, quake) = p.kind.explosion_quake();
+            let back = p.source.as_ref().map_or(Vec3::ZERO, |s| s.velocity.normalize_or_zero() * 36.);
+            let distance = (p.origin - back).distance(player);
+            feed.call(crate::camera::quake::owner(model), p.id, p.age as f32, quake, distance);
+        }
+    }
     fn id(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
@@ -359,6 +390,11 @@ impl State {
                         age: 0.,
                         source: Some(p.clone()),
                     });
+                    // A world touch leaves the mark; an actor hit or a timed-out
+                    // shot in open air has no surface to mark.
+                    if contact.is_none() && !wall.start_solid && wall.fraction < 1. {
+                        out.marks.push((p.kind.tiki(), p.position, wall.normal));
+                    }
                     out.sounds.push((
                         if p.kind == Kind::Cannon {
                             "sound/weapon/blunderbuss/bb_explode.wav"
@@ -566,6 +602,44 @@ mod tests {
         s.advance(2.29, &ctx, owner(), pose(), false, None);
         s.release();
         assert!(s.shots.is_empty());
+    }
+    #[test]
+    fn wall_explosions_mark_and_shake_once_with_their_explosion_tiki() {
+        use crate::camera::quake::{Feed, Quakes};
+        let world = World::fixture(&[(vec3(300., -1000., -1000.), vec3(310., 1000., 1000.))]);
+        let ctx = Context { world: &world, targets: &[] };
+        for (kind, tiki, bound) in [(Kind::Cannon, "prj_blunderbuss", 1.), (Kind::Comet, "prj_eyestaff_comet", 0.25)] {
+            let mut s = State::default();
+            s.launch(kind, pose().translation, Vec3::X);
+            let mut marks = vec![];
+            for _ in 0..10 { marks.extend(s.advance(0.05, &ctx, owner(), pose(), true, None).marks); }
+            assert_eq!(s.impacts.len(), 1, "{tiki}");
+            assert_eq!(marks.len(), 1, "{tiki}");
+            assert_eq!((marks[0].0, marks[0].2), (tiki, -Vec3::X));
+            // The explosion is 0.45 s old by now; replay its call from a fresh impact.
+            s.impacts[0].age = 0.02;
+            let mut feed = Feed::default();
+            s.earthquakes(&mut feed, Vec3::Z * 50.);
+            let mut quakes = Quakes::default();
+            let shake = quakes.step(0.05, &feed);
+            assert!(shake != Vec3::ZERO, "{tiki}");
+            assert!(shake.abs().cmple(vec3(2., 2., 3.) * bound).all(), "{tiki}: {shake:?}");
+            // Out of the 2,000-unit range, and once the call is stale, nothing shakes.
+            for (age, player) in [(0.02, Vec3::X * 4000.), (0.3, Vec3::Z * 50.)] {
+                s.impacts[0].age = age;
+                let mut feed = Feed::default();
+                s.earthquakes(&mut feed, player);
+                assert_eq!(Quakes::default().step(0.05, &feed), Vec3::ZERO, "{tiki} {age}");
+            }
+        }
+        // A cannonball that times out in open air explodes and shakes but marks nothing.
+        let open = World::fixture(&[]);
+        let ctx = Context { world: &open, targets: &[] };
+        let mut s = State::default();
+        s.launch(Kind::Cannon, pose().translation, Vec3::X);
+        let mut marks = vec![];
+        for _ in 0..120 { marks.extend(s.advance(0.05, &ctx, owner(), pose(), true, None).marks); }
+        assert!(marks.is_empty());
     }
     #[test]
     fn cannon_is_one_ball_with_owner_excluded_radius_damage_and_no_pellets() {

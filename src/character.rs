@@ -1158,6 +1158,10 @@ impl AliceSim {
         self.visuals.drain_marks(into)
     }
 
+    pub(crate) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed, player: Vec3) {
+        self.visuals.earthquakes(feed, player)
+    }
+
     pub fn world_time(&mut self, dt: f32, world_dt: f32) {
         let frozen = world_dt == 0. && dt > 0.;
         self.visuals.time_stopped = frozen;
@@ -1921,6 +1925,11 @@ impl Character {
     /// World marks Alice's projectiles left since the last drain (DR-19).
     pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
         self.sim.drain_marks(into)
+    }
+
+    /// Weapon explosion and Demon King `earthquake` calls for the global quake state.
+    pub(crate) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed, player: Vec3) {
+        self.sim.earthquakes(feed, player)
     }
 
     pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {

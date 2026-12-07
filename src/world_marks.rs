@@ -392,6 +392,29 @@ mod tests {
     }
 
     #[test]
+    fn a_blunderbuss_mark_in_a_corner_takes_at_most_four_slots_of_a_full_vita_pool() {
+        let floor = cube(vec3(-1000., -1000., -16.), vec3(1000., 1000., 0.), 0);
+        let wall_x = cube(vec3(-1000., -1000., 0.), vec3(-984., 1000., 500.), 0);
+        let wall_y = cube(vec3(-1000., -1000., 0.), vec3(1000., -984., 500.), 0);
+        let mut m = marks(&[floor, wall_x, wall_y]);
+        m.pool = DecalPool::with_capacity(crate::decals::VITA_MARK_CAPACITY);
+        let old = Mark { image: IMAGES[1], ..mark(Vec3::ZERO, Vec3::Z) };
+        for i in 0..crate::decals::VITA_MARK_CAPACITY {
+            let at = vec3((i % 8) as f32 * 60. + 200., (i / 8) as f32 * 60. + 200., 2.);
+            assert_eq!(m.spawn(&Mark { point: at, ..old }), 1);
+        }
+        assert_eq!(m.pool.len(), crate::decals::VITA_MARK_CAPACITY);
+        // Retail and Vita radii of the Blunderbuss mark, fired into the corner.
+        for radius in [600., 150.] {
+            let into = vec3(-1., -1., -1.).normalize();
+            let stored = m.spawn(&Mark { point: vec3(-980., -980., 4.), normal: -into, radius, image: IMAGES[0], orientation: 0. });
+            assert!((1..=MAX_FACES).contains(&stored), "radius {radius}: {stored}");
+        }
+        let survivors = m.pool.active().filter(|d| d.image() == IMAGES[1]).count();
+        assert!(survivors >= crate::decals::VITA_MARK_CAPACITY - 2 * MAX_FACES, "{survivors}");
+    }
+
+    #[test]
     fn nomarks_sky_and_actor_contacts_leave_no_mark() {
         for flags in [0x20, 0x10, 0x4] {
             let mut m = marks(&[cube(vec3(-16., -64., 0.), vec3(0., 64., 128.), flags)]);

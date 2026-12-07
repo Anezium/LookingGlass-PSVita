@@ -279,6 +279,33 @@ impl Model {
     }
     /// Chronological (start, end] crossings, including frame zero on a fresh play.
     /// Catch-up is bounded relative to the current cycle, even after hours of looping.
+    /// Whether a TIKI event on `frame` fires inside `span`, with the same cycle,
+    /// entry and end rules as `between`. Owners that keep a server event out of
+    /// `Command` (an `earthquake`, for one) test their own frame table with it.
+    pub fn frame_crossed(frame: u32, span: Span) -> bool {
+        if ![span.start, span.end, span.duration, span.frame_time].iter().all(|x| x.is_finite())
+            || span.start < 0.
+            || span.end <= span.start
+            || span.duration <= 0.
+            || span.frame_time <= 0.
+        {
+            return false;
+        }
+        let t = When::Frame(frame).time(span.duration, span.frame_time);
+        if t >= span.duration {
+            return false;
+        }
+        let (first, last) = if span.looping {
+            let first = (span.start / span.duration).floor() as u64;
+            (first, ((span.end / span.duration).floor() as u64).min(first.saturating_add(32)))
+        } else {
+            (0, 0)
+        };
+        (first..=last).any(|cycle| {
+            let at = cycle as f32 * span.duration + t;
+            (at > span.start && at <= span.end) || (span.entered && cycle == 0 && t == 0.)
+        })
+    }
     pub fn between(&self, name: &str, span: Span) -> Vec<&Command> {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Animation);
         if ![span.start, span.end, span.duration, span.frame_time]
@@ -413,6 +440,25 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_crossed_follows_between_for_loops_entry_and_end() {
+        let span = |start: f32, end: f32, looping: bool, entered: bool| Span {
+            start, end, duration: 1., frame_time: 0.05, looping, entered,
+        };
+        // Frame 0 fires on entry, then once per loop.
+        assert!(Model::frame_crossed(0, span(0., 0.01, true, true)));
+        assert!(!Model::frame_crossed(0, span(0.01, 0.02, true, false)));
+        assert!(Model::frame_crossed(0, span(0.995, 1.005, true, false)));
+        assert!(!Model::frame_crossed(0, span(0.995, 1.005, false, false)));
+        // Frame 1 at 0.05 s, half-open (start, end].
+        assert!(!Model::frame_crossed(1, span(0.04, 0.0499, false, false)));
+        assert!(Model::frame_crossed(1, span(0.04, 0.05, false, false)));
+        assert!(!Model::frame_crossed(1, span(0.05, 0.06, false, false)));
+        // A frame past the clip never fires; bad spans fire nothing.
+        assert!(!Model::frame_crossed(20, span(0., 2., false, true)));
+        assert!(!Model::frame_crossed(0, span(0.5, 0.5, true, true)));
+    }
+
     #[test]
     fn emitter_timeline_matches_visual_at_boundaries_loops_ties_and_rewinds() {
         let m = Model::parse("animations { act a.tan { client { entry emitteron a 4 emitteroff a 2 emitteron a 2 emitteroff a 0 emitteron b last emitteroff b exit emitteroff a 100 emitteron c } } }").unwrap();
