@@ -2854,6 +2854,21 @@ impl Scene {
         }
         crate::render_fx::finish();
     }
+    /// Macroquad submits the aperture quads at the flush, and each of its draws ends the pass it
+    /// drew in. When the retained world left the scaled pass open for its effects, open it again
+    /// with no clear, so the effects find the same target bound as they would without apertures.
+    #[cfg(feature = "vita_renderer")]
+    fn draw_retained_portals(portals: &mut [camera_portal::Portal], camera: Vec3, transforms: &[(usize, Vec3, Quat)]) {
+        let reopen = vita_renderer::world_pass_stays_open();
+        for portal in portals {
+            portal.draw(camera, transforms);
+        }
+        gl_use_default_material();
+        unsafe { get_internal_gl().flush(); }
+        if reopen {
+            vita_renderer::begin_3d_pass(macroquad::miniquad::PassAction::Nothing);
+        }
+    }
     pub fn draw(
         &mut self,
         camera: Vec3,
@@ -2885,17 +2900,15 @@ impl Scene {
                 sky_stats::end(probe, "legacy", &format!("batches={} culled={} layer_triangles={}{}", stats.batches, stats.culled, stats.triangles, sky_stats::phases()));
                 stats
             } else { DrawStats::default() };
-            // DR-18: the apertures go in before the opaque world. They write depth, so the
-            // world in front of them still covers them, and the flush keeps their Macroquad
-            // draws out of the pass the retained world may leave open for its effects.
-            if !transparent && !self.camera_portals.is_empty() {
-                for portal in &mut self.camera_portals {
-                    portal.draw(camera, transforms);
-                }
-                gl_use_default_material();
-                unsafe { get_internal_gl().flush(); }
-            }
             let stats = renderer.draw(self, camera, time, fullbright, transparent, transforms);
+            // DR-18 (D41): the apertures go in after the sky and the opaque world, as on the
+            // legacy path. The sky gradient covers the whole target with depth test Always and
+            // the sky room copies over it or clears depth, so an aperture drawn earlier was lost.
+            // Apertures test and write depth: nearer world still covers them, and they still
+            // cover the alpha world and effects behind them.
+            if !transparent && !self.camera_portals.is_empty() {
+                Self::draw_retained_portals(&mut self.camera_portals, camera, transforms);
+            }
             self.retained = Some(renderer);
             if !transparent { self.stats = DrawStats::default(); }
             self.stats.batches += stats.batches;
@@ -3730,5 +3743,28 @@ mod billboard_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "vita_renderer"))]
+mod retained_portal_order_tests {
+    /// D41: on the retained path the sky and the opaque world are submitted by
+    /// `renderer.draw`. Apertures drawn before it were painted over by the sky gradient or
+    /// lost to the sky room's depth clear, so they must follow it.
+    #[test]
+    fn retained_world_draws_sky_and_opaque_world_before_camera_portals() {
+        let source = include_str!("render.rs");
+        let start = source.find("if let Some(mut renderer) = self.retained.take()").expect("retained world block");
+        let block = &source[start..];
+        let block = &block[..block.find("\n            return;\n").expect("retained block end")];
+        let world = block.find("renderer.draw(self, camera").expect("retained sky and opaque world draw");
+        let portals = block.find("Self::draw_retained_portals(").expect("retained aperture draw");
+        assert!(world < portals, "camera apertures must be drawn after the retained sky and opaque world");
+        assert_eq!(block.matches("portal.draw(").count(), 0, "apertures are drawn only through draw_retained_portals");
+        let helper = &source[source.find("fn draw_retained_portals(").unwrap()..];
+        let helper = &helper[..helper.find("\n    }\n").unwrap()];
+        let flush = helper.find("get_internal_gl().flush()").expect("aperture flush");
+        let reopen = helper.find("begin_3d_pass(macroquad::miniquad::PassAction::Nothing)").expect("pass reopened after the flush");
+        assert!(helper.find("world_pass_stays_open()").unwrap() < flush && flush < reopen);
     }
 }

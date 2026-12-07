@@ -1699,9 +1699,14 @@ pub(crate) fn gamma_available() -> bool {
 pub(crate) fn diagnostic_target() -> Option<[u32; 2]> { scale::diagnostic_size() }
 pub(crate) fn end_world_pass() {
     depth_sentinel::opaque();
-    if scale::redirected() || !(config().scaled_depth_fix && scale::effective() < 1. && crate::render_fx::retained_active()) {
+    if !world_pass_stays_open() {
         unsafe { get_internal_gl().quad_context.end_render_pass(); }
     }
+}
+/// The opaque world leaves the scaled 3D pass open for the retained FX that follow it, so
+/// their depth test sees the world. A redirected (camera aperture) pass always closes.
+pub(crate) fn world_pass_stays_open() -> bool {
+    !scale::redirected() && config().scaled_depth_fix && scale::effective() < 1. && crate::render_fx::retained_active()
 }
 pub(crate) fn log_world_fx_depth() { depth_sentinel::log_fx_state(); }
 pub(crate) fn finish_depth_sentinel(world_view: bool) {
