@@ -42,6 +42,31 @@ impl QueryMask {
         match self { Self::Player => PLAYER_MASK, Self::Actor => ACTOR_MASK }
     }
 }
+/// The ground rule NPC walkers use in a world (V12 master plan, Wave 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NpcGround {
+    /// The rule before Wave 3: lift 16, drop 18, support within 16 under all four outer
+    /// corners, floor normal 0.65, no liquid. Fixtures and boss owners use it.
+    #[default]
+    Legacy,
+    /// The retail `fgamex86.dll` walk mover: step 31 up and down, floor normal z above 0.7,
+    /// the bottom check at half the hull extent, shallow water walkable (AUDIT-02 §1.2-§1.3).
+    Retail,
+}
+impl NpcGround {
+    /// The rule a map world starts with. The Vita reads `retail_npc_nav` from its runtime
+    /// config, default off until the Wave 3 console gate passes. Host builds use the retail
+    /// rule unless `LOOKING_GLASS_RETAIL_NPC_NAV=0`: the whole host suite, route and replay
+    /// tests included, passes with it (checked when Wave 3 landed), so no fixed-input
+    /// recording depends on the legacy timing (plan risk R6).
+    pub(crate) fn configured() -> Self {
+        #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+        let on = crate::render::vita_renderer::config().retail_npc_nav;
+        #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+        let on = std::env::var_os("LOOKING_GLASS_RETAIL_NPC_NAV").is_none_or(|v| v != "0");
+        if on { Self::Retail } else { Self::Legacy }
+    }
+}
 /// Endpoint, extent and mask bits of one query. Caches key on all of them, so a player
 /// and an actor query along the same segment never share an answer.
 type QueryKey = [u32; 10];
@@ -1225,6 +1250,8 @@ pub struct World {
     light_certificates: std::cell::RefCell<LightCertificates>,
     pub(crate) npc_profile: crate::npc::profile::CollisionCounts,
     model_surfaces: ModelSurfaces,
+    /// The ground rule for NPC walkers in this world (`combat::walk_body`).
+    npc_ground: NpcGround,
     #[cfg(test)]
     pub(crate) legacy_dynamic_sweeps: bool,
     #[cfg(test)]
@@ -1983,6 +2010,7 @@ impl World {
             brush_count,
             patch_count: 0,
             static_geometry,
+            npc_ground: NpcGround::Legacy,
             static_source: None,
             min,
             max,
@@ -2307,6 +2335,7 @@ impl World {
             liquids,
             dynamic_liquids: Vec::new(),
             static_geometry,
+            npc_ground: NpcGround::configured(),
             static_source: Some(StaticSource { mask, accelerate, released: false }),
             brush_count,
             patch_count,
@@ -2858,6 +2887,14 @@ impl World {
                 }
             })
     }
+    /// The ground rule NPC walkers use here.
+    pub(crate) fn npc_ground(&self) -> NpcGround {
+        self.npc_ground
+    }
+    #[cfg(test)]
+    pub(crate) fn set_npc_ground(&mut self, ground: NpcGround) {
+        self.npc_ground = ground;
+    }
     pub fn liquid_count(&self) -> usize {
         self.liquids.len()
     }
@@ -3136,6 +3173,7 @@ impl World {
             brush_count: hulls.len(),
             patch_count: 0,
             static_geometry: std::sync::Arc::new(StaticGeometry::new(hulls, tree)),
+            npc_ground: NpcGround::Legacy,
             static_source: None,
             min: Vec3::splat(-10000.),
             max: Vec3::splat(10000.),
@@ -3164,6 +3202,16 @@ impl World {
     #[cfg(test)]
     pub fn ramp_fixture() -> Self {
         Self::slope_fixture(0.5)
+    }
+    /// A solid block whose top is the plane `normal · p = 0` through the origin.
+    #[cfg(test)]
+    pub fn plane_fixture(normal: Vec3) -> Self {
+        let mut world = Self::fixture(&[(vec3(-3000., -3000., -3000.), vec3(3000., 3000., 3000.))]);
+        std::sync::Arc::get_mut(&mut world.static_geometry).unwrap().hulls[0].planes.push(Plane {
+            normal: normal.normalize(),
+            distance: 0.,
+        });
+        world
     }
     #[cfg(test)]
     pub fn slope_fixture(rise_per_unit: f32) -> Self {

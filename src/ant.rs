@@ -137,6 +137,10 @@ pub struct Ant {
     idle_look: crate::combat::perception::Perception,
     #[serde(default)]
     detour: crate::combat::navigation::Detour,
+    /// The last chase step failed under the retail ground rule: hold position (idle clip)
+    /// and shoot when Alice is in sight instead of running in place (NAV-05).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
     #[serde(skip)]
     pub notarget: bool,
     #[serde(default)]
@@ -171,6 +175,7 @@ impl Ant {
             perception: crate::combat::perception::Perception::seeded(id),
             idle_look: crate::combat::perception::Perception::seeded(id),
             detour: Default::default(),
+            held: false,
             notarget: false,
             id,
             corporal,
@@ -233,6 +238,7 @@ impl Ant {
     pub fn clip(&self) -> &'static str {
         match self.phase {
             Phase::Idle => "idle",
+            Phase::Chase if self.held => "idle",
             Phase::Chase => "walk_medium",
             Phase::Retreat => "retreat_1",
             Phase::Melee => "attack_1",
@@ -252,6 +258,7 @@ impl Ant {
         self.phase = phase;
         self.time = 0.;
         self.fired = false;
+        self.held = false;
     }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
         if !self.enabled || self.health <= 0. || !hit.damage.is_finite() || hit.damage <= 0. {
@@ -552,8 +559,8 @@ impl Ant {
                     self.set(attack);
                 } else if visible
                     && facing
-                    && (self.phase == Phase::Idle || self.time >= duration)
-                    && self.chance()
+                    // NAV-05: `NO_PATH` with `CAN_SHOOT_ENEMY` holds and shoots at once.
+                    && (self.held || (self.phase == Phase::Idle || self.time >= duration) && self.chance())
                 {
                     self.set(if self.corporal {
                         Phase::Fire
@@ -577,8 +584,10 @@ impl Ant {
     }
     fn walk(&mut self, world: &World, delta: Vec3, step: f32) {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
+        let before = self.feet;
         self.feet = self.detour.walk(world, self.feet, self.feet + delta.with_z(0.),
             HALF * self.scale, step * self.scale, 1. / 120.);
+        self.held = self.feet == before && world.npc_ground() == crate::collision::NpcGround::Retail;
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -822,6 +831,38 @@ mod tests {
         a.validate().unwrap();
         let mut old=serde_json::to_value(a).unwrap();old.as_object_mut().unwrap().remove("detour");
         serde_json::from_value::<Ant>(old).unwrap().validate().unwrap();
+    }
+    /// NAV-05: a ledge over a 60-unit drop stops the chase. Under the retail ground rule the
+    /// ant holds (idle clip) and shoots; the legacy rule leaves it running in place.
+    #[test]
+    fn retail_ants_hold_and_shoot_instead_of_running_in_place_at_a_ledge() {
+        use crate::collision::NpcGround;
+        for ground in [NpcGround::Legacy, NpcGround::Retail] {
+            let mut world = World::fixture(&[
+                (vec3(-500., -500., -50.), vec3(100., 500., 0.)),
+                (vec3(-500., -500., -300.), vec3(2000., 500., -60.)),
+            ]);
+            world.set_npc_ground(ground);
+            let eye = vec3(420., 0., -12.);
+            let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
+            let mut out = Feedback::default();
+            let (mut ran, mut shots) = (0, 0);
+            for _ in 0..120 * 8 {
+                let (before, chasing) = (a.feet, a.phase == Phase::Chase);
+                a.update(1. / 120., &world, eye, &Clips, &mut out);
+                if chasing && a.phase == Phase::Chase && a.feet == before && a.clip() == "walk_medium" {
+                    ran += 1;
+                }
+                shots += usize::from(a.phase == Phase::Fire && !a.fired);
+            }
+            assert!(a.feet.x > 20. && a.feet.x < 100., "{ground:?}: {}", a.feet);
+            if ground == NpcGround::Retail {
+                assert_eq!(ran, 0);
+                assert!(shots > 0);
+            } else {
+                assert!(ran > 0, "the legacy rule runs in place");
+            }
+        }
     }
     #[test]
     fn corporal_retreats_below_25_and_musket_ant_below_45() {

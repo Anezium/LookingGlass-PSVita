@@ -710,6 +710,11 @@ pub struct Config {
     /// resident with the menu). Default off until a console session measures the menu heap.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub menu_thunder: bool,
+    /// Vita: resident enemy families walk under the retail ground rule (step 31, floor normal
+    /// above 0.7, half-extent bottom check, shallow water; V12 plan Wave 3). Boss owners keep
+    /// the legacy rule. Default off until the Wave 3 console gate passes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retail_npc_nav: bool,
     /// Explicit console candidate: move DSP/decoding off the device callback.
     pub audio_pcm_worker: bool,
     /// Exact static acoustic traces on the PCM producer, only while its cushion is full.
@@ -1114,6 +1119,7 @@ impl Default for Config {
             frontend_music: false,
             post_game_credits_music: false,
             menu_thunder: false,
+            retail_npc_nav: false,
             audio_pcm_worker: false,
             audio_offmain: false,
             audio_static_cache: true,
@@ -5576,7 +5582,7 @@ mod tests {
     #[test]
     fn frontend_music_keys_are_opt_in_strict_and_omitted_when_off() {
         let off = serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap();
-        for key in ["frontend_music", "post_game_credits_music", "menu_thunder"] {
+        for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav"] {
             assert!(off.get(key).is_none());
             let on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
             on.validate().unwrap();
@@ -5584,13 +5590,13 @@ mod tests {
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());
         }
         let c = Config::default();
-        assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder);
+        assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav);
         for bytes in [&include_bytes!("../../configs/PL-release.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
-            assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder, "shipped configs predate the keys");
+            assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav, "shipped configs predate the keys");
         }
     }
     #[test]
@@ -6168,7 +6174,7 @@ mod tests {
     /// Keys added after every frozen era file. Those files stay valid unchanged; an
     /// omitted opt-in reads as an explicit off, and `audio_stats_log` keeps its
     /// default-on release behaviour until a config turns it off.
-    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "frontend_music" | "post_game_credits_music" | "menu_thunder") }
+    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "frontend_music" | "post_game_credits_music" | "menu_thunder" | "retail_npc_nav") }
     #[test]
     fn gpu_skin_keys_are_explicitly_default_off_and_strict_booleans() {
         let c=Config::default();assert!(!c.gpu_skin_ants && !c.gpu_skin_actors && !c.gpu_skin_capture);

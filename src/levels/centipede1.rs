@@ -302,7 +302,7 @@ impl LevelController for Flora {
                             self.data.speed("c_armyant", "walk_fast") * dt as f32,
                         );
                         s.ant.feet =
-                            crate::combat::walk_body(w, s.ant.feet, step, Vec3::splat(36.));
+                            crate::combat::walk_body_boss(w, s.ant.feet, step, Vec3::splat(36.));
                         s.ant.yaw = delta.y.atan2(delta.x);
                         s.ant.time += dt as f32;
                     }

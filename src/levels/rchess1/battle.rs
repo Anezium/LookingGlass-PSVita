@@ -432,7 +432,7 @@ impl Boss {
             }
         }
         if clear && matches!(self.action, Action::Walk | Action::Fast) && distance > 100. {
-            self.at = combat::walk_body(
+            self.at = combat::walk_body_boss(
                 &d.arena,
                 self.at,
                 to.truncate().normalize_or_zero().extend(0.)

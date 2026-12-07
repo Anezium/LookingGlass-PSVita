@@ -385,7 +385,7 @@ impl Boss {
                 }
                 if visible && matches!(self.action, Action::Walk | Action::Run) {
                     let speed = rig.clips[clip].distance / duration.max(0.01) * rig.def.scale;
-                    self.at = combat::walk_body(
+                    self.at = combat::walk_body_boss(
                         w,
                         self.at,
                         aim * speed.clamp(30., 220.) * STEP,

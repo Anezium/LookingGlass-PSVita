@@ -41,6 +41,15 @@ struct Scratch {
     memo: EdgeMemo,
 }
 
+/// Rise per unit run of the steepest floor the retail walk mover accepts (normal z 0.7).
+const RETAIL_RISE: f32 = 1.0202;
+
+/// Whether `half` walks from `at` to `dst` and ends within 8 units of its height: the live
+/// recheck of one directed edge, under the world's ground rule (NAV-06).
+pub(crate) fn edge_supported(world: &World, at: Vec3, dst: Vec3, half: Vec3) -> bool {
+    super::edge(world, at, dst, half, None).is_some_and(|p| (p.z - dst.z).abs() <= 8.)
+}
+
 /// Hull sizes that can share directed edge answers inside one scope.
 const MEMO_HULLS: usize = 4;
 /// Directed edge answers shared by the searches of one `RouteScope`. An entry
@@ -204,12 +213,16 @@ impl Graph {
         #[cfg(test)]
         let _route = burst::RouteCount::begin();
         path.clear();
-        let end = |at: Vec3, dst: Vec3| (at.z - dst.z).abs() <= 16.
-            && at.distance_squared(dst) <= 144. * 144.;
-        let supported = |at: Vec3, dst: Vec3| {
-            super::edge(world, at, dst, half, None)
-                .is_some_and(|p| (p.z - dst.z).abs() <= 8.)
+        // Under the retail ground rule a node up or down a walkable ramp is in reach: the
+        // height allowance grows with the run at the steepest walkable slope (normal z 0.7,
+        // rise 1.02 per unit). `supported` still walks the hull to it.
+        let rise = match world.npc_ground() {
+            crate::collision::NpcGround::Legacy => 0.,
+            crate::collision::NpcGround::Retail => RETAIL_RISE,
         };
+        let end = |at: Vec3, dst: Vec3| (at.z - dst.z).abs() <= 16. + rise * (at - dst).truncate().length()
+            && at.distance_squared(dst) <= 144. * 144.;
+        let supported = |at: Vec3, dst: Vec3| edge_supported(world, at, dst, half);
         let mut scratch = self.scratch.borrow_mut();
         let Scratch { costs, parents, queue, memo } = &mut *scratch;
         costs.clear();
@@ -307,6 +320,76 @@ mod tests {
         assert!(graph.nodes[top].edges.iter().any(|e| e.to == bottom));
         assert!(!graph.nodes[bottom].edges.iter().any(|e| e.to == top));
         assert!(Graph::parse(&bytes[..bytes.len() - 1]).is_err());
+        Ok(())
+    }
+
+    /// NAV-06 census: for every stock `.pth`, the directed walkable edges (height change at
+    /// most 64) that the live hull rejects under the legacy and the retail ground rule, per
+    /// hull half-width. Slow, so ignored: `cargo test --release pth_ramp_census -- --ignored
+    /// --nocapture`. Edges are checked in the map's player world, as residents walk there.
+    #[test]
+    #[ignore]
+    fn pth_ramp_census() -> anyhow::Result<()> {
+        use crate::collision::NpcGround;
+        const HULLS: [f32; 6] = [16., 24., 32., 38., 44., 52.];
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let base = std::path::PathBuf::from(base);
+        let names: Vec<String> = crate::assets::Assets::open(&base)?
+            .names().filter(|n| n.ends_with(".pth")).map(str::to_owned).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let rows = std::sync::Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> anyhow::Result<()> {
+                    let mut assets = crate::assets::Assets::open(&base)?;
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(i) else { return Ok(()) };
+                        let bsp = name.replace(".pth", ".bsp");
+                        if !assets.contains(&bsp) {
+                            rows.lock().unwrap().push((name.clone(), 0, None));
+                            continue;
+                        }
+                        let graph = Graph::parse(&assets.read(name)?)?;
+                        let map = crate::bsp::Bsp::parse(&assets.read(&bsp)?)?;
+                        let mut world = World::from_bsp(&map)?;
+                        let edges: Vec<(Vec3, Vec3)> = graph.nodes.iter().flat_map(|n| {
+                            n.edges.iter().map(|e| (n.at, graph.nodes[e.to].at))
+                        }).filter(|(a, b)| (a.z - b.z).abs() <= 64.).collect();
+                        let mut counts = [[0usize; 2]; HULLS.len()];
+                        for (h, hull) in HULLS.iter().enumerate() {
+                            let half = vec3(*hull, *hull, 40.);
+                            for (g, ground) in [NpcGround::Legacy, NpcGround::Retail].into_iter().enumerate() {
+                                world.set_npc_ground(ground);
+                                counts[h][g] = edges.iter().filter(|(a, b)| !edge_supported(&world, *a, *b, half)).count();
+                            }
+                        }
+                        rows.lock().unwrap().push((name.clone(), edges.len(), Some(counts)));
+                    }
+                });
+            }
+        });
+        let mut rows = rows.into_inner().unwrap();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut total = [[0usize; 2]; HULLS.len()];
+        let mut edges = 0;
+        println!("[pth-census] archive edges | rejected legacy/retail at half {HULLS:?}");
+        for (name, count, counts) in &rows {
+            let Some(counts) = counts else {
+                println!("[pth-census] {name} no bsp");
+                continue;
+            };
+            edges += count;
+            let cells: Vec<String> = counts.iter().map(|[l, r]| format!("{l}/{r}")).collect();
+            println!("[pth-census] {name} {count} | {}", cells.join(" "));
+            for (t, c) in total.iter_mut().zip(counts) {
+                t[0] += c[0];
+                t[1] += c[1];
+            }
+        }
+        let cells: Vec<String> = total.iter().map(|[l, r]| format!("{l}/{r}")).collect();
+        println!("[pth-census] TOTAL archives={} edges={edges} | {}", rows.len(), cells.join(" "));
         Ok(())
     }
 

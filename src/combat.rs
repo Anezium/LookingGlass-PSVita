@@ -1,5 +1,5 @@
 //! Bounded card-guard encounters and swept weapon contacts; no original AI executes.
-use crate::collision::World;
+use crate::collision::{NpcGround, World};
 use macroquad::prelude::*;
 pub(crate) mod navigation;
 pub(crate) mod pain;
@@ -526,6 +526,10 @@ pub struct Guard {
     diamond_melee: bool,
     #[serde(default)]
     charging: bool,
+    /// The last chase step failed under the retail ground rule: the guard holds position
+    /// (idle clip) instead of running in place (NAV-05).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 impl Guard {
     pub fn validate_save(&self) -> anyhow::Result<()> {
@@ -604,6 +608,7 @@ impl Guard {
             pain_rng: None,
             diamond_melee: false,
             charging: false,
+            held: false,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -628,6 +633,8 @@ impl Guard {
             // The currently loaded resident/keep rigs only have this attack clip.
             // Melee owns its own contact cue and never emits a bolt.
             "stand_attack"
+        } else if self.state == State::Chase && self.held {
+            "idle"
         } else {
             self.state.clip()
         }
@@ -635,6 +642,7 @@ impl Guard {
     fn set_state(&mut self, state: State) {
         self.diamond_melee = false;
         self.charging = false;
+        self.held = false;
         if self.state != state {
             self.state = state;
             self.time = 0.;
@@ -907,7 +915,18 @@ impl Guard {
                     }
                     let speed = if self.charging { 224.2 } else { 95. };
                     let wish = delta.truncate().normalize_or_zero().extend(0.) * speed * dt;
-                    self.feet = walk(world, self.feet, wish, self.scale);
+                    let step = walk(world, self.feet, wish, self.scale);
+                    self.feet = step.feet;
+                    // NAV-05: under the retail ground rule a failed step is a typed result.
+                    // The Club holds position instead of running in place; the Diamond falls
+                    // back to its bolt when it sees Alice (`cardguard_diamond.st` STUCK branch).
+                    self.held = world.npc_ground() == NpcGround::Retail
+                        && !step.moved()
+                        && wish != Vec3::ZERO;
+                    if self.held && self.ranged && visible && self.cooldown <= 0. {
+                        self.set_state(State::Attack);
+                        out.sounds.push("sound/character/cardguard/diamond/stand_attack.wav");
+                    }
                 }
             }
             _ => (),
@@ -936,13 +955,20 @@ impl Bolt {
         !t.start_solid && t.fraction >= 1. && self.age < 5.
     }
 }
-/// Local steering only: checked headroom, body clearance and support under all four corners.
-fn walk(world: &World, feet: Vec3, delta: Vec3, scale: f32) -> Vec3 {
+/// Local steering only: checked headroom, body clearance and floor support.
+fn walk(world: &World, feet: Vec3, delta: Vec3, scale: f32) -> Walk {
     let half = vec3(24., 24., 40.) * scale;
-    walk_body(world, feet, delta, half)
+    walk_body_result(world, feet, delta, half, 0, None, world.npc_ground())
 }
+/// One ground step for a resident family, under the world's ground rule (`World::npc_ground`).
 pub(crate) fn walk_body(world: &World, feet: Vec3, delta: Vec3, half: Vec3) -> Vec3 {
     walk_body_liquids(world, feet, delta, half, 0)
+}
+/// One ground step for a boss owner. Bosses keep the legacy rule until their route checks are
+/// re-qualified under the retail one (plan Wave 3): enemies that follow Alice down ramps change
+/// the fights and the route timings those checks were tuned on.
+pub(crate) fn walk_body_boss(world: &World, feet: Vec3, delta: Vec3, half: Vec3) -> Vec3 {
+    walk_body_result(world, feet, delta, half, 0, None, NpcGround::Legacy).feet
 }
 /// Supported liquid bits only; solid support and cliff checks still apply.
 pub(crate) fn walk_body_liquids(
@@ -959,24 +985,96 @@ pub(crate) fn walk_body_liquids(
 /// clips). Bodies and mutable geometry are the same as for Alice.
 pub(crate) fn walk_body_with_navigation(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
-    mut nav: Option<&mut crate::collision::NavSweepCache>,
+    nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Vec3 {
+    walk_body_result(world, feet, delta, half, allowed, nav, world.npc_ground()).feet
+}
+
+/// What one ground step did. The retail walk mover stores a result code per move, and the
+/// state maps read it through `MOVE_BLOCKED`, `MOVE_BLOCKED_FALL` and `STUCK`
+/// (AUDIT-02 §1.1). A failed step leaves the feet where they were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveOutcome {
+    Moved,
+    /// Something solid in the way of the horizontal move.
+    Blocked,
+    /// No walkable floor: a drop deeper than one step, a floor too steep, or a ledge the
+    /// bottom check refuses.
+    BlockedFall,
+    /// Lava or slime the actor is not immune to, or water deep enough to submerge it.
+    Liquid,
+    /// The body starts inside solid.
+    Stuck,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Walk {
+    pub feet: Vec3,
+    pub outcome: MoveOutcome,
+}
+impl Walk {
+    fn stay(feet: Vec3, outcome: MoveOutcome) -> Self {
+        Self { feet, outcome }
+    }
+    pub(crate) fn moved(&self) -> bool {
+        self.outcome == MoveOutcome::Moved
+    }
+}
+
+/// Retail walk mover constants (`fgamex86.dll`, AUDIT-02 §1.2 and §1.3).
+pub(crate) mod retail_walk {
+    /// Step height: lift before the move, and the most the feet may drop in one step.
+    pub const STEP: f32 = 31.;
+    /// A floor is walkable when its normal's z is strictly above this (45.57 degrees).
+    pub const WALK_NORMAL: f32 = 0.7;
+    /// Length of the bottom check's point probes.
+    pub const PROBE: f32 = 93.;
+    /// Half extent of the bottom-check probes. Retail probes are points; a point that sits
+    /// exactly on the shared face of two abutting brushes passes through both in this
+    /// clipper, and stock path nodes sit on whole units, so the probes are a box 1/4 unit wide.
+    /// It stays well under the 0.01 x half-width margin of the ledge gate (0.16 on a 16 hull).
+    pub const PROBE_HALF: f32 = 0.125;
+    /// Water at this fraction of the hull height submerges a walker (retail water level 3).
+    pub const SUBMERGED: f32 = 0.75;
+    pub const LAVA: i32 = 0x08;
+    pub const SLIME: i32 = 0x10;
+    pub const WATER: i32 = 0x20;
+}
+
+/// One ground step of `half`-sized body from `feet` by the horizontal `delta`, under `ground`.
+/// `allowed` holds the liquid bits the body is immune to (Magma passes lava).
+pub(crate) fn walk_body_result(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    nav: Option<&mut crate::collision::NavSweepCache>, ground: NpcGround,
+) -> Walk {
     let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
+    match ground {
+        NpcGround::Legacy => walk_legacy(world, feet, delta, half, allowed, nav),
+        NpcGround::Retail => walk_retail(world, feet, delta, half, allowed, nav),
+    }
+}
+
+/// The rule before Wave 3: lift 16, all-or-nothing sweep, down 34 (18 below the start), floor
+/// normal 0.65, support within 16 under all four outer corners, no liquid outside `allowed`.
+/// Ramps steeper than 8 to 28 degrees (hull dependent) fail under it (AUDIT-02 NAV-01).
+fn walk_legacy(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    mut nav: Option<&mut crate::collision::NavSweepCache>,
+) -> Walk {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
-        return feet;
+        return Walk::stay(feet, MoveOutcome::Stuck);
     }
     let raised = center.lerp(center + lift, up.fraction);
     if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
-        return feet;
+        return Walk::stay(feet, MoveOutcome::Blocked);
     }
     let down = world.actor_sweep_with_navigation(
         raised + delta, raised + delta - Vec3::Z * 34., half, nav.as_deref_mut(),
     );
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
-        return feet;
+        return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
     let next =
         (raised + delta).lerp(raised + delta - Vec3::Z * 34., down.fraction) - Vec3::Z * half.z;
@@ -988,16 +1086,99 @@ pub(crate) fn walk_body_with_navigation(
                 p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
             );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
-                return feet;
+                return Walk::stay(feet, MoveOutcome::BlockedFall);
             }
         }
     }
     if world.liquid_at(next + Vec3::Z * 4.) & !allowed != 0 {
-        return feet;
+        return Walk::stay(feet, MoveOutcome::Liquid);
     }
-    next
+    Walk { feet: next, outcome: MoveOutcome::Moved }
 }
 
+/// The retail walk mover (AUDIT-02 §1.2, §2.3): lift up to 31, an all-or-nothing horizontal
+/// sweep (retail accepts partial progress; that changes detour bookkeeping and is a later
+/// change), a down sweep that lets the feet drop at most 31 below the start, a floor normal z
+/// strictly above 0.7, the liquid rule, then the bottom check.
+fn walk_retail(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    mut nav: Option<&mut crate::collision::NavSweepCache>,
+) -> Walk {
+    use retail_walk::*;
+    let center = feet + Vec3::Z * (half.z + 0.1);
+    let lift = Vec3::Z * STEP;
+    let up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    if up.start_solid {
+        return Walk::stay(feet, MoveOutcome::Stuck);
+    }
+    let raised = center.lerp(center + lift, up.fraction);
+    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
+        return Walk::stay(feet, MoveOutcome::Blocked);
+    }
+    // Down by the lift taken plus one step, from the box bottom 0.1 above the feet, with a
+    // quarter unit for the trace skin both floors carry: the feet may end up STEP below the
+    // start, and a 32-unit drop still fails.
+    let drop = Vec3::Z * ((raised.z - center.z) + STEP + 0.1 + 0.25);
+    let down = world.actor_sweep_with_navigation(
+        raised + delta, raised + delta - drop, half, nav.as_deref_mut(),
+    );
+    if down.start_solid {
+        return Walk::stay(feet, MoveOutcome::Stuck);
+    }
+    if down.fraction >= 1. || down.normal.z <= WALK_NORMAL {
+        return Walk::stay(feet, MoveOutcome::BlockedFall);
+    }
+    let next = (raised + delta).lerp(raised + delta - drop, down.fraction) - Vec3::Z * half.z;
+    let liquid = world.liquid_at(next + Vec3::Z) & !allowed;
+    if liquid & (LAVA | SLIME) != 0
+        || world.liquid_at(next + Vec3::Z * (2. * half.z * SUBMERGED)) & WATER & !allowed != 0
+    {
+        return Walk::stay(feet, MoveOutcome::Liquid);
+    }
+    if !retail_bottom(world, next, half, nav) {
+        return Walk::stay(feet, MoveOutcome::BlockedFall);
+    }
+    Walk { feet: next, outcome: MoveOutcome::Moved }
+}
+
+/// Retail `M_CheckBottom`: four points at half the hull extent. Supported at once when all
+/// four sit just inside solid under the feet; otherwise each must find a floor within the
+/// probe and no more than one step below the floor under the centre. A hull may overhang an
+/// edge by up to half its half-width; a real drop-off under any probe refuses the step.
+fn retail_bottom(
+    world: &World, feet: Vec3, half: Vec3, mut nav: Option<&mut crate::collision::NavSweepCache>,
+) -> bool {
+    use retail_walk::*;
+    let probes = [
+        vec3(-0.5 * half.x, -0.5 * half.y, 0.),
+        vec3(0.5 * half.x, -0.5 * half.y, 0.),
+        vec3(-0.5 * half.x, 0.5 * half.y, 0.),
+        vec3(0.5 * half.x, 0.5 * half.y, 0.),
+    ];
+    let probe = vec3(PROBE_HALF, PROBE_HALF, 0.);
+    if probes.iter().all(|o| {
+        let p = feet + *o - Vec3::Z;
+        world.actor_sweep_with_navigation(p, p, probe, nav.as_deref_mut()).start_solid
+    }) {
+        return true;
+    }
+    // Probes start at the hull bottom, as retail's do. One that starts inside solid stands on
+    // that point.
+    let mut floor = |o: Vec3| {
+        let p = feet + o;
+        let t = world.actor_sweep_with_navigation(p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
+        if t.start_solid {
+            Some(p.z)
+        } else {
+            (t.fraction < 1.).then(|| p.z - PROBE * t.fraction)
+        }
+    };
+    let Some(mid) = floor(Vec3::ZERO) else { return false };
+    probes.iter().all(|o| floor(*o).is_some_and(|z| mid - z <= STEP))
+}
+
+#[cfg(test)]
+mod walk_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,7 +1384,7 @@ mod tests {
         let world = World::fixture(&[(vec3(-100., -100., -20.), vec3(60., 100., 0.))]);
         let mut feet = Vec3::ZERO;
         for _ in 0..300 {
-            feet = walk(&world, feet, Vec3::X, 1.);
+            feet = walk(&world, feet, Vec3::X, 1.).feet;
         }
         assert!(feet.x < 38. && feet.x > 25.);
         let wall = World::fixture(&[
@@ -1212,7 +1393,7 @@ mod tests {
         ]);
         let mut feet = Vec3::ZERO;
         for _ in 0..300 {
-            feet = walk(&wall, feet, Vec3::X, 1.);
+            feet = walk(&wall, feet, Vec3::X, 1.).feet;
         }
         assert!(feet.x < 37.);
     }

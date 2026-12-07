@@ -164,7 +164,7 @@ impl Garden {
                 } else if *t >= 1. && a.phase != crate::ant::Phase::Pain {
                     a.phase = crate::ant::Phase::Chase;
                     a.yaw = delta.y.atan2(delta.x);
-                    a.feet = crate::combat::walk_body(
+                    a.feet = crate::combat::walk_body_boss(
                         c.world,
                         a.feet,
                         delta.truncate().extend(0.).normalize_or_zero()
