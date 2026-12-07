@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -63,28 +64,157 @@ pub struct Assets {
     entries: PackIndex,
     pub base: PathBuf,
     content_fingerprint: Option<String>,
+    /// The language pack index and its legacy code page, when it is not Windows-1252.
+    legacy_pack: Option<(usize, LegacyTextEncoding)>,
     art_read_cache: Option<ArtReadCache>,
     pub(crate) parsed_load: Option<Box<ParsedLoad>>,
     // One immutable, override-resolved shader library per mounted corpus.
     pub(crate) material_specs: Option<std::rc::Rc<BTreeMap<String, crate::texture::MaterialSpec>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackLanguage {
     French,
     German,
     Spanish,
+    Custom(PackFilename),
+}
+
+/// A leaf PK3 name, including its original spelling and extension.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
+pub struct PackFilename(String);
+
+impl PackFilename {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn stem(&self) -> &str {
+        self.0.rsplit_once('.').unwrap().0
+    }
+}
+
+impl TryFrom<String> for PackFilename {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> std::result::Result<Self, Self::Error> {
+        let is_pk3 = Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"));
+        if !is_pk3
+            || name.contains(['/', '\\', ':'])
+            || name.contains("..")
+            || name.chars().any(char::is_control)
+        {
+            return Err("Language pack must be a plain PK3 filename");
+        }
+        Ok(Self(name))
+    }
 }
 
 impl PackLanguage {
-    fn filename(self) -> &'static str {
+    pub(crate) const FRENCH_FILE: &str = "base_f.pk3";
+    pub(crate) const GERMAN_FILE: &str = "base_g.pk3";
+    pub(crate) const SPANISH_FILE: &str = "base_s.pk3";
+
+    fn from_filename(filename: &str) -> Option<Self> {
+        Some(match filename {
+            Self::FRENCH_FILE => Self::French,
+            Self::GERMAN_FILE => Self::German,
+            Self::SPANISH_FILE => Self::Spanish,
+            _ => Self::Custom(filename.to_owned().try_into().ok()?),
+        })
+    }
+
+    pub(crate) fn filename(&self) -> &str {
         match self {
-            Self::French => "base_f.pk3",
-            Self::German => "base_g.pk3",
-            Self::Spanish => "base_s.pk3",
+            Self::French => Self::FRENCH_FILE,
+            Self::German => Self::GERMAN_FILE,
+            Self::Spanish => Self::SPANISH_FILE,
+            Self::Custom(filename) => filename.as_str(),
         }
     }
+
+    fn known_pack(stem: &str) -> Option<(&'static str, LegacyTextEncoding)> {
+        use LegacyTextEncoding::{Windows1250, Windows1251, Windows1252};
+        if stem.starts_with("pak5_dutch") {
+            return Some(("Dutch", Windows1252));
+        }
+        if stem.starts_with("pak5_italiano") {
+            return Some(("Italian", Windows1252));
+        }
+        match stem {
+            "base_f" => return Some(("French", Windows1252)),
+            "base_g" => return Some(("German", Windows1252)),
+            "base_s" => return Some(("Spanish", Windows1252)),
+            "base_d" => return Some(("Dutch", Windows1252)),
+            "base_i" => return Some(("Italian", Windows1252)),
+            "base_j" => return Some(("Japanese", Windows1252)),
+            _ => {}
+        }
+        Some(match Self::strip_pack_prefix(stem) {
+            "french" => ("French", Windows1252),
+            "german" => ("German", Windows1252),
+            "spanish" => ("Spanish", Windows1252),
+            "dutch" | "nl" => ("Dutch", Windows1252),
+            "italian" | "italiano" | "it" => ("Italian", Windows1252),
+            "czech" | "cestina" | "čeština" | "cs" => ("Czech", Windows1250),
+            "hungarian" | "magyar" | "hun" | "hu" => ("Hungarian", Windows1250),
+            "polish" | "polski" | "pl" => ("Polish", Windows1250),
+            "portuguese" | "ptbr" | "pt" => ("Portuguese", Windows1252),
+            "russian" | "ru" => ("Russian", Windows1251),
+            "japanese" | "jp" => ("Japanese", Windows1252),
+            "slovak" | "slovencina" | "slovenčina" | "sk" => ("Slovak", Windows1250),
+            "croatian" | "hrvatski" | "hr" => ("Croatian", Windows1250),
+            "slovenian" | "slovene" | "slovenscina" | "slovenščina" | "sl" => ("Slovenian", Windows1250),
+            "romanian" | "romana" | "română" | "ro" => ("Romanian", Windows1250),
+            _ => return None,
+        })
+    }
+
+    fn strip_pack_prefix(stem: &str) -> &str {
+        stem.strip_prefix("pak5_")
+            .or_else(|| stem.strip_prefix("base_"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stem)
+    }
+
+    pub(crate) fn label_for_filename(filename: &PackFilename) -> Cow<'static, str> {
+        let original = filename.stem();
+        let stem = original.to_lowercase();
+        if let Some((label, _)) = Self::known_pack(&stem) {
+            return Cow::Borrowed(label);
+        }
+        let label = Self::strip_pack_prefix(&stem)
+            .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let mut chars = word.chars();
+                chars.next().unwrap().to_uppercase().collect::<String>() + chars.as_str()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Cow::Owned(if label.is_empty() { original.into() } else { label })
+    }
+
+    /// Code page of the pack's non-UTF-8 text. Unknown packs keep Windows-1252.
+    fn legacy_encoding(&self) -> LegacyTextEncoding {
+        match self {
+            Self::Custom(filename) => Self::known_pack(&filename.stem().to_lowercase())
+                .map_or(LegacyTextEncoding::Windows1252, |(_, encoding)| encoding),
+            _ => LegacyTextEncoding::Windows1252,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyTextEncoding {
+    Windows1252,
+    Windows1250,
+    /// Cyrillic, used by Russian packs.
+    Windows1251,
 }
 
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
@@ -112,13 +242,25 @@ impl Assets {
     }
 
     pub fn available_languages(base: &Path) -> Vec<PackLanguage> {
-        [PackLanguage::French, PackLanguage::German, PackLanguage::Spanish]
-            .into_iter()
-            .filter(|language| {
-                let path = base.join("loc").join(language.filename());
-                path.is_file() && fs::File::open(path).is_ok()
+        let Ok(loc) = fs::read_dir(base.join("loc")) else { return Vec::new() };
+        let mut languages = loc
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let language = PackLanguage::from_filename(entry.file_name().to_str()?)?;
+                let path = entry.path();
+                if !path.is_file() {
+                    return None;
+                }
+                // Check the central directory without reading any payloads.
+                let file = pk3::Handle::open(&path).ok()?;
+                pk3::open_mounted_configured(file, &path, false, false).ok()?;
+                Some(language)
             })
-            .collect()
+            .collect::<Vec<_>>();
+        languages.sort_by_cached_key(|pack| {
+            (pack.filename().to_ascii_lowercase(), pack.filename().to_owned())
+        });
+        languages
     }
     /// The original mount, used by tests and tools; the game mounts through `open_configured`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -157,6 +299,10 @@ impl Assets {
             bail!("No PK3 archives found in {}", base.display());
         }
         let base_count = paths.len();
+        let legacy_pack = language.as_ref()
+            .map(PackLanguage::legacy_encoding)
+            .filter(|&encoding| encoding != LegacyTextEncoding::Windows1252)
+            .map(|encoding| (base_count, encoding));
         if let Some(language) = language {
             paths.push(base.join("loc").join(language.filename()));
         }
@@ -196,6 +342,7 @@ impl Assets {
             entries,
             base: base.to_path_buf(),
             content_fingerprint,
+            legacy_pack,
             art_read_cache: None,
             parsed_load: None,
             material_specs: None,
@@ -207,6 +354,14 @@ impl Assets {
     }
     pub fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(&normalize(name))
+    }
+    /// A partial translation must not change the decoding of entries inherited from the base.
+    pub(crate) fn text_encoding(&self, name: &str) -> LegacyTextEncoding {
+        match self.legacy_pack {
+            Some((pack, encoding))
+                if self.entries.get(&normalize(name)).is_some_and(|entry| entry.0 == pack) => encoding,
+            _ => LegacyTextEncoding::Windows1252,
+        }
     }
     pub(crate) fn entry_size(&self, name: &str) -> Option<u64> {
         self.entries.get(&normalize(name)).map(|&(_, _, size, _)| size)
@@ -562,6 +717,111 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn discovers_and_mounts_dynamic_language_packs_without_changing_the_base_identity() -> Result<()> {
+        use crate::story::read_subtitles;
+        const LINE: &str = "sound/character/test.wav";
+        const SHARED: &str = "dialog/shared.tlk";
+        const BASE_ONLY: &str = "dialog/base_only.tlk";
+
+        fn pack(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+            let mut archive = zip::ZipWriter::new(File::create(path)?);
+            for &(name, bytes) in entries {
+                archive.start_file(name, zip::write::FileOptions::default())?;
+                archive.write_all(bytes)?;
+            }
+            archive.finish()?;
+            Ok(())
+        }
+
+        let scratch = crate::config_input::TestDir::new("dynamic-language");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[
+            (SHARED, b"\"sound/character/test.wav\"\nEnglish"),
+            (BASE_ONLY, b"\"sound/character/test.wav\"\nmar\xec"),
+        ])?;
+        let identity = Assets::open(base)?.fingerprint()?;
+        assert!(Assets::available_languages(base).is_empty());
+
+        let loc = base.join("loc");
+        fs::create_dir(&loc)?;
+        fs::create_dir(loc.join("folder.pk3"))?;
+        fs::write(loc.join("corrupt.pk3"), b"Not a PK3 archive")?;
+        assert!(PackLanguage::from_filename("../custom_pack.pk3").is_none());
+        pack(&loc.join("invalid..name.pk3"), &[])?;
+        pack(&loc.join("ignore.zip"), &[])?;
+        for (filename, tlk) in [
+            ("pak5_italiano.pk3", &b"\"sound/character/test.wav\"\n\xe8 \xec \xf9"[..]),
+            ("pak5_dutch2.pk3", &b"\"sound/character/test.wav\"\nNiet treuzelen: \xeb"[..]),
+            ("custom_pack.pk3", &b"\"sound/character/test.wav\"\nA custom line"[..]),
+            ("czech.pk3", &b"\"sound/character/test.wav\"\r\r\nZn\xe1m\xe1 tv\xe1\xf8"[..]),
+            ("Extra.PK3", &b"\"sound/character/test.wav\"\nMixed-case extension"[..]),
+            ("russian.pk3", &b"\"sound/character/test.wav\"\n\xc0\xeb\xe8\xf1\xe0 \xa8\xb8"[..]),
+        ] {
+            pack(&loc.join(filename), &[(SHARED, tlk)])?;
+        }
+
+        let expected = [
+            ("custom_pack.pk3", "A custom line"),
+            ("czech.pk3", "Známá tvář"),
+            ("Extra.PK3", "Mixed-case extension"),
+            ("pak5_dutch2.pk3", "Niet treuzelen: ë"),
+            ("pak5_italiano.pk3", "è ì ù"),
+            ("russian.pk3", "Алиса Ёё"),
+        ];
+        let available = Assets::available_languages(base);
+        assert_eq!(available.iter().map(PackLanguage::filename).collect::<Vec<_>>(),
+            expected.map(|(filename, _)| filename));
+        for (language, (_, line)) in available.into_iter().zip(expected) {
+            let mut assets = Assets::open_configured(base, false, false, Some(language))?;
+            assert_eq!(read_subtitles(&mut assets, SHARED)?[LINE], line);
+            // Entries inherited from the base keep Windows-1252, even under a Russian pack.
+            assert_eq!(read_subtitles(&mut assets, "DIALOG/BASE_ONLY.TLK")?[LINE], "marì");
+            assert_eq!(assets.fingerprint()?, identity);
+        }
+        let mut english = Assets::open(base)?;
+        assert_eq!(english.pack_count(), 1);
+        assert_eq!(read_subtitles(&mut english, SHARED)?[LINE], "English");
+        assert_eq!(english.fingerprint()?, identity);
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_language_aliases_case_insensitively() {
+        for (expected, stems) in [
+            ("French", "base_f french"),
+            ("German", "base_g german"),
+            ("Spanish", "base_s spanish"),
+            ("Dutch", "pak5_dutch2 dutch base_d base_nl nl"),
+            ("Italian", "pak5_italiano-v2 italian italiano base_i it"),
+            ("Czech", "czech cestina base_cs cs"),
+            ("Hungarian", "hungarian magyar hun base_hu hu"),
+            ("Polish", "polish polski base_pl pl"),
+            ("Portuguese", "portuguese ptbr base_pt pt"),
+            ("Russian", "russian base_ru ru"),
+            ("Japanese", "japanese base_j jp"),
+            ("Slovak", "slovak base_sk"),
+            ("Croatian", "croatian base_hr"),
+            ("Slovenian", "slovenian base_sl"),
+            ("Romanian", "romanian base_ro"),
+        ] {
+            for stem in stems.split_whitespace() {
+                let filename: PackFilename = format!("{}.PK3", stem.to_uppercase()).try_into().unwrap();
+                let language = PackLanguage::Custom(filename.clone());
+                assert_eq!(PackLanguage::label_for_filename(&filename), expected);
+                let central = matches!(expected,
+                    "Czech" | "Hungarian" | "Polish" | "Slovak" | "Croatian" | "Slovenian" | "Romanian");
+                assert_eq!(language.legacy_encoding(), match expected {
+                    "Russian" => LegacyTextEncoding::Windows1251,
+                    _ if central => LegacyTextEncoding::Windows1250,
+                    _ => LegacyTextEncoding::Windows1252,
+                }, "{stem}");
+            }
+        }
+        let filename = "PaK5_CUSTOM-pack.pk3".to_owned().try_into().unwrap();
+        assert_eq!(PackLanguage::label_for_filename(&filename), "Custom Pack");
+    }
+
+    #[test]
     #[ignore = "requires the original FR/DE/ES data packs in LOOKING_GLASS_TEST_DATA"]
     fn localized_tlk_glyph_coverage() -> Result<()> {
         let base = PathBuf::from(std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?);
@@ -572,7 +832,7 @@ mod tests {
         ] {
             let mut catalog = ZipArchive::new(File::open(base.join("loc").join(language.filename()))?)?;
             let names: Vec<_> = catalog.file_names().map(normalize).collect();
-            let mut assets = Assets::open_configured(&base, false, false, Some(language))?;
+            let mut assets = Assets::open_configured(&base, false, false, Some(language.clone()))?;
             assert_eq!(assets.fingerprint()?, identity);
             let body = crate::ui::FontMetrics::load(&mut assets, "verdana-12")?;
             let courier = crate::ui::FontMetrics::load(&mut assets, "courier-14")?;
@@ -598,13 +858,18 @@ mod tests {
                 let mut bytes = Vec::new();
                 catalog.by_name(&name)?.read_to_end(&mut bytes)?;
                 assert_eq!(assets.read(&name)?, bytes);
-                let decoded = crate::story::decode_localized_text(&bytes);
+                let encoding = assets.text_encoding(&name);
+                let decoded = crate::story::decode_localized_text(&bytes, encoding);
                 assert!(!decoded.contains('\u{fffd}'), "{language:?} {name}: replacement character");
-                let lines = crate::story::subtitles(&bytes);
+                let lines = crate::story::subtitles(&bytes, encoding);
                 subtitles += lines.len();
                 for c in decoded.chars().chain(lines.values().flat_map(|line| line.chars())) {
                     if c.is_whitespace() { continue; }
-                    let glyph = body.glyph(c).or_else(|| courier.glyph(c));
+                    let resolved = body.resolve_glyph(Some(&courier), c);
+                    if !c.is_ascii() {
+                        assert_ne!(resolved, body.resolve_glyph(Some(&courier), '?'), "{language:?} {name}: generic fallback for {c:?}");
+                    }
+                    let glyph = resolved.map(|(_, rect)| rect);
                     assert!(glyph.is_some_and(|r| r.w > 0. && r.h > 0.), "{language:?} {name}: missing glyph {c:?}");
                     accent_glyphs += usize::from(!c.is_ascii());
                 }

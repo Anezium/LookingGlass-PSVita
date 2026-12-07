@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     ant::Timing,
     chess::{Kind, Piece as CombatPiece},
-    combat::{DamageKind, Feedback, Hit, Target},
+    combat::{Feedback, Hit, Target},
 };
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Walk {
@@ -35,6 +35,8 @@ pub(super) struct Actor {
     #[serde(default)]
     pub unseen: f32,
     pub foe: Option<String>,
+    #[serde(default)]
+    attack_player: bool,
     pub walk: Option<Walk>,
     pub piece: CombatPiece,
 }
@@ -131,6 +133,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Actor>> {
                 e.get("scale").and_then(|s| s.parse().ok()).unwrap_or(1.),
                 BASE + id * 4 + instance,
             );
+            p.white = !red;
             p.active = class != "func_spawn";
             p.script_wait = class != "func_spawn";
             if !red && name.starts_with("battle") {
@@ -146,11 +149,12 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Actor>> {
                 model: model.into(),
                 white: !red,
                 floor: if name.starts_with("w_rook") { 10. } else { 0. },
-                damageable: true,
+                damageable: red,
                 counted: false,
                 idle: 0.,
                 unseen: 0.,
                 foe: None,
+                attack_player: false,
                 walk: None,
                 piece: p,
             });
@@ -248,8 +252,14 @@ impl Castle {
                 for (one, other) in [(x, y), (y, x)] {
                     if let Some(a) = self.actor_mut(one) {
                         a.foe = Some(other.into());
+                        a.damageable = true;
                         a.piece.script_wait = false;
                     }
+                }
+            }
+            if group == 1 {
+                if let Some(pawn) = self.actor_mut("battle1_r_pawn1") {
+                    pawn.attack_player = true;
                 }
             }
             // Source death counters reference absent actors. Do not invent completed gates.
@@ -263,7 +273,11 @@ impl Castle {
                 return true;
             }
             self.fire(n);
-            self.spawn(&format!("spawn_enemy_group{group}"));
+            let source = format!("spawn_enemy_group{group}");
+            self.spawn(&source);
+            for actor in self.saved.cast.iter_mut().filter(|a| a.source == source && !a.white) {
+                actor.attack_player = true;
+            }
             return true;
         }
         false
@@ -367,57 +381,35 @@ impl Castle {
             let forced = a
                 .foe
                 .as_ref()
-                .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2));
-            let foe = forced.or_else(|| {
-                roster
-                    .iter()
-                    .filter(|r| {
-                        r.1 != a.white && r.2 && r.4 && r.3.center.distance(a.piece.feet) < 600.
-                    })
-                    .min_by(|x, y| {
-                        x.3.center
-                            .distance(a.piece.feet)
-                            .total_cmp(&y.3.center.distance(a.piece.feet))
-                    })
-            });
-            // Explicit duels win over proximity. Otherwise red pieces may choose Alice.
-            let foe = foe.filter(|f| {
-                a.white
-                    || forced.is_some()
-                    || f.3.center.distance(a.piece.feet) < c.player.eye().distance(a.piece.feet)
-            });
-            a.piece.notarget = if foe.is_some() {
-                false
-            } else {
-                c.notarget || a.white
-            };
-            a.piece.opponents.summon = if foe.is_none() && !a.white {
-                c.summon
-            } else {
-                None
-            };
+                .and_then(|n| roster.iter().find(|r| &r.0 == n && r.2))
+                .map(|r| r.3)
+                .or_else(|| (a.attack_player && !c.notarget).then_some(Target {
+                    id: crate::dice::ALICE, center: c.player.eye(), half: crate::collision::PLAYER_HALF,
+                }));
+            let candidates: Vec<_> = roster.iter()
+                .filter(|r| r.1 != a.white && r.2 && r.4)
+                .map(|r| r.3)
+                .collect();
+            a.piece.white = a.white;
+            a.piece.notarget = c.notarget || a.white;
+            a.piece.opponents.summon = if a.white { None } else { c.summon };
             a.piece.threatened((c.threatens)(&a.piece.target(a.id())));
             let mut f = Feedback::default();
-            a.piece.update(
+            a.piece.update_duel(
                 dt,
                 c.world,
-                foe.map_or(c.player.eye(), |f| f.3.center),
+                c.player.eye(),
+                &candidates,
+                forced,
                 &self.data,
                 &mut f,
             );
-            if let Some(v) = foe {
-                if f.damage > 0. {
-                    hits.push(Hit {
-                        id: v.3.id,
-                        damage: f.damage,
-                        kind: DamageKind::Other,
-                        knockback: Vec3::ZERO,
-                    });
-                }
-            } else if !a.white {
+            hits.extend(f.actor_hits);
+            if !a.white {
                 out.damage += f.damage;
                 out.impulse += f.impulse;
                 out.summon_hits.extend(f.summon_hits);
+                out.player_hits.extend(f.player_hits);
             }
             out.sounds.extend(f.sounds);
             out.spatial_sounds.extend(f.spatial_sounds);

@@ -126,10 +126,18 @@ pub(crate) fn check(a: &mut Assets, kind: Kind) -> Result<()> {
             "Restored exit lost"
         );
     } else {
+        o.restore(&start, &map)?;
+        for _ in 0..2400 {
+            o.combat(&mut Combat {
+                dt: battle::STEP, world: &w, player: &mut p, stats: &mut stats, story: &mut s,
+                notarget: true, summon: None, threatens: &|_| false,
+            });
+            if o.saved.boss.flying { break; }
+        }
         ensure!(o.saved.boss.flying, "Grounds boss never took off");
         o.hit(Hit {
             id: kind.base(),
-            damage: 1000.,
+            damage: 1001.,
             kind: crate::combat::DamageKind::Blunderbuss,
             knockback: Vec3::ZERO,
         });

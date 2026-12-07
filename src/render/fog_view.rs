@@ -9,13 +9,15 @@ use super::*;
 const EYE_HEIGHT: f32 = 80.;
 const TIMED_DRAWS: usize = 60;
 /// Map, view name, player position, yaws in degrees (0 = +X, 90 = +Y).
-pub(crate) const VIEWS: [(&str, &str, Vec3, &[f32]); 6] = [
+pub(crate) const VIEWS: [(&str, &str, Vec3, &[f32]); 7] = [
     ("potears2", "start", vec3(-4592., 1792., 224.), &[0., 90., 180., 270.]),
     ("potears2", "bank", vec3(-3283.73, 583.52, -97.14), &[0., 90., 180., 270.]),
     ("potears2", "basin", vec3(-1987.39, 1398.15, -191.97), &[0., 90., 180., 270.]),
     ("garden2", "start", vec3(2424., -2576., -136.), &[60., 240.]),
     ("wforest", "start", vec3(4528., 460., 296.), &[45., 225.]),
     ("utemple", "start", vec3(-64., -5592., 1480.), &[270., 90.]),
+    // DR-15: the worldspawn far plane, 2500 units, with its colour.
+    ("centipede1", "start", vec3(1136., -1712., -440.), &[0., 90., 180., 270.]),
 ];
 
 fn draw(scene: &mut Scene, world: &World, camera: &Camera3D) {

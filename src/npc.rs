@@ -30,7 +30,10 @@ pub mod imp_check;
 mod imp_spawns;
 mod magma_art;
 mod magma_check;
+#[cfg(test)]
+mod magma_geometry_tests;
 mod route_threats;
+mod lights;
 mod resident;
 pub mod resident_check;
 mod resident_spawns;
@@ -296,6 +299,8 @@ struct Metadata {
     name: String,
     bounds: Option<(Vec3, Vec3)>,
     airborne: bool,
+    /// Server `reticlesize`: the orbit radius of a paired reticle on this model.
+    reticle_size: Option<f32>,
 }
 /// Read only the init/server declaration, excluding comments, client effects and animation events.
 fn metadata(text: &str) -> Result<Metadata> {
@@ -335,6 +340,9 @@ fn metadata(text: &str) -> Result<Metadata> {
                     }
                     "friend" | "civilian" => result.friendly = true,
                     "name" if args.len() >= 2 => result.name = args[1].clone(),
+                    "reticlesize" if args.len() >= 2 => {
+                        result.reticle_size = args[1].parse::<f32>().ok().filter(|r| r.is_finite() && *r > 0.);
+                    }
                     "surface" if args.len() >= 3 && args[2] == "+nodraw" => {
                         result.hidden.insert(args[1].to_lowercase());
                     }
@@ -366,11 +374,13 @@ impl std::ops::Deref for ModelClip {
     }
 }
 struct ModelData {
+    mana: Option<crate::loot::Grade>,
     visual_radius: f32,
     mouth_rig: crate::facial::Rig,
     ambient_art_free: bool,
     card_cut: Option<crate::dismember::Recipe>,
     card_muzzle: Option<(usize, Vec3)>,
+    actor_light: Option<lights::ActorLight>,
     ladybug_timing: Option<crate::ladybug::Timing>,
     events: crate::animation_events::Model,
     def: crate::assets::Parsed<Definition>,
@@ -403,7 +413,8 @@ impl ModelData {
         let path = format!("models/{name}.tik");
         let def = assets.parsed_definition(&path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
-        let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
+        let tiki = assets.read(&path)?;
+        let meta = metadata(&String::from_utf8_lossy(&tiki))?;
         let gpu_ant = cfg!(feature = "vita_renderer") &&
             ((def.path.eq_ignore_ascii_case("models/characters/army_ant") && def.model.eq_ignore_ascii_case("armyant_baseframe.skb"))
             || (def.path.eq_ignore_ascii_case("models/characters/army_ant_corp") && def.model.eq_ignore_ascii_case("armyantcorp_baseframe.skb")));
@@ -628,13 +639,19 @@ impl ModelData {
         let visual_radius = clips.values().flat_map(|a| &a.frames)
             .map(|f| f.min.abs().max(f.max.abs()).length())
             .fold(0., f32::max) + 128.;
+        let events = crate::animation_events::Model::load(assets, &path)?;
+        // The actor's light is cosmetic. A bad declaration drops the light, not the actor.
+        let actor_light = crate::particles::model_lights::optional(format_args!("{name} actor light"),
+            lights::ActorLight::load(assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events));
         Ok(Self {
+            mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
             visual_radius,
             // CPU-only checks do not animate a face. The paired model loader
             // installs the authored rig before sharing this value.
             mouth_rig: crate::facial::Rig::new(&skeleton, &Default::default()),
             ambient_art_free: false,
             card_muzzle,
+            actor_light,
             card_cut: if name == "cardguard_spade" {
                 Some(crate::dismember::card::recipe(assets)?)
             } else {
@@ -645,7 +662,7 @@ impl ModelData {
             } else {
                 None
             },
-            events: crate::animation_events::Model::load(assets, &path)?,
+            events,
             def,
             meta,
             skeleton,
@@ -1320,6 +1337,9 @@ pub struct CardRig(ModelData);
 impl CardRig {
     pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(ModelData::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
     pub fn step(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback) { guard.step(world, eye, &self.0, out); }
+    pub(crate) fn step_with_navigation(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback,
+        nav: Option<&mut crate::collision::NavSweepCache>) { guard.step_with_navigation(world, eye, &self.0, out, nav); }
+    pub(crate) fn settled(&self, guard: &crate::cards::Guard) -> bool { guard.settled_corpse(&self.0) }
 }
 impl Puppet {
     /// Draw a supplied death animation with only one side of its authored surface split.
@@ -1339,6 +1359,11 @@ pub fn guard_timing(assets: &mut Assets) -> Result<Timing> {
         .context("Missing club guard clips")
 }
 impl ModelArt {
+    /// Retail shadow radius `frameRadius * tikiScale * entityScale * 0.5` (DR-13), with the
+    /// pose-reach radius the visual LOD already uses as `frameRadius`.
+    fn shadow_caster(&self, feet: Vec3, scale: f32) -> crate::npc_shadow::Caster {
+        crate::npc_shadow::Caster { feet, radius: self.data.visual_radius * self.data.def.scale * scale * 0.5 }
+    }
     fn draw_electric(&mut self, remaining: f32) {
         let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
         let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
@@ -2534,6 +2559,7 @@ pub(crate) struct NpcSim {
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
+    paths: Option<combat::navigation::pth::Graph>,
     clock_ambushes: Vec<clock_spawns::Ambush>,
     imp_ambushes: Vec<imp_spawns::Ambush>,
     chess_ambushes: Vec<chess_spawns::Ambush>,
@@ -2550,6 +2576,7 @@ pub(crate) struct NpcSim {
     /// Registered controllers serving this visit; they own the actors `owns_npc` names.
     levels: Vec<&'static crate::levels::Registration>,
     actors: Vec<Actor>,
+    pending_noise: Vec<combat::perception::PainNoise>,
     pub greetings: u64,
     models: Vec<Arc<ModelData>>,
 }
@@ -2586,6 +2613,10 @@ pub(crate) struct NpcArtResources {
     ant_shots: Option<[crate::weapons::Prop; 2]>,
     models: Vec<ModelArt>,
     material: crate::character::SkinMaterial,
+    /// Living NPCs the last draw issued, for the batched ground shadows (DR-13).
+    shadow_casters: Vec<crate::npc_shadow::Caster>,
+    /// Their merged shadow mesh. Built per visit, so traced fans never outlive the map.
+    shadows: crate::npc_shadow::NpcShadows,
 }
 
 const _: fn() = || {
@@ -2625,6 +2656,11 @@ impl NpcArt {
 
 impl Npcs {
     pub(crate) fn art_mut(&mut self) -> &mut NpcArt { &mut self.art }
+    /// One merged ground-shadow draw for the living NPCs the last `draw` issued (DR-13).
+    pub(crate) fn draw_shadows(&mut self, world: &World, eye: Vec3) {
+        let resources = &mut self.art.resources;
+        resources.shadows.draw(world, eye, &resources.shadow_casters);
+    }
 
     pub(crate) fn sim_mut(&mut self) -> &mut NpcSim { &mut self.sim }
 
@@ -2904,6 +2940,15 @@ impl Npcs {
             "Saved NPC cast does not match map"
         );
         if let Some(g)=&mut self.sim.garden {g.restore(s.garden.as_ref(), &mut self.sim.actors)?;}
+        ensure!(s.pending_noise.len() <= s.actors.len(), "Too many saved actor noises");
+        self.sim.pending_noise.clear();
+        for noise in &s.pending_noise {
+            ensure!(noise.at.is_finite(), "Invalid saved actor noise");
+            let source = s.actors.get(noise.source).context("Invalid saved noise source")?;
+            if let Some(id) = self.sim.actors.iter().position(|a| a.spawn == source.spawn) {
+                self.sim.pending_noise.push(combat::perception::PainNoise { source: id, ..*noise });
+            }
+        }
         self.sim.greetings = s.greetings;
         Ok(())
     }
@@ -2954,6 +2999,12 @@ impl Npcs {
         let mut models = Vec::new();
         let mut indices = BTreeMap::new();
         let unique: BTreeSet<_> = spawns.iter().map(|s| &s.model).collect();
+        let paths = if unique.iter().any(|model| crate::cards::Kind::from_model(model).is_some()) {
+            let path = format!("maps/{name}.pth");
+            if assets.contains(&path) {
+                combat::navigation::pth::Graph::parse(&assets.read(&path)?).ok()
+            } else { None }
+        } else { None };
         for model in unique {
             let mut extra = spawns
                 .iter()
@@ -3211,11 +3262,15 @@ impl Npcs {
                 ant_shots,
                 models,
                 material,
+                shadow_casters: Vec::with_capacity(crate::npc_shadow::MAX * 2),
+                shadows: crate::npc_shadow::NpcShadows::new(),
             }),
             sim: NpcSim {
                 garden,
                 actors,
+                pending_noise: Vec::new(),
                 resident_ambushes,
+                paths,
                 actor_world,
                 resident_initial,
                 chess_ambushes,
@@ -3239,6 +3294,9 @@ impl Npcs {
     pub fn summon(&mut self, target: Option<combat::Target>) {
         self.sim.summon(target)
     }
+    pub fn victim_health(&mut self, health: crate::snark::VictimHealth) {
+        self.sim.victim_health(health)
+    }
     pub fn provoke_summon(&mut self, id: usize) {
         self.sim.provoke_summon(id)
     }
@@ -3259,6 +3317,11 @@ impl Npcs {
     }
     pub fn targets(&self) -> Vec<combat::Target> {
         self.sim.targets()
+    }
+    /// The model `reticlesize` of the actor behind an NPC target id.
+    pub fn reticle_size(&self, id: usize) -> Option<f32> {
+        let actor = self.sim.actors.get(id)?;
+        self.sim.models.get(actor.model)?.meta.reticle_size
     }
     pub fn mallet_contacts(&self) -> Vec<combat::Target> {
         self.sim.mallet_contacts()
@@ -3351,6 +3414,7 @@ impl NpcArtResources {
         let lod_enabled = config.anim_cull || config.anim_far_every > 1;
         #[cfg(target_os = "vita")]
         let mut lod_counts = [0u64; 5];
+        self.shadow_casters.clear();
         self.material.atmosphere(atmosphere, camera);
         self.material.bind();
         let inputs = self.actor_inputs.as_ref().filter(|i| i.valid_resources(&self.snapshot_registry, &self.models));
@@ -3381,6 +3445,7 @@ impl NpcArtResources {
                     let _electric = crate::character::skinning::CullGuard::reason(body.electric>0.,crate::phase_census::ELECTRIC);
                     self.material.bind();
                     let model = &mut self.models[model_slot];
+                    if body.alive { self.shadow_casters.push(model.shadow_caster(body.transform.translation, body.scale)); }
                     model.draw_resolved_pose(&body.pose, &body.scales, 0.,body.time,body.alive,
                         body.transform,body.scale,fullbright,true,&body.visual,None,&BTreeMap::new());
                     if body.frozen { model.draw_frozen(); }
@@ -3409,6 +3474,9 @@ impl NpcArtResources {
                 #[cfg(target_os="vita")] { lod_counts[match decision {
                     visual_lod::Decision::Exact=>0,visual_lod::Decision::Hidden=>1,
                     visual_lod::Decision::Refresh=>2,visual_lod::Decision::Reuse=>3 }] += 1; }
+                if decision != visual_lod::Decision::Hidden {
+                    self.shadow_casters.push(self.models[model_slot].shadow_caster(body.transform.translation, body.scale));
+                }
                 match decision {
                     visual_lod::Decision::Hidden => continue,
                     visual_lod::Decision::Reuse => {
@@ -3675,6 +3743,10 @@ impl NpcArtResources {
                 continue;
             }
             let model = &mut self.models[actor.model];
+            if !dead && (actor.clock.is_some() || actor.imp.is_some() || actor.chess.is_some()
+                || actor.ant.is_some() || actor.guard.is_some()) && actor.resident.is_none() {
+                self.shadow_casters.push(model.shadow_caster(actor.position(), actor.spawn.scale));
+            }
             if let Some(p) = &actor.resident {
                 p.draw(model, fullbright, &self.material);
                 if p.active && !crate::character::skinning::overlap::gather_only() {
@@ -3747,6 +3819,9 @@ impl NpcArtResources {
                 visual_lod::Decision::Exact => 0, visual_lod::Decision::Hidden => 1,
                 visual_lod::Decision::Refresh => 2, visual_lod::Decision::Reuse => 3,
             }] += 1; }
+            if decision != visual_lod::Decision::Hidden {
+                self.shadow_casters.push(model.shadow_caster(transform.translation, actor.spawn.scale));
+            }
             match decision {
                 visual_lod::Decision::Hidden => continue,
                 visual_lod::Decision::Reuse => {
@@ -4042,8 +4117,30 @@ impl NpcSim {
             world.with_npc_queries(|| self.update_cast(dt, world, eye))
         }
     }
+    fn dispatch_pain_noise(&mut self, world: &World) {
+        if self.pending_noise.is_empty() { return; }
+        // Hits enqueue in delivery order, not roster order.
+        let noises = std::mem::take(&mut self.pending_noise);
+        for id in 0..self.actors.len() {
+            if self.registry_owns(&self.actors[id]) || self.legacy_owns(&self.actors[id]) { continue; }
+            let actor = &mut self.actors[id];
+            if let Some(resident) = &mut actor.resident {
+                let alive = resident.active && resident.health() > 0.;
+                let at = resident.target(id).center;
+                if let Some(hearing) = resident.hearing() {
+                    for &noise in &noises { hearing.receive(noise, id, alive, at, world); }
+                }
+            } else if let Some(ant) = &mut actor.ant {
+                let at = ant.target(id).center;
+                let alive = ant.enabled && !ant.script_wait && ant.health > 0.;
+                for &noise in &noises { ant.hearing().receive(noise, id, alive, at, world); }
+            }
+        }
+    }
+
     fn update_cast(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
         let mut feedback = combat::Feedback::default();
+        if dt > 0. { self.dispatch_pain_noise(world); }
         {
             let _garden = profile::controller(profile::Kind::Garden, &world.npc_profile, false);
             if let Some(g)=&mut self.garden {g.update(dt,world,eye,&mut self.actors,&self.models);}
@@ -4147,10 +4244,13 @@ impl NpcSim {
                 }
             }
         }
-        for (_actor_index, actor) in self.actors.iter_mut().enumerate() {
+        // Card guards blocked in this frame share directed edge answers. The
+        // scope ends with the frame, before any solid can move.
+        let _routes = self.paths.as_ref().map(|graph| graph.route_scope(world));
+        for (actor_index, actor) in self.actors.iter_mut().enumerate() {
             actor.electric = (actor.electric - dt.max(0.)).max(0.);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-            crate::sim_maps::probe::npc_actor(_actor_index, &actor.spawn.name, &actor.spawn.model);
+            crate::sim_maps::probe::npc_actor(actor_index, &actor.spawn.name, &actor.spawn.model);
             if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
                 || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
                 || (self.owns_school2 && (actor.spawn.model == "cardguard_diamond" || actor.spawn.name == "dice_cat"))
@@ -4208,12 +4308,13 @@ impl NpcSim {
             let _controller = profile::controller(kind, &world.npc_profile, true);
             actor.ground(dt, world, &self.models[actor.model].meta);
             if let Some(p) = &mut actor.resident {
-                p.update(
+                p.update_with_paths(
                     dt,
                     world,
                     eye,
                     self.models[actor.model].as_ref(),
                     &mut feedback,
+                    self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
                 );
                 actor.yaw = p.yaw();
                 continue;
@@ -4271,6 +4372,7 @@ impl NpcSim {
                 );
                 actor.yaw = guard.yaw;
                 feedback.summon_hits.extend(events.summon_hits);
+                feedback.player_hits.extend(events.player_hits);
                 feedback.damage += events.damage;
                 feedback.impulse += events.impulse;
                 feedback.spatial_sounds.extend(
@@ -4377,6 +4479,7 @@ impl NpcSim {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             actors: self.actors.clone(),
+            pending_noise: self.pending_noise.clone(),
             greetings: self.greetings,
             garden: self.garden.as_ref().map(|g|g.saved.clone()),
         }
@@ -4411,7 +4514,7 @@ impl NpcSim {
                 color: vec3(1., 0.7, 0.2),
                 radius: 170.,
                 only_models: false,
-                flare: false,
+                flare: false, additive: false,
             })
             .chain(
                 self.actors
@@ -4427,19 +4530,13 @@ impl NpcSim {
                                 color: vec3(0.25, 0., 0.),
                                 radius: 50.,
                                 only_models: false,
-                                flare: false,
+                                flare: false, additive: false,
                             }]
                         }
                         resident::Body::Card(g) => g
                             .shots
                             .iter()
-                            .map(|s| crate::lighting::Light {
-                                position: s.position,
-                                color: vec3(1., 0.2, 0.2),
-                                radius: 150.,
-                                only_models: false,
-                                flare: false,
-                            })
+                            .map(crate::cards::Shot::light)
                             .collect::<Vec<_>>(),
                         resident::Body::Snark(g) if g.kind == crate::snark::Kind::Fire => g
                             .shots
@@ -4449,34 +4546,29 @@ impl NpcSim {
                                 color: vec3(1., 0.45, 0.1),
                                 radius: 120.,
                                 only_models: false,
-                                flare: false,
+                                flare: false, additive: false,
                             })
                             .collect(),
                         _ => Vec::new(),
                     }),
             )
             .chain(self.actors.iter().filter_map(|a| {
-                let p = a.resident.as_ref()?;
-                let resident::Body::Card(g) = &p.body else {
-                    return None;
-                };
                 let data = self.models[a.model].as_ref();
-                if !p.active
-                    || g.kind != crate::cards::Kind::Heart
-                    || !(g.phase == crate::cards::Phase::Charge
-                        || (g.phase == crate::cards::Phase::Slam
-                            && g.time < 44. * data.clips[g.clip()].frame_time))
+                let light = data.actor_light.as_ref()?;
+                if self.scene_hidden.contains(&a.spawn.name)
+                    || self.registry_owns(a) || self.legacy_owns(a)
+                    || (a.spawn.hidden && !a.story_visible)
+                    || a.guide.as_ref().is_some_and(|g| !g.visible())
                 {
                     return None;
                 }
-                let tag = crate::clockwork::Rig::tag(data, g.clip(), g.time, "tag_barrel");
-                Some(crate::lighting::Light {
-                    position: g.feet + Quat::from_rotation_z(g.yaw) * tag.translation * g.scale,
-                    color: vec3(1., 0.2, 0.2),
-                    radius: 100.,
-                    only_models: false,
-                    flare: false,
-                })
+                if let Some(p) = &a.resident {
+                    return match &p.body {
+                        resident::Body::Card(g) if p.active => light.card(data, g),
+                        _ => None,
+                    };
+                }
+                light.torch(data, a)
             }))
             .collect()
     }
@@ -4484,6 +4576,14 @@ impl NpcSim {
         for (id, actor) in self.actors.iter_mut().enumerate() {
             if let Some(p) = &mut actor.chess {
                 p.threatened(threatens(&p.target(id)));
+            }
+        }
+    }
+    /// Health of the bodies Snark acid can hold, for the HP < 1 cutoff (D30).
+    pub fn victim_health(&mut self, health: crate::snark::VictimHealth) {
+        for p in self.actors.iter_mut().filter_map(|a| a.resident.as_mut()) {
+            if let resident::Body::Snark(b) = &mut p.body {
+                b.victim_health = health;
             }
         }
     }
@@ -4569,11 +4669,12 @@ impl NpcSim {
             .filter(|(_, a)| !self.registry_owns(a))
             .filter_map(|(id, a)| {
                 if let Some(p) = &a.resident {
+                    let grade = p.grade()?;
                     return p.active.then(|| crate::loot::Source {
                         id,
                         feet: p.position(),
-                        dead: p.health() <= 0.,
-                        grade: p.grade(),
+                        dead: p.death_finalized(),
+                        grade,
                     });
                 }
                 if let Some(p) = &a.clock {
@@ -4619,6 +4720,7 @@ impl NpcSim {
                     },
                 })
             })
+            .filter_map(|s| s.with_authored_grade(self.models[self.actors[s.id].model].mana))
             .collect()
     }
     pub fn targets(&self) -> Vec<combat::Target> {
@@ -4677,7 +4779,11 @@ impl NpcSim {
     pub fn hit(&mut self, hit: combat::Hit) -> Option<(String, &'static str)> {
         let actor = self.actors.get_mut(hit.id)?;
         if let Some(p) = &mut actor.resident {
-            return p.hit(hit).map(|s| {
+            let sound = p.hit(hit);
+            if let Some(noise) = p.hearing().and_then(|h| h.take_pain(hit.id)) {
+                self.pending_noise.push(noise);
+            }
+            return sound.map(|s| {
                 (
                     if p.health() <= 0. {
                         "Enemy defeated".into()
@@ -4741,7 +4847,11 @@ impl NpcSim {
             return None;
         }
         if let Some(ant) = &mut actor.ant {
-            let sound = ant.hit(hit)?;
+            let sound = ant.hit(hit);
+            if let Some(noise) = ant.hearing().take_pain(hit.id) {
+                self.pending_noise.push(noise);
+            }
+            let sound = sound?;
             return Some((
                 if ant.health == 0. {
                     "Ant defeated".into()
@@ -4767,6 +4877,7 @@ impl NpcSim {
         ))
     }
     pub fn reset_combat(&mut self) {
+        self.pending_noise.clear();
         for a in &mut self.actors {
             if a.guard.is_some() {
                 a.guard = Some(Guard::new(a.spawn.origin, a.spawn.yaw, a.spawn.scale));
@@ -4852,6 +4963,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if="Option::is_none")]
     garden: Option<garden::Saved>,
     actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_noise: Vec<combat::perception::PainNoise>,
     greetings: u64,
 }
 impl Snapshot {
@@ -4932,6 +5045,8 @@ impl Snapshot {
         Snapshot {
             garden: self.garden.clone(),
             actors,
+            // Ownership changes can replace or reorder the issuers.
+            pending_noise: Vec::new(),
             greetings: self.greetings,
         }
     }
@@ -5803,10 +5918,20 @@ mod tests {
             world_surfaces: 0..0,
             planes: vec![],
             side_planes: vec![],
+            side_shaders: vec![],
             brushes: vec![],
             world_brushes: 0..0,
             world_min: Vec3::ZERO,
             world_max: Vec3::ZERO,
+            light_grid: None,
+            sphere_lights: vec![],
+            leaf_lights: Default::default(),
+            light_nodes: vec![],
+            leaf_solid: vec![],
+            sky_planes: vec![],
+            ambient_light: Vec3::ZERO,
+            sun_color: None,
+            sun_direction: None,
         }
     }
     fn entity(target: &str) -> Entity {
@@ -5931,6 +6056,16 @@ mod tests {
         assert_eq!(placements(&scene, "test", None, false).len(), 1);
     }
     #[test]
+    fn server_reticlesize_reaches_the_model_metadata() {
+        assert_eq!(metadata("init { server { noshadow reticlesize 64 } }").unwrap().reticle_size, Some(64.));
+        assert_eq!(metadata("init { server { noshadow } }").unwrap().reticle_size, None);
+        assert_eq!(metadata("init { client { reticlesize 64 } }").unwrap().reticle_size, None);
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let text = assets.read("models/c_magmamen.tik").unwrap();
+        assert_eq!(metadata(&String::from_utf8_lossy(&text)).unwrap().reticle_size, Some(64.));
+    }
+    #[test]
     fn grounded_actors_use_scaled_bounds_preserve_identity_and_airborne_poses() {
         let world = World::fixture(&[(vec3(-100., -100., -20.), vec3(100., 100., 0.))]);
         let meta = metadata("init { server { setsize \"-8 -8 -4\" \"8 8 28\" } }").unwrap();
@@ -6031,6 +6166,7 @@ mod tests {
                 .collect(),
             greetings: 3,
             garden: None,
+            pending_noise: Vec::new(),
         }
     }
     fn names(s: &Snapshot) -> Vec<(String, f32, usize)> {

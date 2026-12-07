@@ -12,6 +12,7 @@ pub(super) struct Art {
     spit: Option<Attached>,
     serial: u32,
     mark: Texture2D,
+    light_style: Option<crate::particles::light_style::Style>,
 }
 impl Art {
     pub fn load(a: &mut Assets, o: &Centipede) -> Result<Self> {
@@ -40,6 +41,7 @@ impl Art {
             ui: crate::ui::Ui::load(a)?,
             actors,
             mark,
+            light_style: crate::particles::light_style::Style::load(a, "gfx/light/centipede_lighting.tga")?,
             essence: crate::loot_art::Art::load(a, &specs)?,
             acid: Some(Prop::load(a, "prj_centipede_spit", &specs)?),
             acid_fx: Attached::load(a, "prj_centipede_spit", &specs)?,
@@ -55,7 +57,37 @@ impl Art {
         })
     }
 }
+fn centipede_light_active(clip: &str, time: f32, frame: f32) -> bool {
+    match clip {
+        "pain_front" | "pain_rise_front" | "pain_rise_right" | "pain_rise_big" => true,
+        "attack_crush" | "attack_pseudocrush" => time < 24. * frame,
+        _ => false,
+    }
+}
+fn centipede_light(
+    origin: Vec3,
+    style: Option<&crate::particles::light_style::Style>,
+    visit_clock: f32,
+) -> crate::lighting::Light {
+    use crate::particles::light_style::End;
+    // The looping entity-style consumer uses cgame time, separate from the
+    // authored clip gate (cgame 0x30017e0b). A pain/rise cut must not rewind the style.
+    let rgba = style.map_or(vec4(1., 0.2, 0.2, 1.), |s| s.rgba(visit_clock, End::Wrap));
+    crate::lighting::Light::client(origin, rgba.truncate(), 250. * rgba.w)
+}
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Centipede>().unwrap();
+        let b = &o.saved.battle;
+        // Replace the controller's earlier weak-spot proxy with the emitted origin light.
+        out.clear();
+        if o.saved.phase != Phase::Fight { return; }
+        let clip = b.clip();
+        if centipede_light_active(clip, b.time, o.data.boss().frame(clip)) {
+            out.push(centipede_light(b.pose.translation, self.light_style.as_ref(), o.saved.clock));
+        }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         self.actors
             .get_mut("alice")
@@ -304,4 +336,25 @@ fn capture_hud(
             (6 - o.saved.battle.hits) as f32 / 6.,
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn centipede_origin_light_does_not_follow_the_weak_spot_or_flora_reveal() {
+    for clip in ["idle_yawn", "idle_snarl", "idle_base", "attack_spit"] {
+        assert!(!centipede_light_active(clip, 0., 0.05));
+    }
+    assert!(centipede_light_active("pain_front", 0., 0.05));
+    assert!(centipede_light_active("pain_rise_big", 0., 0.05));
+    assert!(centipede_light_active("attack_crush", 23. * 0.05, 0.05));
+    assert!(!centipede_light_active("attack_crush", 24. * 0.05, 0.05));
+}
+
+#[cfg(test)]
+#[test]
+fn centipede_style_wraps_on_the_visit_clock_not_at_a_clip_cut() {
+    let style = crate::particles::light_style::Style::from_indexed("az").unwrap();
+    assert_eq!(centipede_light(Vec3::Y, Some(&style), 0.075).color, Vec3::ONE);
+    assert!(centipede_light(Vec3::Y, Some(&style), 0.102).color.max_element() < 0.1);
+    assert_eq!(centipede_light(Vec3::Y, Some(&style), 0.075).position, Vec3::Y);
 }

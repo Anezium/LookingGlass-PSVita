@@ -193,6 +193,7 @@ impl Garden {
         let mut callbacks = Vec::new();
         for k in 0..7 {
             let s = self.saved.course.as_mut().unwrap();
+            s.rocks[k].quake.advance(dt);
             if !s.rocks[k].visible {
                 continue;
             }
@@ -207,6 +208,9 @@ impl Garden {
             );
             if !out.arrivals.is_empty() {
                 s.bounce = Some(s.age);
+            }
+            for at in &out.arrivals {
+                self.data.rocks[k].land_quake(&mut s.rocks[k], *at, p.feet);
             }
             for (_, damage, impulse) in out.hits {
                 s.damage = s.damage.max(damage);

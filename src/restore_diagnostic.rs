@@ -38,7 +38,7 @@ impl Probe {
             (error_before, framebuffer, viewport, status, glGetError())
         };
         crate::spike_log::play_line(crate::spike_log::Stream::Err, format_args!("[lg/load-diagnostic] reason={} stage={stage} framebuffer_binding={framebuffer} viewport={viewport:?} framebuffer_status={status:#x} gl_error_before={error_before:#x} gl_error_after={error_after:#x} scale_target={:?} render_scale={}",
-            self.reason, crate::render::vita_renderer::diagnostic_target(), crate::render::vita_renderer::config().render_scale));
+            self.reason, crate::render::vita_renderer::diagnostic_target(), crate::render::vita_renderer::effective_render_scale()));
     }
     pub fn finish(&self, map: &str, hud_submitted: bool) {
         self.gl("hud-queued");

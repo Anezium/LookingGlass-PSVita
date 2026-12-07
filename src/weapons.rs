@@ -14,6 +14,7 @@ mod ice;
 mod ice_jacks_art;
 pub mod ice_jacks_check;
 mod jacks;
+mod lights;
 pub mod mallet_jack_check;
 mod projectile;
 pub mod route_heavy;
@@ -28,6 +29,7 @@ use crate::{
     tan, texture,
 };
 use anyhow::{ensure, Context, Result};
+use crate::powerups::reaction::PainClip;
 use macroquad::{
     miniquad::{BlendFactor, BlendState, Equation, ShaderSource},
     prelude::*,
@@ -49,7 +51,14 @@ pub(crate) fn ice_primary(ctx: &CombatContext<'_>, origin: Vec3, aim: Vec3) -> O
 
 /// The enemy a fired card locks onto: Alice's 90-degree, 2,048-unit acquisition cone.
 pub(crate) fn acquire_target(ctx: &CombatContext<'_>, eye: Vec3, aim: Vec3) -> Option<usize> {
-    projectile::target(ctx, eye - Vec3::Z * 20., aim)
+    projectile::target(ctx, eye - Vec3::Z * crate::movement::EYE_HEIGHT, aim)
+}
+
+pub(crate) fn trace_candidate(ctx: &CombatContext<'_>, origin: Vec3, target: combat::Target) -> bool {
+    projectile::can_trace_target(ctx, origin, target)
+}
+pub(crate) fn enemy_candidate(target: &combat::Target) -> bool {
+    projectile::enemy_candidate(target)
 }
 
 pub const ACTION_CLIPS: [&str; 20] = [
@@ -126,6 +135,8 @@ pub struct Events {
     pub stops: usize,
     stop_times: Vec<f32>,
     pub blade_return: bool,
+    root_motion_local: Vec3,
+    pain_sound: Option<&'static str>,
 }
 #[derive(Debug)]
 struct Emission {
@@ -133,6 +144,7 @@ struct Emission {
     play: Playing,
     fire: bool,
     sound: bool,
+    charge_wall: bool,
     at: f32,
     pose: Vec<Transform>,
     anchors: Option<[Transform; 3]>,
@@ -152,6 +164,11 @@ fn weapon_loop_id(namespace: usize, id: u32) -> usize {
 }
 
 impl Events {
+    /// Authored local-space translation over this update's attack phase.
+    /// The caller rotates it with Alice's body yaw and sweeps her collision body.
+    pub fn blunderbuss_recoil_local(&self) -> Vec3 {
+        self.root_motion_local
+    }
     pub fn attach_contacts(&mut self, mut anchors: impl FnMut(&[Transform]) -> [Transform; 3]) {
         for e in &mut self.emissions {
             if !e.pose.is_empty() {
@@ -159,6 +176,48 @@ impl Events {
             }
         }
     }
+}
+/// A pain clip's length is combat timing and its pose is cosmetic. A missing,
+/// malformed or retimed clip is replaced by a clip of the authored length that
+/// poses no bone and moves no root, so Alice still loads, keeps her current
+/// pose, and pain lasts exactly as long.
+fn load_pain_clip(assets: &mut Assets, p: PainClip, bones: usize) -> Animation {
+    let path = format!("models/alice/{}.ska", p.model());
+    let loaded = assets.read(&path).and_then(|bytes| Animation::parse(&bytes, bones)).and_then(|clip| {
+        ensure!((clip.duration() - p.duration()).abs() < 1e-5,
+            "changed timing: {} s instead of {} s", clip.duration(), p.duration());
+        Ok(clip)
+    });
+    loaded.unwrap_or_else(|e| {
+        eprintln!("[lg/weapons] Alice pain animation {path} fallback to a timing-only clip: {e:#}");
+        timing_only_pain_clip(p)
+    })
+}
+
+fn timing_only_pain_clip(p: PainClip) -> Animation {
+    Animation {
+        frames: vec![crate::skeletal::Frame {
+            pose: Vec::new(),
+            delta: Vec3::ZERO,
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        }],
+        frame_time: p.duration(),
+        distance: 0.,
+    }
+}
+
+fn attack_root_delta(clip: &Animation, from: f32, to: f32) -> Vec3 {
+    let start = from / clip.frame_time;
+    let end = to / clip.frame_time;
+    let mut delta = Vec3::ZERO;
+    // The final SKA sample has no following segment and contributes no root delta.
+    for frame in start.floor() as usize..(end.ceil() as usize).min(clip.frames.len().saturating_sub(1)) {
+        let frame_start = frame as f32;
+        let fraction = (end.min(frame_start + 1.) - start.max(frame_start)).max(0.);
+        delta += clip.frames[frame].delta * fraction;
+    }
+    delta
 }
 impl Playing {
     pub fn frame(&self) -> f32 {
@@ -197,6 +256,7 @@ impl Playing {
 }
 pub struct Actions {
     clips: Arc<[Animation]>,
+    pain_clips: Arc<[Animation]>,
     pub playing: Option<Playing>,
     pub selected: usize,
     pub pose: Vec<Transform>,
@@ -348,7 +408,7 @@ impl Actions {
         Ok(())
     }
     pub(crate) fn restore_validated(&mut self, s: &Snapshot) {
-        let Self { clips: _, playing, selected, pose, start, variation, cooldowns,
+        let Self { clips: _, pain_clips: _, playing, selected, pose, start, variation, cooldowns,
             blade_clock, jack_clock, jacks_clock, return_pending, time_stopped: _, available: _ } = self;
         *playing = s.playing.clone();
         *selected = s.selected;
@@ -373,8 +433,10 @@ impl Actions {
             .iter()
             .map(|name| Animation::parse(&assets.read(&format!("models/alice/{name}.ska"))?, bones))
             .collect::<Result<_>>()?;
+        let pain_clips = PainClip::ALL.iter().map(|&p| load_pain_clip(assets, p, bones)).collect::<Vec<_>>();
         Ok(Self {
             clips: clips.into(),
+            pain_clips: pain_clips.into(),
             playing: None,
             selected: 0,
             pose: pose.to_vec(),
@@ -421,7 +483,9 @@ impl Actions {
     ) -> Events {
         use crate::weapon_rules::{canonical_mode, rule, Stage};
         let mut events = Events::default();
-        if input.selected == UNARMED {
+        if input.selected == UNARMED
+            && stats.as_deref().is_none_or(|s| s.pain.current.is_none())
+        {
             self.unarm(base);
             return events;
         }
@@ -432,7 +496,7 @@ impl Actions {
             self.reset(base);
             return events;
         }
-        if input.selected >= 10 || !input.aim.is_finite() {
+        if input.selected > UNARMED || !input.aim.is_finite() {
             return events;
         }
         let mut selected = input.selected;
@@ -440,6 +504,50 @@ impl Actions {
         // At most twenty stream ticks per second plus transitions; retain the
         // remaining time across boundaries rather than adding a render-frame gap.
         for _ in 0..128 {
+            // The authored attack states defer PAIN to ANIMDONE. It wins
+            // that transition over another attack or a queued weapon switch.
+            if let Some(stats) = stats.as_deref_mut() {
+                let ready = self.playing.as_ref().is_none_or(|p| p.time + 0.000001 >= p.duration);
+                if ready {
+                    if let Some(mut pain) = stats.pain.current {
+                        if self.selected == 7 && self.playing.as_ref().is_some_and(|p| {
+                            matches!(p.action, Action::Attack { .. }) && p.stage != Stage::End
+                        }) {
+                            events.stops += 1;
+                            events.stop_times.push(dt.min(1.) - remaining);
+                        }
+                        self.playing = None;
+                        let clip = self.pain_clips.get(pain.clip as usize).unwrap_or(&self.clips[0]);
+                        if pain.elapsed == 0. {
+                            stats.pain.begin();
+                            events.pain_sound = Some(pain.clip.sound());
+                        }
+                        let step = remaining.min((clip.duration() - pain.elapsed).max(0.));
+                        if pain.full_body {
+                            events.root_motion_local += attack_root_delta(clip, pain.elapsed, pain.elapsed + step);
+                        }
+                        pain.elapsed += step;
+                        let done = pain.elapsed + 0.000001 >= clip.duration();
+                        let sample = clip.sample(pain.elapsed, false);
+                        self.tick_cooldowns(step);
+                        remaining -= step;
+                        if done {
+                            stats.pain.current = None;
+                            if remaining > 0.000001 { continue; }
+                        } else {
+                            stats.pain.current = Some(pain);
+                        }
+                        self.pose.clone_from_slice(base);
+                        for (i, sample) in sample.into_iter().enumerate() {
+                            if pain.full_body || upper[i] {
+                                self.pose[i] = sample;
+                            }
+                        }
+                        events.blade_return = std::mem::take(&mut self.return_pending);
+                        return events;
+                    }
+                }
+            }
             if self
                 .playing
                 .as_ref()
@@ -468,6 +576,10 @@ impl Actions {
                 }
             }
             if self.playing.is_none() {
+                if selected == UNARMED {
+                    self.unarm(base);
+                    break;
+                }
                 if selected != self.selected {
                     let old = self.selected;
                     self.selected = selected;
@@ -535,7 +647,7 @@ impl Actions {
                 && self.selected == 7
                 && p.stage != Stage::End
                 && (input.click != Some(p.alternate())
-                    || stats.as_deref().is_some_and(|s| !s.god && s.will() < 0.4))
+                    || stats.as_deref().is_some_and(|s| !s.god && s.will() < if p.alternate() { 1. } else { 0.4 }))
                 && (p.stage == Stage::Sustain || !p.alternate())
             {
                 let alt = p.alternate();
@@ -550,14 +662,20 @@ impl Actions {
                 continue;
             }
             let p = self.playing.as_ref().unwrap();
+            if !attack && p.time == 0. {
+                events.emissions.push(Emission {
+                    weapon: self.selected, play: p.clone(), fire: false, sound: true,
+                    at: dt.min(1.) - remaining, charge_wall: false, pose: Vec::new(), anchors: None,
+                });
+            }
             let mut r = if attack {
                 rule(self.selected, p.alternate(), 0)
             } else {
                 crate::weapon_rules::Rule {
                     clip: 0,
-                    release: 0.25,
-                    debit: 0.25,
-                    sound: 0.20,
+                    release: 5. * p.frame_time,
+                    debit: 5. * p.frame_time,
+                    sound: 4. * p.frame_time,
                     cost: 0.,
                     cycle: 0.,
                 }
@@ -580,6 +698,9 @@ impl Actions {
                 }
             }
             let step = remaining.min(until.max(0.));
+            if attack && matches!((self.selected, p.clip), (8, 19) | (7, 16)) {
+                events.root_motion_local += attack_root_delta(&self.clips[p.clip], p.time, p.time + step);
+            }
             self.tick_cooldowns(step);
             remaining -= step;
             let p = self.playing.as_mut().unwrap();
@@ -592,7 +713,7 @@ impl Actions {
                     } else if self.selected == 9 {
                         s.watch().is_ok()
                     } else {
-                        r.cost == 0. || s.spend_will(r.cost)
+                        r.cost == 0. || (self.selected == 4 && p.alternate()) || s.spend_will(r.cost)
                     }
                 });
                 if !accepted {
@@ -621,6 +742,7 @@ impl Actions {
                 events.emissions.push(Emission {
                     weapon: self.selected,
                     play: p.clone(),
+                    charge_wall: paid_now,
                     at: dt.min(1.) - remaining,
                     anchors: None,
                     pose: if fire && attack {
@@ -674,7 +796,9 @@ impl Actions {
             if self.selected == 7 && attack {
                 p.aim = input.aim;
                 // A held middle state stays alive; its native effect owns pulses.
-                if p.stage == Stage::Sustain {
+                if p.stage == Stage::Sustain
+                    && stats.as_deref().is_none_or(|s| s.pain.current.is_none())
+                {
                     p.time %= p.duration;
                 }
             }
@@ -786,13 +910,15 @@ impl Actions {
     pub fn equipment(&self) -> (usize, f32) {
         let (weapon, scale) = match &self.playing {
             Some(p) if matches!(p.action, Action::Equip(_)) => {
-                let Action::Equip(old) = p.action else {
-                    unreachable!()
-                };
-                if p.frame() < 5. {
-                    (old, (1. - p.frame() / 5.).max(0.05))
-                } else {
-                    (self.selected, ((p.frame() - 5.) / 3.).clamp(0.05, 1.))
+                let Action::Equip(old) = p.action else { unreachable!() };
+                // changeweapon in alice.tik uses discrete server events,
+                // including a full authored frame with neither toy active.
+                let frame = ((p.time + 0.000001) / p.frame_time).floor() as usize;
+                match frame {
+                    0..=3 => (old, [0.75, 0.5, 0.25, 0.1][frame]),
+                    4 => (UNARMED, 0.),
+                    5..=7 => (self.selected, [0.1, 0.25, 0.7][frame - 5]),
+                    _ => (self.selected, 1.),
                 }
             }
             Some(p) if [4, 10].contains(&p.clip) && p.fired => (self.selected, 0.),
@@ -934,6 +1060,9 @@ fn surface_frame(s: &tan::Surface, frame_time: f32, time: f32, looping: bool) ->
 fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Transform,
     scale: f32, fullbright: bool, time: f32, looping: bool) {
     let model = &geometry.model;
+    // Retail grid path (DR-08): props and pickups are non-Sentient models, so one
+    // lump 16 light-grid sample at the model origin lights the whole model.
+    let grid = if fullbright { None } else { Some(crate::lighting::grid_sample(attachment.translation)) };
     for (i, (s, m)) in model.surfaces.iter().zip(meshes).enumerate() {
         let m = &mut **m;
         let (frame, a, b) = surface_frame(s, model.frame_time, time, looping);
@@ -962,22 +1091,16 @@ fn animate_meshes(geometry: &PropGeometry, meshes: &mut [Mesh], attachment: Tran
         }
         for (v, &uv) in m.vertices.iter_mut().zip(&s.uv) {
             v.uv = uv;
-            let light = if fullbright {
-                1.
+            // Retail per-vertex colour on the grid path (0x498db0); fullbright
+            // draws the identity byte.
+            let rgb = if fullbright {
+                [255; 3]
             } else {
-                0.65 + 0.35
-                    * v.normal
-                        .truncate()
-                        .normalize_or_zero()
-                        .dot(vec3(0.3, -0.5, 1.).normalize())
-                        .max(0.)
+                grid.unwrap_or(crate::lighting::fallback_grid()).shade(
+                    v.normal.truncate().normalize_or_zero(),
+                )
             };
-            v.color = [
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                255,
-            ];
+            v.color = [rgb[0], rgb[1], rgb[2], 255];
         }
     }
 }
@@ -1454,6 +1577,31 @@ fn append_swing(vertices: &mut Vec<Vertex>, trail: &[Trail], electric: bool) {
         }
     }
 }
+/// Projectile model, its TIKI, and that TIKI's `impactmarkshader` and `impactmarkradius`.
+/// Every stock projectile TIKI sets `impactmarkorientation random`.
+/// `projectile_marks_match_the_stock_tikis` reads the TIKIs and fails on any drift. The card
+/// variants (`prj_cardmirv`, `prj_carddrunk`) share the card's mark.
+///
+/// Only the card mark ships. The knife (`prj_knife`, `markShadow`, radius 8) and the croquet
+/// ball (`croquetball`, `markShadow`, radius 48) stay off until two open questions close:
+/// the colour default of the fgame `Decal` constructor (`0x1005e790`), which no TIKI
+/// overrides and which the port would otherwise assume white, and how retail fades a
+/// `GL_ZERO GL_ONE_MINUS_SRC_COLOR` mark, since that blend ignores the alpha byte the last
+/// second fades. Either a recovered default or one PC capture of a croquet ball impact
+/// settles it.
+const PROJECTILE_MARKS: [(usize, &str, &str, f32); 1] = [
+    (10, "w_playingcard", "card_impact_decal", 12.),
+];
+fn projectile_mark(model: usize) -> Option<(&'static str, f32)> {
+    PROJECTILE_MARKS.iter().find(|m| m.0 == model).map(|m| (m.2, m.3))
+}
+/// The `random` mark roll of the fgame `Decal` (`0x1005ea10`): `(rand & 0x7fff) / 32767 * 360`
+/// degrees. The port draws `rand` from one MSVC LCG step seeded by the impact count, so a
+/// replayed run marks the same way.
+fn random_mark_roll(impact: u32) -> f32 {
+    let r = (impact.wrapping_mul(214_013).wrapping_add(2_531_011) >> 16) & 0x7fff;
+    r as f32 / 32_767. * 360.
+}
 fn projectile_impact_sound(model: usize, flesh: bool) -> &'static str {
     match (model, flesh) {
         (0, true) => "sound/weapon/knife/knife_phit_flesh1.wav",
@@ -1519,6 +1667,7 @@ pub struct Visuals {
     pub world_ratio: Option<f32>,
     pub dice: crate::dice::State,
     dice_data: crate::dice::Data,
+    light_data: lights::Data,
     pub dice_count: u8,
     projectiles: Vec<Projectile>,
     sparks: Vec<Spark>,
@@ -1531,9 +1680,14 @@ pub struct Visuals {
     combat_aim: Vec3,
     pub shots: u64,
     pub impacts: u64,
-    pub hits: Vec<Hit>,
+    /// Typed contacts in production order (C3). `take_hits` flattens them for older callers.
+    pub hits: Vec<combat::Contact>,
+    /// World impacts that leave a retail mark (DR-19), bounded until the renderer drains them.
+    marks: Vec<crate::world_marks::Mark>,
     prop_geometry: Vec<Arc<PropGeometry>>,
     view_muzzle: Option<Vec3>,
+    selected_target: Option<usize>,
+    autoaim: [bool; 10],
 }
 pub(crate) struct VisualArt {
     heavy_art: heavy_art::Art,
@@ -1554,6 +1708,10 @@ const _: fn() = || {
     send::<Visuals>();
 };
 impl Visuals {
+    /// Hand the queued world marks to the renderer.
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        for mark in self.marks.drain(..) { crate::world_marks::queue(into, mark); }
+    }
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
     }
@@ -1684,6 +1842,7 @@ impl Visuals {
             dice: self.dice.clone(),
             dice_count: self.dice_count,
             projectiles: self.projectiles.clone(),
+            selected_target: self.selected_target,
             shots: self.shots,
             impacts: self.impacts,
         }
@@ -1704,6 +1863,7 @@ impl Visuals {
         self.blasts = s.blasts;
         self.dice_count = s.dice_count;
         self.projectiles = s.projectiles;
+        self.selected_target = s.selected_target;
         self.shots = s.shots;
         self.impacts = s.impacts;
     }
@@ -1762,7 +1922,15 @@ impl Visuals {
         let dice_data = crate::dice::Data::load(assets)?;
         let dice_art = crate::dice::Art::load(assets, &specs)?;
         let prop_geometry = props.iter().map(|p| Arc::clone(&p.geometry)).collect();
-        let sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        let mut sim = Self::with_assets(Arc::clone(&ice_data), Arc::clone(&bomb_data), dice_data, prop_geometry);
+        sim.light_data = lights::Data::load(assets).unwrap_or_else(|e| {
+            eprintln!("[lg/weapons] weapon lights fallback: {e:#}");
+            lights::Data::default()
+        });
+        for (i, (name, _)) in WEAPONS.iter().enumerate() {
+            let tiki = assets.read(&format!("models/w_{name}.tik"))?;
+            sim.autoaim[i] = crate::targeting::weapon_autoaim(&String::from_utf8_lossy(&tiki));
+        }
         let art = VisualArt {
             swipe_texture,
             _swipe_surface: swipe_surface,
@@ -1801,6 +1969,7 @@ impl Visuals {
             owner_velocity: Vec3::ZERO,
             dice: crate::dice::State::default(),
             dice_data,
+            light_data: Default::default(),
             dice_count: 1,
             projectiles: Vec::new(),
             sparks: Vec::new(),
@@ -1818,79 +1987,32 @@ impl Visuals {
             impacts: 0,
             spatial_sounds: Vec::new(),
             hits: Vec::new(),
+            marks: Vec::with_capacity(crate::world_marks::PENDING),
             prop_geometry,
             view_muzzle: None,
+            selected_target: None,
+            autoaim: [false; 10],
         }
     }
     pub(crate) fn fresh_runtime(self) -> Self {
         let Self {
-            ice_data, bomb_data, dice_data, prop_geometry,
+            ice_data, bomb_data, dice_data, light_data, prop_geometry,
             heavy: _, ice: _, jacks: _, ice_refund: _, ice_drain: _, owner_immersed: _,
             bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
             world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
             flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
-            combat_aim: _, shots: _, impacts: _, hits: _, view_muzzle: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, marks: _, view_muzzle: _,
+            selected_target: _, autoaim,
         } = self;
-        Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry)
+        let mut runtime = Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry);
+        runtime.autoaim = autoaim;
+        runtime.light_data = light_data;
+        runtime
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.jacks
-            .pieces
-            .iter()
-            .filter(|p| !p.silent)
-            .map(|p| crate::lighting::Light {
-                position: p.position,
-                color: if p.kind == jacks::Kind::Ball {
-                    vec3(1., 1., 0.)
-                } else {
-                    vec3(0.25, 0.125, 0.125)
-                },
-                radius: if p.kind == jacks::Kind::Ball {
-                    100.
-                } else {
-                    150.
-                },
-                only_models: false,
-                flare: false,
-            })
-            .chain(
-                self.projectiles
-                    .iter()
-                    .filter(|p| p.model == 11)
-                    .flat_map(|p| crate::lighting::croquet(p.position))
-                    .chain(
-                        self.bombs
-                            .bombs
-                            .iter()
-                            .filter(|b| b.age >= self.bomb_data.crank)
-                            .map(|b| crate::lighting::Light {
-                                position: self.bomb_data.tag(b, "tag_fuse").translation,
-                                color: vec3(1., 0.5, 0.),
-                                radius: if b.alternate
-                                    && b.age >= self.bomb_data.crank + self.bomb_data.open
-                                {
-                                    450.
-                                } else {
-                                    250.
-                                },
-                                only_models: false,
-                                flare: false,
-                            }),
-                    )
-                    .chain(
-                        self.blasts
-                            .iter()
-                            .filter(|b| b.kind == blast::Kind::Jack && (0.1..0.6).contains(&b.age))
-                            .map(|b| crate::lighting::Light {
-                                position: b.origin,
-                                color: vec3(1., 0.5, 0.) * (1. - (b.age - 0.1) / 0.5),
-                                radius: 300.,
-                                only_models: false,
-                                flare: false,
-                            }),
-                    ),
-            )
-            .chain(
+        let mut out = Vec::new();
+        self.light_data.append(self, &mut out);
+        out.extend(
                 self.heavy
                     .shots
                     .iter()
@@ -1909,15 +2031,8 @@ impl Visuals {
                         },
                         only_models: false,
                         flare: false,
-                    }),
-            )
-            .chain(self.heavy.charge.iter().map(|c| crate::lighting::Light {
-                position: c.pose.translation,
-                color: vec3(0.15, 0.15, 0.5),
-                radius: 200.,
-                only_models: false,
-                flare: false,
-            }))
+                        additive: p.kind == heavy::Kind::Spiral,
+                    })
             .chain(
                 self.heavy
                     .impacts
@@ -1928,10 +2043,11 @@ impl Visuals {
                         color: vec3(1., 1., 0.),
                         radius: 300.,
                         only_models: false,
-                        flare: false,
+                        flare: false, additive: false,
                     }),
             )
-            .collect()
+        );
+        out
     }
     pub fn clear(&mut self) {
         self.heavy = Default::default();
@@ -1944,6 +2060,8 @@ impl Visuals {
         self.spatial_sounds.clear();
         self.dice = crate::dice::State::default();
         self.hits.clear();
+        self.marks.clear();
+        self.selected_target = None;
         self.projectiles.clear();
         self.sparks.clear();
         self.trail.clear();
@@ -1982,24 +2100,37 @@ impl Visuals {
         context: &CombatContext<'_>,
         mut stats: Option<&mut crate::inventory::Stats>,
     ) -> Vec<&'static str> {
-        if dt <= 0. {
+        if !dt.is_finite() || dt <= 0. {
             return Vec::new();
         }
+        if let Some(stats) = stats.as_deref_mut() {
+            let (held, size) = actions.equipment();
+            stats.hold_weapon(if size > 0. { held } else { UNARMED });
+            self.dice.rage = stats.powers.rage > 0.;
+        }
         self.eye = eye;
+        if self.autoaim.get(actions.selected).copied().unwrap_or(false) {
+            let candidates = projectile::aim_candidates(
+                context, eye - Vec3::Z * crate::movement::EYE_HEIGHT, self.combat_aim,
+                projectile::AimOrder::Nearest,
+            );
+            self.selected_target = projectile::retain_selection(self.selected_target, &candidates);
+        }
         // Draw the Staff from the visible first-person muzzle while retaining
         // the body-space collision ray and its resolved hit point.
         self.view_muzzle = self.first_person.then(|| {
             self.prop_geometry[7].point(anchors[0], "tag_barrel", self.view_scale)
         });
         let mut sounds = Vec::new();
+        sounds.extend(events.pain_sound);
         if events.blade_return {
             sounds.push(WEAPON_REAPPEAR);
         }
+        let world_dt = dt * self.world_ratio.unwrap_or(if self.time_stopped { 0. } else { 1. });
+        let clocks = crate::powerups::WatchFrame::new(dt, world_dt);
         let dice_events = self.dice.advance_clocks(
             dt,
-            dt * self
-                .world_ratio
-                .unwrap_or(if self.time_stopped { 0. } else { 1. }),
+            world_dt,
             context,
             eye,
             &self.dice_data,
@@ -2009,7 +2140,7 @@ impl Visuals {
                 s.apply(crate::inventory::PickupKind::Will, dice_events.refund);
             }
         }
-        self.hits.extend(dice_events.hits);
+        self.hits.extend(dice_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         sounds.extend(dice_events.sounds);
         self.spatial_sounds.extend(dice_events.spatial_sounds);
         let mut cursor = 0.;
@@ -2021,9 +2152,9 @@ impl Visuals {
             .collect();
         timeline.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (at, emission) in timeline {
-            self.step((at - cursor).max(0.), context, stats.as_deref_mut());
+            self.step((at - cursor).max(0.), clocks.world_between(cursor, at), context, stats.as_deref_mut());
             if let Some(emission) = emission {
-                self.emit(&emission, anchors, eye, context, &mut sounds);
+                self.emit(&emission, anchors, eye, context, &mut sounds, stats.as_deref_mut());
             } else {
                 self.spatial_sounds.extend(self.heavy.release());
             }
@@ -2038,7 +2169,7 @@ impl Visuals {
         {
             self.heavy.charge = None;
         }
-        self.step((dt - cursor).max(0.), context, stats);
+        self.step((dt - cursor).max(0.), clocks.world_between(cursor, dt), context, stats);
         if let Some(p) = &actions.playing {
             let (weapon, size) = actions.equipment();
             let swipe = match (weapon, p.alternate()) {
@@ -2082,7 +2213,19 @@ impl Visuals {
         eye: Vec3,
         context: &CombatContext<'_>,
         sounds: &mut Vec<&'static str>,
+        stats: Option<&mut crate::inventory::Stats>,
     ) {
+        if matches!(emission.play.action, Action::Equip(_)) {
+            if emission.sound {
+                if emission.play.time == 0. {
+                    sounds.push("sound/character/alice/weapon_away.wav");
+                } else {
+                    self.selected_target = None;
+                    sounds.push("sound/character/alice/weapon_switch.wav");
+                }
+            }
+            return;
+        }
         let combat_anchors = emission.anchors.unwrap_or(self.combat_anchors);
         let weapon = emission.weapon;
         let p = &emission.play;
@@ -2106,7 +2249,6 @@ impl Visuals {
                     bomb::TOSS
                 } else {
                     match p.clip {
-                        0 => "sound/character/alice/weapon_switch.wav",
                         1 => "sound/weapon/knife/knife_swing1.wav",
                         2 => "sound/weapon/knife/knife_swing2.wav",
                         3 => "sound/weapon/knife/knife_swing3.wav",
@@ -2133,7 +2275,12 @@ impl Visuals {
         }
         if fire {
             self.shots += 1;
-            let direction = p.aim.normalize_or_zero();
+            let direction = self.autoaim.get(weapon).copied().unwrap_or(false)
+                .then(|| context.targets.iter().find(|t| Some(t.id) == self.selected_target))
+                .flatten().and_then(|t| {
+                    trace_candidate(context, eye, *t)
+                        .then(|| (t.center - combat_anchors[0].translation).try_normalize()).flatten()
+                }).unwrap_or_else(|| p.aim.normalize_or_zero());
             if weapon == 7 || weapon == 8 {
                 let raw = self.prop_geometry[weapon].point(combat_anchors[0], "tag_barrel", 1.);
                 let (origin, aimed) = launch_from_eye(
@@ -2168,9 +2315,7 @@ impl Visuals {
                     return;
                 }
                 if p.alternate() {
-                    if self.ice.place(context, eye, origin, aimed).is_none() {
-                        self.ice_refund += 10.;
-                    }
+                    self.ice.place_funded(context, eye, raw, direction, stats.filter(|_| emission.charge_wall));
                 } else {
                     self.ice.pulse(
                         Transform {
@@ -2181,7 +2326,7 @@ impl Visuals {
                     );
                     let (hit, sound) = self.ice.primary(context, origin, aimed);
                     if let Some(hit) = hit {
-                        self.hits.push(hit);
+                        self.hits.push(combat::Contact::from_alice(hit, combat::Inflictor::Projectile));
                         self.impacts += 1;
                     }
                     if let Some(sound) = sound {
@@ -2199,7 +2344,7 @@ impl Visuals {
                     self.first_person,
                     8.,
                 );
-                let target = projectile::target(context, eye - Vec3::Z * 20., direction);
+                let target = acquire_target(context, eye, direction);
                 self.jacks.launch(origin, aimed, target, p.alternate());
                 return;
             }
@@ -2224,9 +2369,12 @@ impl Visuals {
                     anchors[0].translation,
                     direction,
                     self.first_person,
-                    8.,
+                    16.,
                 );
-                self.dice.throw(self.dice_count, origin, aimed);
+                let target = acquire_target(context, eye, direction)
+                    .and_then(|id| context.targets.iter().find(|target| target.id == id))
+                    .map(|target| target.center);
+                self.dice.throw_at(self.dice_count, origin, aimed, target);
                 return;
             }
             if weapon == 1 || p.alternate() {
@@ -2234,10 +2382,6 @@ impl Visuals {
                 // Attachments can reach through a wall; trace from Alice before spawning a visual.
                 let (origin, aimed) =
                     launch_from_eye(world, eye, raw, direction, self.first_person, 8.);
-                // Converge on a visible enemy under the eye ray, not the wall behind it.
-                let aimed = combat::contact(context, eye, eye + direction * 2000., 0.)
-                    .and_then(|(_, f)| (eye + direction * 2000. * f - origin).try_normalize())
-                    .unwrap_or(aimed);
                 let kind = match weapon {
                     0 => projectile::Kind::Blade,
                     1 if p.alternate() => projectile::Kind::Carrier,
@@ -2245,7 +2389,7 @@ impl Visuals {
                     _ => projectile::Kind::Ball,
                 };
                 let target = (weapon == 1)
-                    .then(|| projectile::target(context, eye - Vec3::Z * 20., direction))
+                    .then(|| acquire_target(context, eye, direction))
                     .flatten();
                 let mut projectile =
                     Projectile::new(kind, origin, aimed, target, self.shots as u32);
@@ -2280,7 +2424,9 @@ impl Visuals {
                             }
                         }
                     }
-                    self.hits.extend(hits);
+                    self.hits.extend(hits.into_iter().map(|h| {
+                        combat::Contact::from_alice(h, combat::Inflictor::Body).at(origin, -direction)
+                    }));
                     self.burst(
                         origin + direction * 32.,
                         -direction,
@@ -2329,6 +2475,7 @@ impl Visuals {
     fn step(
         &mut self,
         dt: f32,
+        world_dt: f32,
         context: &CombatContext<'_>,
         stats: Option<&mut crate::inventory::Stats>,
     ) {
@@ -2360,30 +2507,31 @@ impl Visuals {
         let e = self
             .heavy
             .advance(dt, context, owner, pose, self.time_stopped, stats);
-        self.hits.extend(e.hits);
+        self.hits.extend(e.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Unknown)));
         self.spatial_sounds.extend(e.sounds);
         self.impacts += e.impacts;
         self.spatial_sounds.extend(
             self.ice.advance_clocks(
                 dt,
-                dt * self
-                    .world_ratio
-                    .unwrap_or(if self.time_stopped { 0. } else { 1. }),
+                world_dt,
                 &self.ice_data,
             ),
         );
         let je = self.jacks.advance(dt, context, owner, self.combat_aim);
-        self.hits.extend(je.hits);
+        self.hits.extend(je.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Projectile)));
         self.spatial_sounds.extend(je.sounds);
         for (position, normal) in je.impacts {
             self.burst(position, normal, SKYBLUE);
             self.impacts += 1;
         }
         let bomb_events = self.bombs.advance(dt, context, owner, &self.bomb_data);
-        self.hits.extend(bomb_events.hits);
+        self.hits.extend(bomb_events.hits.into_iter().map(|h| combat::Contact::from_alice(h, combat::Inflictor::Projectile)));
         self.spatial_sounds.extend(bomb_events.sounds);
         for blast in bomb_events.blasts {
-            self.hits.extend(blast.damage(context, owner, None));
+            let at = blast.origin;
+            self.hits.extend(blast.damage(context, owner, None).into_iter().map(|h| {
+                combat::Contact::from_alice(h, combat::Inflictor::Blast).at(at, Vec3::ZERO)
+            }));
             self.blasts.push(blast);
             self.impacts += 1;
         }
@@ -2421,14 +2569,14 @@ impl Visuals {
             .iter()
             .any(|p| p.kind == projectile::Kind::Carrier && p.age < 0.1)
         {
-            projectile::target(context, self.eye - Vec3::Z * 20., self.combat_aim)
+            acquire_target(context, self.eye, self.combat_aim)
         } else {
             None
         };
         let impacts = projectile::advance(
             &mut self.projectiles,
             dt,
-            self.time_stopped,
+            world_dt,
             context,
             target,
         );
@@ -2439,8 +2587,9 @@ impl Visuals {
             if impact.blast {
                 let blast =
                     blast::Blast::new(blast::Kind::Croquet, impact.position, self.impacts as u32);
-                self.hits
-                    .extend(blast.damage(context, owner, impact.hit.map(|h| h.id)));
+                self.hits.extend(blast.damage(context, owner, impact.hit.map(|h| h.id)).into_iter().map(|h| {
+                    combat::Contact::from_alice(h, combat::Inflictor::Blast).at(impact.position, impact.normal)
+                }));
                 self.blasts.push(blast);
             }
             if let Some(hit) = impact.hit {
@@ -2451,13 +2600,25 @@ impl Visuals {
                         self.impacts as u32,
                     ));
                 }
-                self.hits.push(hit);
+                self.hits.push(
+                    combat::Contact::from_alice(hit, combat::Inflictor::Projectile)
+                        .at(impact.position, impact.normal),
+                );
             }
             if !impact.blast || impact.hit.is_some() {
                 self.spatial_sounds.push((
                     projectile_impact_sound(impact.model, impact.hit.is_some()),
                     impact.position,
                 ));
+            }
+            // A world hit (no actor) leaves the projectile's retail impact mark.
+            if impact.hit.is_none() && !impact.blast {
+                if let Some((image, radius)) = projectile_mark(impact.model) {
+                    crate::world_marks::queue(&mut self.marks, crate::world_marks::Mark {
+                        point: impact.position, normal: impact.normal, radius, image,
+                        orientation: random_mark_roll(self.impacts as u32),
+                    });
+                }
             }
             self.burst(
                 impact.position,
@@ -3039,6 +3200,8 @@ pub struct ProjectileSave {
     #[serde(default = "one")]
     dice_count: u8,
     projectiles: Vec<Projectile>,
+    #[serde(default)]
+    selected_target: Option<usize>,
     shots: u64,
     impacts: u64,
 }
@@ -3233,6 +3396,7 @@ pub(crate) fn test_actions_with_bones(bones: usize) -> Actions {
         })
         .collect();
     Actions {
+        pain_clips: Vec::new().into(),
         clips: clips.into(),
         playing: None,
         selected: 0,
@@ -3251,6 +3415,39 @@ pub(crate) fn test_actions_with_bones(bones: usize) -> Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projectile_marks_match_the_stock_tikis() -> Result<()> {
+        // The roll covers [0, 360] and never repeats on consecutive impacts.
+        let rolls: Vec<f32> = (0..64).map(random_mark_roll).collect();
+        assert!(rolls.iter().all(|r| (0. ..=360.).contains(r)));
+        assert!(rolls.windows(2).all(|w| w[0] != w[1]));
+        assert_eq!(projectile_mark(10), Some(("card_impact_decal", 12.)));
+        assert_eq!(projectile_mark(5), None);
+        // `markShadow` marks stay off until the `Decal` colour and fade are known.
+        assert_eq!(projectile_mark(0), None, "knife");
+        assert_eq!(projectile_mark(11), None, "croquet ball");
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let field = |text: &str, key: &str| -> Option<String> {
+            text.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next()? == key).then(|| w.next().map(str::to_owned)).flatten()
+            })
+        };
+        for (_, tiki, shader, radius) in PROJECTILE_MARKS {
+            let text = String::from_utf8_lossy(&assets.read(&format!("models/{tiki}.tik"))?).into_owned();
+            assert_eq!(field(&text, "impactmarkshader").as_deref(), Some(shader), "{tiki}");
+            assert_eq!(field(&text, "impactmarkradius").and_then(|r| r.parse::<f32>().ok()), Some(radius), "{tiki}");
+            assert_eq!(field(&text, "impactmarkorientation").as_deref(), Some("random"), "{tiki}");
+            assert!(crate::world_marks::IMAGES.contains(&shader), "{shader} has no mark art slot");
+        }
+        for tiki in ["prj_cardmirv", "prj_carddrunk", "croquetball-toss"] {
+            let text = String::from_utf8_lossy(&assets.read(&format!("models/{tiki}.tik"))?).into_owned();
+            let shader = field(&text, "impactmarkshader").unwrap();
+            assert!(crate::world_marks::IMAGES.contains(&shader.as_str()), "{tiki}");
+        }
+        Ok(())
+    }
     fn funded(
         a: &mut Actions,
         s: &mut crate::inventory::Stats,
@@ -3411,6 +3608,185 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(s.will(), 92.);
     }
+    /// Drive one full-body front pain from a 23-point hit and return the tick
+    /// on which it releases movement, with the root motion it applied.
+    fn pain_release(pain_clips: Vec<Animation>) -> (usize, Vec3) {
+        let mut a = test_actions_with_bones(2);
+        a.pain_clips = pain_clips.into();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        stats.damage(23.);
+        let mut root = Vec3::ZERO;
+        for tick in 0..600 {
+            let e = funded(&mut a, &mut stats, 1. / 120., 0, None);
+            root += e.root_motion_local;
+            a.finish_frame();
+            if tick > 0 && stats.pain.current.is_none() {
+                return (tick, root);
+            }
+        }
+        panic!("pain never ended");
+    }
+
+    #[test]
+    fn bad_pain_clips_keep_the_authored_pain_length() -> Result<()> {
+        let (mut assets, root) = crate::particles::model_lights::fixture_assets("pain", &[
+            ("models/alice/pain_front.ska", b"SKAN\x03\0\0\0truncated"),
+        ])?;
+        let fallback: Vec<_> = PainClip::ALL.iter().map(|&p| load_pain_clip(&mut assets, p, 2)).collect();
+        std::fs::remove_dir_all(root)?;
+        for (clip, p) in fallback.iter().zip(PainClip::ALL) {
+            assert_eq!(clip.duration().to_bits(), p.duration().to_bits());
+            assert!(clip.sample(p.duration() * 0.5, false).is_empty());
+            assert_eq!(attack_root_delta(clip, 0., p.duration()), Vec3::ZERO);
+        }
+        // Against authored clips of the same lengths, pain releases on the same tick.
+        let authored = PainClip::ALL.iter().map(|p| {
+            let frames = (p.duration() / 0.05).round() as usize;
+            Animation {
+                frames: (0..frames).map(|_| crate::skeletal::Frame {
+                    pose: vec![Transform { translation: Vec3::Y, rotation: Quat::IDENTITY }; 2],
+                    delta: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ONE,
+                }).collect(),
+                frame_time: 0.05,
+                distance: 0.,
+            }
+        }).collect();
+        let (authored_tick, _) = pain_release(authored);
+        let (fallback_tick, fallback_root) = pain_release(fallback);
+        assert_eq!(fallback_tick, authored_tick);
+        assert_eq!(fallback_root, Vec3::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn retail_pain_clips_load_without_fallback() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        for p in PainClip::ALL {
+            // Version-3 SKAN stores its bone count at byte 80.
+            let bytes = assets.read(&format!("models/alice/{}.ska", p.model()))?;
+            let bones = u32::from_le_bytes(bytes[80..84].try_into()?) as usize;
+            let clip = load_pain_clip(&mut assets, p, bones);
+            assert!(clip.frames.len() > 1 && !clip.frames[0].pose.is_empty(), "{p:?}");
+            assert!((clip.duration() - p.duration()).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pain_interrupts_at_attack_exit_before_a_held_repeat_and_resumes_after_pose() {
+        let mut a = test_actions();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        funded(&mut a, &mut stats, 0.10, 0, Some(false));
+        stats.damage(23.);
+        let first = funded(&mut a, &mut stats, 0.30, 0, Some(false));
+        assert_eq!(shots(&first), 1);
+        assert!(first.pain_sound.is_none());
+        let next = funded(&mut a, &mut stats, 0.70, 0, Some(false));
+        assert_eq!(shots(&next), 0);
+        assert!(next.pain_sound.is_some());
+        assert!(stats.pain_locks_movement());
+        let restored: crate::inventory::Stats = serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
+        restored.validate_save().unwrap();
+        assert!(restored.pain_locks_movement());
+        assert_eq!(shots(&funded(&mut a, &mut stats, 0.85, 0, Some(false))), 1);
+    }
+
+    /// REVIEW-W2 P2-4: a hostile hit on grip or cinematic entry, then a save
+    /// and reload during the hold, must never leave Alice in a movement lock.
+    #[test]
+    fn grip_or_script_hold_cannot_leave_a_saved_pain_movement_lock() {
+        fn reload(s: &crate::inventory::Stats) -> crate::inventory::Stats {
+            let restored: crate::inventory::Stats =
+                serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap();
+            restored.validate_save().unwrap();
+            restored
+        }
+        // What `Character::update_funded` does on every held frame.
+        fn hold(a: &mut Actions, s: &mut crate::inventory::Stats) {
+            let base = a.pose.clone();
+            a.reset(&base);
+            s.pain.release_for_hold();
+        }
+        let mut a = test_actions();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        stats.damage(30.);
+        funded(&mut a, &mut stats, 0.10, 0, None);
+        assert!(stats.pain_locks_movement(), "full-body pain is playing at grip entry");
+        hold(&mut a, &mut stats);
+        let mut stats = reload(&stats);
+        assert!(!stats.pain_locks_movement());
+        assert!(stats.pain.current.is_none());
+        // The reaction cooldown survives the hold: no second pain at once.
+        stats.damage(30.);
+        assert!(stats.pain.current.is_none());
+        // A hit during the hold after the cooldown waits for the action layer.
+        stats.pain.tick(2.5);
+        stats.damage(30.);
+        hold(&mut a, &mut stats);
+        let mut stats = reload(&stats);
+        let pending = stats.pain.current.expect("pain requested during the hold");
+        assert_eq!(pending.elapsed, 0.);
+        assert!(!stats.pain_locks_movement());
+        // The hold ends: the pain plays once and releases within its clip.
+        let mut frames = 0;
+        while stats.pain.current.is_some() {
+            funded(&mut a, &mut stats, 0.10, 0, None);
+            frames += 1;
+            assert!(frames <= 30, "pain must end within its clip");
+        }
+        assert!(!stats.pain_locks_movement());
+    }
+
+    #[test]
+    fn switch_uses_exact_tiki_frames_and_restores_the_empty_hand_frame() {
+        let mut a = test_actions();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        let mut age = 0.;
+        let mut scheduled = Vec::new();
+        for (frame, (slot, scale)) in [
+            (0, 0.75), (0, 0.5), (0, 0.25), (0, 0.1), (UNARMED, 0.),
+            (7, 0.1), (7, 0.25), (7, 0.7), (7, 1.),
+        ].into_iter().enumerate() {
+            let dt = if frame == 0 { 0.001 } else { 0.05 };
+            let e = funded(&mut a, &mut stats, dt, 7, None);
+            scheduled.extend(e.emissions.into_iter().filter(|e| e.sound).map(|e| age + e.at));
+            age += dt;
+            assert_eq!(a.equipment(), (slot, scale));
+            if frame == 4 {
+                let snap = a.snapshot();
+                a = test_actions();
+                a.restore(&snap).unwrap();
+                assert_eq!(a.equipment(), (UNARMED, 0.));
+            }
+        }
+        assert_eq!(scheduled.len(), 2);
+        assert!(scheduled[0].abs() < 1e-6 && (scheduled[1] - 0.2).abs() < 1e-6);
+        assert!(!a.ready_to_attack(7));
+        funded(&mut a, &mut stats, 0.05, 7, None);
+        a.finish_frame();
+        assert!(a.ready_to_attack(7));
+    }
+
+    #[test]
+    fn all_toys_share_the_authored_activation_and_input_gate() {
+        for selected in 0..10 {
+            let mut a = test_actions();
+            a.selected = (selected + 1) % 10;
+            let mut stats = crate::inventory::Stats::weapon_preview();
+            // The held input cannot make the unholstered toy actionable early.
+            funded(&mut a, &mut stats, 0.201, selected, Some(false));
+            assert_eq!(a.equipment(), (UNARMED, 0.));
+            funded(&mut a, &mut stats, 0.05, selected, Some(false));
+            assert_eq!(a.equipment(), (selected, 0.1));
+            let Action::Equip(_) = a.playing.as_ref().unwrap().action else { panic!("premature attack") };
+            funded(&mut a, &mut stats, 0.19, selected, Some(false));
+            assert!(!a.ready_to_attack(selected));
+            funded(&mut a, &mut stats, 0.04, selected, Some(false));
+            assert!(matches!(a.playing.as_ref().unwrap().action, Action::Attack { .. }));
+        }
+    }
+
     #[test]
     fn switching_queues_behind_committed_animation_and_does_not_rebill() {
         let mut a = test_actions();
@@ -3556,6 +3932,42 @@ mod tests {
         assert!(a.cooldowns[0] > 0.);
     }
     #[test]
+    fn blunderbuss_and_staff_report_root_motion_over_the_authored_frames() {
+        for alternate in [false, true] {
+            let mut a = test_actions();
+            a.selected = 8;
+            a.available[8] = true;
+            let clip = &mut Arc::get_mut(&mut a.clips).unwrap()[19];
+            clip.frames[0].delta = Vec3::X;
+            clip.frames[16].delta = vec3(-32.172_935, -11.666_984, 0.);
+            clip.frames.last_mut().unwrap().delta = Vec3::ONE * 1000.;
+            let mut s = crate::inventory::Stats::weapon_preview();
+            let mut delta_total = Vec3::ZERO;
+            for frame in 0..450 {
+                let events = funded(&mut a, &mut s, 1. / 120., 8, (frame == 0).then_some(alternate));
+                let delta = events.blunderbuss_recoil_local();
+                if frame == 0 {
+                    assert!(delta.x > 0.);
+                }
+                assert!(delta.length() < 6.);
+                delta_total += delta;
+                a.finish_frame();
+            }
+            assert!(delta_total.distance(vec3(-31.172_935, -11.666_984, 0.)) < 0.0001);
+            assert_eq!(s.will(), 1.);
+        }
+        let mut a = test_actions();
+        a.selected = 7;
+        let clip = &mut Arc::get_mut(&mut a.clips).unwrap()[16];
+        clip.frames[2].delta = vec3(14.117_442, 2.795_919, 0.);
+        let mut s = crate::inventory::Stats::weapon_preview();
+        let early = funded(&mut a, &mut s, 0.05, 7, Some(true));
+        assert_eq!(early.blunderbuss_recoil_local(), Vec3::ZERO);
+        let moving = funded(&mut a, &mut s, 0.25, 7, Some(true));
+        assert!(moving.blunderbuss_recoil_local().distance(vec3(14.117_442, 2.795_919, 0.)) < 1e-5);
+    }
+
+    #[test]
     fn all_toy_rules_have_single_commits_including_delayed_buss_and_channels() {
         for toy in 0..10 {
             for alt in [false, true] {
@@ -3576,7 +3988,8 @@ mod tests {
                     a.finish_frame();
                 }
                 assert_eq!(count, 1, "toy={toy} alt={alt}");
-                assert!((s.will() - (100. - r.cost)).abs() < 0.001, "toy={toy}");
+                let paid = if toy == 4 && alt { 0. } else { r.cost };
+                assert!((s.will() - (100. - paid)).abs() < 0.001, "toy={toy}");
                 if toy == 7 {
                     assert_eq!(funded(&mut a, &mut s, 0.01, toy, None).stops, 1);
                     assert_eq!(funded(&mut a, &mut s, 0.01, toy, None).stops, 0);

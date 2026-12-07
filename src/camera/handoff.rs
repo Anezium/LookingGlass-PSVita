@@ -52,6 +52,10 @@ fn clear_return(world: &World, from: Camera, to: Camera) -> bool {
 
 #[derive(Default)]
 pub struct Handoff {
+    /// C4 scene state. Reset with the handoff on every map change.
+    pub(crate) scene: super::scene::Scene,
+    /// Retail level earthquake globals, reset with the map like the scene.
+    pub(crate) quakes: super::quake::Quakes,
     last: Option<(Camera, Color)>,
     returning: Option<Return>,
     overlay: Color,

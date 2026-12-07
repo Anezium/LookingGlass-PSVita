@@ -168,7 +168,6 @@ impl Imp {
         self.recoil.hit(hit.knockback, 100.);
         self.memory = 3.;
         self.last_seen = self.feet - hit.knockback.normalize_or_zero() * 100.;
-        self.pain = (self.pain + hit.damage).min(35.);
         if self.health == 0. {
             self.variant = (self.random() >> 16) as usize % 2;
             self.frozen = hit.kind.means() == DamageKind::Ice;
@@ -197,8 +196,7 @@ impl Imp {
                 ][self.variant],
             );
         }
-        if self.pain >= 25. && self.phase != Phase::Pain {
-            self.pain = 0.;
+        if self.phase != Phase::Pain && crate::combat::pain::roll(&mut self.random, hit.damage, 25.) {
             self.variant = (self.random() >> 16) as usize % 2;
             self.set(Phase::Pain);
             return Some(
@@ -476,5 +474,24 @@ impl Imp {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pain_parity {
+    use super::*;
+
+    #[test]
+    fn chip_hits_can_miss_without_bank_and_threshold_hit_staggers() {
+        let mut imp = Imp::new(Vec3::ZERO, 0., 1., 57, true);
+        let mut hit = Hit {
+            id: 1, damage: 4., kind: DamageKind::Other, knockback: Vec3::ZERO,
+        };
+        imp.hit(hit);
+        imp.hit(hit);
+        assert_eq!(imp.phase, Phase::Idle);
+        hit.damage = 25.;
+        assert!(imp.hit(hit).is_some());
+        assert_eq!(imp.phase, Phase::Pain);
     }
 }

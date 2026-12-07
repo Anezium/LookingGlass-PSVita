@@ -48,7 +48,7 @@ fn arena_camp(world: &World, origin: Vec3, axis: Vec2) -> Result<Vec3> {
         .or_else(|| floor(origin))
         .context("No broad fighting platform near essence")
 }
-fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump: bool) -> Vec2 {
+fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump: bool, run: bool) -> Vec2 {
     let q = owner(&r.interactions);
     let normal = vec2(-axis.y, axis.x);
     let choices = [
@@ -80,6 +80,7 @@ fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump:
                     Controls {
                         wish,
                         jump: jump && tick == 0,
+                        run,
                         ..Default::default()
                     },
                 );
@@ -128,7 +129,133 @@ fn dodge(r: &crate::route::Route, camp: Vec3, axis: Vec2, preferred: Vec2, jump:
         .unwrap()
         .0
 }
+/// A live hit can leave Alice between the planner's 24-tick input cells.
+fn recover_second_footing(world: &World, start: &Player, safe: Vec3, goal: Vec3)
+    -> Option<Vec<Controls>>
+{
+    let toward = |point: Vec3| (point - start.feet).truncate().normalize_or_zero();
+    let mut headings = vec![Vec2::ZERO, toward(safe), toward(goal),
+        -start.velocity.truncate().normalize_or_zero()];
+    headings.extend((0..8).map(|i| {
+        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+        vec2(angle.cos(), angle.sin())
+    }));
+    let mut candidates = Vec::new();
+    for &first in &headings {
+        let mut initial = start.clone();
+        let initial_input = Controls { wish: first, ..Default::default() };
+        for _ in 0..12 {
+            initial.tick(world, initial_input);
+            if initial.feet.z < 825. { break; }
+        }
+        if initial.feet.z < 825. { continue; }
+        if initial.grounded {
+            candidates.push((initial, vec![initial_input; 12]));
+            continue;
+        }
+        for &next in &headings {
+            let input = Controls { wish: next, ..Default::default() };
+            let mut p = initial.clone();
+            for n in 1..=144 {
+                p.tick(world, input);
+                if p.feet.z < 825. { break; }
+                if p.grounded {
+                    let mut recovery = vec![initial_input; 12];
+                    recovery.extend(std::iter::repeat_n(input, n));
+                    candidates.push((p, recovery));
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|(a, _), (b, _)| a.feet.distance_squared(safe)
+        .total_cmp(&b.feet.distance_squared(safe)));
+    // Try spatially distinct landings. Multiple input prefixes can produce an
+    // identical landing while a live knockback owns control.
+    let mut checked = Vec::<Vec3>::new();
+    for (p, inputs) in candidates {
+        if checked.iter().any(|at| p.feet.distance_squared(*at) < 16.) { continue; }
+        checked.push(p.feet);
+        if crate::route::Route::plan(world, &p, goal, 40.).is_ok() { return Some(inputs); }
+        if checked.len() == 12 { break; }
+    }
+    None
+}
+
+/// The outer circuit has landings narrower than one 24-tick planner action.
+/// Check the live displacement on every tick so a projectile cannot turn the
+/// remainder of a planned jump into 23 more ticks of input toward the drop.
+fn navigate_second(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
+    let feet = r.player.feet;
+    // From the southwest shelf, land on the broad southern pedestal
+    // before taking the eastward jump under fire.
+    if feet.x < -220. && feet.y < 4080. && goal.x > 500. && goal.y > 4400.
+    {
+        let high = vec3(-132., 3796., 996.);
+        let low = high - Vec3::Z * 140.;
+        let floor = r.world.body_trace(high, low);
+        ensure!(!floor.start_solid && floor.fraction < 1. && floor.normal.z > 0.65,
+            "Southern staging pedestal has no standing support");
+        navigate_second_leg(r, high.lerp(low, floor.fraction))
+            .context("Southern staging pedestal")?;
+    }
+    navigate_second_leg(r, goal)
+}
+
+fn navigate_second_leg(r: &mut crate::route::Route, goal: Vec3) -> Result<()> {
+    let mut last_ground = r.player.grounded.then_some(r.player.feet);
+    for _ in 0..18 {
+        if owner(&r.interactions).saved.phase != Phase::Queen2 {
+            return Ok(());
+        }
+        let path = crate::route::Route::plan(&r.world, &r.player, goal, 22.)
+            .map(|path| (path, 22.))
+            .or_else(|_| crate::route::Route::plan(&r.world, &r.player, goal, 40.).map(|path| (path, 40.)));
+        if let Ok((path, tolerance)) = path {
+            'plan: for (input, _) in path {
+                for tick in 0..24 {
+                    let input = Controls { jump: input.jump && tick == 0, ..input };
+                    let mut expected = r.player.clone();
+                    expected.tick(&r.world, input);
+                    r.tick(input)?;
+                    if owner(&r.interactions).saved.phase != Phase::Queen2 {
+                        return Ok(());
+                    }
+                    if r.player.grounded { last_ground = Some(r.player.feet); }
+                    if expected.feet.distance(r.player.feet) > 3.
+                        || expected.velocity.distance(r.player.velocity) > 45.
+                    {
+                        println!("  Outer circuit replans at {:?}, last footing {last_ground:?}", r.player.feet);
+                        break 'plan;
+                    }
+                }
+            }
+            if r.player.grounded && r.player.feet.distance(goal) < tolerance {
+                return Ok(());
+            }
+        } else {
+            let safe = last_ground.unwrap_or(goal);
+            let Some(recovery) = recover_second_footing(&r.world, &r.player, safe, goal) else {
+                break;
+            };
+            for input in recovery {
+                let mut expected = r.player.clone();
+                expected.tick(&r.world, input);
+                r.tick(input)?;
+                if owner(&r.interactions).saved.phase != Phase::Queen2 { return Ok(()); }
+                if r.player.grounded { last_ground = Some(r.player.feet); }
+                if expected.feet.distance(r.player.feet) > 3.
+                    || expected.velocity.distance(r.player.velocity) > 45.
+                {
+                    break;
+                }
+            }
+        }
+    }
+    anyhow::bail!("No supported route to {goal:?} from {:?}, last footing {last_ground:?}", r.player.feet)
+}
 fn fight_route(a: &mut Assets, second: bool, skip: bool) -> Result<()> {
+    let mut failures = Vec::new();
     for difficulty in [
         crate::powerups::Difficulty::Normal,
         crate::powerups::Difficulty::Hard,
@@ -141,8 +268,11 @@ fn fight_route(a: &mut Assets, second: bool, skip: bool) -> Result<()> {
             difficulty,
         )?;
         r.skip_cinematics = skip;
-        drive_inner(&mut r,second)?;
+        if let Err(error) = drive_inner(&mut r, second) {
+            failures.push(format!("{} (skip={skip}, staged={second}): {error:#}", difficulty.name()));
+        }
     }
+    ensure!(failures.is_empty(), "Queen route failures: {}", failures.join(" | "));
     Ok(())
 }
 pub(super) fn check(a: &mut Assets) -> Result<()> {
@@ -668,7 +798,14 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
                     ..Default::default()
                 };
                 set_camera(&cam);
-                crate::lighting::select(q.lights(), camera.eye, &world);
+                let headless = q.lights();
+                let mut with_art = headless.clone();
+                art.effect_lights(&q, &mut with_art);
+                ensure!(headless == with_art, "Queen light publication diverged with art in {name}");
+                if name == "queen2-hatter" {
+                    ensure!(!headless.is_empty(), "Queen parity fixture published no lights");
+                }
+                crate::lighting::select(with_art, camera.eye, &world);
                 crate::render_fx::begin_view(&cam, time, &scene.atmosphere, false);
                 scene.draw(camera.eye, time, false, false, &q.transforms());
                 art.draw(&q, &scene.atmosphere, camera.eye, false);
@@ -721,12 +858,17 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             q.prepare_player(&mut r.stats, &mut r.player);
             println!("STAGED second-arena combat diagnostic");
         }
-        for _ in 0..if second { 0 } else { 1200 } {
+        let entry = r.player.feet;
+        // Walk from the spawn to the authored trigger at the throne-room door.
+        // Leave time for the initial drop and acceleration at the slower walk.
+        let entry_budget = ((-800. - entry.y).abs() / (64. * FIXED_DT)).ceil() as usize + 120;
+        for _ in 0..if second { 0 } else { entry_budget } {
             r.tick(Controls {
                 wish: Vec2::Y,
                 ..Default::default()
             })?;
-            if owner(&r.interactions).saved.phase == Phase::Queen1 {
+            if owner(&r.interactions).saved.phase != Phase::Corridor {
+                println!("Queen corridor contact from {entry:?} at {:?}, tick {}", r.player.feet, r.ticks);
                 break;
             }
         }
@@ -737,8 +879,12 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             "Actual corridor contact failed at {:?}",
             r.player.feet
         );
-        let mut corner = 0;
         let mut before_phase = Phase::Queen1;
+        let queen1_camp = vec3(0., -790., 0.);
+        let mut queen1_wish = Vec2::ZERO;
+        let mut east = true;
+        let mut reached_rear = false;
+        let retail = r.player.uses_retail_motion();
         for step in 0..120000 {
             ensure!(
                 r.ticks < 240000,
@@ -761,7 +907,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 );
                 break;
             }
-            if phase == Phase::Queen1
+            if !retail && phase == Phase::Queen1
                 && q.saved.essence_wait == 0.
                 && (r.stats.sanity() < 65. || r.stats.will() < 25.)
             {
@@ -789,7 +935,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                     r.stats.will(),
                     owner(&r.interactions).saved.queen1
                 );
-                corner = 0;
+                east = true;
                 continue;
             }
             if phase != before_phase {
@@ -800,7 +946,6 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                     r.stats.sanity()
                 );
                 before_phase = phase;
-                corner = 0;
                 if phase == Phase::Queen2 {
                     std::fs::write(
                         format!(
@@ -815,7 +960,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             if phase == Phase::Queen2 {
                 r.aim_at = Some(BASE + 1);
                 r.heavy_weapon = Some(7);
-                corner = owner(&r.interactions).saved.essence as usize;
+                let corner = owner(&r.interactions).saved.essence as usize;
                 let goals = [
                     vec3(-120., 3784., 984.),
                     vec3(960., 4896., 992.),
@@ -834,7 +979,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                     owner(&r.interactions).saved.queen2,
                     r.stats.sanity()
                 );
-                r.navigate_until_scene(goal)
+                navigate_second(r, goal)
                     .context("Second-arena platform traversal")?;
                 if owner(&r.interactions).saved.phase != Phase::Queen2 {
                     continue;
@@ -863,7 +1008,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                             ((goal.truncate() - r.player.feet.truncate()) / 30.
                                 - r.player.velocity.truncate() / 320.)
                                 .clamp_length_max(1.),
-                            jump,
+                            jump, false,
                         );
                         r.tick(Controls {
                             jump,
@@ -885,7 +1030,7 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                         ((goal.truncate() - r.player.feet.truncate()) / 30.
                             - r.player.velocity.truncate() / 320.)
                             .clamp_length_max(1.),
-                        false,
+                        false, false,
                     );
                     r.tick(Controls {
                         wish,
@@ -898,40 +1043,49 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 // The western station has a narrow, exposed firing ledge. Take
                 // its essence and keep circling instead of trading homing volleys
                 // there; the southern platform provides room to finish the fight.
-                if corner % 4 == 3 {
+                let exposed_east = corner % 4 == 1
+                    && difficulty == crate::powerups::Difficulty::Hard && !r.skip_cinematics;
+                // With enough charge for the final shots, crossing another
+                // exposed bridge adds risk without buying another volley.
+                let can_finish = owner(&r.interactions).saved.queen2 - 995.
+                    <= r.stats.will() * 12.5 * difficulty.outgoing();
+                if (corner % 4 == 3 || exposed_east) && (retail || !can_finish) {
                     continue;
                 }
                 let axis = if corner % 2 == 0 { Vec2::X } else { Vec2::Y };
                 let camp = arena_camp(&r.world, origin, axis)?;
                 println!("  Fighting platform {camp:?}");
-                r.navigate_until_scene(camp)
+                navigate_second(r, camp)
                     .context("Leave essence pedestal for arena platform")?;
                 if owner(&r.interactions).saved.phase != Phase::Queen2 {
                     continue;
                 }
+                let width = if retail { 75. } else { 35. };
                 let mut strafe = 1.;
                 let mut wish = Vec2::ZERO;
+                let mut run = false;
                 for tick in 0..1800 {
                     if owner(&r.interactions).saved.phase != Phase::Queen2 {
                         break;
                     }
                     let from = r.player.feet.truncate() - camp.truncate();
-                    if from.dot(axis) * strafe > 35. {
+                    if from.dot(axis) * strafe > width {
                         strafe = -strafe;
                     }
                     let radial = from - axis * from.dot(axis);
                     if tick % 12 == 0 {
+                        run = retail && owner(&r.interactions).saved.projectiles.iter().any(|shot| shot.end.is_none());
                         wish = dodge(
                             &r,
                             camp,
                             axis,
                             (axis * strafe - radial / 40.).clamp_length_max(1.),
-                            false,
+                            false, run,
                         );
                     }
                     r.tick(Controls {
                         wish,
-                        run: false,
+                        run,
                         ..Default::default()
                     })
                     .with_context(|| {
@@ -943,21 +1097,22 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                             owner(&r.interactions).saved.body.translation
                         )
                     })?;
-                    // Refill once a volley clears, unless the remaining Staff
-                    // charge can finish the body. Crossing a bridge at low health
-                    // is riskier than landing those last few hits from the camp.
+                    // Leave for the next live essence station before the camp
+                    // runs dry, unless the remaining Staff charge can finish.
                     let can_finish = owner(&r.interactions).saved.queen2 - 995.
                         <= r.stats.will() * 12.5 * difficulty.outgoing();
-                    if tick > 180
-                        && !can_finish
+                    let q = owner(&r.interactions);
+                    // On Hard the compatibility strafe can weather a volley
+                    // on this platform. Wait for its last projectile to clear
+                    // before committing the slower crossing.
+                    let can_leave = if !retail && difficulty == crate::powerups::Difficulty::Hard {
+                        q.saved.projectiles.is_empty() && q.saved.attack == battle::Attack::Idle
+                            && q.saved.part_attack.iter().all(Option::is_none)
+                    } else {
+                        q.saved.essence as usize != corner
+                    };
+                    if tick > 180 && !can_finish && can_leave
                         && (r.stats.will() < 10. || r.stats.sanity() < 65.)
-                        && owner(&r.interactions).saved.projectiles.is_empty()
-                        && owner(&r.interactions).saved.attack == battle::Attack::Idle
-                        && owner(&r.interactions)
-                            .saved
-                            .part_attack
-                            .iter()
-                            .all(Option::is_none)
                     {
                         break;
                     }
@@ -971,39 +1126,29 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
                 );
                 continue;
             }
-            let goals = if phase == Phase::Queen1 {
-                vec![
-                    vec2(-160., -850.),
-                    vec2(160., -850.),
-                    vec2(160., -600.),
-                    vec2(-160., -600.),
-                ]
-            } else {
-                vec![
-                    vec2(-1048., 4832.),
-                    vec2(-1040., 5400.),
-                    vec2(-16., 5768.),
-                    vec2(850., 5480.),
-                    vec2(960., 4896.),
-                    vec2(800., 4070.),
-                    vec2(-120., 3784.),
-                    vec2(-1080., 3928.),
-                ]
-            };
-            let goal = goals[corner % goals.len()];
-            let delta = goal - r.player.feet.truncate();
-            if delta.length() < 45. {
-                corner += 1;
+            if phase == Phase::Queen1 {
+                let feet = r.player.feet.truncate();
+                if retail {
+                    // Run across both essence stations while charges regenerate.
+                    // Grabs and ice aim at the position before the strafe.
+                    if (feet.y + 1408.).abs() < 15. { reached_rear = true; }
+                    if feet.x > 384. { east = false; }
+                    if feet.x < -384. { east = true; }
+                    let x = if !reached_rear { 0. } else if east { 404. } else { -404. };
+                    queen1_wish = (vec2(x, -1408.) - feet).normalize_or_zero();
+                } else if step % 12 == 0 {
+                    let offset = feet - queen1_camp.truncate();
+                    if offset.x > 45. { east = false; }
+                    if offset.x < -45. { east = true; }
+                    let strafe = if east { 0.6 } else { -0.6 };
+                    let preferred = vec2(strafe, -offset.y / 50.) - r.player.velocity.truncate() / 600.;
+                    queen1_wish = dodge(r, queen1_camp, Vec2::X, preferred.clamp_length_max(1.), false, false);
+                }
             }
             r.aim_at = None;
             r.tick(Controls {
-                jump: step % 180 == 0,
-                run: true,
-                wish: if matches!(phase, Phase::Queen1 | Phase::Queen2) {
-                    delta.normalize_or_zero()
-                } else {
-                    Vec2::ZERO
-                },
+                wish: if phase == Phase::Queen1 { queen1_wish } else { Vec2::ZERO },
+                run: retail,
                 ..Default::default()
             })
             .with_context(|| {
@@ -1042,4 +1187,22 @@ fn drive_inner(r: &mut crate::route::Route, second: bool) -> Result<()> {
             "Finale route timed out"
         );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn second_arena_recovery_commits_a_supported_input_sequence() {
+    // A landing is not success unless a route can continue to the next station.
+    let world = World::fixture(&[
+        (vec3(-120., -120., 855.), vec3(120., 120., 912.)),
+        (vec3(155., -120., 855.), vec3(480., 120., 912.)),
+    ]);
+    let mut player = Player::new(vec3(12., -8., 990.));
+    player.velocity = vec3(40., 20., 50.);
+    let goal = vec3(300., 0., 912.03);
+    let inputs = recover_second_footing(&world, &player, vec3(20., -8., 912.), goal)
+        .expect("airborne displacement should recover to a traversable floor");
+    for input in inputs { player.tick(&world, input); }
+    assert!(player.grounded && world.body_clear(player.feet));
+    assert!(crate::route::Route::plan(&world, &player, goal, 40.).is_ok());
 }

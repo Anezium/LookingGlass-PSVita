@@ -286,6 +286,46 @@ pub(crate) fn upload_rgba8(width: u16, height: u16, pixels: &[u8]) -> Texture2D 
     texture
 }
 
+/// One BSP lightmap page: 128 x 128 RGB texels (`LIGHTMAP_PAGE * LIGHTMAP_PAGE * 3` bytes).
+pub(crate) const LIGHTMAP_PAGE: usize = 128;
+/// Lightmap pages per atlas row.
+pub(crate) const LIGHTMAP_ATLAS_COLUMNS: usize = 8;
+/// The largest texture side the Vita GPU samples.
+pub(crate) const VITA_GPU_MAX_DIM: usize = 4096;
+
+/// Width and height of the lightmap atlas for `pages` BSP pages.
+pub(crate) fn lightmap_atlas_size(pages: usize) -> (usize, usize) {
+    let rows = pages.div_ceil(LIGHTMAP_ATLAS_COLUMNS).max(1);
+    (LIGHTMAP_ATLAS_COLUMNS * LIGHTMAP_PAGE, rows * LIGHTMAP_PAGE)
+}
+
+#[cfg(test)]
+/// GPU bytes of the lightmap atlas: uploaded at full size in RGBA8 (DR-02), and what the generic
+/// path stored on Vita before, halved under [`VITA_TEXTURE_MAX_DIM`] and DXT5-compressed at one
+/// byte per texel.
+pub(crate) fn lightmap_atlas_bytes(pages: usize) -> (usize, usize) {
+    let (w, h) = lightmap_atlas_size(pages);
+    let mut capped = (w, h);
+    while capped.0 > usize::from(VITA_TEXTURE_MAX_DIM) || capped.1 > usize::from(VITA_TEXTURE_MAX_DIM) {
+        capped = ((capped.0 / 2).max(1), (capped.1 / 2).max(1));
+    }
+    (w * h * 4, capped.0 * capped.1)
+}
+
+/// Upload the BSP lightmap atlas exactly as authored: retail samples 128 x 128 uncompressed pages
+/// (DR-02). It bypasses the Vita size cap and DXT5, either of which would move the half-texel page
+/// clamp the world programs apply off the page edge and blur or block the lighting.
+pub(crate) fn upload_lightmap_atlas(width: u16, height: u16, pixels: &[u8]) -> Texture2D {
+    debug_assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
+    debug_assert!(usize::from(width.max(height)) <= VITA_GPU_MAX_DIM);
+    let _r13_memory = crate::allocation_census::Scope::new(2);
+    let _timing = crate::startup::WorkTimer::new(crate::startup::Work::TextureUpload);
+    let texture = Texture2D::from_rgba8(width, height, pixels);
+    #[cfg(feature="vita_renderer")]
+    crate::render_fx::corpse_opaque::note_texture(&texture,pixels);
+    texture
+}
+
 /// Upload RGBA8 pixels. On Vita, images larger than [`VITA_TEXTURE_MAX_DIM`] are
 /// halved on the CPU until they fit, then uploaded. The packed game data is not
 /// rewritten. Immutable uploads can opt into the exact DXT5 disk cache.
@@ -453,6 +493,32 @@ pub struct MaterialSpec {
     pub deforms: Vec<crate::materials::Deform>,
     pub fog: Option<[f32; 4]>,
     pub stages: Vec<crate::materials::Stage>,
+    /// `nomipmaps`: the images keep one level and a non-mipmapped sampler.
+    pub nomipmaps: bool,
+    /// The scripted `sort` value, before the defaults of [`MaterialSpec::sort_key`].
+    pub sort: Option<f32>,
+    pub fog_only: bool,
+    pub polygon_offset: bool,
+}
+
+impl MaterialSpec {
+    /// The retail sort value: the scripted `sort`, else the `FinishShader` defaults
+    /// (`0x486010`, G0.2 4.2): portalsky 2, sky 3, polygonOffset 5, fogonly 8, a blended first
+    /// stage 6 when it writes depth and 10 otherwise, else opaque 4. Parsed for the sort work of
+    /// a later wave; no draw order reads it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sort_key(&self) -> f32 {
+        use crate::materials::Blend;
+        if let Some(sort) = self.sort { return sort; }
+        if self.portal_sky { return 2.; }
+        if self.sky { return 3.; }
+        if self.polygon_offset { return 5.; }
+        if self.fog_only { return 8.; }
+        match self.stages.first() {
+            Some(s) if s.blend != Blend::Opaque => if s.depth_write { 6. } else { 10. },
+            _ => 4.,
+        }
+    }
 }
 
 pub fn read_materials(assets: &mut Assets) -> Result<std::rc::Rc<BTreeMap<String, MaterialSpec>>> {
@@ -469,12 +535,16 @@ pub fn read_materials(assets: &mut Assets) -> Result<std::rc::Rc<BTreeMap<String
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let mut result = BTreeMap::new();
+    // Retail (`0x487110` loads, `0x487310` indexes, `0x486810` finds) resolves a shader name
+    // defined in several files to the first file in list order. All 52 stock files sit in
+    // `pak0.pk3` in alphabetical order, so the alphabetically first file wins here. Within one
+    // file `materials::parse` keeps the later definition, as retail does.
     for name in files {
         let bytes = assets.read(&name)?;
         let text = String::from_utf8_lossy(&bytes);
-        result.extend(
-            crate::materials::parse(&text).with_context(|| format!("Material file {name}"))?,
-        );
+        for (key, spec) in crate::materials::parse(&text).with_context(|| format!("Material file {name}"))? {
+            result.entry(key).or_insert(spec);
+        }
     }
     let result = std::rc::Rc::new(result);
     if reuse { assets.material_specs = Some(result.clone()); }
@@ -641,6 +711,106 @@ mod tests {
         assert_eq!(upload_cap(true, None, false), None);
         assert_eq!(upload_cap(true, None, true), Some(512));
     }
+    #[test]
+    fn lightmap_atlas_keeps_native_pages_within_the_gpu_limit() {
+        // Full 128 x 128 pages: the shader's half-texel clamp is 0.5/128 of a page, which is
+        // one half texel only at the native page size.
+        assert_eq!(lightmap_atlas_size(0), (1024, 128));
+        assert_eq!(lightmap_atlas_size(8), (1024, 128));
+        assert_eq!(lightmap_atlas_size(9), (1024, 256));
+        // The generic Vita path halved a page to 64 x 64 and compressed it.
+        let (full, capped) = lightmap_atlas_bytes(9);
+        assert_eq!((full, capped), (1024 * 256 * 4, 512 * 128));
+        // Every page count the loader accepts fits the Vita's 4096 texel side.
+        assert!(lightmap_atlas_size(LIGHTMAP_ATLAS_COLUMNS * 32).1 <= VITA_GPU_MAX_DIM);
+    }
+
+    #[test]
+    fn stock_lightmap_atlas_budget() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let maps = assets.names().filter(|n| n.starts_with("maps/") && n.ends_with(".bsp"))
+            .map(str::to_owned).collect::<Vec<_>>();
+        assert!(maps.len() >= 36, "{}", maps.len());
+        let mut grounds2 = None;
+        let mut largest = (0, String::new());
+        for name in maps {
+            let map = crate::bsp::Bsp::parse(&assets.read(&name)?)?;
+            assert_eq!(map.lightmaps.len() % (LIGHTMAP_PAGE * LIGHTMAP_PAGE * 3), 0, "{name}");
+            let pages = map.lightmaps.len() / (LIGHTMAP_PAGE * LIGHTMAP_PAGE * 3);
+            let (w, h) = lightmap_atlas_size(pages);
+            assert!(w <= VITA_GPU_MAX_DIM && h <= VITA_GPU_MAX_DIM, "{name}: {w}x{h}");
+            if pages > largest.0 { largest = (pages, name.clone()); }
+            if name == "maps/grounds2.bsp" { grounds2 = Some(lightmap_atlas_bytes(pages)); }
+        }
+        let (full, capped) = grounds2.expect("grounds2");
+        let added = full - capped;
+        eprintln!("[lightmap-atlas] grounds2 full={full} capped={capped} added={added} largest={largest:?}");
+        // The +2.6 MB figure of the DR-02 budget, within one atlas row (512 KiB).
+        assert!((2_100_000..=3_200_000).contains(&added), "{added}");
+        Ok(())
+    }
+
+    /// A shader name defined in more than one stock `.shader` file resolves to the
+    /// alphabetically first file, as retail does (see `read_materials`). The six such names
+    /// that stock maps place draw the retail definition.
+    #[test]
+    fn stock_duplicate_shaders_keep_the_first_file() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = read_materials(&mut assets)?;
+        let files = assets.names().filter(|n| n.ends_with(".shader")).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(files.len(), 52);
+        // Shader name -> each file that defines it, in load order, with that file's definition.
+        let mut defined = BTreeMap::<String, Vec<(String, MaterialSpec)>>::new();
+        for file in &files {
+            let text = String::from_utf8_lossy(&assets.read(file)?).into_owned();
+            for (name, spec) in crate::materials::parse(&text)? {
+                defined.entry(name).or_default().push((file.clone(), spec));
+            }
+        }
+        let duplicates = defined.iter().filter(|(_, d)| d.len() > 1).collect::<Vec<_>>();
+        for (name, d) in &duplicates {
+            assert_eq!(format!("{:?}", specs[*name]), format!("{:?}", d[0].1), "{name} keeps {}", d[0].0);
+        }
+        eprintln!("[shader-duplicates] {:?}", duplicates.iter().map(|(n, d)| (n, d.iter().map(|(f, _)| f).collect::<Vec<_>>())).collect::<Vec<_>>());
+        assert_eq!(duplicates.len(), 15);
+        // The twelve whose definitions differ, and the file retail takes each from.
+        for (name, file) in [
+            ("textures/queen/q_wall1_3", "detail_queen"), ("textures/queen/q_hearts2_1", "chris"),
+            ("textures/natural/rock_wall1_6", "detail_natural"), ("textures/chess_red/bw_window", "detail_chess_red"),
+            ("textures/chess/bw_rw_clock3_1", "chris"), ("textures/natural/snow_ground2_9", "detail_natural"),
+            ("textures/natural/icewall1_1", "chris"), ("textures/natural/icewall1_2", "chris"),
+            ("textures/natural/icewall5_2", "chris"), ("textures/floor/ice_ground1_1", "chris"),
+            ("textures/enlarged/vines_sideways1_1", "detail_enlarged"), ("textures/natural/cave_03_slide", "darin"),
+        ] {
+            assert_eq!(defined[name][0].0, format!("scripts/{file}.shader"), "{name}");
+        }
+        let images = |name: &str| specs[name].stages.iter().map(|s| s.images[0].clone()).collect::<Vec<_>>();
+        // `grounds2` and `facade` walls: a static lightmapped wall with a detail, no animated hearts.
+        assert_eq!(images("textures/queen/q_wall1_3"),
+            ["$lightmap", "textures/queen/q_wall1_3.tga", "textures/detail_shader/detail_metal04.tga"]);
+        assert_eq!(specs["textures/queen/q_wall1_3"].face_side, crate::materials::FaceSide::Front);
+        // `grounds2` heart patches: the scrolling vein layer and hearts under a late lightmap.
+        assert_eq!(images("textures/queen/q_hearts2_1"),
+            ["textures/queen/wall_ins_bone-vein1_1.tga", "textures/queen/q_hearts1_5.tga", "$lightmap"]);
+        assert_eq!(specs["textures/queen/q_hearts2_1"].face_side, crate::materials::FaceSide::Both);
+        assert!(specs["textures/queen/q_hearts2_1"].stages[0].mods.len() >= 2, "the vein layer moves");
+        // `utemple` walls, `garden4` snow and `rchess1` windows: lightmap, texture, detail. No
+        // environment shimmer and no pulsing glow.
+        for name in ["textures/natural/rock_wall1_6", "textures/natural/snow_ground2_9", "textures/chess_red/bw_window"] {
+            let stages = &specs[name].stages;
+            assert_eq!(stages.len(), 3, "{name}");
+            assert_eq!(stages[0].images, ["$lightmap"], "{name}");
+            assert!(stages[2].detail && stages.iter().all(|s| !s.environment && s.rgb.is_none()), "{name}");
+        }
+        // The `wchess1` clock face is fullbright: one stage, no lightmap.
+        let clock = &specs["textures/chess/bw_rw_clock3_1"];
+        assert!(clock.unlit);
+        assert_eq!(images("textures/chess/bw_rw_clock3_1"), ["textures/chess/bw_rw_clock3_1.tga"]);
+        Ok(())
+    }
+
     #[test]
     fn vita_cap_is_the_middle_android_profile() {
         assert_eq!(VITA_TEXTURE_MAX_DIM, 512);

@@ -85,6 +85,16 @@ pub fn spawn_with_static(
     name: Option<&str>,
     shared: Option<std::sync::Arc<crate::collision::StaticGeometry>>,
 ) -> (Vec3, f32) {
+    let (feet, yaw) = spawn_feet_with_static(map, name, shared);
+    (feet.legacy_entry(), yaw)
+}
+
+pub(crate) fn spawn_feet_with_static(
+    map: &Bsp,
+    name: Option<&str>,
+    shared: Option<std::sync::Arc<crate::collision::StaticGeometry>>,
+) -> (crate::movement::SpawnFeet, f32) {
+    use crate::movement::SpawnFeet;
     // This visit has no arrival performance. Settle its elevated editor start
     // before drawing Alice, including when entering through the chapter chooser.
     if name.is_none() || name == Some("hedge3_start1") {
@@ -97,7 +107,7 @@ pub fn spawn_with_static(
                     .ok()
                     .and_then(|w| w.actor_footing(at, PLAYER_CENTER, PLAYER_HALF, 64.))
                 {
-                    return (feet + Vec3::Z * 48., value(e, "angle", 0.).to_radians());
+                    return (SpawnFeet(feet), value(e, "angle", 0.).to_radians());
                 }
             }
         }
@@ -116,7 +126,7 @@ pub fn spawn_with_static(
             .find(|e| e.get("targetname").is_some_and(|s| s == "alicestop"))
         {
             if let Some(p) = e.get("origin").and_then(|s| vector(s)) {
-                return (p + Vec3::Z * 48., value(e, "angle", 90.).to_radians());
+                return (SpawnFeet(p), value(e, "angle", 90.).to_radians());
             }
         }
     }
@@ -133,7 +143,7 @@ pub fn spawn_with_static(
             .find(|e| e.get("targetname").is_some_and(|s| s == "camerarest"))
         {
             if let Some(p) = e.get("origin").and_then(|s| vector(s)) {
-                return (p + Vec3::Z * 48., value(e, "angle", 180.).to_radians());
+                return (SpawnFeet(p), value(e, "angle", 180.).to_radians());
             }
         }
     }
@@ -151,7 +161,7 @@ pub fn spawn_with_static(
             .find(|e| e.get("targetname").is_some_and(|s| s == "alice_cat_talk1"))
         {
             if let Some(p) = e.get("origin").and_then(|s| vector(s)) {
-                return (p + Vec3::Z * 48., value(e, "angle", 0.).to_radians());
+                return (SpawnFeet(p), value(e, "angle", 0.).to_radians());
             }
         }
     }
@@ -161,11 +171,37 @@ pub fn spawn_with_static(
                 && e.get("targetname").is_some_and(|s| s == name)
         }) {
             if let Some(p) = e.get("origin").and_then(|s| vector(s)) {
-                return (p + Vec3::Z * 48., value(e, "angle", 0.).to_radians());
+                return (SpawnFeet(p), value(e, "angle", 0.).to_radians());
             }
         }
     }
-    map.spawn()
+    map.spawn_feet()
+}
+
+pub(crate) const DOOR_BLOCK_PERIOD: f32 = 0.3;
+pub(crate) const SCRIPT_SLAVE_BLOCK_PERIOD: f32 = 0.5;
+
+/// Advance independently from a mover's pose clock, which stops on rollback.
+pub(crate) fn advance_block_gate(remaining: f32, dt: f32) -> f32 {
+    let left = remaining - dt.max(0.);
+    if left <= 1e-6 { 0. } else { left }
+}
+
+pub(crate) fn accept_mover_block(remaining: &mut f32, period: f32) -> bool {
+    if *remaining > 0. {
+        return false;
+    }
+    *remaining = period;
+    true
+}
+
+
+/// ScriptSlave notifies its block handler on physical rejection even while
+/// damage is cooling down. The mapped School and Hedge scripts register no
+/// block handler. A failed trial must already have restored the body and pose.
+pub(crate) fn script_slave_block(remaining: &mut f32, configured_damage: f32, on_block: impl FnOnce()) -> f32 {
+    on_block();
+    if accept_mover_block(remaining, SCRIPT_SLAVE_BLOCK_PERIOD) { configured_damage } else { 0. }
 }
 
 struct Door {
@@ -180,6 +216,8 @@ struct Door {
     duration: f32,
     sign: f32,
     locked: bool,
+    block_remaining: f32,
+    block_damage: f32,
     collider: Collider,
     sound: Option<String>,
 }
@@ -187,6 +225,16 @@ impl Door {
     fn rotation(&self) -> Quat {
         Quat::from_rotation_z(self.angle.to_radians())
     }
+    fn blocked(&mut self, closing: bool) -> f32 {
+        if !accept_mover_block(&mut self.block_remaining, DOOR_BLOCK_PERIOD) {
+            return 0.;
+        }
+        if closing {
+            self.target = 90. * self.sign;
+        }
+        self.block_damage
+    }
+
 }
 #[derive(Clone)]
 enum TriggerKind {
@@ -211,7 +259,17 @@ struct Trigger {
     health: f32,
     bounds: (Vec3, Vec3),
 }
+/// Frame-independent C5 sample. Moving fog and sky retain their original
+/// visit-controller clocks, including Garden 3's saved three-stage pulse.
+#[derive(Debug)]
+pub struct WorldSample {
+    pub farplane: crate::bsp::FarPlane,
+    pub sky_origin: Option<Vec3>,
+    pub liquid: crate::water::Immersion,
+}
+
 pub struct Interactions {
+    world_farplane: crate::bsp::FarPlane,
     pub presentation: crate::sky_sequence::Controller,
     pub event_world: Runtime,
     gym_entity: Option<Id>,
@@ -243,6 +301,7 @@ pub struct Events {
     pub transition: Option<(String, Option<String>)>,
     pub teleport: Option<(Vec3, f32)>,
     pub damage: f32,
+    pub(crate) fatal_fall: bool,
 }
 impl Events {
     pub fn merge(&mut self, other: Self) {
@@ -260,6 +319,7 @@ impl Events {
             self.teleport = other.teleport;
         }
         self.damage = self.damage.max(other.damage);
+        self.fatal_fall |= other.fatal_fall;
     }
 }
 impl Interactions {
@@ -311,6 +371,7 @@ impl Interactions {
     #[cfg(test)]
     pub fn empty() -> Self {
         Self {
+            world_farplane: Default::default(),
             presentation: Default::default(),
             event_world: Runtime::new(
                 Registry::default(),
@@ -369,6 +430,8 @@ impl Interactions {
                     duration: value(e, "time", 1.).clamp(0.1, 20.),
                     sign: 1.,
                     locked: flags & 4096 != 0,
+                    block_remaining: 0.,
+                    block_damage: value(e, "dmg", 0.).clamp(0., 10000.),
                     collider: Collider::model(map, index, origin, Quat::IDENTITY, true)?,
                     sound: e.get("sound_move").cloned(),
                 });
@@ -397,8 +460,7 @@ impl Interactions {
                 "trigger_hurt" => Some(TriggerKind::Hurt(
                     value(e, "setdamage", value(e, "damage", 10.)).clamp(0., 10000.),
                 )),
-                // Local TriggerFall callback emits KILLED_FALLING for the player.
-                // Implement its fatal outcome, not the original cinematic/timing.
+                // Distinct from ordinary impact scoring and out-of-world recovery.
                 "trigger_fall" => Some(TriggerKind::Fall),
 
                 "trigger_once" | "trigger_multiple" => (e.contains_key("thread")
@@ -432,6 +494,7 @@ impl Interactions {
             triggers.len()
         );
         let mut result = Self {
+            world_farplane: Default::default(),
             presentation: Default::default(),
             event_world: Runtime::new(
                 Registry::new(&map.entities),
@@ -459,9 +522,25 @@ impl Interactions {
             used: 0,
             touched: 0,
         };
+        result.world_farplane = map.world_farplane()?;
         result.configure_events(map)?;
         Ok(result)
     }
+    pub fn world_sample(&self, liquid: crate::water::Immersion) -> WorldSample {
+        let (script_fog, sky_origin) = self.presentation.inputs();
+        let mut farplane = self.world_farplane;
+        if let Some(fog) = self.levels.iter().find_map(|s| s.ctl.scene_fog()).or(script_fog)
+            .or(self.presentation.initial_farplane) {
+            farplane.color = Some(fog.truncate());
+            farplane.distance = Some(fog.w);
+        }
+        if let Some(distance) = self.levels.iter().find_map(|s| s.ctl.fog_distance()) {
+            farplane.distance = Some(distance);
+        }
+        let sky_origin = self.levels.iter().find_map(|s| s.ctl.sky_origin()).or(sky_origin);
+        WorldSample { farplane, sky_origin, liquid }
+    }
+
     pub fn set_entry(
         &mut self,
         assets: &mut crate::assets::Assets,
@@ -1043,10 +1122,7 @@ impl Interactions {
             slot.ctl.traversal(&mut world.traversal);
         }
         world.set_dynamic(
-            self.doors
-                .iter()
-                .filter(|d| d.enabled && self.event_world.enabled(d.id))
-                .map(|d| d.collider.clone())
+            self.enabled_door_colliders()
                 .chain(self.platforms.iter().map(|p| p.2.clone()))
                 .chain(self.school.iter().flat_map(|s| s.colliders()))
                 .chain(self.gym.iter().flat_map(|g| g.colliders()))
@@ -1087,6 +1163,10 @@ impl Interactions {
             .chain(self.duchess.iter().flat_map(|g| g.transforms()))
             .chain(self.levels.iter().flat_map(|l| l.ctl.transforms()))
             .collect()
+    }
+    pub(crate) fn enabled_door_colliders(&self) -> impl Iterator<Item = Collider> + '_ {
+        self.doors.iter().filter(|d| d.enabled && self.event_world.enabled(d.id))
+            .map(|d| d.collider.clone())
     }
     pub fn advance_school(
         &mut self,
@@ -1298,6 +1378,19 @@ impl Interactions {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
+    fn hand_reach(&self, world: &World, eye: Vec3, aim: Vec3) -> Option<usize> {
+        let aim = aim.normalize_or_zero();
+        if aim == Vec3::ZERO { return None; }
+        let trace = world.sweep(eye, eye + aim * 64., Vec3::ZERO);
+        if trace.start_solid { return None; }
+        let station = eye + aim * (64. * trace.fraction - PLAYER_HALF.x).max(0.);
+        self.doors.iter().enumerate()
+            .filter(|(_, door)| door.enabled && self.event_world.enabled(door.id))
+            .filter(|(_, door)| door.collider.touches(station, station, Vec3::splat(16.)))
+            .min_by(|(_, a), (_, b)| a.center.distance_squared(station).total_cmp(&b.center.distance_squared(station)))
+            .map(|(i, _)| i)
+    }
+
     pub fn prompt(&self, world: &World, eye: Vec3, aim: Vec3) -> Option<&'static str> {
         if let Some(p) = self.beyond.as_ref().and_then(|b| b.prompt(world, eye, aim)) {
             return Some(p);
@@ -1391,7 +1484,7 @@ impl Interactions {
             && self
                 .pandemonium
                 .as_ref()
-                .is_some_and(|p| p.prompt(world, player.eye()).is_some());
+                .is_some_and(|p| p.prompt_for(world, player).is_some());
         if let Some(p) = &mut self.pandemonium {
             events.merge(p.update(world, player, rope_use));
             if p.state.leaving {
@@ -1431,7 +1524,11 @@ impl Interactions {
                 if let Some(id) = self.gym_entity {
                     events.merge(self.dispatch(Event::Entity(id, Input::Use)));
                 }
-            } else if let Some(index) = self.nearest(world, player.eye(), aim) {
+            } else if let Some(index) = if player.uses_retail_motion() {
+                self.hand_reach(world, player.eye(), aim)
+            } else {
+                self.nearest(world, player.eye(), aim)
+            } {
                 if self.doors[index].locked
                     || !self.event_world.allowed(
                         &Event::Entity(self.doors[index].id, Input::Use),
@@ -1482,6 +1579,7 @@ impl Interactions {
             if !d.enabled || !self.event_world.enabled(d.id) {
                 continue;
             }
+            d.block_remaining = advance_block_gate(d.block_remaining, dt);
             let delta = (d.target - d.angle).clamp(-90. * dt / d.duration, 90. * dt / d.duration);
             if delta.abs() < 1e-5 {
                 continue;
@@ -1508,6 +1606,8 @@ impl Interactions {
             if clear {
                 d.angle += delta;
                 d.collider = collider;
+            } else {
+                events.damage += d.blocked(d.target == 0.);
             }
         }
         #[cfg(target_os = "vita")]
@@ -1648,9 +1748,10 @@ impl Interactions {
             }
             TriggerKind::Hurt(damage) => {
                 events.damage = damage;
-                t.cooldown = 0.5;
+                t.cooldown = 0.2;
             }
             TriggerKind::Fall => {
+                events.fatal_fall = true;
                 events.damage = 10000.;
                 events.message = Some("Fatal fall / Enter to retry".into());
                 t.cooldown = 0.5;
@@ -2018,7 +2119,11 @@ struct DoorSave {
     target: f32,
     sign: f32,
     locked: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    block_remaining: f32,
 }
+fn is_zero(v: &f32) -> bool { *v == 0. }
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct TriggerSave {
     #[serde(default)]
@@ -2048,6 +2153,7 @@ impl Interactions {
                     target: d.target,
                     sign: d.sign,
                     locked: d.locked,
+                    block_remaining: d.block_remaining,
                 })
                 .collect(),
             triggers: self
@@ -2150,7 +2256,8 @@ impl Interactions {
                     && d.model == v.model
                     && v.angle.abs() <= 90.
                     && v.target.abs() <= 90.
-                    && v.sign.abs() == 1.,
+                    && v.sign.abs() == 1.
+                    && (0. ..=DOOR_BLOCK_PERIOD).contains(&v.block_remaining),
                 "Invalid saved door"
             );
             d.enabled = v.enabled
@@ -2159,6 +2266,7 @@ impl Interactions {
             d.target = v.target;
             d.sign = v.sign;
             d.locked = v.locked;
+            d.block_remaining = v.block_remaining;
             d.collider = Collider::model(map, d.model, d.origin, d.rotation(), true)?;
         }
         for (t, v) in self.triggers.iter_mut().zip(&s.triggers) {
@@ -2570,6 +2678,10 @@ pub fn check(assets: &mut crate::assets::Assets) -> Result<()> {
         let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
         let interaction = Interactions::load(&map)?;
         let atmosphere = crate::environment::Atmosphere::load(assets, &name, &map, &specs)?;
+        let spawn = map.spawn_feet().0;
+        let world = World::from_bsp(&map)?;
+        let sample = interaction.world_sample(crate::water::Immersion::sample(&world, spawn.0));
+        println!("{name}: world farplane {:?}, sky {:?}, spawn liquid {:?}", sample.farplane, sample.sky_origin, sample.liquid);
         doors += interaction.doors.len();
         triggers += interaction.triggers.len();
         fogs += atmosphere.volumes.len();
@@ -2627,7 +2739,8 @@ fn check_school_floor(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<(
         for fps in [30, 60, 144] {
             let mut p = Player::spawn(&world, vec3(-3580., 2432., -624. + 48.)).unwrap();
             let mut clock = FixedClock::default();
-            for _ in 0..fps * 2 {
+            // The checked walk spans 368 units at 104 units/s, plus acceleration.
+            for _ in 0..fps * 4 {
                 clock.advance(
                     1. / fps as f64,
                     &world,
@@ -2642,6 +2755,9 @@ fn check_school_floor(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<(
                     "Fell through steam floor at {fps} Hz: {:?}",
                     p.feet
                 );
+                if p.feet.y > 2800. {
+                    break;
+                }
             }
             anyhow::ensure!(p.feet.y > 2800., "Steam floor path blocked: {:?}", p.feet);
             println!("PASS steam floor {entry:?}, {fps} Hz: {:?}", p.feet);
@@ -2762,6 +2878,7 @@ pub(crate) mod tests {
             world_surfaces: 0..0,
             planes,
             side_planes: (0..12).collect(),
+            side_shaders: vec![],
             brushes: vec![
                 MapBrush {
                     sides: 0..6,
@@ -2775,8 +2892,99 @@ pub(crate) mod tests {
             world_brushes: 0..1,
             world_min: boxes[0].0,
             world_max: boxes[0].1,
+            light_grid: None,
+            sphere_lights: vec![],
+            leaf_lights: Default::default(),
+            light_nodes: vec![],
+            leaf_solid: vec![],
+            sky_planes: vec![],
+            ambient_light: Vec3::ZERO,
+            sun_color: None,
+            sun_direction: None,
         }
     }
+    #[test]
+    fn garden_fog_pulse_is_visit_local_and_restores_at_the_same_phase() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden3.bsp")?)?;
+        let mut visit = Interactions::load(&map)?;
+        visit.set_entry(&mut assets, &map, "garden3", Some("garden3_start1"))?;
+        let mut world = World::from_bsp(&map)?;
+        visit.sync(&mut world);
+        let mut p = Player::spawn(&world, spawn(&map, Some("garden3_start1")).0).unwrap();
+        let mut story = crate::story::Story::load(&mut assets, "garden3");
+        assert_eq!(visit.world_sample(p.immersion).farplane.distance, Some(1800.));
+        visit.skip_cinematic(&map, &mut world, &mut p, &mut story)?;
+        visit.advance_school(0.05, &map, &mut world, &mut p)?;
+        for _ in 0..50 { visit.advance_school(0.1, &map, &mut world, &mut p)?; }
+        let sample = visit.world_sample(p.immersion);
+        assert!((sample.farplane.distance.unwrap() - 2750.).abs() < 1.);
+        let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(&visit.snapshot())?)?;
+        let mut copy = Interactions::load(&map)?;
+        copy.set_entry(&mut assets, &map, "garden3", Some("garden3_start1"))?;
+        assert_eq!(copy.world_sample(p.immersion).farplane.distance, Some(1800.));
+        copy.restore(&saved, &map)?;
+        assert_eq!(copy.world_sample(p.immersion).farplane, sample.farplane);
+        Ok(())
+    }
+
+    #[test]
+    fn retail_hand_reach_uses_blocked_ray_station_not_the_door_center() {
+        let map = fixture();
+        let mut world = World::from_bsp(&map).unwrap();
+        let i = Interactions::load(&map).unwrap();
+        i.sync(&mut world);
+        let eye = vec3(32., 40., 58.);
+        assert_eq!(i.hand_reach(&world, eye, Vec3::Y), Some(0));
+        assert_eq!(i.hand_reach(&world, eye, -Vec3::Y), None);
+        let outside = vec3(32., 19., 58.);
+        assert_eq!(i.nearest(&world, outside, Vec3::Y), Some(0));
+        assert_eq!(i.hand_reach(&world, outside, Vec3::Y), None);
+        let blocked = World::fixture(&[(vec3(-100., 60., 0.), vec3(100., 61., 100.))]);
+        assert_eq!(i.hand_reach(&blocked, eye, Vec3::Y), None);
+    }
+
+    #[test]
+    fn generic_hurt_rearms_after_point_two_seconds_during_occupancy() {
+        let mut map = fixture();
+        map.entities[0].insert("classname".into(), "trigger_hurt".into());
+        map.entities[0].insert("setdamage".into(), "7".into());
+        let mut i = Interactions::load(&map).unwrap();
+        let feet = vec3(32., 100., 0.);
+        assert_eq!(i.triggers(0.01, feet, feet).damage, 7.);
+        assert_eq!(i.triggers(0.19, feet, feet).damage, 0.);
+        assert_eq!(i.triggers(0.02, feet, feet).damage, 7.);
+    }
+
+    #[test]
+    fn door_reopen_and_script_slave_block_gates_are_independent() {
+        let mut door = Door {
+            id: Id(1), name: String::new(), model: 1, origin: Vec3::ZERO, center: Vec3::ZERO,
+            enabled: true, angle: -30., target: 0., sign: -1., duration: 1.,
+            locked: false, block_remaining: 0., block_damage: 8., sound: None,
+            collider: Collider::fixture(-Vec3::ONE, Vec3::ONE),
+        };
+        let mut slave = 0.;
+        assert_eq!(door.blocked(true), 8.);
+        assert_eq!(door.target, -90.);
+        assert_eq!(door.angle, -30.);
+        assert!(accept_mover_block(&mut slave, SCRIPT_SLAVE_BLOCK_PERIOD));
+        assert_eq!(door.blocked(false), 0.);
+        door.block_remaining = advance_block_gate(door.block_remaining, 0.3);
+        slave = advance_block_gate(slave, 0.3);
+        assert_eq!(door.blocked(false), 8.);
+        assert!(!accept_mover_block(&mut slave, SCRIPT_SLAVE_BLOCK_PERIOD));
+        slave = advance_block_gate(slave, 0.2);
+        assert!(accept_mover_block(&mut slave, SCRIPT_SLAVE_BLOCK_PERIOD));
+        assert_eq!(door.angle, -30.);
+        let mut callbacks = 0;
+        slave = 0.;
+        assert_eq!(script_slave_block(&mut slave, 1000., || callbacks += 1), 1000.);
+        assert_eq!(script_slave_block(&mut slave, 1000., || callbacks += 1), 0.);
+        assert_eq!(callbacks, 2);
+    }
+
     #[test]
     fn doors_require_reach_visibility_and_pause_and_do_not_crush() {
         let map = fixture();
@@ -2860,7 +3068,9 @@ pub(crate) mod tests {
         let before = vec3(32., 40., 0.);
         let after = vec3(32., 160., 0.);
         assert_eq!(i.triggers(0., before, after).damage, 0.);
-        assert!(i.triggers(0.1, before, after).damage >= 100.);
+        let event = i.triggers(0.1, before, after);
+        assert!(event.fatal_fall && event.damage >= 100.);
+        assert!(!i.triggers(0.1, before, after).fatal_fall);
         assert!(i.hazardous(vec3(32., 100., 0.)));
         assert!(!i.hazardous(before));
         i.reset_contacts();

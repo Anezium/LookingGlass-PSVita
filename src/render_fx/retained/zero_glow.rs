@@ -185,18 +185,22 @@ impl Drop for Subset {
     }
 }
 
+/// The stage pair a glow subset can certify: an alpha-blended skin then an additive glow, both
+/// on the actor layer cache and neither reading vertex alpha.
+pub(crate) fn material_pair(base: &crate::materials::Stage, glow: &crate::materials::Stage) -> bool {
+    let simple_opaque_alpha = |stage: &crate::materials::Stage| {
+        super::super::actor_cache::simple(stage) && !stage.vertex_alpha
+    };
+    base.blend == crate::materials::Blend::Alpha && glow.blend == crate::materials::Blend::Add
+        && simple_opaque_alpha(base) && simple_opaque_alpha(glow)
+}
+
 impl Subset {
     pub(crate) fn load(surface: &super::super::Surface, source: &crate::skeletal::Surface) -> Option<Self> {
         let [base, glow] = surface.layers.as_slice() else { return None; };
         let [base_image] = base.textures.as_slice() else { return None; };
         let [glow_image] = glow.textures.as_slice() else { return None; };
-        let simple_opaque_alpha = |layer: &super::super::Layer| {
-            super::super::actor_cache::simple(&layer.stage) && !layer.stage.vertex_alpha
-        };
-        if surface.transparent || base.stage.blend != crate::materials::Blend::Alpha
-            || glow.stage.blend != crate::materials::Blend::Add
-            || !simple_opaque_alpha(base) || !simple_opaque_alpha(glow)
-            || source.indices.len() % 3 != 0 {
+        if surface.transparent || !material_pair(&base.stage, &glow.stage) || source.indices.len() % 3 != 0 {
             return None;
         }
         let kept = TEXTURES.with(|table| {

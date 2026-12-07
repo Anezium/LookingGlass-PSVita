@@ -6,6 +6,7 @@ pub(super) enum Action {
     Idle,
     Ready,
     Walk,
+    WalkCane,
     Run,
     Cane,
     Slap,
@@ -31,6 +32,22 @@ pub(super) struct Shot {
     pub id: u32,
     pub ended: Option<f32>,
 }
+impl Shot {
+    /// `prj_syringe` carries `ignore_deadtime`; `prj_teacup` does not.
+    pub(super) fn deadtime(&self) -> crate::powerups::Deadtime {
+        if self.syringe {
+            crate::powerups::Deadtime::Exempt
+        } else {
+            crate::powerups::Deadtime::Shifted
+        }
+    }
+    fn splash(&self, w: &World, target: Target, direct: Option<usize>, out: &mut Feedback) {
+        let (damage, radius) = if self.syringe { (90., 150.) } else { (40., 100.) };
+        combat::splash(&combat::Context { world: w, targets: &[target] }, self.at, direct,
+            radius, damage, 100., combat::DamageKind::Other, out);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Boss {
     pub at: Vec3,
@@ -40,6 +57,8 @@ pub(super) struct Boss {
     pub time: f32,
     pub malfunctions: u8,
     pub shots: Vec<Shot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) impact_fx: Vec<super::art::ImpactFx>,
     pub serial: u32,
     pub repeats: u8,
     random: u32,
@@ -56,6 +75,7 @@ impl Boss {
             time: 0.,
             malfunctions: 0,
             shots: vec![],
+            impact_fx: vec![],
             serial: 0,
             repeats: 0,
             random: 0x4a77e2,
@@ -87,7 +107,8 @@ impl Boss {
         match self.action {
             Action::Idle | Action::Gone => "stand_base",
             Action::Ready => "ready",
-            Action::Walk => "walk_cane",
+            Action::Walk => "walk",
+            Action::WalkCane => "walk_cane",
             Action::Run => "run",
             Action::Cane => "attack_cane",
             Action::Slap => "attack_bitchslap",
@@ -107,7 +128,7 @@ impl Boss {
     pub fn loops(&self) -> bool {
         matches!(
             self.action,
-            Action::Idle | Action::Ready | Action::Walk | Action::Run
+            Action::Idle | Action::Ready | Action::Walk | Action::WalkCane | Action::Run
         )
     }
     pub fn target(&self) -> Target {
@@ -122,17 +143,24 @@ impl Boss {
             return;
         }
         self.health = (self.health - h.damage).max(0.);
-        if self.health <= 100. {
-            self.health = 100.;
-            self.set(Action::DeathStart);
+        if self.health == 0. {
+            self.set(Action::DeathEnd);
             self.shots.clear();
             return;
         }
-        self.pain = (self.pain + h.damage).min(2600.);
-        if self.pain >= 75. && self.pain_wait == 0. {
-            self.pain = 0.;
-            self.pain_wait = 1.;
+        if matches!(self.action, Action::Walk | Action::WalkCane | Action::Run)
+            && combat::pain::roll(&mut self.random, h.damage, 75.) {
             self.set(Action::Pain);
+        }
+    }
+    fn check_malfunction(&mut self) -> bool {
+        if self.health < 100. && matches!(self.action,
+            Action::Idle | Action::Ready | Action::Walk | Action::WalkCane | Action::Run | Action::Pain)
+        {
+            self.set(Action::DeathStart);
+            true
+        } else {
+            false
         }
     }
     pub fn projectile_step(
@@ -144,12 +172,14 @@ impl Boss {
         out: &mut Feedback,
     ) {
         let target = Target {
-            id: 0,
+            id: crate::dice::ALICE,
             center: eye - Vec3::Z * 20.,
             half: crate::collision::PLAYER_HALF,
         };
+        let fx = &mut self.impact_fx;
+        super::art::ImpactFx::advance(fx, dt, stopped);
         self.shots.retain_mut(|s| {
-            if stopped && !s.syringe {
+            if s.deadtime().waits(stopped) {
                 return true;
             }
             s.age += dt;
@@ -180,18 +210,26 @@ impl Boss {
                 next,
                 Vec3::splat(8.),
             );
-            if let Some((_, f)) = hit {
+            if let Some((id, f)) = hit {
                 s.at = s.at.lerp(next, f);
                 s.ended = Some(s.age);
-                out.damage += if s.syringe { 20. } else { 10. };
+                out.strike(id, if s.syringe { 20. } else { 10. }, Vec3::ZERO,
+                    if s.syringe { combat::DamageKind::Poison } else { combat::DamageKind::Other });
+                s.splash(w, target, Some(id), out);
             } else if wall.start_solid
                 || wall.fraction < 1.
                 || s.age >= if s.syringe { 5. } else { 3. }
             {
                 s.at = s.at.lerp(next, wall.fraction);
                 s.ended = Some(s.age);
+                if !wall.start_solid {
+                    s.splash(w, target, None, out);
+                }
             } else {
                 s.at = next;
+            }
+            if s.ended.is_some() {
+                super::art::ImpactFx::record(fx, s);
             }
             true
         });
@@ -209,12 +247,16 @@ impl Boss {
         if self.action == Action::Gone {
             return;
         }
+        if active {
+            self.check_malfunction();
+        }
         let dt = STEP;
         let clip = self.clip();
         let rig = d.boss();
         let duration = rig.duration(clip);
         let old = self.time;
         self.time += dt;
+        // Legacy save fields are read but no longer used as gameplay cooldowns.
         self.pain_wait = (self.pain_wait - dt).max(0.);
         for cue in rig.audio.between(
             clip,
@@ -270,6 +312,7 @@ impl Boss {
                 Action::Idle
                     | Action::Ready
                     | Action::Walk
+                    | Action::WalkCane
                     | Action::Run
                     | Action::RocketDraw
                     | Action::CupOpen
@@ -291,18 +334,17 @@ impl Boss {
             && clear
         {
             if matches!(self.action, Action::Cane | Action::Slap) {
-                let reach = if self.action == Action::Cane {
-                    190.
-                } else {
-                    150.
-                };
-                if distance < reach
-                    && to.z.abs() < 150.
-                    && vec2(self.yaw.cos(), self.yaw.sin()).dot(to.truncate().normalize_or_zero())
-                        > 0.5
-                {
-                    out.damage += 15.;
-                    out.impulse += to.normalize_or_zero() * 300.;
+                let size = if self.action == Action::Cane { vec3(96., 128., 64.) } else { Vec3::splat(48.) };
+                let origin = self.at + Vec3::Z * 100.;
+                let forward = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
+                let left = Vec3::Z.cross(forward);
+                let offset = eye - Vec3::Z * 20. - origin;
+                let half = crate::collision::PLAYER_HALF;
+                if combat::segment_box(Vec3::ZERO, Vec3::X * size.y,
+                    vec3(offset.dot(forward), offset.dot(left), offset.z),
+                    vec3(half.dot(forward.abs()), half.dot(left.abs()) + size.x, half.z + size.z),
+                ).is_some() {
+                    out.strike(crate::dice::ALICE, 15., offset.normalize_or_zero() * 300., combat::DamageKind::Other);
                 }
             } else if self.shots.len() < 24 {
                 let syringe = self.action == Action::Rocket;
@@ -331,7 +373,7 @@ impl Boss {
                 });
             }
         }
-        if mobile && clear && matches!(self.action, Action::Walk | Action::Run) && distance > 135. {
+        if mobile && clear && matches!(self.action, Action::Walk | Action::WalkCane | Action::Run) && distance > 135. {
             use crate::ant::Timing;
             self.at = combat::walk_body(
                 &d.arena,
@@ -341,6 +383,14 @@ impl Boss {
                     * dt,
                 vec3(36., 36., 124.),
             );
+        }
+        if matches!(self.action, Action::Walk | Action::WalkCane) && mobile && !notarget {
+            if distance > 400. { self.set(Action::Run); return; }
+            if clear && distance < 150. {
+                let next = if self.rand() < 0.4 { Action::Cane } else { Action::Slap };
+                self.set(next);
+                return;
+            }
         }
         if self.time < duration {
             return;
@@ -355,8 +405,8 @@ impl Boss {
                 self.set(Action::Cup);
             }
             Action::Rocket | Action::Cup => {
-                self.repeats += 1;
-                let again = self.repeats < 4 && self.rand() < 0.333;
+                self.repeats = self.repeats.saturating_add(1);
+                let again = self.rand() < 0.333;
                 self.set(if again {
                     self.action
                 } else if self.action == Action::Rocket {
@@ -364,6 +414,19 @@ impl Boss {
                 } else {
                     Action::CupClose
                 });
+            }
+            Action::Cane | Action::Slap | Action::RocketBack | Action::CupClose => self.set(Action::Walk),
+            Action::Walk | Action::WalkCane | Action::Run if mobile && !notarget => {
+                let next = if (self.action == Action::Run || distance >= 150.) && self.rand() < 0.4 {
+                    if self.rand() < 0.5 { Action::CupOpen } else { Action::RocketDraw }
+                } else if self.action == Action::Run && distance < 350. {
+                    Action::Walk
+                } else if self.action == Action::Walk && self.rand() < 0.5 {
+                    Action::WalkCane
+                } else if self.action == Action::WalkCane && self.rand() < 0.2 {
+                    Action::Walk
+                } else { self.action };
+                self.set(next);
             }
             _ => {
                 let next = if !clear {
@@ -404,22 +467,22 @@ impl Boss {
         ensure!(
             (0. ..=2600.).contains(&self.health)
                 && self.malfunctions <= 3
-                && self.repeats <= 4
                 && self.shots.len() <= 24,
             "Invalid Hatter resources"
         );
         ensure!(
             if self.dying() {
                 if matches!(self.action, Action::DeathEnd | Action::Gone) {
-                    self.health == 0. && self.malfunctions == 3
+                    self.health == 0. && matches!(self.malfunctions, 0 | 3)
                 } else {
-                    self.health == 100. && self.malfunctions < 3
+                    self.health > 0. && self.health <= 100. && self.malfunctions < 3
                 }
             } else {
-                self.health > 100.
+                self.health > 0.
             },
             "Invalid death sequence"
         );
+        super::art::ImpactFx::validate(&self.impact_fx)?;
         let mut ids = std::collections::BTreeSet::new();
         for s in &self.shots {
             ensure!(
@@ -435,5 +498,140 @@ impl Boss {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    fn shot(syringe: bool) -> Shot {
+        Shot { at: Vec3::ZERO, velocity: Vec3::X * 500., age: 0., syringe, id: 1, ended: None }
+    }
+
+    #[test]
+    fn syringe_and_cup_use_native_splash_radius_falloff_and_exclusion() {
+        let w = World::fixture(&[]);
+        let cover = World::fixture(&[(vec3(19., -10., -10.), vec3(21., 10., 10.))]);
+        for (syringe, radius, damage) in [(true, 150., 90.), (false, 100., 40.)] {
+            let s = shot(syringe);
+            let mut target = Target { id: crate::dice::ALICE, center: Vec3::X * radius * 0.5, half: Vec3::ONE };
+            let mut out = Feedback::default();
+            s.splash(&w, target, Some(target.id), &mut out);
+            s.splash(&cover, target, None, &mut out);
+            assert_eq!(out.damage, 0.);
+            s.splash(&w, target, None, &mut out);
+            assert_eq!(out.damage, damage * 0.5);
+            assert_eq!(out.impulse, Vec3::X * 50.);
+            target.center.x = radius;
+            s.splash(&w, target, None, &mut out);
+            assert_eq!(out.damage, damage * 0.5);
+        }
+    }
+
+    /// D21: the syringe carries `ignore_deadtime`, the teacup does not. A save
+    /// on either side of the stop and of the thaw continues identically.
+    #[test]
+    fn deadtime_holds_teacups_but_not_syringes_across_stop_and_thaw_saves() {
+        let w = World::fixture(&[]);
+        let eye = vec3(5000., 0., 20.);
+        // (stopped, steps): running, stopped, thawed.
+        let frames = [(false, 6), (true, 24), (false, 12)];
+        let run = |b: &mut Boss, from: usize| {
+            let mut out = Feedback::default();
+            for &(stopped, steps) in &frames[from..] {
+                for _ in 0..steps {
+                    b.projectile_step(STEP, &w, eye, stopped, &mut out);
+                }
+            }
+        };
+        let start = || {
+            let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+            b.shots.push(Shot { velocity: Vec3::X * 300., ..shot(false) });
+            b.shots.push(Shot { id: 2, at: Vec3::Y * 200., ..shot(true) });
+            b
+        };
+        let mut whole = start();
+        run(&mut whole, 0);
+        let mut cup = start();
+        let mut out = Feedback::default();
+        for _ in 0..6 {
+            cup.projectile_step(STEP, &w, eye, false, &mut out);
+        }
+        let before = (cup.shots[0].at, cup.shots[0].age, cup.shots[1].age);
+        for _ in 0..24 {
+            cup.projectile_step(STEP, &w, eye, true, &mut out);
+        }
+        assert_eq!((cup.shots[0].at, cup.shots[0].age), (before.0, before.1), "the teacup waits");
+        assert!(cup.shots[1].age > before.2, "the syringe keeps real time");
+        for cut in 1..frames.len() {
+            let mut b = start();
+            let mut out = Feedback::default();
+            for &(stopped, steps) in &frames[..cut] {
+                for _ in 0..steps {
+                    b.projectile_step(STEP, &w, eye, stopped, &mut out);
+                }
+            }
+            let mut b: Boss = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            run(&mut b, cut);
+            assert_eq!(
+                serde_json::to_value(&b.shots).unwrap(),
+                serde_json::to_value(&whole.shots).unwrap(),
+                "save before frame {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_projectile_contacts_do_not_double_hit() {
+        let w = World::fixture(&[]);
+        for (syringe, direct) in [(true, 20.), (false, 10.)] {
+            let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+            b.shots.push(shot(syringe));
+            let mut out = Feedback::default();
+            b.projectile_step(STEP, &w, vec3(22., 0., 20.), false, &mut out);
+            assert_eq!(out.damage, direct);
+            assert!(b.shots[0].ended.is_some());
+        }
+    }
+
+    #[test]
+    fn hatter_accepts_full_pain_from_current_hit_without_legacy_cooldown() {
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.set(Action::Rocket);
+        b.random = 57;
+        let mut h = Hit { id: BASE, damage: 38., kind: crate::combat::DamageKind::Other, knockback: Vec3::ZERO };
+        b.hit(h);
+        b.hit(h);
+        assert_eq!(b.action, Action::Rocket);
+        h.damage = 75.;
+        b.pain_wait = 0.7;
+        b.hit(h);
+        assert_eq!(b.action, Action::Rocket);
+        b.set(Action::Walk);
+        b.hit(h);
+        assert_eq!(b.action, Action::Pain);
+    }
+
+    #[test]
+    fn malfunction_is_strict_and_only_starts_on_a_checked_state() {
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.health = 100.;
+        assert!(!b.check_malfunction());
+        b.set(Action::Cup);
+        let mut h = Hit { id: BASE, damage: 1., kind: combat::DamageKind::Knife, knockback: Vec3::ZERO };
+        b.hit(h);
+        assert_eq!(b.health, 99.);
+        assert!(!b.check_malfunction());
+        b.set(Action::Walk);
+        assert!(b.check_malfunction());
+        assert_eq!(b.action, Action::DeathStart);
+        assert_eq!(b.health, 99.);
+
+        let mut b = Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        h.damage = 3000.;
+        b.hit(h);
+        assert_eq!(b.action, Action::DeathEnd);
+        assert_eq!(b.malfunctions, 0);
     }
 }

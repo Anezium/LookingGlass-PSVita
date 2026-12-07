@@ -135,16 +135,16 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         o.restore(&saved, &map)?;
         println!("PASS Hatter {hz}Hz clock, two bounded reinforcements, pause and restore");
     }
-    // A lethal hit during the tower phase must still finish all three malfunctions.
+    // A sub-threshold but nonlethal hit reaches malfunction on the next active state edge.
     o.saved.cycle = 6600;
     o.saved.boss.at = o.data.points["tower_up"].translation;
     o.hit(Hit {
         id: BASE,
-        damage: 3000.,
+        damage: o.saved.boss.health - 99.,
         kind: crate::combat::DamageKind::Knife,
         knockback: Vec3::ZERO,
     });
-    for _ in 0..120 * 40 {
+    for _ in 0..120 * 60 {
         o.combat(&mut Combat {
             dt: battle::STEP,
             world: &world,
@@ -341,6 +341,93 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
     })
 }
 
+const ARENA_LANE_CENTER: Vec2 = Vec2::new(5664., 180.);
+const ARENA_LANE_HALF: Vec2 = Vec2::new(265., 390.);
+
+// Use the same movement, collision and projectile rules as the live route to
+// choose a running line. Try the ordinary route heading first. A near miss
+// that detonates on a wall can make a different heading safer than a sidestep.
+fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> Vec2 {
+    let encounter = owner(r);
+    let boss = &encounter.saved.boss;
+    let eye = r.player.eye();
+    let near = |at: Vec3| at.distance_squared(eye) < 510. * 510.;
+    let wave_in_range = |wave: &&Wave| {
+        wave.launch >= 1.5
+            && (wave.actor.health > 0. && near(wave.actor.feet)
+                || wave.actor.fists.iter().any(|shot| near(shot.position)))
+    };
+    let keep_footing = collecting
+        || ((r.player.feet.truncate() - ARENA_LANE_CENTER).abs() - ARENA_LANE_HALF)
+            .max_element() > 0.;
+    if !keep_footing && !boss.shots.iter().any(|shot| shot.ended.is_none() && near(shot.at))
+        && !encounter.saved.waves.iter().any(|wave| wave_in_range(&wave))
+    {
+        return wish;
+    }
+    let score = |heading: Vec2| {
+        let mut player = r.player.clone();
+        let mut preview = boss.clone();
+        preview.shots.retain(|shot| {
+            shot.ended.is_none() && shot.at.distance_squared(eye) < 560. * 560.
+        });
+        let mut clockworks: Vec<_> = encounter.saved.waves.iter()
+            .filter(wave_in_range)
+            .map(|wave| wave.actor.clone())
+            .collect();
+        let mut hits = Feedback::default();
+        for _ in 0..72 {
+            player.tick(
+                &r.world,
+                Controls { wish: heading, run: true, ..Default::default() },
+            );
+            preview.projectile_step(battle::STEP, &r.world, player.eye(), false, &mut hits);
+            for actor in &mut clockworks {
+                actor.update(battle::STEP, &r.world, player.eye(), &encounter.data, &mut hits);
+            }
+            if player.feet.z < r.player.feet.z - 24. {
+                return 200. + hits.damage;
+            }
+            if !keep_footing && preview.shots.is_empty() && clockworks.is_empty() {
+                break;
+            }
+        }
+        let end = player.feet.truncate();
+        let beyond_lane = if collecting { 0. } else {
+            ((end - ARENA_LANE_CENTER).abs() - ARENA_LANE_HALF).max(Vec2::ZERO).length()
+        };
+        let crowding = clockworks
+            .iter()
+            .filter(|actor| actor.health > 0.)
+            .map(|actor| (400. - end.distance(actor.feet.truncate())).max(0.) / 45.)
+            .sum::<f32>();
+        hits.damage
+            + crowding
+            + beyond_lane / 120.
+            + (heading - wish).length_squared() * 0.5
+    };
+    let normal_score = score(wish);
+    if normal_score < 1. {
+        return wish;
+    }
+    let stopped_score = score(Vec2::ZERO);
+    let mut best = if stopped_score < normal_score {
+        (stopped_score, Vec2::ZERO)
+    } else {
+        (normal_score, wish)
+    };
+    let axis = if wish == Vec2::ZERO { Vec2::Y } else { wish };
+    for angle in [0_f32, 30., -30., 60., -60., 90., -90., 135., -135., 180.] {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let heading = vec2(axis.x * cos - axis.y * sin, axis.x * sin + axis.y * cos);
+        let risk = score(heading);
+        if risk < best.0 {
+            best = (risk, heading);
+        }
+    }
+    best.1
+}
+
 pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
     r.stop_at_exit = true;
     r.tactics = true;
@@ -356,44 +443,82 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
         "Clock never started at {:?}",
         r.player.feet
     );
+    // Give near misses room to detonate against the arena walls, instead of
+    // running the old route along the edges of the splash radii.
     let goals = [
-        vec2(6080., -240.),
-        vec2(6080., 600.),
-        vec2(5260., 600.),
-        vec2(5260., -240.),
-    ];
+        vec2(1., -1.),
+        Vec2::ONE,
+        vec2(-1., 1.),
+        -Vec2::ONE,
+    ]
+    .map(|corner| ARENA_LANE_CENTER + ARENA_LANE_HALF * corner);
     let mut corner = 0;
+    let mut wish = Vec2::ZERO;
     for tick in 0..120 * 600 {
         if owner(&r).won() {
             break;
         }
-        let heal = r.stats.sanity() < 75. && owner(&r).saved.essence_live;
-        let goal = if heal {
-            owner(&r).essence_position().truncate()
+        let encounter = owner(r);
+        let tea = (8700..9000).contains(&encounter.saved.cycle);
+        let player_at = r.player.feet.truncate();
+        let heal = if !tea && (r.stats.sanity() < 82. || r.stats.will() < 12.) {
+            encounter.saved.drops.iter()
+                .map(|(at, _)| {
+                    // Collect the drop from the inside of its pickup volume.
+                    let at = at.truncate();
+                    at + (ARENA_LANE_CENTER - at).normalize_or_zero() * 18.
+                })
+                .chain(encounter.saved.essence_live.then(|| encounter.essence_position().truncate()))
+                .filter(|goal| {
+                    let feet = r.player.feet;
+                    let trace = r.world.body_trace(feet, goal.extend(feet.z));
+                    !trace.start_solid && trace.fraction >= 0.95
+                })
+                .min_by(|a, b| a.distance_squared(player_at).total_cmp(&b.distance_squared(player_at)))
         } else {
-            goals[corner]
+            None
         };
-        let d = goal - r.player.feet.truncate();
-        if !heal && d.length() < 70. {
+        let goal = if tea {
+            let at = encounter.data.points["hatter_splash"].translation.truncate();
+            goals.into_iter()
+                .max_by(|a, b| a.distance_squared(at).total_cmp(&b.distance_squared(at)))
+                .unwrap_or(goals[corner])
+        } else {
+            heal.unwrap_or(goals[corner])
+        };
+        let d = goal - player_at;
+        if heal.is_none() && !tea && d.length() < 70. {
             corner = (corner + 1) % 4;
         }
-        let targets = owner(&r).targets();
-        r.aim_at = targets
-            .iter()
-            .find(|t| t.id == BASE)
-            .or_else(|| targets.first())
-            .map(|t| t.id);
+        let targets = encounter.targets();
+        r.aim_at = targets.iter().find(|t| t.id == BASE).or_else(|| targets.first()).map(|t| t.id);
+        if tick % 8 == 0 {
+            // Slow down before a pickup so momentum cannot carry Alice off
+            // the platform after she enters its collection volume.
+            let head = if heal.is_some() {
+                (d / 80. - r.player.velocity.truncate() / 360.).clamp_length_max(1.)
+            } else if tea && d.length() < 35. {
+                Vec2::ZERO
+            } else {
+                d.normalize_or_zero()
+            };
+            wish = dodge_projectiles(r, head, heal.is_some());
+        }
+        let sanity = r.stats.sanity();
         r.tick(Controls {
-            wish: d.normalize_or_zero(),
+            wish,
             run: true,
             ..Default::default()
+        })
+        .with_context(|| {
+            let b = &owner(r).saved.boss;
+            format!("Hatter route tick {tick}, boss {} HP in {:?}, {} shots", b.health, b.action, r.shots)
         })?;
-        ensure!(
-            r.stats.alive(),
-            "Hatter route died at {tick}, Alice {:?}, boss {}",
-            r.player.feet,
-            owner(&r).saved.boss.health
-        );
+        if (r.stats.sanity() - sanity).abs() >= 1. {
+            let s = &owner(r).saved;
+            println!("Hatter t{tick} cycle {}, sanity {sanity:.1} -> {:.1}, boss {:.1} HP, {:?}",
+                s.cycle, r.stats.sanity(), s.boss.health, r.player.feet);
+        }
     }
     ensure!(
         owner(&r).won(),

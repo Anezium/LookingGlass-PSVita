@@ -87,8 +87,10 @@ pub(super) fn lean_pass(p: &Pass) -> bool {
 }
 /// `fx_alpha_lean` admits the plain alpha blend too. `FogMode` is 0 there, and both programs
 /// pass it to the unchanged `fogged` call as the full program does below 3.5.
+/// An `unlit_white` layer skips the vertex colour product in the full program (`Lit = 1`), while
+/// both lean programs always multiply by it, so it keeps the full program.
 pub(super) fn lean_pass_with(p: &Pass, alpha_blend: bool) -> bool {
-    lite_pass(p) && p.model
+    lite_pass(p) && p.model && !p.unlit_white
         && (additive(p.blend_index) && p.fog == 1. || alpha_blend && alpha(p.blend_index) && p.fog == 0.)
 }
 
@@ -153,7 +155,7 @@ mod tests {
                 indices: vec![0, 1, 2, 0, 2, 3], texture: None }),
             material: None, lit: false, clamp: false, cutout: 0., cutout_reference: 0.5, gain: Vec4::ONE,
             fog: crate::render_fx::fog(crate::materials::Blend::AlphaAdd), model: true,
-            appearance: Default::default(), filter_fade: 0.,
+            appearance: Default::default(), filter_fade: 0., unlit_white: false,
         }
     }
     fn payload(eye: Vec3) -> [f32; UNIFORM_FLOATS] {
@@ -194,6 +196,7 @@ mod tests {
             ("world model", |p: &mut Pass| p.model = false),
             ("filter fog", |p: &mut Pass| p.fog = 2.),
             ("no fog", |p: &mut Pass| p.fog = -1.),
+            ("unlit model layer", |p: &mut Pass| p.unlit_white = true),
         ] {
             let mut p = pass();
             adjust(&mut p);

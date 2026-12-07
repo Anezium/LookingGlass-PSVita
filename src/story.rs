@@ -1,5 +1,5 @@
 //! Selected dialogue beats read from the user's archives. Never executes game scripts.
-use crate::{assets::Assets, audio::step::VoiceRequest, bsp::Bsp};
+use crate::{assets::{Assets, LegacyTextEncoding}, audio::step::VoiceRequest, bsp::Bsp};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 use std::borrow::Cow;
@@ -20,12 +20,49 @@ fn voice_path(path: &str) -> bool {
         && path.len() < 256
 }
 
-/// The original text packs can contain Windows-1252 even within the same locale
-/// as valid UTF-8 files. Normalize typography the original bitmap fonts lack.
-pub(crate) fn decode_localized_text(bytes: &[u8]) -> Cow<'_, str> {
+// Windows-1250 bytes 0x80..=0xff in order. Preserve the five undefined bytes
+// as C1 controls, as in the web-compatible Windows code pages.
+pub(crate) const WINDOWS_1250_HIGH: [char; 128] = [
+    '€', '\u{0081}', '‚', '\u{0083}', '„', '…', '†', '‡',
+    '\u{0088}', '‰', 'Š', '‹', 'Ś', 'Ť', 'Ž', 'Ź',
+    '\u{0090}', '‘', '’', '“', '”', '•', '–', '—',
+    '\u{0098}', '™', 'š', '›', 'ś', 'ť', 'ž', 'ź',
+    '\u{00a0}', 'ˇ', '˘', 'Ł', '¤', 'Ą', '¦', '§',
+    '¨', '©', 'Ş', '«', '¬', '\u{00ad}', '®', 'Ż',
+    '°', '±', '˛', 'ł', '´', 'µ', '¶', '·',
+    '¸', 'ą', 'ş', '»', 'Ľ', '˝', 'ľ', 'ż',
+    'Ŕ', 'Á', 'Â', 'Ă', 'Ä', 'Ĺ', 'Ć', 'Ç',
+    'Č', 'É', 'Ę', 'Ë', 'Ě', 'Í', 'Î', 'Ď',
+    'Đ', 'Ń', 'Ň', 'Ó', 'Ô', 'Ő', 'Ö', '×',
+    'Ř', 'Ů', 'Ú', 'Ű', 'Ü', 'Ý', 'Ţ', 'ß',
+    'ŕ', 'á', 'â', 'ă', 'ä', 'ĺ', 'ć', 'ç',
+    'č', 'é', 'ę', 'ë', 'ě', 'í', 'î', 'ď',
+    'đ', 'ń', 'ň', 'ó', 'ô', 'ő', 'ö', '÷',
+    'ř', 'ů', 'ú', 'ű', 'ü', 'ý', 'ţ', '˙',
+];
+
+/// Prefer UTF-8 even in legacy packs. Normalize unsupported typography but
+/// keep letters intact so font fallback does not alter the underlying text.
+pub(crate) fn decode_localized_text(bytes: &[u8], legacy: LegacyTextEncoding) -> Cow<'_, str> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text.trim_start_matches('\u{feff}')),
-        Err(_) => encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0,
+        Err(_) => match legacy {
+            LegacyTextEncoding::Windows1252 => {
+                encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0
+            }
+            LegacyTextEncoding::Windows1251 => {
+                encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes).0
+            }
+            LegacyTextEncoding::Windows1250 => Cow::Owned(
+                bytes.iter().map(|&byte| {
+                    if byte.is_ascii() {
+                        char::from(byte)
+                    } else {
+                        WINDOWS_1250_HIGH[(byte - 0x80) as usize]
+                    }
+                }).collect()
+            ),
+        },
     };
     fn substitute(c: char) -> Option<&'static str> {
         Some(match c {
@@ -54,9 +91,9 @@ pub(crate) fn decode_localized_text(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// TLK is a quoted sound path followed by one or more plain-text lines.
-/// Windows-1252 and the game's CRCRLF newlines are handled before parsing.
-pub(crate) fn subtitles(bytes: &[u8]) -> BTreeMap<String, String> {
-    let text = decode_localized_text(bytes);
+/// Legacy text encodings and the game's CRCRLF newlines are handled before parsing.
+pub(crate) fn subtitles(bytes: &[u8], legacy: LegacyTextEncoding) -> BTreeMap<String, String> {
+    let text = decode_localized_text(bytes, legacy);
     let mut out = BTreeMap::<String, String>::new();
     let mut key = None;
     for line in text.replace('\r', "\n").lines().map(str::trim) {
@@ -81,6 +118,11 @@ pub(crate) fn subtitles(bytes: &[u8]) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+pub(crate) fn read_subtitles(assets: &mut Assets, path: &str) -> Result<BTreeMap<String, String>> {
+    let bytes = assets.read(path)?;
+    Ok(subtitles(&bytes, assets.text_encoding(path)))
 }
 
 /// Small lexical reader: quoted literals, braces and comments, not a script VM.
@@ -374,6 +416,7 @@ impl Story {
             repeat: seq.repeat,
         };
         Snapshot {
+            music: None,
             seen: self.seen.clone(),
             queue: self.queue.iter().map(reference).collect(),
             current: self
@@ -495,10 +538,7 @@ impl Story {
                 cache.add(_path, _wav, _first_line);
             }
         };
-        let table = assets
-            .read(&format!("dialog/{map}.tlk"))
-            .map(|b| subtitles(&b))
-            .unwrap_or_default();
+        let table = read_subtitles(assets, &format!("dialog/{map}.tlk")).unwrap_or_default();
         let mut failed = BTreeSet::new();
         for spec in registry::for_map(map) {
             let (event, script, function) = (spec.event, spec.script, spec.thread);
@@ -1013,6 +1053,9 @@ struct SequenceSave {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    // Visit-scoped presentation data. Story playback itself does not own the music mixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) music: Option<crate::audio::SavedMusic>,
     seen: BTreeSet<String>,
     queue: Vec<SequenceSave>,
     current: Option<(SequenceSave, usize, f32)>,
@@ -1047,7 +1090,7 @@ pub fn check_faces(assets: &mut Assets) -> Result<()> {
         }
     }
     let voice = "sound/character/cheshire_cat/vo/catz306.wav";
-    let table = subtitles(&assets.read("dialog/hatter1.tlk")?);
+    let table = read_subtitles(assets, "dialog/hatter1.tlk")?;
     let line = load_line(assets, &table, "cat".into(), voice.into())?;
     let track = crate::facial::LipTrack::checked(assets, voice)?;
     ensure!(
@@ -1455,7 +1498,7 @@ mod tests {
     #[test]
     fn tlk_multiline_crcrlf_encoding_and_paths() {
         let t = b"TALK\r\r\n// comment\n\"sound/character/test.wav\"\r\r\nA test\r\nwith \x93quotes\x94.\n\"../bad.wav\"\nIgnore";
-        let parsed = subtitles(t);
+        let parsed = subtitles(t, LegacyTextEncoding::Windows1252);
         assert_eq!(parsed.len(), 1);
         assert_eq!(
             parsed["sound/character/test.wav"],
@@ -1464,12 +1507,39 @@ mod tests {
     }
     #[test]
     fn localized_subtitles_accept_utf8_and_cp1252_without_losing_accents() {
-        let parsed = subtitles(b"TALK\n\"sound/character/test.wav\"\n\x93Fran\xe7ais\x94: d\xe9j\xe0\x85\nGr\xfc\xdfe, gro\xdf\x96Espa\xf1ol: \xa1s\xed!\n");
+        let western = LegacyTextEncoding::Windows1252;
+        let parsed = subtitles(b"TALK\n\"sound/character/test.wav\"\n\x93Fran\xe7ais\x94: d\xe9j\xe0\x85\nGr\xfc\xdfe, gro\xdf\x96Espa\xf1ol: \xa1s\xed!\n", western);
         let line = &parsed["sound/character/test.wav"];
         assert_eq!(line, r#""Français": déjà... Grüße, groß-Español: ¡sí!"#);
-        assert_eq!(subtitles(format!("\"sound/character/test.wav\"\n{line}").as_bytes()), parsed);
+        assert_eq!(subtitles(format!("\"sound/character/test.wav\"\n{line}").as_bytes(), western), parsed);
         assert!(!line.contains('\u{fffd}'));
-        assert_eq!(decode_localized_text("\u{feff}Écoute — sí…".as_bytes()), "Écoute - sí...");
+        assert_eq!(decode_localized_text("\u{feff}Écoute — sí…".as_bytes(), western), "Écoute - sí...");
+    }
+
+    #[test]
+    fn localized_subtitles_decode_central_european_and_western_bytes() {
+        let central = LegacyTextEncoding::Windows1250;
+        let western = LegacyTextEncoding::Windows1252;
+        let czech = b"\"sound/character/test.wav\"\r\r\nZn\xe1m\xe1 tv\xe1\xf8\r\nZv\xecdavec";
+        assert_eq!(subtitles(czech, central)["sound/character/test.wav"], "Známá tvář Zvědavec");
+        assert_eq!(decode_localized_text(b"\xf8\xec\x9e\x9a\xe8\xd8\xf9", central), "řěžščŘů");
+        assert_eq!(decode_localized_text(b"\xf5\xfb \xb3\xf1\x9c\x9f\xbf", central), "őű łńśźż");
+        assert_eq!(decode_localized_text(b"Niet treuzelen: \xeb \xef \xe9", western), "Niet treuzelen: ë ï é");
+        assert_eq!(decode_localized_text(b"\xe0 \xe8 \xe9 \xec \xf2 \xf9", western), "à è é ì ò ù");
+        assert_eq!(decode_localized_text("\u{feff}Zvědavec è".as_bytes(), central), "Zvědavec è");
+    }
+
+    #[test]
+    fn localized_subtitles_decode_russian_windows_1251() {
+        let cyrillic = LegacyTextEncoding::Windows1251;
+        assert_eq!(decode_localized_text(&[0xC0, 0xEB, 0xE8, 0xF1, 0xE0], cyrillic), "Алиса");
+        assert_eq!(decode_localized_text(b"\xa8\xb8 \xc0\xdf\xe0\xff", cyrillic), "Ёё АЯая");
+        let tlk = b"\"sound/character/test.wav\"\r\r\n\x93\xc0\xeb\xe8\xf1\xe0\x94 \x97 \xea\xee\xf2\x85";
+        assert_eq!(subtitles(tlk, cyrillic)["sound/character/test.wav"], "\"Алиса\" - кот...");
+        // UTF-8 still wins over the legacy code page.
+        assert_eq!(decode_localized_text("Алиса".as_bytes(), cyrillic), "Алиса");
+        // The same bytes under Windows-1252 are Latin-1 letters, the old behaviour.
+        assert_eq!(decode_localized_text(&[0xC0, 0xEB, 0xE8, 0xF1, 0xE0], LegacyTextEncoding::Windows1252), "Àëèñà");
     }
 
     #[test]

@@ -283,7 +283,7 @@ impl State {
                         step as f32,
                         half,
                         ctx,
-                        true,
+                        Some(owner.id),
                     );
                     b.angles.y -= 720_f32.to_radians() * step as f32;
                     if let Some((_, normal)) = touch {
@@ -334,17 +334,15 @@ fn motion(
     dt: f32,
     half: Vec3,
     ctx: &Context<'_>,
-    actors: bool,
+    exclude: Option<usize>,
 ) -> Option<(Option<usize>, Vec3)> {
     let end = *position + *velocity * dt - Vec3::Z * (400. * dt * dt);
     let wall = ctx.world.sweep(*position, end, half);
-    if wall.start_solid {
+    let actor = super::projectile::contact_except(ctx, *position, end, half, exclude);
+    if actor.is_none() && wall.start_solid {
         *velocity = Vec3::ZERO;
         return Some((None, Vec3::Z));
     }
-    let actor = actors
-        .then(|| combat::contact_box(ctx, *position, end, half))
-        .flatten();
     let (fraction, normal, id) = if let Some((id, f)) = actor {
         let target = ctx.targets.iter().find(|t| t.id == id).unwrap();
         let point = position.lerp(end, f) - target.center;
@@ -396,7 +394,7 @@ fn advance_flame(f: &mut Flame, dt: f64, ctx: &Context<'_>, owner: Target, hits:
             step as f32,
             Vec3::ONE,
             &flame_ctx,
-            true,
+            None,
         ) {
             if let Some(id) = id {
                 hits.push(Hit {

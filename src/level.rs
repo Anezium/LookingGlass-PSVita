@@ -209,7 +209,9 @@ pub trait LevelController: Any + Send {
     fn blocks_weapons(&self) -> bool { false }
     /// Boss arenas may prohibit Demon Dice allies while keeping ordinary toys available.
     fn dismiss_summons(&self) -> bool { false }
-    fn quake_offset(&self) -> Vec3 { Vec3::ZERO }
+    /// Report this visit's retail earthquake sources (`earthquake` calls and
+    /// triggered `func_earthquake` entities) for the global quake state.
+    fn earthquakes(&self, _feed: &mut crate::camera::quake::Feed) {}
     /// A visit may hold a shared door locked; its collider still belongs to the door system.
     fn door_locked(&self, _id: Id) -> Option<bool> { None }
     /// A durable, map-authored checkpoint request.
@@ -373,9 +375,18 @@ pub trait LevelController: Any + Send {
     /// Targets can take friendly fire without being enemies for an automated combat driver.
     fn hostile_target(&self, _id: usize) -> bool { true }
     fn melee_target(&self, _id: usize) -> bool { false }
+    /// The TIKI `reticlesize` behind a target id: the orbit radius of its paired reticle
+    /// (fgame `0x100bb5e0`). `None` keeps the reticle's own fallback.
+    fn reticle_size(&self, _id: usize) -> Option<f32> { None }
     /// Apply a hit; the sound to play at the target, if any.
     fn hit(&mut self, _hit: Hit) -> Option<&'static str> {
         None
+    }
+    /// Apply a typed contact and report what the receiver actually did.
+    /// Controllers with silent pain or audible blocks override this; the
+    /// default keeps the pre-contract rule that a returned sound is pain.
+    fn hit_outcome(&mut self, contact: &crate::combat::Contact) -> crate::combat::HitOutcome {
+        crate::combat::HitOutcome::from_sound(contact.damage, self.hit(contact.hit()))
     }
     /// Alice's Demon Dice summon struck this target's id.
     fn provoke_summon(&mut self, _id: usize) {}
@@ -509,6 +520,8 @@ pub trait LevelArt: Any {
     ) {
     }
     fn story_pose(&mut self, _story: &Story) {}
+    /// Asset-backed controller effects are sampled before any draw/culling, from saved causes.
+    fn effect_lights(&self, _level: &dyn LevelController, _out: &mut Vec<crate::lighting::Light>) {}
     /// Optional complete registered-art schema. Default families stay serial.
     fn extract_snapshot(&mut self, _level: &dyn LevelController, _story: &Story) -> (usize, bool) { (0, false) }
     /// The simulation half of this art's snapshot, when the capture reads no art. Such an art
@@ -560,6 +573,12 @@ pub fn hit_owner(slots: &[Slot], id: usize) -> Option<usize> {
         .position(|s| s.hit_range().is_some_and(|r| r.contains(&id)))
 }
 
+/// Typed dispatch for the registered controllers, in `hit_owner` order.
+pub fn hit_outcome(slots: &mut [Slot], contact: &crate::combat::Contact) -> Option<crate::combat::HitOutcome> {
+    let owner = hit_owner(slots, contact.victim)?;
+    Some(slots[owner].ctl.hit_outcome(contact))
+}
+
 /// Targets a controller publishes, restricted to its own range so a stray id can never be
 /// dispatched to (or stolen from) another owner.
 pub fn targets(slots: &[Slot]) -> Vec<Target> {
@@ -580,14 +599,10 @@ pub fn targets(slots: &[Slot]) -> Vec<Target> {
 pub fn step_controllers(slots: &mut [Slot], combat: &mut Combat<'_>) -> Feedback {
     let mut total = Feedback::default();
     for slot in slots {
-        let f = slot.ctl.combat(combat);
-        total.damage += f.damage;
-        total.impulse += f.impulse;
-        total.summon_hits.extend(f.summon_hits);
-        total.sounds.extend(f.sounds);
-        total.spatial_sounds.extend(f.spatial_sounds);
-        total.cue_sounds.extend(f.cue_sounds);
-        total.will_drain += f.will_drain;
+        let mut f = slot.ctl.combat(combat);
+        // Actor-to-actor hits stay with the controller that produced them.
+        f.actor_hits.clear();
+        total.absorb(f);
     }
     total
 }

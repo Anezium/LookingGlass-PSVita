@@ -10,6 +10,7 @@ mod pvs_cache;
 mod state_cache;
 mod submit;
 mod world_list;
+mod world_light;
 mod gxm;
 mod low_fog;
 mod draw_cuts;
@@ -22,7 +23,7 @@ mod water_probe;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod interop_check;
 use super::Scene;
-use crate::materials::{Blend, Deform, FaceSide, Stage, TcMod};
+use crate::materials::{Blend, Deform, FaceSide, Stage, StageFog, TcMod};
 use anyhow::{ensure, Context, Result};
 use macroquad::{miniquad::*, prelude::*};
 use std::{
@@ -38,6 +39,7 @@ const GATE_HOLD_FRAMES: u32 = 30;
 fn gate_enter_is_default(v: &f32) -> bool { v.to_bits() == GATE_ENTER_MS.to_bits() }
 fn gate_exit_is_default(v: &f32) -> bool { v.to_bits() == GATE_EXIT_MS.to_bits() }
 fn gate_hold_is_default(v: &u32) -> bool { *v == GATE_HOLD_FRAMES }
+fn is_zero_u8(v: &u8) -> bool { *v == 0 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +47,21 @@ pub enum Clocks {
     #[default]
     Max,
     Stock,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldLightmapMode {
+    #[serde(rename = "legacy_2x")]
+    Legacy2x,
+    /// Retail `b x L` with overbright bits 0 (`0x491df0`, DR-01). The default since the G0.1
+    /// quiet-wall capture (k = 1.0004) and the owner's approval.
+    #[default]
+    PcLm,
+}
+impl WorldLightmapMode {
+    fn is_legacy(&self) -> bool { *self == Self::Legacy2x }
+    fn is_default(&self) -> bool { *self == Self::default() }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -229,6 +246,38 @@ pub struct Config {
     /// Coalesce certified adjacent opaque ranges and reuse uninterrupted world-alpha state.
     /// Never changes the order of world groups or crosses an actor/FX callback. Default off.
     pub world_adjacent_batch: bool,
+    /// World lightmap response: `pc_lm` (default, retail 1x) or `legacy_2x`, the earlier 2x clamp
+    /// kept for A/B. Printed only when it differs from the default.
+    #[serde(skip_serializing_if = "WorldLightmapMode::is_default")]
+    pub world_lightmap_mode: WorldLightmapMode,
+    /// PC BSP overbright bits for pc_lm. Zero preserves the authored bytes.
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub world_lightmap_overbright_bits: u8,
+    /// One spatially culled light, in the existing opaque draw, on VitaGL only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_dlight: bool,
+    /// R4 (DR-09, DR-10), with `world_dlight`: the retail receiver in the same draw. Up to two
+    /// lights per group, each a projected 64 x 64 lobe (`gfx/2d/proj_lobe.tga`) on the dominant
+    /// axis of the vertex normal, scaled by the plane distance, blended over the lit colour `B` as
+    /// `B + B S`, or `B + (1 - B) S` for an additive light. A third overlapping light is a recorded
+    /// tier loss. Off keeps the one-light radial program byte for byte. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_dlight_retail: bool,
+    /// R3 (DR-03): the first `detail` stage of a lit opaque world base is drawn by the base's own
+    /// draw through a third sampler, `clamp(2 (b L) D)`, or `clamp(2 b D) L` when the shader draws
+    /// detail before its lightmap. It adds no world draw: the detail stage takes no rank. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_detail_single_pass: bool,
+    /// DR-25: size the scaled 3D target per map from the device-measured tier list in
+    /// `scale::tier`; unlisted maps keep `render_scale`. Off pins `render_scale` on every map.
+    /// The tiers never reach 1.0, so the scaled single-sample target stays in use. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub per_map_render_scale: bool,
+    /// DR-18: on retained maps, draw linked camera apertures and mirrors through one
+    /// preallocated low-resolution target and one remote view per frame. Off keeps the
+    /// apertures drawn as ordinary world surfaces, as before. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vita_camera_portals: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -595,6 +644,12 @@ pub struct Config {
     pub flat_actor_light: bool,
     pub max_texture_dimension: Option<u16>,
     pub draw_distance_cap: Option<f32>,
+    /// DR-16: on a map with an active far plane whose `farplane_cull` is on, skip world groups
+    /// that lie wholly beyond the plane along the view axis. The planar fog is complete there and
+    /// the clear is the fog colour, so the cut is not visible. Vertex-moving groups are kept.
+    /// Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_farplane_cull: bool,
     pub simple_fog: bool,
     pub simple_dynamic_lights: bool,
     pub gpu_state_probe: bool,
@@ -927,6 +982,13 @@ impl Default for Config {
             world_material_sort: false,
             world_static_merge: false,
             world_adjacent_batch: false,
+            world_lightmap_mode: WorldLightmapMode::PcLm,
+            world_lightmap_overbright_bits: 0,
+            world_dlight: false,
+            world_dlight_retail: false,
+            world_detail_single_pass: false,
+            per_map_render_scale: false,
+            vita_camera_portals: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -1019,7 +1081,7 @@ impl Default for Config {
             packet_frustum_cull: false, prop_frustum_cull: false, packet_min_pixels: 0., world_min_pixels: 0., world_texture_sort: false,
             water_stage_merge: "off".into(), world_alpha_lite: false, water_draw_join: false, alpha_model_pvs: false, fx_lite: false, fx_unlit_exact: false, fx_add_lean: false, fx_add_fog_free: false, fx_add_zero_alpha_cut: false, fx_add_max_area: 0.,
             flat_actor_light: false, max_texture_dimension: None,
-            draw_distance_cap: None, simple_fog: false, simple_dynamic_lights: false,
+            draw_distance_cap: None, world_farplane_cull: false, simple_fog: false, simple_dynamic_lights: false,
             gpu_state_probe: false,
             gpu_index_dedupe: false, gpu_uniform_dedupe: false,
             startup_splash:false,
@@ -1269,6 +1331,7 @@ impl Config {
         ensure!(self.render_scale.is_finite()&&(0.25..=1.).contains(&self.render_scale),"invalid render_scale");
         ensure!(matches!(self.msaa_samples,1|2|4),"msaa_samples must be 1, 2 or 4");
         ensure!(self.render_scale==1. || self.msaa_samples==1,"scaled target requires msaa_samples=1");
+        ensure!(!self.per_map_render_scale || self.msaa_samples==1,"per_map_render_scale requires msaa_samples=1");
         ensure!(!self.actor_glow_subset || self.msaa_samples==1,"actor_glow_subset requires msaa_samples=1");
         ensure!(!self.actor_glow_subset || self.actor_glow_subset_maps.is_some(),"actor_glow_subset requires actor_glow_subset_maps");
         ensure!(matches!(self.scaled_target.as_str(),"resolve"|"direct"|"direct_flip"),"scaled_target must be resolve, direct or direct_flip");
@@ -1293,6 +1356,12 @@ impl Config {
         ensure!(!self.world_shared_buffers || !self.world_static_merge,"world_shared_buffers excludes world_static_merge: its packing replaces the merge's keys and loses merges");
         ensure!(gxm::Mode::parse(&self.world_gxm).is_some(),"world_gxm must be off, shadow, live, proof, proof_control or proof_sabotage");
         ensure!(self.world_gxm=="off" || self.world_list_submit,"world_gxm requires world_list_submit");
+        ensure!(self.world_lightmap_overbright_bits <= 2, "world_lightmap_overbright_bits must be 0..2");
+        ensure!(self.world_lightmap_overbright_bits == 0 || !self.world_lightmap_mode.is_legacy(),
+            "world_lightmap_overbright_bits requires world_lightmap_mode=pc_lm");
+        ensure!(!self.world_dlight || !self.world_static_merge,
+            "world_dlight excludes world_static_merge; use certified world_adjacent_batch instead");
+        ensure!(!self.world_dlight_retail || self.world_dlight, "world_dlight_retail requires world_dlight");
         ensure!(!self.world_adjacent_batch || (self.world_list_submit && self.world_shared_buffers),
             "world_adjacent_batch requires world_list_submit and world_shared_buffers");
         ensure!(self.world_gxm=="off" || self.gpu_mask.is_empty(),"world_gxm excludes gpu_mask: a masked draw captures nothing");
@@ -1337,6 +1406,12 @@ fn is_default_cap_queue_depth(depth: &u8) -> bool { *depth == 2 }
 fn report_cadence(c: &Config) -> String {
     c.log_frame_time_every.filter(|&n| n > 0).map_or_else(|| "off".into(), |n| n.to_string())
 }
+impl Config {
+    pub(super) fn atlas_overbright(&self) -> u8 {
+        if self.world_lightmap_mode.is_legacy() { 0 } else { self.world_lightmap_overbright_bits }
+    }
+}
+
 /// The two startup records. The config record stays one JSON document after its tag, because
 /// the console auditors `json.loads` everything after `[lg/vita-renderer] config `.
 fn config_log_lines(c: &Config) -> [String; 2] {
@@ -1377,10 +1452,12 @@ fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
     config.validate()?;
     Ok((config, rejected))
 }
-#[cfg(not(feature = "release_cap30"))]
-const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship.json");
-#[cfg(feature = "release_cap30")]
+// Owner decision #2: with no saved Frame Limit preference, the release runs capped at
+// 30 fps. The uncapped profile stays selectable in Video Settings and by `release_uncapped`.
+#[cfg(not(feature = "release_uncapped"))]
 const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship-cap30.json");
+#[cfg(feature = "release_uncapped")]
+const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship.json");
 
 /// Read a private renderer config, recovering rejected files with the release profile.
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
@@ -1461,6 +1538,10 @@ pub(crate) fn with_config<T>(change: impl FnOnce(&mut Config), run: impl FnOnce(
     let config: &'static Config = Box::leak(Box::new(config));
     let _reset = Reset(TEST_CONFIG.with(|c| c.borrow_mut().replace(config)));
     run()
+}
+/// R4: the projected dynamic-light lobe from the game data, for `world_dlight_retail`.
+pub(crate) fn dlight_lobe(assets: &mut crate::assets::Assets) -> Option<Texture2D> {
+    world_light::lobe(assets)
 }
 #[cfg(test)]
 pub fn config() -> &'static Config {
@@ -1586,33 +1667,46 @@ fn mask_in_mode(requested: bool, mode: crate::frame_profile::Mode) -> bool {
 pub(crate) fn world_gxm_summary(map: &str) -> Option<String> { gxm::summary_line(map) }
 pub(crate) fn world_viewport() -> Option<(i32,i32,i32,i32)> {
     if !world_only() || config().world_viewport_scale==1. { return None; }
-    Some((0,0,(screen_width()*config().render_scale*config().world_viewport_scale).round() as i32,
-              (screen_height()*config().render_scale*config().world_viewport_scale).round() as i32))
+    let scale = scale::effective();
+    Some((0,0,(screen_width()*scale*config().world_viewport_scale).round() as i32,
+              (screen_height()*scale*config().world_viewport_scale).round() as i32))
 }
 pub(crate) fn apply_world_viewport() {
     if let Some((x,y,w,h))=world_viewport() { unsafe { get_internal_gl().quad_context.apply_viewport(x,y,w,h); } }
 }
 pub(crate) fn prepare_3d(bg:Color){scale::prepare(bg);}
+/// Bind the map whose per-map render scale (DR-25) sizes the 3D target; None unbinds it.
+pub(crate) fn bind_render_scale_map(map: Option<&str>) { scale::set_map(map); }
+/// The scale of the 3D target this frame: the bound map's tier, or `render_scale`.
+pub(crate) fn effective_render_scale() -> f32 { scale::effective() }
 pub(super) fn prewarm_3d() { scale::prewarm(); }
 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
 pub(crate) use scale::probe_depth as probe_first_frame_depth;
-pub(crate) fn display_clear_skipped() -> bool { config().display_clear_skip && config().render_scale < 1. }
+pub(crate) fn display_clear_skipped() -> bool { config().display_clear_skip && scale::effective() < 1. }
 pub(crate) fn begin_3d_pass(action:PassAction){scale::begin(action);}
 pub(crate) fn set_3d_camera(camera:&Camera3D){scale::camera(camera);}
+/// DR-18: bind the retained 3D pass to a camera aperture's target while it draws its
+/// remote view; None returns the pass to the scaled target.
+pub(crate) fn redirect_3d_pass(pass: Option<macroquad::miniquad::RenderPass>) { scale::redirect(pass); }
 pub(crate) fn present_3d() { scale::present(1.); }
 pub(crate) fn present_3d_with_gamma(gamma: f32) { scale::present(gamma); }
 
 pub(crate) fn prepare_gamma(gamma: f32) { scale::prepare_gamma(gamma); }
 
 pub(crate) fn gamma_available() -> bool {
-    config().gamma_option && config().render_scale < 1.
+    config().gamma_option && scale::effective() < 1.
 }
 pub(crate) fn diagnostic_target() -> Option<[u32; 2]> { scale::diagnostic_size() }
 pub(crate) fn end_world_pass() {
     depth_sentinel::opaque();
-    if !(config().scaled_depth_fix && config().render_scale < 1. && crate::render_fx::retained_active()) {
+    if !world_pass_stays_open() {
         unsafe { get_internal_gl().quad_context.end_render_pass(); }
     }
+}
+/// The opaque world leaves the scaled 3D pass open for the retained FX that follow it, so
+/// their depth test sees the world. A redirected (camera aperture) pass always closes.
+pub(crate) fn world_pass_stays_open() -> bool {
+    !scale::redirected() && config().scaled_depth_fix && scale::effective() < 1. && crate::render_fx::retained_active()
 }
 pub(crate) fn log_world_fx_depth() { depth_sentinel::log_fx_state(); }
 pub(crate) fn finish_depth_sentinel(world_view: bool) {
@@ -1784,6 +1878,75 @@ struct Pending {
     /// `autosprite_live`: this pending holds re-faced sprite quads, packed into the map's
     /// sprite stream instead of the immutable buffers.
     sprite: Option<sprite_stream::PendingSprites>,
+    immutable: bool,
+    dlight_receiver: bool,
+    /// R3: the detail stage this rank-0 base draws in its own draw.
+    detail: Option<(DetailWords, Texture2D)>,
+}
+/// R3 (DR-03): a detail stage folded into its lit opaque base. `scale` is the stage's
+/// `tcMod scale` product (`Atlas.zw`), `mode` its order (`Alpha.w`): 1 for lightmap, base,
+/// detail, 2 for base, detail, lightmap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailWords { scale: Vec2, mode: f32 }
+impl DetailWords {
+    /// Write the folded detail into a group's uniform words. Both words are otherwise zero.
+    fn write(detail: Option<&Self>, u: &mut shader::Uniforms) {
+        if let Some(d) = detail {
+            u.atlas[2] = d.scale.x;
+            u.atlas[3] = d.scale.y;
+            u.alpha[3] = d.mode;
+        }
+    }
+}
+/// R3: the index of the stage a batch's base folds, and its words. Only the stage right after a
+/// lit opaque first stage, a plain `detail` stage with `GL_DST_COLOR GL_SRC_COLOR`, one image,
+/// base texture coordinates and a static `tcMod scale`, as every stock detail stage is.
+fn detail_fold(c: &Config, stages: &[&Stage], base_lit: bool, detail_before_lightmap: bool) -> Option<(usize, DetailWords)> {
+    if !c.world_detail_single_pass || !base_lit { return None; }
+    let (&base, &detail) = (stages.first()?, stages.get(1)?);
+    let plain = detail.detail && detail.blend == Blend::DoubleFilter && detail.images.len() == 1
+        && detail.fps == 0. && !detail.clamp && !detail.unsupported && !detail.environment && detail.vector_uv.is_none()
+        && detail.rgb.is_none() && detail.alpha.is_none() && detail.constant_rgb.is_none() && detail.constant_alpha.is_none()
+        && !detail.entity_rgb && !detail.entity_alpha && detail.alpha_test == 0 && !detail.vertex_alpha
+        && detail.dot_alpha.is_none() && detail.mods.iter().all(|m| matches!(m, TcMod::Scale(_)));
+    if !plain || base.blend == Blend::Invisible || !opaque_stage(base) { return None; }
+    let scale = detail.mods.iter().fold(Vec2::ONE, |s, m| match m { TcMod::Scale(v) => s * *v, _ => s });
+    scale.is_finite().then_some((1, DetailWords { scale, mode: if detail_before_lightmap { 2. } else { 1. } }))
+}
+/// R3: the full world program with the detail sampler, opaque class 0, for folded bases the low
+/// program does not draw (cutouts, or a quality without the low program). Like the lit program it
+/// is drawn through vitaGL with its own uniform fields.
+struct DetailProgram {
+    shader: ShaderId,
+    pipelines: [Pipeline; 3],
+    fields: super::uniform_fields::Cache,
+}
+impl DetailProgram {
+    fn new(ctx: &mut dyn RenderingBackend, attributes: &[VertexAttribute], vertex: &str, fragment: &str) -> Result<Self> {
+        let _name = crate::shader_cache::Name::new("retained-world-detail");
+        crate::frame_profile::shader_creation();
+        let shader = ctx.new_shader(ShaderSource::Glsl { vertex, fragment }, shader::detail_meta())?;
+        let pipelines = [CullFace::Nothing, CullFace::Back, CullFace::Front].map(|cull_face| {
+            crate::frame_profile::pipeline_creation();
+            ctx.new_pipeline(&[BufferLayout { stride: 52, ..Default::default() }], attributes, shader,
+                PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, cull_face,
+                    front_face_order: FrontFaceOrder::Clockwise, ..Default::default() })
+        });
+        Ok(Self { shader, pipelines, fields: super::uniform_fields::Cache::new(shader::detail_meta()) })
+    }
+    fn delete(self, ctx: &mut dyn RenderingBackend) {
+        for pipeline in self.pipelines { ctx.delete_pipeline(pipeline); }
+        ctx.delete_shader(self.shader);
+    }
+}
+/// The images a world group binds: diffuse and lightmap atlas, then, when a program samples
+/// them, the folded detail (R3) and the light lobe (R4). A group without a detail repeats its
+/// diffuse texture there: valid, resident and never read (`Alpha.w` is 0).
+fn world_images(texture: TextureId, atlas: TextureId, detail: Option<TextureId>, slots: usize, lobe: Option<TextureId>) -> Vec<TextureId> {
+    let mut images = vec![texture, atlas];
+    if slots > 2 { images.push(detail.unwrap_or(texture)); }
+    if slots > 3 { images.push(lobe.unwrap_or(texture)); }
+    images
 }
 struct Group {
     base_element: i32,
@@ -1798,9 +1961,13 @@ struct Group {
     faces: Vec<usize>,
     dial_extra: bool,
     sprite_lite: bool,
+    immutable: bool,
+    dlight_receiver: bool,
     /// `world_alpha_lean`: the stage draws with the lean program of its blend class.
     lean: bool,
     liquid: bool,
+    /// R3: the folded detail stage and its texture, which this group's bindings name third.
+    detail: Option<(DetailWords, Texture2D)>,
 }
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Lists {
@@ -1967,6 +2134,8 @@ struct Prepared {
 }
 struct Parameter {
     recipe: Recipe,
+    /// R3: the folded detail words every rebuild of `uniforms` writes back.
+    detail: Option<DetailWords>,
     uniforms: shader::Uniforms,
     bits: [u32; 143],
     generation: u64,
@@ -2017,6 +2186,11 @@ pub struct Renderer {
     low_shader:Option<ShaderId>,
     low_pipelines: Vec<Pipeline>,
     fog_free: Option<(ShaderId, Vec<Pipeline>)>,
+    world_light: Option<world_light::Program>,
+    /// R3: the full program with the detail sampler, for folded bases off the low program.
+    detail_full: Option<DetailProgram>,
+    /// R4: the projected light lobe the retail lit program samples. Kept alive here.
+    _dlight_lobe: Option<Texture2D>,
     fog_bounds: Vec<Option<Box<[low_fog::Bounds]>>>,
     sky_pipeline: Pipeline,
     sky_shader: ShaderId,
@@ -2033,8 +2207,10 @@ pub struct Renderer {
     /// Boxed: `finish_fx` trades this field through a take/put-back pair every
     /// frame, and the box keeps those moves one pointer wide.
     fx_gpu: Option<Box<crate::render_fx::retained::Gpu>>,
-    visibility_key: Option<[u32; 26]>,
+    visibility_key: Option<[u32; 27]>,
     visibility_generation: u64,
+    /// DR-18: set while a camera aperture's remote view draws through this renderer.
+    remote: Option<RemoteView>,
     visibility: Vec<(u64, Option<(f32, Mat4)>)>,
     models: Vec<Option<Mat4>>,
     /// `alpha_model_pvs`: the last PVS answer per group, keyed by camera cluster and model matrix.
@@ -2084,10 +2260,16 @@ fn layer_cap<'a>(c: &Config, mut shaders: impl Iterator<Item = &'a str>) -> usiz
 /// The ranks the retained world gives a batch's stages, `None` for a dropped stage. Invisible
 /// stages and, with `detail_layers` off, detail stages are dropped without taking a rank; a
 /// stage past `cap` ranks is dropped.
+#[cfg(test)]
 fn stage_ranks<'a>(c: &'a Config, stages: impl Iterator<Item = &'a Stage> + 'a, cap: usize)
     -> impl Iterator<Item = Option<usize>> + 'a {
-    stages.scan(0, move |rank, spec| {
-        let dropped = spec.blend == Blend::Invisible || (spec.detail && !c.detail_layers) || *rank == cap;
+    stage_ranks_folded(c, stages, cap, None)
+}
+/// `stage_ranks` with the stage at `folded` drawn by its base (R3): it takes no rank.
+fn stage_ranks_folded<'a>(c: &'a Config, stages: impl Iterator<Item = &'a Stage> + 'a, cap: usize, folded: Option<usize>)
+    -> impl Iterator<Item = Option<usize>> + 'a {
+    stages.enumerate().scan(0, move |rank, (index, spec)| {
+        let dropped = Some(index) == folded || spec.blend == Blend::Invisible || (spec.detail && !c.detail_layers) || *rank == cap;
         *rank += usize::from(!dropped);
         Some((!dropped).then(|| *rank - 1))
     })
@@ -2102,6 +2284,19 @@ fn approximated_blend(blend: Blend) -> bool {
 fn exact_fog_mode(blend: Blend) -> f32 {
     match blend {
         Blend::ColorAdd | Blend::AlphaColor => 1.,
+        _ => 0.,
+    }
+}
+/// The `fogged` mode of one world stage (`Alpha.z`): its blend class's mode, unless the shader's
+/// blended first stage changes it (`StageFog`, G0.2 3.3). -1 leaves the stage unfogged.
+fn fog_mode(s: &Stage, blend_class: usize) -> f32 {
+    match (s.fog, blend_class) {
+        (StageFog::None, _) => -1.,
+        (StageFog::Fade, _) => 1.,
+        (_, 2) => 1.,
+        (_, 3) => 2.,
+        (_, 4) => 3.,
+        (_, b) if b >= WORLD_BLEND_CLASSES => exact_fog_mode(s.blend),
         _ => 0.,
     }
 }
@@ -2204,7 +2399,8 @@ impl Renderer {
 
     /// `release[i]`: batch `i` is dropped after construction (`authored_sky::kept`), so its CPU
     /// geometry is freed here as soon as its last reader is done. Only placement changes.
-    pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool]) -> Result<Self> {
+    /// `lobe`: the projected dynamic-light lobe for `world_dlight_retail`, read by the loader.
+    pub(super) fn new(scene: &mut Scene, map: &str, corpus: &str, release: &[bool], lobe: Option<Texture2D>) -> Result<Self> {
         crate::render_tail::install();
         let started=std::time::Instant::now();
         let c = config();
@@ -2232,6 +2428,7 @@ impl Renderer {
         let mut pending: Vec<Pending> = Vec::new();
         let mut parameter_keys = BTreeMap::new();
         let mut parameter_recipes = Vec::new();
+        let mut parameter_details: Vec<Option<DetailWords>> = Vec::new();
         // Part key: (parameter, rank, cell). The parameter id stands for its signature string
         // one to one, and the cell's bits for its `{:?}` text (all NaNs print alike).
         let mut keys: BTreeMap<(usize, usize, [u32; 3]), Vec<usize>> = BTreeMap::new();
@@ -2240,6 +2437,7 @@ impl Renderer {
         let mut touched: Vec<usize> = Vec::new();
         let mut recipes_ms=0.;let mut chunks_ms=0.;let mut source_chunks=0;
         let mut dropped_layers = 0;
+        let mut folded_detail_layers = 0;
         let mut extra_layers = 0;
         let mut diagnostic_batches = 0;
         // `exact_blends`: the blends of pipeline classes WORLD_BLEND_CLASSES and up, in first-seen order.
@@ -2288,11 +2486,19 @@ impl Renderer {
             let cap = layer_cap(c, b.parts.iter().map(|part| scene.map.surfaces[part.face].shader)
                 .chain(b.model_shader.map(usize::from))
                 .map(|s| scene.map.shaders[s].name.as_str()));
-            for (layer, rank) in b.layers.iter().zip(stage_ranks(c, b.layers.iter().map(|l| &l.spec), cap)) {
+            let fold = detail_fold(c, &b.layers.iter().map(|l| &l.spec).collect::<Vec<_>>(),
+                b.layers.first().is_some_and(|l| l.lit), b.layers.first().is_some_and(|l| l.detail_before_lightmap));
+            let detail = fold.map(|(index, words)| (words, b.layers[index].textures[0].clone()));
+            for (index, (layer, rank)) in b.layers.iter().zip(stage_ranks_folded(c, b.layers.iter().map(|l| &l.spec), cap, fold.map(|f| f.0))).enumerate() {
+                if fold.is_some_and(|f| f.0 == index) {
+                    folded_detail_layers += 1;
+                    continue;
+                }
                 let Some(rank) = rank else {
                     dropped_layers += 1;
                     continue;
                 };
+                let layer_detail = detail.clone().filter(|_| index == 0);
                 extra_layers += usize::from(rank >= c.max_layers);
                 let recipe_started=std::time::Instant::now();
                 let deform = b
@@ -2341,12 +2547,15 @@ impl Renderer {
                     wave_normal,
                 };
                 let dial_stage = track_dial_extra && dial_extra_recipe(c, &recipe);
+                let immutable = !sprite && stream_batch != Some(bi) && b.animation.is_none()
+                    && !b.deforms.iter().any(Deform::moves_vertices);
+                let dlight_base = world_light::base_receiver(&recipe, immutable);
                 let texture_keys = layer
                     .textures
                     .iter()
                     .map(Texture2D::raw_miniquad_id)
                     .collect::<Vec<_>>();
-                let signature = format!(
+                let mut signature = format!(
                     "{:?}|{:?}|{}|{}|{:?}|{:?}|{}",
                     layer.spec,
                     texture_keys,
@@ -2356,11 +2565,16 @@ impl Renderer {
                     b.deforms,
                     if b.motion.is_some() { bi + 1 } else { 0 }
                 );
+                // A folded detail is part of the draw's state: its texture and words.
+                if let Some((words, texture)) = &layer_detail {
+                    signature += &format!("|detail {:?} {:?}", texture.raw_miniquad_id(), words);
+                }
                 // Match the existing immutable geometry merge signature. The
                 // cell/rank split affects ordering and visibility, not uniforms.
                 let parameter = *parameter_keys.entry(signature).or_insert_with(|| {
                     let id = parameter_recipes.len();
                     parameter_recipes.push(recipe.clone());
+                    parameter_details.push(layer_detail.as_ref().map(|d| d.0));
                     id
                 });
                 let parts = if b.parts.is_empty() {
@@ -2404,6 +2618,9 @@ impl Renderer {
                                     dial_extra,
                                     liquid,
                                     sprite: sprite.then(sprite_stream::PendingSprites::default),
+                                    immutable,
+                                    dlight_receiver: c.world_dlight && dlight_base && !liquid,
+                                    detail: layer_detail.clone(),
                                 });
                                 candidates.push(id);
                                 id
@@ -2412,6 +2629,8 @@ impl Renderer {
                         pending[id].dial_extra &= dial_extra;
                         {
                             let p = &mut pending[id];
+                            p.immutable &= immutable;
+                            p.dlight_receiver &= dlight_base && !liquid;
                             p.geometry.append(bi, b, source, face);
                             if stream_batch == Some(bi) {
                                 stream_group = Some(id);
@@ -2468,8 +2687,9 @@ impl Renderer {
             .iter()
             .map(|p| p.recipe.textures[0].raw_miniquad_id())
             .collect::<Vec<_>>();
-        let material_keys_by_group = pending.iter().map(|p| format!("{:?}", p.recipe.textures.iter()
-            .map(Texture2D::raw_miniquad_id).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let material_keys_by_group = pending.iter().map(|p| format!("{:?}{}", p.recipe.textures.iter()
+            .map(Texture2D::raw_miniquad_id).collect::<Vec<_>>(),
+            p.detail.as_ref().map_or(String::new(), |(_, t)| format!(" detail {:?}", t.raw_miniquad_id())))).collect::<Vec<_>>();
         let material_keys = material_keys_by_group.iter().cloned().collect::<std::collections::BTreeSet<_>>();
         let material_order = material_keys.into_iter().enumerate().map(|(i,k)|(k,i)).collect::<BTreeMap<_,_>>();
         let groups_ms=started.elapsed().as_secs_f64()*1000.;
@@ -2485,11 +2705,14 @@ impl Renderer {
         let shader_timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
         let _shader_name = crate::shader_cache::Name::new("retained-world");
         let mut resources = ConstructionResources::default();
+        let full_vertex = shader::vertex(c.water_normals);
+        let full_fragment = crate::environment::fragment(shader::FRAGMENT);
+        let full_fragment = shader::lightmap_fragment(&full_fragment, c.world_lightmap_mode);
         let shader = ctx
             .new_shader(
                 ShaderSource::Glsl {
-                    vertex: &shader::vertex(c.water_normals),
-                    fragment: &crate::environment::fragment(shader::FRAGMENT),
+                    vertex: &full_vertex,
+                    fragment: &full_fragment,
                 },
                 shader::meta(),
             )
@@ -2534,11 +2757,18 @@ impl Renderer {
         }
         resources.pipelines.extend(pipelines.iter().copied());
         let volume_slots = scene.atmosphere.volumes.len();
-        let mut make_low = |name, vertex: &str, fragment: &str, blend: (Option<BlendState>, Option<BlendState>)| -> Result<_> {
+        // R3: with `world_detail_single_pass` the low (opaque) world program, its sky-fade and lit
+        // variants and the full opaque program for folded cutout bases take the third sampler.
+        let detail = c.world_detail_single_pass;
+        let detail_full_vertex = detail.then(|| shader::detail_vertex(&full_vertex));
+        let with_detail = |fragment: String| if detail { shader::detail_fragment(&fragment) } else { fragment };
+        let mut make_low = |name, vertex: &str, fragment: &str, blend: (Option<BlendState>, Option<BlendState>), detail: bool| -> Result<_> {
             crate::frame_profile::shader_creation();
             let shader_timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
             let _shader_name = crate::shader_cache::Name::new(name);
-            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment }, shader::meta())?;
+            let calibrated = shader::lightmap_fragment(fragment, c.world_lightmap_mode);
+            let meta = if detail { shader::detail_meta() } else { shader::meta() };
+            let low = ctx.new_shader(ShaderSource::Glsl { vertex, fragment: &calibrated }, meta)?;
             resources.shaders.push(low);
             drop(shader_timing);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -2556,17 +2786,22 @@ impl Renderer {
             resources.pipelines.extend(pipelines.iter().copied());
             Ok((low, pipelines))
         };
-        let (low_shader, low_pipelines) = if c.quality == "low" {
+        let low_sources = (c.quality == "low").then(|| {
             let (vertex, fragment) = shader::low_fog_sources(c, volume_slots);
+            if detail { (shader::detail_vertex(&vertex).into(), shader::detail_fragment(&fragment)) } else { (vertex, fragment) }
+        });
+        let mut lit_sky_fade = None;
+        let (low_shader, low_pipelines) = if let Some((vertex, fragment)) = &low_sources {
             // Desktop builds its `SkyFade` backdrop for fortress1 alone; `sky_backdrop` is that test.
             let faded = (c.fortress1_sky_fade && scene.sky_backdrop.is_some()).then(|| {
-                let built = if c.fortress1_sky_fade_pixel {
-                    make_low("retained-world-low-sky-fade-pixel", &shader::vertex(c.water_normals),
-                        &shader::sky_fade_fragment(&shader::low_fragment(true)), alpha_fill::merge_blend())
+                let (name, vertex, fragment) = if c.fortress1_sky_fade_pixel {
+                    ("retained-world-low-sky-fade-pixel", detail_full_vertex.as_deref().unwrap_or(full_vertex.as_ref()),
+                        shader::sky_fade_fragment(&with_detail(shader::low_fragment(true))))
                 } else {
-                    make_low("retained-world-low-sky-fade", &vertex, &shader::sky_fade_fragment(&fragment),
-                        alpha_fill::merge_blend())
+                    ("retained-world-low-sky-fade", vertex.as_ref(), shader::sky_fade_fragment(fragment))
                 };
+                let built = make_low(name, vertex, &fragment, alpha_fill::merge_blend(), detail);
+                if c.world_dlight && built.is_ok() { lit_sky_fade = Some((vertex, fragment)); }
                 built.map_err(|e| eprintln!("[lg/vita-renderer] warning fortress1_sky_fade program failed, key off: {e:?}")).ok()
             }).flatten();
             if faded.is_some() {
@@ -2574,15 +2809,65 @@ impl Renderer {
             }
             let (shader, pipelines) = match faded {
                 Some(built) => built,
-                None => make_low("retained-world-low", &vertex, &fragment, (None, None))?,
+                None => make_low("retained-world-low", vertex, fragment, (None, None), detail)?,
             };
             if c.low_fog { println!("[lg/vita-renderer] low_fog=on"); }
             (Some(shader), pipelines)
         } else { (None, Vec::new()) };
         let fog_free = if c.low_fog_skip {
             Some(make_low("retained-world-low-fog-free",
-                &shader::vertex(c.water_normals), &shader::low_fragment(false), (None, None))?)
+                &shader::vertex(c.water_normals), &shader::low_fragment(false), (None, None), false)?)
         } else { None };
+        let world_light = if c.world_dlight && !c.simple_dynamic_lights {
+            let (vertex, fragment, blend) = if let Some((vertex, fragment)) = &lit_sky_fade {
+                (*vertex, fragment.as_str(), alpha_fill::merge_blend())
+            } else if let Some((vertex, fragment)) = &low_sources {
+                (vertex.as_ref(), fragment.as_str(), (None, None))
+            } else {
+                (detail_full_vertex.as_deref().unwrap_or(full_vertex.as_ref()), full_fragment.as_ref(), (None, None))
+            };
+            // Full is already calibrated above. Low keeps its original source for sky/fog generation.
+            let fragment = if low_sources.is_some() {
+                shader::lightmap_fragment(fragment, c.world_lightmap_mode).into_owned()
+            } else { with_detail(fragment.to_owned()) };
+            let retail = c.world_dlight_retail && lobe.is_some();
+            if c.world_dlight_retail && !retail {
+                eprintln!("[lg/vita-renderer] world_dlight_retail key off: no projected lobe in the game data; one radial light");
+            }
+            let _timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
+            match world_light::Program::new(ctx, &attributes, vertex, &fragment, blend, retail, detail) {
+                Ok(program) => {
+                    program.track(&mut resources);
+                    Some(program)
+                }
+                Err(error) => {
+                    eprintln!("[lg/vita-renderer] world_dlight key off: program refused at visit load: {error:?}");
+                    None
+                }
+            }
+        } else { None };
+        // R3: folded bases the low program does not draw (cutouts, or no low program) draw with
+        // the full program plus the detail sampler, opaque class only, as an external program.
+        let detail_full = if detail {
+            let fragment = shader::detail_fragment(&full_fragment);
+            let vertex = detail_full_vertex.as_deref().expect("detail vertex");
+            let _timing = crate::startup::WorkTimer::new(crate::startup::Work::ShaderCreation);
+            match DetailProgram::new(ctx, &attributes, vertex, &fragment) {
+                Ok(program) => {
+                    resources.shaders.push(program.shader);
+                    resources.pipelines.extend(program.pipelines);
+                    Some(program)
+                }
+                Err(error) => {
+                    eprintln!("[lg/vita-renderer] world_detail_single_pass full program refused: {error:?}");
+                    None
+                }
+            }
+        } else { None };
+        if detail {
+            println!("[lg/vita-renderer] world_detail_single_pass=on folded_layers={folded_detail_layers} folded_groups={} full_program={}",
+                pending.iter().filter(|p| p.detail.is_some()).count(), detail_full.is_some());
+        }
         // A key whose program does not build is turned off with a warning; the frame stays whole.
         let mut alpha_fill = alpha_fill::State::off();
         let dial_groups = if track_dial_extra {
@@ -2797,6 +3082,9 @@ impl Renderer {
             old_scene_geometry_capacity_bytes + pending_geometry_capacity_bytes + packing_capacity_bytes + uploaded_geometry_bytes);
         let sprite_buffers = sprites.as_ref().map(|s| s.buffers());
         let mut groups = Vec::new();
+        let retail_lights = world_light.as_ref().is_some_and(|program| program.retail);
+        let image_slots = 2 + usize::from(detail || retail_lights) + usize::from(retail_lights);
+        let lobe_id = lobe.as_ref().filter(|_| retail_lights).map(Texture2D::raw_miniquad_id);
         for (id, (((p, texture), (slot, base_element, indices)), material_key)) in pending.into_iter().zip(first_textures).zip(allocations).zip(material_keys_by_group).enumerate() {
             let extent = deform_extent(&p.recipe.deform);
             let (vertex,index) = if slot == usize::MAX {
@@ -2817,7 +3105,7 @@ impl Renderer {
                 bindings: Bindings {
                     vertex_buffers: vec![vertex],
                     index_buffer: index,
-                    images: vec![texture, atlas],
+                    images: world_images(texture, atlas, p.detail.as_ref().map(|(_, t)| t.raw_miniquad_id()), image_slots, lobe_id),
                 },
                 indices,
                 min,
@@ -2827,8 +3115,12 @@ impl Renderer {
                 faces: p.geometry.faces,
                 dial_extra: p.dial_extra,
                 sprite_lite,
+                immutable: p.immutable,
+                dlight_receiver: p.dlight_receiver
+                    && p.geometry.vertices.iter().all(|v| v.lightmap[2] > 0.5),
                 lean,
                 liquid: p.liquid,
+                detail: p.detail,
             });
         }
         if c.autosprite_live {
@@ -2949,11 +3241,11 @@ impl Renderer {
             "cpu_cluster_list_payload_including_unknown_bytes":pvs_with_unknown_bytes,
             "vita_cluster_list_payload_including_unknown_bytes":pvs_with_unknown_bytes / std::mem::size_of::<usize>() * 4,
             "skipped_sky_batches":scene.batches.iter().filter(|b| b.sky).count() + scene.sky_props.len(),
-            "portals_disabled":true,"frozen_ropes":scene.rope_shapes.len(),
+            "portals_disabled":scene.camera_portals.is_empty(),"camera_portals":scene.camera_portals.len(),"frozen_ropes":scene.rope_shapes.len(),
             "parameter_recipes": parameter_recipes.len(),
             "world_cache_fixed_payload_bytes": groups.len() * (std::mem::size_of::<(u64,Option<(f32,Mat4)>)>() + std::mem::size_of::<Option<Mat4>>()) + parameter_recipes.len() * std::mem::size_of::<Parameter>(),
             "clusters":pvs.clusters.len(),"unique_cluster_lists":unique,"pipelines":16+low_pipelines.len(),"uniform_staging_capacity_bytes":groups.len()*std::mem::size_of::<Prepared>(),"dropped_layers":dropped_layers,
-            "frozen_ambient_models":frozen_models,"frozen_deforms":frozen_deforms,"dynamic_world_lights":0,"geometry_uploads_per_frame":0,"load_groups_ms":groups_ms,"load_recipes_ms":recipes_ms,"load_chunks_ms":chunks_ms,"source_chunks":source_chunks,"load_pipelines_upload_ms":upload_ms,"load_pvs_ms":pvs_ms,"load_total_ms":started.elapsed().as_secs_f64()*1000.,"pvs_cache_status":cache_status,"pvs_method":c.pvs_method});
+            "frozen_ambient_models":frozen_models,"frozen_deforms":frozen_deforms,"dynamic_world_lights":usize::from(world_light.is_some()),"geometry_uploads_per_frame":0,"load_groups_ms":groups_ms,"load_recipes_ms":recipes_ms,"load_chunks_ms":chunks_ms,"source_chunks":source_chunks,"load_pipelines_upload_ms":upload_ms,"load_pvs_ms":pvs_ms,"load_total_ms":started.elapsed().as_secs_f64()*1000.,"pvs_cache_status":cache_status,"pvs_method":c.pvs_method});
         println!("[lg/vita-renderer] loaded {inventory}");
         let extra_groups = groups.iter().filter(|g| g.recipe.rank >= c.max_layers).count();
         if !c.extra_layer_shaders.is_empty() {
@@ -2965,12 +3257,13 @@ impl Renderer {
             g.faces = Vec::new();
         }
         let parameter_count = parameter_recipes.len();
-        let parameters = parameter_recipes.into_iter().map(|recipe| {
-            let u = uniforms(&recipe, 0., Vec3::ZERO, Mat4::IDENTITY, Mat4::IDENTITY, false, scene.atlas_grid);
+        let parameters = parameter_recipes.into_iter().zip(parameter_details).map(|(recipe, detail)| {
+            let mut u = uniforms(&recipe, 0., Vec3::ZERO, Mat4::IDENTITY, Mat4::IDENTITY, false, scene.atlas_grid);
+            DetailWords::write(detail.as_ref(), &mut u);
             let time_uv = recipe.stage.mods.iter().any(|m| matches!(m,
                 TcMod::Scroll(_) | TcMod::Rotate(_) | TcMod::Stretch(_) | TcMod::Turb(_)));
             let time_gain = recipe.stage.rgb.is_some() || recipe.stage.alpha.is_some();
-            Parameter { recipe, bits: u.bits(), uniforms: u, generation: 0, model: [0;16],
+            Parameter { recipe, detail, bits: u.bits(), uniforms: u, generation: 0, model: [0;16],
                 time: 0_f32.to_bits(), time_uv, time_gain, list_serial: 0, class: 0 }
         }).collect();
         resources.committed = true;
@@ -2986,7 +3279,7 @@ impl Renderer {
             extra_stages: extra_groups > 0,
             skip_dial_extra,
             fx_gpu: None,
-            visibility_key: None, visibility_generation: 0,
+            visibility_key: None, visibility_generation: 0, remote: None,
             visibility: vec![(0, None); groups.len()],
             models: vec![None; groups.len()],
             model_pvs: model_pvs_cache(),
@@ -3000,7 +3293,8 @@ impl Renderer {
             sprites,
             surface_stream,
             pipelines,
-            shader, low_shader, low_pipelines, fog_free, fog_bounds,
+            shader, low_shader, low_pipelines, fog_free, fog_bounds, world_light, detail_full,
+            _dlight_lobe: lobe,
             sky_pipeline,
             sky_shader,
             sky_bindings,
@@ -3129,6 +3423,23 @@ impl Renderer {
             crate::frame_profile::record_geometry(run.count / 3, 0, true);
         }
     }
+    /// DR-18: draw one camera aperture's remote view (opaque world only) into the redirected
+    /// 3D pass. The view takes its PVS from `view.pvs`, not from the virtual eye, and leaves the
+    /// main view's visibility, parameter, schedule and model caches untouched.
+    pub(super) fn draw_remote(
+        &mut self,
+        scene: &Scene,
+        eye: Vec3,
+        view: RemoteView,
+        time: f32,
+        fullbright: bool,
+        transforms: &[(usize, Vec3, Quat)],
+    ) -> super::DrawStats {
+        self.remote = Some(view);
+        let stats = self.draw(scene, eye, time, fullbright, false, transforms);
+        self.remote = None;
+        stats
+    }
     pub(super) fn draw(
         &mut self,
         scene: &Scene,
@@ -3139,6 +3450,16 @@ impl Renderer {
         transforms: &[(usize, Vec3, Quat)],
     ) -> super::DrawStats {
         use crate::light_profile::{RenderMetrics, RenderPhase};
+        let remote = self.remote;
+        // DR-18: a remote room is not fogged or far-culled as if it stood at the player.
+        let remote_atmosphere;
+        let atmosphere = match remote {
+            Some(view) if !view.own_atmosphere => {
+                remote_atmosphere = crate::environment::Atmosphere::default();
+                &remote_atmosphere
+            }
+            _ => &scene.atmosphere,
+        };
         let phase = if alpha { RenderPhase::WorldAlpha } else { RenderPhase::WorldOpaque };
         crate::render_tail::end();
         let _owner = crate::render_tail::owner(phase);
@@ -3161,7 +3482,7 @@ impl Renderer {
         let visibility_started = MetricInstant::now();
         let visibility_span = crate::frame_profile::span("vita_cluster_frustum");
         let projection = crate::render_fx::projection().expect("world camera projection");
-        let cluster = scene.map.visibility.cluster(eye, &scene.map.planes);
+        let cluster = scene.map.visibility.cluster(view_pvs_origin(eye, remote), &scene.map.planes);
         let lists = self.pvs.get(cluster);
         let ids = if alpha { &lists.alpha } else { &lists.opaque };
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -3177,13 +3498,17 @@ impl Renderer {
         // can hold a group borrow and the cache at once.
         let mut model_pvs = (alpha && config().alpha_model_pvs).then(|| std::mem::take(&mut self.model_pvs));
         self.alpha_order.clear();
-        let reuse = config().world_view_reuse;
-        let mut key = [0u32; 26];
+        // A remote view neither reads nor writes the main view's caches, so the main view
+        // keeps its hits on a frame that also draws a remote view.
+        let reuse = config().world_view_reuse && remote.is_none();
+        let far = farplane_cull_distance(config(), atmosphere);
+        let mut key = [0u32; 27];
         key[..16].copy_from_slice(&projection.to_cols_array().map(f32::to_bits));
         key[16..19].copy_from_slice(&eye.to_array().map(f32::to_bits));
         key[19..25].copy_from_slice(&crate::render_fx::depth_view_bits());
         key[25] = u32::from(crate::render_fx::retained_active());
-        if self.visibility_key != Some(key) {
+        key[26] = far.map_or(u32::MAX, f32::to_bits);
+        if remote.is_none() && self.visibility_key != Some(key) {
             self.visibility_key = Some(key);
             self.visibility_generation = self.visibility_generation.wrapping_add(1);
             if self.visibility_generation == 0 {
@@ -3195,7 +3520,8 @@ impl Renderer {
         let mut tests = 0u64;
         let mut hits = 0u64;
         let world_min = config().world_min_pixels;
-        let list_submit = !alpha && self.list.is_some();
+        // The remote view takes the plain GL submission: no world list, no direct GXM records.
+        let list_submit = !alpha && self.list.is_some() && remote.is_none();
         if list_submit {
             let list = self.list.as_mut().unwrap();
             let generation = self.visibility_generation;
@@ -3217,7 +3543,8 @@ impl Renderer {
                 let result = model_matrix(&g.recipe, time, transforms).and_then(|model| {
                     tests += 1;
                     let m = projection * model;
-                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)).then(|| {
+                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)
+                        && !far_culled(far, g, m)).then(|| {
                         let depth = if crate::render_fx::retained_active() {
                             crate::render_fx::group_depth(model.transform_point3(g.center))
                         } else { (model.transform_point3(g.center) - eye).length_squared() };
@@ -3259,7 +3586,8 @@ impl Renderer {
                 let result = if hidden { None } else { model.and_then(|model| {
                     tests += 1;
                     let m = projection * model;
-                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)).then(|| {
+                    (in_frustum(m, g.min, g.max) && !draw_cuts::below_pixels(m, g.min, g.max, world_min)
+                        && !far_culled(far, g, m)).then(|| {
                         let depth = if crate::render_fx::retained_active() {
                             crate::render_fx::group_depth(model.transform_point3(g.center))
                         } else { (model.transform_point3(g.center) - eye).length_squared() };
@@ -3271,7 +3599,8 @@ impl Renderer {
             };
             water_probe::add(|f| &mut f.vis_time, visibility);
             if g.liquid { water_probe::add(|f| &mut f.water_vis_time, visibility); }
-            self.models[id] = result.map(|(_, model)| model);
+            // List hits read the matrices a main view stored, so a remote view keeps out.
+            if remote.is_none() { self.models[id] = result.map(|(_, model)| model); }
             if let Some((depth, _)) = result {
                 self.alpha_order.push((depth, id));
                 if !alpha && g.liquid {
@@ -3290,7 +3619,7 @@ impl Renderer {
         if !alpha { water_probe::add_n(|f| &mut f.opaque_groups, self.alpha_order.len() as u64); }
         let sort_started = water_probe::tick();
         if alpha && !config().world_alpha {self.alpha_order.clear();}
-        if !alpha && config().world_texture_sort {
+        if !alpha && config().world_texture_sort && remote.is_none() {
             self.texture_sort.apply(&mut self.alpha_order, &self.groups);
         } else if !alpha && config().opaque_order=="front_to_back" {
             if list_submit { self.list.as_mut().unwrap().sort.apply(&mut self.alpha_order); }
@@ -3301,7 +3630,7 @@ impl Renderer {
             self.alpha_order
                 .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
-        if !alpha && config().world_material_sort {
+        if !alpha && config().world_material_sort && remote.is_none() {
             self.schedule.apply(&mut self.alpha_order, &self.groups, projection, self.visibility_generation);
         }
         water_probe::add(|f| &mut f.sort_time, sort_started);
@@ -3324,11 +3653,11 @@ impl Renderer {
             let _census = crate::phase_census::span(crate::phase_census::Region::WorldParameters);
             let parameters_started = MetricInstant::now();
             let _parameters = crate::frame_profile::span("vita_world_parameters");
-            let parameter_reuse = config().world_parameter_reuse;
+            let parameter_reuse = config().world_parameter_reuse && remote.is_none();
             let split = config().world_parameter_time_split;
             let key = parameter_view_key(projection, eye, fullbright, scene.atlas_grid,
-                if split {0.} else {time}, &scene.atmosphere);
-            if self.parameter_key != Some(key) {
+                if split {0.} else {time}, atmosphere);
+            if remote.is_none() && self.parameter_key != Some(key) {
                 self.parameter_key = Some(key);
                 self.parameter_generation = self.parameter_generation.wrapping_add(1);
                 if self.parameter_generation == 0 {
@@ -3354,7 +3683,8 @@ impl Renderer {
                         let model_bits = model.to_cols_array().map(f32::to_bits);
                         if p.generation != self.parameter_generation || p.model != model_bits {
                             p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
-                            p.uniforms.atmosphere(&scene.atmosphere, eye);
+                            DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
+                            p.uniforms.atmosphere(atmosphere, eye);
                             p.bits = p.uniforms.bits();
                             p.generation = self.parameter_generation;
                             p.model = model_bits;
@@ -3381,11 +3711,13 @@ impl Renderer {
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 if world_list::negative("world-list-swap-order") && list.items.len() > 12 { list.items.swap(5, 11); }
             } else {
-            let mut water_parameters: Vec<usize> = Vec::new();
+            let mut water_parameters = water_probe::in_window().then(Vec::new);
             for &(depth, id) in &self.alpha_order {
                 let g = &self.groups[id];
                 let liquid = g.liquid;
-                if liquid && !water_parameters.contains(&g.parameter) { water_parameters.push(g.parameter); }
+                if let Some(seen) = water_parameters.as_mut().filter(|_| liquid) {
+                    if !seen.contains(&g.parameter) { seen.push(g.parameter); }
+                }
                 let model = if reuse { self.models[id].unwrap() }
                     else { model_matrix(&g.recipe, time, transforms).unwrap() };
                 let build_started = if liquid { water_probe::tick() } else { None };
@@ -3395,7 +3727,8 @@ impl Renderer {
                     let model_bits = model.to_cols_array().map(f32::to_bits);
                     if p.generation != self.parameter_generation || p.model != model_bits {
                         p.uniforms = uniforms(&p.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
-                        p.uniforms.atmosphere(&scene.atmosphere, eye);
+                        DetailWords::write(p.detail.as_ref(), &mut p.uniforms);
+                        p.uniforms.atmosphere(atmosphere, eye);
                         p.bits = p.uniforms.bits();
                         p.generation = self.parameter_generation;
                         p.model = model_bits;
@@ -3409,7 +3742,8 @@ impl Renderer {
                     None
                 } else {
                     let mut u = uniforms(&g.recipe, time, eye, model, projection, fullbright, scene.atlas_grid);
-                    u.atmosphere(&scene.atmosphere, eye);
+                    DetailWords::write(g.detail.as_ref().map(|d| &d.0), &mut u);
+                    u.atmosphere(atmosphere, eye);
                     builds += 1;
                     built = true;
                     Some(u)
@@ -3430,7 +3764,9 @@ impl Renderer {
                 let texture = g.recipe.textures[g.recipe.stage.frame(time)].raw_miniquad_id();
                 self.prepared.push(Prepared { depth, group: id, texture, uniforms: u, indices: g.indices });
             }
-            water_probe::add_n(|f| &mut f.water_parameters, water_parameters.len() as u64);
+            if let Some(seen) = water_parameters {
+                water_probe::add_n(|f| &mut f.water_parameters, seen.len() as u64);
+            }
             }
             crate::light_profile::render_add(phase, RenderMetrics {
                 parameter_cpu_ns: parameters_started.elapsed().as_nanos() as u64, ..Default::default() });
@@ -3511,19 +3847,26 @@ impl Renderer {
             .saturating_sub(self.alpha_order.len()),
             ..Default::default()
         };
+        // The published light list has already been selected and collision-resolved. Snapshot
+        // once after world visibility, then share it with both proof trials and the real pass.
+        let lights = if !alpha && !fullbright && self.world_light.is_some() {
+            world_light::Snapshot::selected(self.world_light.as_ref().is_some_and(|program| program.retail))
+        } else { None };
         #[cfg(target_os = "vita")]
-        if list_submit && self.gxm.proof_due() { self.proof_frame(scene, time); }
+        if list_submit && self.gxm.proof_due() { self.proof_frame(scene, time, lights.as_ref()); }
         if !alpha && config().sky && !scene.authored_sky && !config().diag_skip_sky {
             let _census_sky = crate::phase_census::span(crate::phase_census::Region::Sky);
             #[cfg(not(target_os = "vita"))]
             let probe = super::sky_stats::begin(false);
             let _sky_span=crate::frame_profile::span("vita_world_sky_submit");
             let mut totals = crate::frame_profile::Totals::<3>::profile_only();
-            let bg = scene.atmosphere.background();
-            let sky = sky_gradient(bg, config().fog_sky && scene.atmosphere.distance.w > 0.);
+            let bg = atmosphere.background();
+            let sky = sky_gradient(bg, config().fog_sky && atmosphere.distance.w > 0.);
             let gl = unsafe { get_internal_gl() };
             let ctx = gl.quad_context;
-            let cube = scene.sky_cube.as_ref().filter(|c| c.ready())
+            // DR-18: a remote view takes the gradient. The sky cube and the live sky room are
+            // captured for the main eye, and the room would render its target a second time.
+            let cube = scene.sky_cube.as_ref().filter(|c| c.ready() && remote.is_none())
                 .filter(|_| !config().sky_cube_capture_only && self.sky_surfaces.is_some()).map(|c| {
                 let rotation = if scene.sky_origin.is_some() {
                     scene.sky_rotation * scene.sky_motion.as_ref().map_or(Quat::IDENTITY, |m| m.transform(time).1)
@@ -3541,7 +3884,7 @@ impl Renderer {
             let background = self.sky_surfaces.as_ref().is_some_and(|s| s.has_background(cube.as_ref()));
             // `sky_live`: the authored sky stands where the gradient stood. Holes in it show the
             // target's clear colour, as with the legacy authored sky.
-            let live = self.sky_room.is_some();
+            let live = self.sky_room.is_some() && remote.is_none();
             let background = background || live;
             let start = totals.start();
             if !background {
@@ -3634,9 +3977,10 @@ impl Renderer {
         if list_submit {
             let mut counts = world_list::Counts::default();
             let submit_started = water_probe::tick();
-            self.submit_list(time, gxm::Pass::Frame, &mut totals, &mut counts, &mut previous_end, &mut between_ns, &mut between_calls);
+            self.submit_list(time, gxm::Pass::Frame, lights.as_ref(), &mut totals, &mut counts, &mut previous_end, &mut between_ns, &mut between_calls);
             water_probe::add(|f| &mut f.opaque_submit_time, submit_started);
             low_draws = counts.low_draws; pipeline_changes = counts.pipeline_changes; texture_changes = counts.texture_changes;
+            if counts.detail_draws > 0 { count("vita_world_detail_folded_draws", counts.detail_draws); }
             applications = counts.applications; uniform_traffic = counts.uniform_traffic;
             stats.batches += counts.batches; stats.triangles += counts.triangles;
             #[cfg(target_os = "vita")]
@@ -3651,19 +3995,29 @@ impl Renderer {
             let gl = unsafe { get_internal_gl() };
             let ctx = gl.quad_context;
             let low=!alpha && g.recipe.stage.alpha_test==0 && !self.low_pipelines.is_empty();
-            let skip_fog = low && self.fog_free.is_some() && prepared.indices == g.indices
+            let light = lights.as_ref().and_then(|lights| lights.for_group(g));
+            // R3: a folded base the low program does not draw takes the full detail program.
+            let folded_full = !alpha && light.is_none() && !low && g.detail.is_some() && self.detail_full.is_some();
+            let skip_fog = light.is_none() && g.detail.is_none() && low && self.fog_free.is_some() && prepared.indices == g.indices
                 && low_fog::free(g, self.fog_bounds.get(prepared.group).and_then(Option::as_deref), u);
-            let (pipeline, program) = if skip_fog {
+            let (pipeline, program) = if light.is_some() {
+                (self.world_light.as_ref().unwrap().pipelines[g.recipe.cull], 0)
+            } else if folded_full {
+                (self.detail_full.as_ref().unwrap().pipelines[g.recipe.cull], 0)
+            } else if skip_fog {
                 (self.fog_free.as_ref().unwrap().1[g.recipe.cull], low_fog::FOG_FREE_PROGRAM)
             } else if low { (self.low_pipelines[g.recipe.cull], 1) }
             else { (self.pipelines[pi], 0) };
-            let plan = if cache_enabled {
-                // World groups have one immutable VBO, one IBO and two images.
+            let plan = if light.is_some() || folded_full {
+                cache = state_cache::Cache::new();
+                state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true }
+            } else if cache_enabled {
+                // World groups have one immutable VBO, one IBO and two to four images.
                 debug_assert_eq!(g.bindings.vertex_buffers.len(), 1);
-                debug_assert_eq!(g.bindings.images.len(), 2);
+                debug_assert!((2..=4).contains(&g.bindings.images.len()));
                 cache.observe(pipeline, program, !alpha,
                     (g.bindings.vertex_buffers[0], g.bindings.index_buffer,
-                     g.bindings.images[0], g.bindings.images[1]),
+                     g.bindings.images[0], g.bindings.images[1], g.bindings.images.get(2).copied()),
                     prepared.uniforms.as_ref().map_or(self.parameters[g.parameter].bits, shader::Uniforms::bits))
             } else {
                 state_cache::Applications { pipeline: true, depth: true, bindings: true, uniforms: true }
@@ -3679,7 +4033,12 @@ impl Renderer {
             if plan.bindings { ctx.apply_bindings(&g.bindings); applications[2] += 1; }
             totals.lap(0, &mut start);
             if plan.uniforms {
-                let traffic = self.field_uniforms[program].apply(ctx, u.values(), config().uniform_field_cache);
+                let traffic = if let Some(pick) = light {
+                    self.world_light.as_mut().unwrap().apply(ctx, u, lights.as_ref().unwrap().payload(pick),
+                        config().uniform_field_cache)
+                } else if folded_full {
+                    self.detail_full.as_mut().unwrap().fields.apply(ctx, u.values(), config().uniform_field_cache)
+                } else { self.field_uniforms[program].apply(ctx, u.values(), config().uniform_field_cache) };
                 applications[3] += 1;
                 uniform_traffic[0] += u64::from(traffic.calls > 0);
                 uniform_traffic[1] += traffic.bytes;
@@ -3693,13 +4052,22 @@ impl Renderer {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::draw_query::mark(
                 if alpha {"world_alpha"} else {"world_opaque"},
-                if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
+                if light.is_some() {"world_dlight"} else if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
                 g.recipe.blend, Some(prepared.group), g.recipe.stage.alpha_test,
                 g.recipe.stage.images.get(g.recipe.stage.frame(time)).map(String::as_str));
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             crate::sim_maps::probe::world_packet(prepared.group, g.base_element, prepared.indices, &texture, u.bits_ref(), low, pi);
             let class = if alpha { crate::gpu_timing::MASK_WORLD_ALPHA } else if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
-            if !crate::gpu_timing::masked(class) { ctx.draw(g.base_element, prepared.indices, 1); }
+            if !crate::gpu_timing::masked(class) {
+                ctx.draw(g.base_element, prepared.indices, 1);
+                if let Some(pick) = light {
+                    count("vita_world_dlight_draws", 1);
+                    if pick.second.is_some() { count("vita_world_dlight_two_light_draws", 1); }
+                    if pick.dropped > 0 { count("vita_world_dlight_tier_loss", pick.dropped as u64); }
+                }
+                if folded_full { count("vita_world_detail_full_draws", 1); }
+                if g.detail.is_some() { count("vita_world_detail_folded_draws", 1); }
+            }
             totals.lap(2, &mut start);
             previous_end = start;
             if previous_pipeline != Some(pi) {
@@ -3797,9 +4165,9 @@ impl Renderer {
     }
     /// The opaque pass from dense records. `pass` says how: as the frame's own pass, per the key, or
     /// as one trial of a proof frame.
-    fn submit_list(&mut self, time: f32, pass: gxm::Pass, totals: &mut crate::frame_profile::Totals<3>, c: &mut world_list::Counts,
+    fn submit_list(&mut self, time: f32, pass: gxm::Pass, lights: Option<&world_light::Snapshot>, totals: &mut crate::frame_profile::Totals<3>, c: &mut world_list::Counts,
                    previous_end: &mut Option<std::time::Instant>, between_ns: &mut u64, between_calls: &mut u32) {
-        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, .. } = self;
+        let Self { list, parameters, field_uniforms, groups, fog_free, fog_bounds, gxm: state, world_light, detail_full, .. } = self;
         let list = list.as_ref().unwrap();
         // One lookup a pass. Nothing below changes what the context points at.
         let gl = unsafe { get_internal_gl() };
@@ -3819,31 +4187,48 @@ impl Renderer {
             let first = position;
             let item = &list.items[first];
             let draw = &list.draws[item.group as usize];
-            let (end, indices) = if batch { list.adjacent_run(first, groups, projection) }
-                else { (first + 1, draw.indices) };
-            position = end;
-            if end > first + 1 { count("vita_world_adjacent_draws_saved", (end - first - 1) as u64); }
-            let low = draw.low;
             let group = &groups[item.group as usize];
-            let skip_fog = low && fog_free.is_some() && list.items[first..end].iter().all(|part| {
+            let light = lights.and_then(|lights| lights.for_group(group));
+            let low = draw.low;
+            let fog_free_for = |part: &world_list::Item| {
                 let id = part.group as usize;
                 let u = &parameters[list.draws[id].parameter as usize].uniforms;
                 low_fog::free(&groups[id], fog_bounds.get(id).and_then(Option::as_deref), u)
-            });
-            let (pipeline, program) = if skip_fog {
-                (fog_free.as_ref().unwrap().1[group.recipe.cull], low_fog::FOG_FREE_PROGRAM)
-            } else { (draw.pipeline, usize::from(low)) };
-            let binding = (draw.vertex, draw.index, item.texture, draw.atlas);
-            let mut plan = planner.observe(pipeline, program, binding, item.uniforms);
+            };
+            // R3: a folded base the low program does not draw takes the full detail program, which
+            // like the lit program is drawn through vitaGL. A folded group never takes fog-free.
+            let folded_full = light.is_none() && !low && group.detail.is_some() && detail_full.is_some();
+            let check_fog = light.is_none() && low && fog_free.is_some() && group.detail.is_none();
+            let skip_fog = check_fog && fog_free_for(item);
+            let (end, indices) = if batch {
+                list.adjacent_run(first, groups, projection, |next, other| {
+                    lights.is_none_or(|lights| lights.for_group(other) == light)
+                        && (!check_fog || fog_free_for(next) == skip_fog)
+                })
+            } else { (first + 1, draw.indices) };
+            position = end;
+            if end > first + 1 { count("vita_world_adjacent_draws_saved", (end - first - 1) as u64); }
+            let binding = (draw.vertex, draw.index, item.texture, draw.atlas, draw.extra);
+            let program = if skip_fog { low_fog::FOG_FREE_PROGRAM } else { usize::from(low) };
+            let (pipeline, mut plan) = if light.is_some() {
+                let pipeline = world_light.as_ref().unwrap().pipelines[group.recipe.cull];
+                (pipeline, planner.observe_external(pipeline, binding))
+            } else if folded_full {
+                let pipeline = detail_full.as_ref().unwrap().pipelines[group.recipe.cull];
+                (pipeline, planner.observe_external(pipeline, binding))
+            } else {
+                let pipeline = if skip_fog { fog_free.as_ref().unwrap().1[group.recipe.cull] } else { draw.pipeline };
+                (pipeline, planner.observe(pipeline, program, binding, item.uniforms))
+            };
             // The whole point of a class: a skipped write must be a write of equal bits.
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            {
+            if light.is_none() && !folded_full {
                 let storage = &mut last_written[program];
                 if plan.uniforms { *storage = Some(draw.parameter as usize); }
                 else { assert_eq!(parameters[storage.expect("a skip before any write")].bits, parameters[draw.parameter as usize].bits, "a uniform class skipped a different payload"); }
             }
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            if world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
+            if light.is_none() && !folded_full && world_list::negative("world-list-stale-uniform") && drawn % 7 == 3 { plan.uniforms = false; }
             drawn += 1;
             #[cfg(target_os = "vita")]
             state.note_draw(pass);
@@ -3854,7 +4239,7 @@ impl Renderer {
             let bits = &parameters[draw.parameter as usize].bits;
             let class = if low { crate::gpu_timing::MASK_WORLD_LOW } else { crate::gpu_timing::MASK_WORLD_FULL };
             #[cfg(target_os = "vita")]
-            let direct = way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
+            let direct = light.is_none() && !folded_full && way == gxm::Way::Direct && !skip_fog && !plan.pipeline && !draw.animated && !crate::gpu_timing::masked(class)
                 && state.direct_draw(&mut real, item.group as usize, indices as u32, item.uniforms, low, bits, pass, drawn - 1);
             #[cfg(not(target_os = "vita"))]
             let direct = false;
@@ -3862,7 +4247,7 @@ impl Renderer {
                 // Reset vitaGL's view of the state when a raw draw could have preceded
                 // this one. Within a run of the alternate pipeline, every draw uses vitaGL.
                 #[cfg(target_os = "vita")]
-                if way == gxm::Way::Direct && (!skip_fog || plan.pipeline) {
+                if way == gxm::Way::Direct && (if light.is_some() || folded_full { plan.pipeline } else { !skip_fog || plan.pipeline }) {
                     gxm::vita::uniforms_are_stale();
                     plan.bindings = true;
                     plan.uniforms = true;
@@ -3875,15 +4260,20 @@ impl Renderer {
                     let texture = if world_list::negative("world-list-wrong-texture") && drawn % 11 == 5 { draw.atlas } else { item.texture };
                     #[cfg(not(all(feature="sim_maps_probe",not(target_os="vita"))))]
                     let texture = item.texture;
-                    ctx.apply_bindings_from_slice(&[draw.vertex], draw.index, &[texture, draw.atlas]);
+                    let images = [texture, draw.atlas, draw.extra[0], draw.extra[1]];
+                    ctx.apply_bindings_from_slice(&[draw.vertex], draw.index, &images[..usize::from(draw.images)]);
                     c.applications[2] += 1;
                 }
             }
             if low { c.low_draws += 1; }
             totals.lap(0, &mut start);
             if !direct && plan.uniforms {
-                let values = parameters[draw.parameter as usize].uniforms.values();
-                let traffic = field_uniforms[program].apply(ctx, values, true);
+                let uniforms = &parameters[draw.parameter as usize].uniforms;
+                let traffic = if let Some(pick) = light {
+                    world_light.as_mut().unwrap().apply(ctx, uniforms, lights.unwrap().payload(pick), true)
+                } else if folded_full {
+                    detail_full.as_mut().unwrap().fields.apply(ctx, uniforms.values(), true)
+                } else { field_uniforms[program].apply(ctx, uniforms.values(), true) };
                 c.applications[3] += 1;
                 c.uniform_traffic[0] += u64::from(traffic.calls > 0);
                 c.uniform_traffic[1] += traffic.bytes;
@@ -3894,7 +4284,7 @@ impl Renderer {
             {
                 if group.recipe.stage.blend != Blend::Opaque { crate::sim_maps::probe::world_order(item.group as usize, false); }
                 crate::sim_maps::probe::draw_query::mark("world_opaque",
-                    if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
+                    if light.is_some() {"world_dlight"} else if skip_fog {"world_low_fog_free"} else if low {"world_low"} else {"world_full"},
                     group.recipe.blend, Some(item.group as usize), group.recipe.stage.alpha_test,
                     group.recipe.stage.images.get(group.recipe.stage.frame(time)).map(String::as_str));
             }
@@ -3920,8 +4310,11 @@ impl Renderer {
                 // The raw route retains one layout for low world. Keep the
                 // alternate program in vitaGL; switching back forces a normal
                 // pipeline apply and a fresh capture before direct draws resume.
+                let capture_legacy = light.is_none() && !folded_full && !skip_fog && way != gxm::Way::Vitagl;
                 #[cfg(target_os = "vita")]
-                if !skip_fog && way != gxm::Way::Vitagl { gxm::vita::arm(); }
+                if capture_legacy { gxm::vita::arm(); }
+                #[cfg(not(target_os = "vita"))]
+                let _ = capture_legacy;
                 let ran = !dropped && !crate::gpu_timing::masked(class);
                 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                 let (actual_base, actual_indices) = if end > first + 1 {
@@ -3936,10 +4329,22 @@ impl Renderer {
                     ctx.draw(actual_base, actual_indices, 1);
                 }
                 #[cfg(target_os = "vita")]
-                if !skip_fog && way != gxm::Way::Vitagl {
+                if capture_legacy {
                     let capture = gxm::vita::take();
                     // A masked draw called nothing, so there is nothing to learn from it.
                     if ran { state.after_vitagl(&capture, item.group as usize, draw.animated, draw.pipeline_class, low, indices as u32, item.uniforms, bits, way); }
+                }
+                if let Some(pick) = light.filter(|_| ran) {
+                    state.foreign_world_program();
+                    count("vita_world_dlight_draws", 1);
+                    if pick.second.is_some() { count("vita_world_dlight_two_light_draws", 1); }
+                    if pick.dropped > 0 { count("vita_world_dlight_tier_loss", pick.dropped as u64); }
+                    #[cfg(target_os = "vita")]
+                    if way == gxm::Way::Direct && plan.pipeline { count("vita_world_dlight_interop_entries", 1); }
+                }
+                if ran && folded_full {
+                    state.foreign_world_program();
+                    count("vita_world_detail_full_draws", 1);
                 }
             }
             totals.lap(2, &mut start);
@@ -3953,6 +4358,7 @@ impl Renderer {
                 previous_texture = Some(item.texture);
             }
             c.batches += 1;
+            c.detail_draws += u64::from(group.detail.is_some());
             c.triangles += indices as usize / 3;
             #[cfg(target_os = "vita")]
             { c.static_batches += usize::from(draw.static_group); }
@@ -3966,7 +4372,7 @@ impl Renderer {
     /// compared. Animation cannot differ, so any difference is the path's. The frame then starts
     /// over on a clear of its own. Diagnostic arms only.
     #[cfg(target_os = "vita")]
-    fn proof_frame(&mut self, scene: &Scene, time: f32) {
+    fn proof_frame(&mut self, scene: &Scene, time: f32, lights: Option<&world_light::Snapshot>) {
         let bg = scene.atmosphere.background();
         let (x, y, w, h) = scale::target_rect();
         let clear = || PassAction::Clear { color: Some((bg.r, bg.g, bg.b, 1.)), depth: Some(1.), stencil: None };
@@ -3989,7 +4395,7 @@ impl Renderer {
             begin_3d_pass(clear());
             apply_world_viewport();
             let mut counts = world_list::Counts::default();
-            self.submit_list(time, pass, &mut totals, &mut counts, &mut end, &mut ns, &mut calls);
+            self.submit_list(time, pass, lights, &mut totals, &mut counts, &mut end, &mut ns, &mut calls);
             read(target);
         }
         self.gxm.proof_result(&a, &b);
@@ -4016,13 +4422,13 @@ impl Renderer {
         if self.alpha_fill.partner.is_empty() { self.alpha_fill.pairs.clear(); }
         else { alpha_fill::frame_pairs(&self.prepared, |p| (p.depth, p.group), &self.alpha_fill.partner, &mut self.alpha_fill.pairs); }
         let drop_filter = self.alpha_fill.drop_filter;
-        let world = self
-            .prepared
-            .iter()
-            .enumerate()
+        // Reuse the visibility/order allocation after alpha preparation. finish_world
+        // does not mutate it, but its draw callback needs the rest of the renderer.
+        let mut world = std::mem::take(&mut self.alpha_order);
+        world.clear();
+        world.extend(self.prepared.iter().enumerate()
             .filter(|&(id, _)| !self.alpha_fill.pairs.iter().any(|&(f, a)| id == if drop_filter { f } else { a }))
-            .map(|(id, p)| (p.depth, id))
-            .collect::<Vec<_>>();
+            .map(|(id, p)| (p.depth, id)));
         if !self.alpha_fill.partner.is_empty() { count("vita_world_alpha_merged_pairs", self.alpha_fill.pairs.len() as u64); }
         if self.alpha_fill.active() { self.alpha_fill.interrupt(); }
         let totals = std::cell::RefCell::new(crate::frame_profile::Totals::<3>::profile_only());
@@ -4239,6 +4645,8 @@ impl Renderer {
             water_probe::add(|f| &mut f.world_submit_time, probe_world);
         }, Some(&totals));
         self.prepared.clear();
+        world.clear();
+        self.alpha_order = world;
         self.fx_gpu = Some(gpu);
         water_probe::finish(probe_finish);
         result
@@ -4266,6 +4674,8 @@ impl Drop for Renderer {
             for pipeline in pipelines { ctx.delete_pipeline(pipeline); }
             ctx.delete_shader(shader);
         }
+        if let Some(program) = self.world_light.take() { program.delete(ctx); }
+        if let Some(program) = self.detail_full.take() { program.delete(ctx); }
         ctx.delete_shader(self.shader);
         ctx.delete_shader(self.sky_shader);
         self.alpha_fill.delete(ctx);
@@ -4332,6 +4742,46 @@ fn model_matrix(recipe: &Recipe, time: f32, transforms: &[(usize, Vec3, Quat)]) 
 }
 fn in_frustum(m: Mat4, min: Vec3, max: Vec3) -> bool {
     !super::outside_matrix(m, min, max)
+}
+/// DR-16: the distance this view culls world groups at. Retail places a fifth frustum plane at the
+/// far-plane distance along the view axis when the distance is nonzero and the cull flag is set
+/// (`0x472f90`, G0.2 3.1). Retail turns both off in a sky portal view; here the sky room and the
+/// sky cube are drawn by their own passes, never by `draw`. A camera portal view draws with the
+/// scene's atmosphere, so its fog and its cull agree.
+/// DR-18: one camera aperture's remote view on the retained world.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RemoteView {
+    /// The planner's destination point (`PortalPlan::pvs`), whose cluster drives the view.
+    pub pvs: Vec3,
+    /// A mirror shows the player's own room and keeps its fog and far-plane cull; a remote
+    /// camera's room takes the default atmosphere, as on the host path.
+    pub own_atmosphere: bool,
+}
+/// The point whose PVS cluster drives a view. A remote view's virtual eye mostly sits in
+/// the void behind its destination wall, which would draw the whole map, or a wrong room.
+fn view_pvs_origin(eye: Vec3, remote: Option<RemoteView>) -> Vec3 {
+    remote.map_or(eye, |view| view.pvs)
+}
+fn farplane_cull_distance(c: &Config, atmosphere: &crate::environment::Atmosphere) -> Option<f32> {
+    let distance = atmosphere.distance.w;
+    (c.world_farplane_cull && atmosphere.far_cull && distance.is_finite() && distance > 0.).then_some(distance)
+}
+/// Every corner of the box lies beyond `far` along the view axis. Under a perspective projection
+/// the clip-space w is the planar eye depth, so `m = projection * model` places moved boxes too.
+fn beyond_farplane(m: Mat4, min: Vec3, max: Vec3, far: f32) -> bool {
+    let w = m.row(3);
+    (0..8).all(|i| {
+        let corner = vec3(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z });
+        w.dot(corner.extend(1.)) > far
+    })
+}
+/// The far-plane test of one group. A group whose vertices a deform moves keeps its draw: its
+/// load-time bounds do not enclose the moved surface.
+fn far_culled(far: Option<f32>, g: &Group, m: Mat4) -> bool {
+    let culled = far.is_some_and(|d| g.recipe.deform.is_none() && beyond_farplane(m, g.min, g.max, d));
+    if culled { count("vita_world_farplane_culled", 1); }
+    culled
 }
 /// `alpha_model_pvs`: one group's last answer. The key is the camera cluster and the model matrix
 /// the tested bounds were placed with; a moving model or a new cluster recomputes.
@@ -4462,13 +4912,7 @@ fn uniforms(
         alpha: [
             s.alpha_reference,
             f32::from(s.vertex_alpha),
-            match recipe.blend {
-                2 => 1.,
-                3 => 2.,
-                4 => 3.,
-                b if b >= WORLD_BLEND_CLASSES => exact_fog_mode(s.blend),
-                _ => 0.,
-            },
+            fog_mode(s, recipe.blend),
             0.,
         ],
         dot_alpha: s
@@ -4525,7 +4969,7 @@ fn uniforms(
 }
 fn stage_gain(s: &Stage, time: f32) -> [f32;4] {
     let gain = s.constant_rgb.unwrap_or(Vec3::ONE)
-        * s.rgb.as_ref().map_or(1., |w| w.sample(time)).clamp(0., 2.);
+        * s.rgb.as_ref().map_or(1., |w| w.sample(time)).clamp(0., 1.);
     gain.extend(s.alpha.as_ref().map(|w| w.sample(time)).or(s.constant_alpha)
         .unwrap_or(1.).clamp(0., 1.)).to_array()
 }
@@ -4657,6 +5101,18 @@ pub(crate) async fn visualizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_view_takes_its_pvs_from_the_destination_point() {
+        let eye = vec3(-2000., 600., -400.);
+        assert_eq!(view_pvs_origin(eye, None), eye);
+        let pvs = vec3(-2175., 617., -424.);
+        for own_atmosphere in [false, true] {
+            assert_eq!(view_pvs_origin(eye, Some(RemoteView { pvs, own_atmosphere })), pvs);
+        }
+        // The flag stays off in the default config; the ship profiles turn it on after the
+        // D41b device run qualified DR-18.
+        assert!(!Config::default().vita_camera_portals);
+    }
     #[test]
     fn fast_load_keys_default_off_and_require_booleans() {
         let check = |bytes: &[u8], collision: bool, pvs: bool| {
@@ -4870,14 +5326,60 @@ mod tests {
             assert!(rejected.is_none());
             let (new, rejected) = parse_runtime_config(new).unwrap();
             assert!(rejected.is_none());
-            let mut expected = serde_json::to_value(old).unwrap();
+            let mut expected = serde_json::to_value(&old).unwrap();
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
-                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip"] {
+                        "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
+                        "world_dlight"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
+            // Wave 4a R1 picture keys: the lost-stage allowlist (DR-04) and the far-plane cull
+            // (DR-16). Host-qualified; device qualification is pending. The 1x lightmap (DR-01) is
+            // the new default, so it changes no serialized key.
+            assert!(new.extra_layer_shaders.starts_with(&old.extra_layer_shaders));
+            expected["extra_layer_shaders"] = serde_json::to_value(&new.extra_layer_shaders).unwrap();
+            expected["world_farplane_cull"] = true.into();
+            // Wave 4b R3 and R4 (DR-03, DR-09, DR-10): single-pass detail and the retail light
+            // receiver. Host-qualified; device qualification is pending. Both default off, so the
+            // A/B is these two keys.
+            for key in ["world_detail_single_pass", "world_dlight_retail"] {
+                assert!(expected.get(key).is_none(), "{key}");
+                expected[key] = true.into();
+            }
+            // Wave 4b integration (DR-25): the per-map render-scale tiers. Host-qualified;
+            // device qualification is pending.
+            assert!(expected.get("per_map_render_scale").is_none());
+            expected["per_map_render_scale"] = true.into();
+            // DR-18: the camera portals, device-qualified by D41b on four maps under the
+            // shipping sky.
+            assert!(expected.get("vita_camera_portals").is_none());
+            expected["vita_camera_portals"] = true.into();
+            assert!(new.vita_camera_portals);
+            // v1.4 Battle Royale end fight: grounds2 joins the GPU skin list. Host-qualified;
+            // device qualification is pending.
+            let mut maps = old.gpu_skin_actor_maps.clone().unwrap();
+            maps.push("grounds2".into());
+            assert_eq!(new.gpu_skin_actor_maps.as_ref(), Some(&maps));
+            expected["gpu_skin_actor_maps"] = serde_json::to_value(&maps).unwrap();
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
+        }
+    }
+    #[test]
+    fn ship_profiles_gpu_skin_battle_royale_actors() {
+        let embedded = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..], RELEASE_RENDERER_PROFILE] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!(config.gpu_skin_actor_maps.as_deref(),
+                Some(&["wchess1".to_owned(), "skool1".to_owned(), "grounds2".to_owned()][..]));
+            for map in ["wchess1", "skool1", "grounds2"] {
+                assert!(config.gpu_skin_actors_for_map(map), "{map}");
+            }
+            assert!(!config.gpu_skin_actors_for_map("grounds1"));
+            assert!(config.nav_sweep_cache);
+            assert_eq!(config.gpu_skin_actor_maps, embedded.gpu_skin_actor_maps);
         }
     }
     #[test]
@@ -6233,6 +6735,39 @@ mod tests {
         }
     }
     #[test]
+    fn world_lighting_flags_are_independent_opt_ins_and_overbright_is_bounded() {
+        let def = Config::default();
+        assert_eq!(def.world_lightmap_mode, WorldLightmapMode::PcLm, "DR-01: retail 1x by default");
+        assert_eq!(def.atlas_overbright(), 0);
+        assert!(!def.world_dlight);
+        let legacy = parse_runtime_config(br#"{"world_lightmap_mode":"legacy_2x"}"#).unwrap().0;
+        assert_eq!(legacy.world_lightmap_mode, WorldLightmapMode::Legacy2x, "the A/B control stays selectable");
+        assert!(config_log_lines(&legacy)[0].contains(r#""world_lightmap_mode":"legacy_2x""#));
+        assert!(!config_log_lines(&def)[0].contains("world_lightmap_mode"));
+        let rel = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;
+        assert_eq!(rel.world_lightmap_mode, WorldLightmapMode::PcLm);
+        assert_eq!(rel.atlas_overbright(), 0);
+        assert!(rel.world_dlight);
+        for bits in 0..=2 {
+            let c = parse_runtime_config(format!(
+                r#"{{"world_lightmap_mode":"pc_lm","world_lightmap_overbright_bits":{bits},"world_dlight":true}}"#
+            ).as_bytes()).unwrap().0;
+            assert_eq!(c.world_lightmap_mode, WorldLightmapMode::PcLm);
+            assert_eq!(c.atlas_overbright(), bits);
+            assert!(c.world_dlight);
+        }
+        for bad in [
+            r#"{"world_lightmap_mode":"unclamped"}"#,
+            r#"{"world_lightmap_mode":"pc_lm","world_lightmap_overbright_bits":3}"#,
+            r#"{"world_lightmap_mode":"legacy_2x","world_lightmap_overbright_bits":1}"#,
+            r#"{"world_dlight":"on"}"#,
+            r#"{"world_dlight":true,"world_static_merge":true}"#,
+        ] {
+            assert!(parse_runtime_config(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn world_submission_keys_default_off_require_a_boolean_and_are_printed() {
         for key in ["world_pass_clock", "world_list_submit", "world_shared_buffers"] {
             let defaults = serde_json::to_value(Config::default()).unwrap();
@@ -7328,6 +7863,101 @@ mod tests {
         assert!(Config { extra_layer_shaders: vec!["a".repeat(63); 32], ..Config::default() }.validate().is_ok());
     }
     #[test]
+    fn farplane_cull_needs_the_key_an_active_plane_and_the_worldspawn_flag() {
+        let atmosphere = |w: f32, far_cull| crate::environment::Atmosphere {
+            distance: vec4(0., 0.082, 0.169, w), far_cull, ..Default::default() };
+        let on = Config { world_farplane_cull: true, ..Config::default() };
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(2500., true)), Some(2500.));
+        assert_eq!(farplane_cull_distance(&Config::default(), &atmosphere(2500., true)), None, "key off by default");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(2500., false)), None, "farplane_cull 0");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(0., true)), None, "no plane: sky portal views and fog off");
+        assert_eq!(farplane_cull_distance(&on, &atmosphere(f32::NAN, true)), None);
+        assert!(!serde_json::to_value(Config::default()).unwrap().as_object().unwrap().contains_key("world_farplane_cull"));
+    }
+    #[test]
+    fn farplane_cull_drops_only_boxes_wholly_beyond_the_plane() {
+        let eye = vec3(0., 0., 64.);
+        let view = Mat4::look_at_rh(eye, eye + Vec3::X, Vec3::Z);
+        let projection = Mat4::perspective_rh_gl(75_f32.to_radians(), 960. / 544., 2., 30000.) * view;
+        let far = 2500.;
+        // A wall at 3000 straight ahead, and one off axis whose radial distance is larger
+        // than its planar depth: the plane is planar.
+        assert!(beyond_farplane(projection, vec3(3000., -100., 0.), vec3(3010., 100., 200.), far));
+        assert!(!beyond_farplane(projection, vec3(2400., 1200., 0.), vec3(2410., 1300., 200.), far),
+            "planar depth 2400 is in front of the plane though the radial distance exceeds it");
+        // An oblique wall crossing the plane keeps its draw.
+        assert!(!beyond_farplane(projection, vec3(2000., -300., 0.), vec3(3000., 300., 200.), far));
+        // Behind the eye nothing is culled by the far plane (the frustum test handles it).
+        assert!(!beyond_farplane(projection, vec3(-3000., -10., 0.), vec3(-2990., 10., 10.), far));
+        // A moving model is placed by its matrix: the same box near the eye, moved past the plane.
+        let near_box = (vec3(100., -10., 0.), vec3(110., 10., 10.));
+        assert!(!beyond_farplane(projection, near_box.0, near_box.1, far));
+        let moved = projection * Mat4::from_translation(vec3(3000., 0., 0.));
+        assert!(beyond_farplane(moved, near_box.0, near_box.1, far));
+        // Exactly on the plane is kept: fog reaches 1 there and nothing is gained.
+        assert!(!beyond_farplane(projection, vec3(2500., -1., 0.), vec3(2600., 1., 1.), far));
+    }
+    #[test]
+    fn blended_first_stages_take_the_retail_fog_adjust() {
+        let stage = |blend, fog| Stage { blend, fog, ..Default::default() };
+        assert_eq!(fog_mode(&stage(Blend::Filter, StageFog::None), 3), -1.);
+        assert_eq!(fog_mode(&stage(Blend::Factors(0, 3), StageFog::Fade), WORLD_BLEND_CLASSES), 1.);
+        assert_eq!(fog_mode(&stage(Blend::Factors(0, 3), StageFog::Blend), WORLD_BLEND_CLASSES), 0.);
+        for (class, mode) in [(0, 0.), (1, 0.), (2, 1.), (3, 2.), (4, 3.)] {
+            assert_eq!(fog_mode(&stage(Blend::Opaque, StageFog::Blend), class), mode);
+        }
+    }
+    #[test]
+    fn rgb_wave_gain_clamps_at_one() {
+        // G0.2 2.4: `rgbGen wave` clamps to [0, 1] (`0x499c30`), `alphaGen wave` likewise.
+        let wave = |base| crate::materials::Wave { kind: "square".into(), values: [base, 0.5, 0., 1.] };
+        let s = Stage { rgb: Some(wave(1.5)), alpha: Some(wave(1.5)), ..Default::default() };
+        assert_eq!(stage_gain(&s, 0.1), [1., 1., 1., 1.]);
+        let s = Stage { rgb: Some(wave(-0.4)), ..Default::default() };
+        assert_eq!(stage_gain(&s, 0.6), [0., 0., 0., 1.]);
+    }
+    #[test]
+    fn stock_world_shaders_keep_every_non_detail_stage_in_the_ship_profiles() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        let maps = assets.names().filter(|n| n.starts_with("maps/") && n.ends_with(".bsp"))
+            .map(str::to_owned).collect::<Vec<_>>();
+        for (profile, bytes) in [("ship", &include_bytes!("../../configs/PL-v13-ship.json")[..]),
+                ("cap30", &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..])] {
+            let ship = parse_runtime_config(bytes).unwrap().0;
+            // Shader name -> (BSP surface records, stages dropped per batch, maps).
+            let mut lost = std::collections::BTreeMap::<String, (usize, usize, std::collections::BTreeSet<String>)>::new();
+            let mut census = std::collections::BTreeMap::<String, usize>::new();
+            for name in &maps {
+                let map = crate::bsp::Bsp::parse(&assets.read(name)?)?;
+                for surface in &map.surfaces {
+                    let shader = map.shaders[surface.shader].name.to_ascii_lowercase();
+                    let spec = specs.get(&shader);
+                    if spec.is_some_and(|s| s.hidden || s.sky) { continue; }
+                    let stages = super::super::world_layer_stages(&shader, spec);
+                    let dropped = |cap| stages.iter().zip(stage_ranks(&ship, stages.iter(), cap))
+                        .filter(|(s, rank)| rank.is_none() && s.blend != Blend::Invisible && !s.detail).count();
+                    if dropped(ship.max_layers) > 0 { *census.entry(shader.clone()).or_default() += 1; }
+                    let lost_here = dropped(layer_cap(&ship, std::iter::once(shader.as_str())));
+                    if lost_here > 0 {
+                        let entry = lost.entry(shader).or_default();
+                        entry.0 += 1;
+                        entry.1 = lost_here;
+                        entry.2.insert(name.trim_start_matches("maps/").trim_end_matches(".bsp").into());
+                    }
+                }
+            }
+            eprintln!("[dr-04] {profile} shaders past max_layers before the allowlist: {census:?}");
+            assert!(lost.is_empty(), "{profile}: non-detail stages still dropped: {lost:?}");
+            assert!(census.keys().all(|shader| ship.extra_layer_shaders.contains(shader)));
+            // `chess_red/bw_window` resolves to its first-file, lightmap-first definition, which
+            // keeps two layers after the detail drop and so is no longer past max_layers.
+            assert!(!census.contains_key("textures/chess_red/bw_window"), "{census:?}");
+        }
+        Ok(())
+    }
+    #[test]
     fn extra_layer_cap_applies_to_listed_shaders_only() {
         let c = Config { extra_layer_shaders: vec!["textures/effects/alicewall".into()], ..Config::default() };
         assert_eq!(layer_cap(&c, ["textures/effects/ALICEWALL"].into_iter()), EXTRA_LAYER_CAP, "names match without case");
@@ -7354,6 +7984,143 @@ mod tests {
         let detail = Config { detail_layers: true, ..Config::default() };
         assert_eq!(ranks(&detail, EXTRA_LAYER_CAP), [Some(0), Some(1), Some(2), None, Some(3), None, None, None]);
         assert_eq!(ranks(&Config { max_layers: 1, ..Config::default() }, 1), [Some(0), None, None, None, None, None, None, None]);
+    }
+    /// R3 (DR-03): the folded detail against the retail multipass it replaces, on 8-bit inputs.
+    /// Canonical order: the lightmap stage writes `L`, the base filters it to `q(b L)`, the detail
+    /// (`GL_DST_COLOR GL_SRC_COLOR`) doubles it to `q(2 q(b L) D)`. Base, detail, lightmap: `q(b)`,
+    /// `q(2 b D)`, then `q(q(2 b D) L)`. The single pass rounds once, at the end.
+    #[test]
+    fn single_pass_detail_matches_the_multipass_oracle_within_one_step() {
+        let q = |x: f32| (x.clamp(0., 1.) * 255.).round();
+        let byte = |v: u32| v as f32 / 255.;
+        // `DETAIL_RGB` per channel: `rgb` is already `b L` (Gain 1, full lightmap weight).
+        let single = |b: f32, l: f32, d: f32, mode: f32| {
+            let rgb = b * l;
+            if mode < 1.5 { q((2. * rgb * d).clamp(0., 1.)) } else { q((2. * b * d).clamp(0., 1.) * l) }
+        };
+        let canonical = |b: f32, l: f32, d: f32| q(2. * (q(b * l) / 255.) * d);
+        let exception = |b: f32, l: f32, d: f32| q(q(2. * b * d) / 255. * l);
+        let (mut worst, mut differ, mut total, mut wrong_order) = ([0f32; 2], [0usize; 2], 0usize, 0f32);
+        for b in (0..=255).step_by(3) {
+            for l in (0..=255).step_by(3) {
+                for d in 0..=255 {
+                    let (b, l, d) = (byte(b), byte(l), byte(d));
+                    total += 1;
+                    for (i, (oracle, mode)) in [(canonical(b, l, d), 1.), (exception(b, l, d), 2.)].into_iter().enumerate() {
+                        let error = (oracle - single(b, l, d, mode)).abs();
+                        worst[i] = worst[i].max(error);
+                        differ[i] += usize::from(error > 0.);
+                    }
+                    wrong_order = wrong_order.max((exception(b, l, d) - single(b, l, d, 1.)).abs());
+                }
+            }
+        }
+        eprintln!("[dr-03] single pass vs multipass over {total} texel triples: canonical max {} LSB ({} differ), \
+            exception max {} LSB ({} differ); canonical equation on the exception order: max {wrong_order} LSB",
+            worst[0], differ[0], worst[1], differ[1]);
+        assert!(worst[0] <= 1. && worst[1] <= 1., "{worst:?}");
+        // The order matters: where `2 b D` saturates, the canonical equation is far off.
+        assert!(wrong_order > 64., "{wrong_order}");
+        // The shader holds the same two expressions, and an unfolded group (`Alpha.w` 0) is untouched.
+        assert!(shader::DETAIL_RGB.starts_with(" if(Alpha.w>0.5){"));
+        assert!(shader::DETAIL_RGB.contains("rgb=Alpha.w<1.5?clamp(2.0*rgb*detail,0.0,1.0):"));
+        assert!(shader::DETAIL_RGB.contains(":clamp(2.0*diffuse.rgb*Gain.rgb*detail,0.0,1.0)*mix(vec3(1.0),lighting,Surface.y*(1.0-Surface.w));}"));
+    }
+    #[test]
+    fn detail_fold_takes_only_a_plain_detail_stage_after_a_lit_opaque_base() {
+        let on = Config { world_detail_single_pass: true, ..Config::default() };
+        let base = Stage { blend: Blend::Opaque, ..Default::default() };
+        let detail = Stage { blend: Blend::DoubleFilter, detail: true, images: vec!["textures/detail/dt_stone".into()],
+            mods: vec![TcMod::Scale(vec2(4., 4.)), TcMod::Scale(vec2(2., 0.5))], ..Default::default() };
+        let fold = |c: &Config, stages: &[&Stage], lit, before| detail_fold(c, stages, lit, before);
+        assert_eq!(fold(&on, &[&base, &detail], true, false), Some((1, DetailWords { scale: vec2(8., 2.), mode: 1. })));
+        assert_eq!(fold(&on, &[&base, &detail], true, true), Some((1, DetailWords { scale: vec2(8., 2.), mode: 2. })));
+        assert_eq!(fold(&Config::default(), &[&base, &detail], true, false), None, "key off");
+        assert_eq!(fold(&on, &[&base, &detail], false, false), None, "unlit base");
+        assert_eq!(fold(&on, &[&base], true, false), None);
+        assert_eq!(fold(&on, &[&detail, &base], true, false), None, "the detail must follow the base");
+        let cutout = Stage { blend: Blend::Filter, depth_write: true, alpha_test: 2, ..Default::default() };
+        assert!(fold(&on, &[&cutout, &detail], true, false).is_some(), "alpha-tested bases fold into the full program");
+        for (why, stage) in [
+            ("scroll", Stage { mods: vec![TcMod::Scroll(vec2(0.1, 0.))], ..detail.clone() }),
+            ("rgbGen", Stage { constant_rgb: Some(Vec3::ONE), ..detail.clone() }),
+            ("tcGen", Stage { environment: true, ..detail.clone() }),
+            ("animMap", Stage { images: vec!["a".into(), "b".into()], fps: 2., ..detail.clone() }),
+            ("blend", Stage { blend: Blend::Filter, ..detail.clone() }),
+            ("not detail", Stage { detail: false, ..detail.clone() }),
+            ("clamp", Stage { clamp: true, ..detail.clone() }),
+        ] {
+            assert_eq!(fold(&on, &[&base, &stage], true, false), None, "{why}");
+        }
+        assert_eq!(fold(&on, &[&Stage { blend: Blend::Add, ..base.clone() }, &detail], true, false), None, "blended base");
+        // The folded stage takes no rank, so the stages after it keep theirs.
+        let add = Stage { blend: Blend::Add, ..Default::default() };
+        let ranks = |c: &Config, folded| stage_ranks_folded(c, [&base, &detail, &add].into_iter(), 4, folded).collect::<Vec<_>>();
+        let layers = Config { detail_layers: true, ..on.clone() };
+        assert_eq!(ranks(&layers, None), [Some(0), Some(1), Some(2)]);
+        assert_eq!(ranks(&layers, Some(1)), [Some(0), None, Some(1)]);
+        assert_eq!(ranks(&on, None), ranks(&on, Some(1)), "with detail_layers off the stage had no rank already");
+    }
+    /// R3: the folded detail adds no world draw. The retained world draws one group per
+    /// (parameter signature, rank, cell); this rebuilds those keys from the stock BSP and shader
+    /// data with the fold off and on. Under the ship profile the detail stage already had no rank,
+    /// so the key sets must match exactly; with `detail_layers` on, folding removes the detail ranks.
+    #[test]
+    fn stock_single_pass_detail_adds_no_world_draw_on_centipede2_and_funhouse() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        let ship = parse_runtime_config(include_bytes!("../../configs/PL-v13-ship.json")).unwrap().0;
+        assert!(ship.world_detail_single_pass && !ship.detail_layers);
+        type Key = (usize, String, usize, [u32; 3]);
+        let keys = |c: &Config, map: &crate::bsp::Bsp| {
+            let (mut keys, mut folded) = (std::collections::BTreeSet::<Key>::new(), 0);
+            for (model, m) in map.models.iter().enumerate() {
+                for surface in &map.surfaces[m.surfaces.clone()] {
+                    let shader = map.shaders[surface.shader].name.to_ascii_lowercase();
+                    let spec = specs.get(&shader);
+                    if spec.is_some_and(|s| s.hidden || s.sky) || surface.vertex_count == 0 { continue; }
+                    let (stages, lits): (Vec<_>, Vec<_>) = super::super::world_layer_plan(&shader, spec).into_iter().unzip();
+                    let lit = lits[0];
+                    let refs = stages.iter().collect::<Vec<_>>();
+                    let fold = detail_fold(c, &refs, lit, lit && super::super::detail_before_lightmap(spec));
+                    folded += usize::from(fold.is_some());
+                    let vertices = &map.vertices[surface.first_vertex..surface.first_vertex + surface.vertex_count];
+                    let (min, max) = vertices.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| (lo.min(v.position), hi.max(v.position)));
+                    let cell = cell_key(((min + max) * 0.5 / c.cell_size).floor());
+                    let cap = layer_cap(c, std::iter::once(shader.as_str()));
+                    for (index, (stage, rank)) in stages.iter().zip(stage_ranks_folded(c, stages.iter(), cap, fold.map(|f| f.0))).enumerate() {
+                        let Some(rank) = rank else { continue };
+                        let mut signature = format!("{stage:?}|{}", lits[index]);
+                        if let Some((at, words)) = fold.filter(|_| index == 0) {
+                            signature += &format!("|detail {:?} {words:?}", stages[at].images);
+                        }
+                        keys.insert((model, signature, rank, cell));
+                    }
+                }
+            }
+            (keys, folded)
+        };
+        for name in ["centipede2", "funhouse"] {
+            let map = crate::bsp::Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+            let off = Config { world_detail_single_pass: false, ..ship.clone() };
+            let (before, _) = keys(&off, &map);
+            let (after, folded) = keys(&ship, &map);
+            let layers = |on| Config { detail_layers: true, world_detail_single_pass: on, ..ship.clone() };
+            let (multipass, _) = keys(&layers(false), &map);
+            let (folded_multipass, _) = keys(&layers(true), &map);
+            eprintln!("[dr-03] {name}: world draw keys ship {} -> {} with the fold ({folded} folded surfaces); \
+                detail_layers multipass {} -> {}", before.len(), after.len(), multipass.len(), folded_multipass.len());
+            assert!(folded > 0, "{name} has folded detail surfaces");
+            assert_eq!(after.len(), before.len(), "{name}: the fold adds or removes a world draw");
+            // With `detail_layers` on, the detail stages the fold does not take (after a white
+            // base, or with a moving or generated colour) keep their own draws.
+            let unfolded = folded_multipass.iter().filter(|(_, s, ..)| s.contains("detail: true,")).count();
+            eprintln!("[dr-03] {name}: detail stages left multipass under detail_layers: {unfolded} keys");
+            assert_eq!(folded_multipass.len(), after.len() + unfolded, "{name}: only unfolded detail stages draw more");
+            assert!(multipass.len() > after.len(), "{name}: the multipass detail draws more");
+        }
+        Ok(())
     }
     #[test]
     fn extra_stages_ship_list_is_the_release_candidate_plus_the_census_shaders() {
@@ -7721,7 +8488,7 @@ mod tests {
             let projection=Mat4::from_scale(Vec3::splat(0.3));
             let eye=vec3(3.,5.,7.);
             let u=uniforms(&recipe,0.,eye,model,projection,false,Vec2::ONE);
-            let mut p=Parameter {recipe,bits:u.bits(),uniforms:u,generation:1,model:model.to_cols_array().map(f32::to_bits),
+            let mut p=Parameter {recipe,detail:None,bits:u.bits(),uniforms:u,generation:1,model:model.to_cols_array().map(f32::to_bits),
                 time:0,time_uv:dynamic,time_gain:true, list_serial:0, class:0 };
             for time in [-0.,0.3,3.,20.,0.,f32::from_bits(0x7fc00001)] {
                 let expected=uniforms(&p.recipe,time,eye,model,projection,false,Vec2::ONE).bits();

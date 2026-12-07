@@ -89,6 +89,7 @@ impl Keep {
             out.damage += f.damage;
             out.impulse += f.impulse;
             out.summon_hits.extend(f.summon_hits);
+            out.player_hits.extend(f.player_hits);
             out.spatial_sounds.extend(f.spatial_sounds);
             out.spatial_sounds
                 .extend(f.sounds.into_iter().map(|s| (s, a.guard.feet())));

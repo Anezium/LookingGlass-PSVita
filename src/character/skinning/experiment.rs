@@ -57,7 +57,11 @@ fn key(p: Params<'_>) -> Vec<u32> {
     for (r,t) in p.palette {k.extend(r.to_cols_array().map(f32::to_bits));k.extend(t.to_array().map(f32::to_bits));}
     k.extend(p.transform.translation.to_array().map(f32::to_bits));
     k.extend(p.transform.rotation.to_array().map(f32::to_bits));
-    k.extend([p.scale.to_bits(),p.alpha.to_bits(),p.flat as u32,p.fullbright as u32]); k
+    k.extend([p.scale.to_bits(),p.alpha.to_bits(),p.flat as u32,p.fullbright as u32]);
+    for face in p.light.faces() {
+        k.extend(face.to_array().map(f32::to_bits));
+    }
+    k
 }
 /// Cache only the fields the numeric kernel writes. UVs and caller-owned fields stay live.
 pub(super) fn cached(surface: &std::sync::Arc<crate::skeletal::SkinSurface>, actor: Option<super::identity::ActorId>,
@@ -67,7 +71,9 @@ pub(super) fn cached(surface: &std::sync::Arc<crate::skeletal::SkinSurface>, act
 }
 fn cache_with_flags(surface:&std::sync::Arc<crate::skeletal::SkinSurface>,actor:Option<super::identity::ActorId>,
     output:&mut [Vertex],p:Params<'_>,reuse:bool,duplicate:bool,compute:impl FnOnce(&mut [Vertex]))->bool {
-    if !reuse && !duplicate { compute(output); return false; }
+    // The key holds the cube faces only. Kept dynamic lights move and change colours
+    // without touching the pose, so a lit surface always recomputes.
+    if (!reuse && !duplicate) || p.light.has_dlights() { compute(output); return false; }
     let frame=FRAME.load(Ordering::Relaxed); let key=key(p);
     {
         let cache=CACHE.lock().unwrap();
@@ -125,7 +131,7 @@ mod tests {
         let surface=std::sync::Arc::new(crate::skeletal::SkinSurface {#[cfg(feature="vita_renderer")] gpu_ant:false,#[cfg(feature="vita_renderer")] stored_normals:vec![],vertices:vec![],indices:vec![],bind_vertices:vec![],
             #[cfg(feature="vita_renderer")] used_bones:vec![]});
         let pose=[Transform {translation:Vec3::ZERO,rotation:Quat::IDENTITY}];
-        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.};
+        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:1.,light:crate::lighting::CubeLight::IDENTITY};
         let actor=Some(super::super::identity::ActorId::default());
         let mut output=[Vertex {position:Vec3::ZERO,normal:Vec4::ZERO,color:[0;4],uv:Vec2::ONE}];
         let fill=|v:&mut [Vertex]|{v[0].position=Vec3::X;v[0].normal=Vec4::Y;v[0].color=[3;4];};
@@ -143,6 +149,15 @@ mod tests {
         assert_ne!(key(p),key(Params {fullbright:true,..p}));
         reset();
         assert!(!cache_with_flags(&surface,actor,&mut output,p,true,true,fill));
+        // A surface under a kept dynamic light never reuses, for pose or duplicate.
+        begin();
+        let lit=Params {light:crate::lighting::CubeLight::IDENTITY.with_test_dlight(Vec3::Z,150.,Vec3::ONE),..p};
+        let mut computed=0;
+        for (reuse,duplicate) in [(true,false),(false,true),(true,true)] {
+            assert!(!cache_with_flags(&surface,actor,&mut output,lit,reuse,duplicate,|v|{computed+=1;fill(v)}));
+            assert!(!cache_with_flags(&surface,actor,&mut output,lit,reuse,duplicate,|v|{computed+=1;fill(v)}));
+        }
+        assert_eq!(computed,6);
         reset();
     }
     #[test]

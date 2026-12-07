@@ -21,6 +21,7 @@ use crate::{
     skeletal::Transform,
     story::{registry::BeatSpec, Story},
 };
+use crate::particles::model_lights::{optional, ModelLights, SkeletalLights};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -211,8 +212,65 @@ impl state::State for Saved {
         Ok(())
     }
 }
+const LIGHT_RIGS: [&str; 3] = ["c_q2_body", "c_q2_halo", "c_q2_t02"];
+
+#[derive(Default)]
+struct QueenLights {
+    actors: [SkeletalLights; 3],
+    impact: ModelLights,
+    magic: ModelLights,
+    alice_halo: ModelLights,
+}
+
+impl QueenLights {
+    /// Each rig's lights fall back on their own. The rigs themselves are
+    /// essential and already loaded with the Queen's data.
+    fn load(assets: &mut Assets, data: &data::Data) -> Self {
+        let actors = LIGHT_RIGS.map(|model| {
+            let rig = &data.rigs[model];
+            optional(format_args!("Queen {model} lights"), SkeletalLights::load(assets, model, &rig.events,
+                rig.clips.iter().map(|(key, anim)| {
+                    // Body attack windows (including exit) must not restart an
+                    // emitter while the final pose is still being held.
+                    (key.as_str(), anim.duration(), anim.frame_time, model != "c_q2_body")
+                })))
+        });
+        Self {
+            actors,
+            impact: optional("Queen blaster impact lights",
+                ModelLights::load(assets, "fx_queen1blaster_splode", "idle", false)),
+            magic: optional("Queen magic lights", ModelLights::load(assets, "fx_queenlight", "rise", false)),
+            alice_halo: optional("Alice halo lights", ModelLights::load(assets, "alice_halo", "idle", true)),
+        }
+    }
+
+    fn append_actors(&self, queen: &Queen, out: &mut Vec<crate::lighting::Light>) {
+        let s = &queen.saved;
+        if !matches!(s.phase, Phase::Birth | Phase::Queen2 | Phase::Death) { return; }
+        let [body, halo, head] = LIGHT_RIGS.map(|name| &queen.data.rigs[name]);
+        let (clip, clock, pose) = queen.body_performance();
+        let body_loops = s.phase != Phase::Death;
+        self.actors[0].append(clip, clock, s.clock, pose, body.def.scale,
+            |tag| body.tag(tag, clip, clock, pose, body_loops), out);
+        let pose = body.tag("tag_halo", clip, clock, pose, true);
+        let (clip, clock) = queen.halo_performance();
+        self.actors[1].append(clip, clock, s.clock, pose, halo.def.scale,
+            |tag| halo.tag(tag, clip, clock, pose, s.phase != Phase::Death), out);
+        if s.parts[1] > 25. && (s.phase != Phase::Birth || s.time >= queen.data.reveal()) {
+            let pose = queen.part_pose(1);
+            let (clip, clock) = queen.part_animation(1);
+            self.actors[2].append(clip, clock, s.clock, pose, head.def.scale,
+                |tag| head.tag_watched(tag, clip, clock, pose, true, &s.head_watch), out);
+        }
+    }
+}
+
+fn is_blaster_impact(model: &str, age: f32) -> bool {
+    model == "fx_queen1blaster_splode" && (0. ..0.5).contains(&age)
+}
 struct Queen {
     data: data::Data,
+    lights: QueenLights,
     saved: Saved,
     colliders: Vec<Collider>,
     geometry: Vec<(usize, Vec3, Quat)>,
@@ -267,6 +325,7 @@ impl Queen {
             alive: true,
         };
         let mut out = Self {
+            lights: QueenLights::load(a, &data),
             data,
             saved,
             colliders: Vec::new(),
@@ -332,6 +391,17 @@ impl Queen {
 }
 
 impl LevelController for Queen {
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        crate::targeting::reticle_size(match id.checked_sub(BASE)? {
+            0 => "c_queen1",
+            1 => "c_q2_body",
+            2 => "c_q2_t01",
+            3 => "c_q2_t02",
+            4 => "c_q2_t03",
+            5 => "c_q2_t04",
+            _ => return None,
+        })
+    }
     fn id(&self) -> &'static str {
         "qlair"
     }
@@ -491,7 +561,23 @@ impl LevelController for Queen {
         self.brush_poses()
     }
     fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.actor_lights()
+        let s = &self.saved;
+        let mut out = Vec::new();
+        self.lights.append_actors(self, &mut out);
+        for impact in s.impacts.iter().filter(|i| is_blaster_impact(&i.model, i.age)) {
+            self.lights.impact.append(Transform { translation: impact.at, rotation: Quat::IDENTITY }, impact.age, &mut out);
+        }
+        // Flight clips toggle trails only. The impact, birth pull and Alice's
+        // halo each use their own authored carrier and simulation clock.
+        if s.phase == Phase::Birth && (16. ..self.data.pull_end()).contains(&s.time) {
+            self.lights.magic.append(self.data.points["alice_magic_power"], s.time - 16., &mut out);
+        }
+        if s.powered && matches!(s.phase, Phase::Intro | Phase::Birth) {
+            let (clip, clock, pose) = self.alice_performance();
+            let gut = self.data.rigs["alice"].tag("tag_gut", clip, clock, pose, true);
+            self.lights.alice_halo.append(gut, s.clock, &mut out);
+        }
+        out
     }
     fn colliders(&self) -> Vec<Collider> {
         self.colliders.clone()

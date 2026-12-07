@@ -60,22 +60,30 @@ pub struct Wave {
     pub kind: String,
     pub values: [f32; 4],
 }
+/// One entry of the retail waveform tables (G0.2 2.2 and 2.3): 1,024 entries per period,
+/// the nearest index, no interpolation. The sine step is 360/1023 degrees; the triangle starts at
+/// 0 and rises to 1 at a quarter period. `None` for a name with no table.
+pub fn wave_table(kind: &str, cycles: f32) -> Option<f32> {
+    let index = ((f64::from(cycles * 1024.)).round_ties_even() as i64 & 1023) as usize;
+    let i = index as f32;
+    Some(match kind {
+        "sin" => (f64::from(i) * (360. / 1023.)).to_radians().sin() as f32,
+        "square" => if index < 512 { 1. } else { -1. },
+        "triangle" => match index {
+            0..=255 => i / 256.,
+            256..=511 => 1. - (i - 256.) / 256.,
+            512..=767 => -(i - 512.) / 256.,
+            _ => -(1. - (i - 768.) / 256.),
+        },
+        "sawtooth" => i / 1024.,
+        "inversesawtooth" => 1. - i / 1024.,
+        _ => return None,
+    })
+}
 impl Wave {
     pub fn sample(&self, time: f32) -> f32 {
         let [base, amplitude, phase, frequency] = self.values;
-        let x = (phase + time * frequency).rem_euclid(1.);
         let wave = match self.kind.as_str() {
-            "sin" => (x * std::f32::consts::TAU).sin(),
-            "triangle" => 1. - 4. * (x - 0.5).abs(),
-            "square" => {
-                if x < 0.5 {
-                    1.
-                } else {
-                    -1.
-                }
-            }
-            "sawtooth" => x,
-            "inversesawtooth" => 1. - x,
             "noise" => {
                 // Continuous deterministic noise: stable across pause/restart and frame rates.
                 let p = phase + time * frequency;
@@ -84,7 +92,7 @@ impl Wave {
                 let f = p.rem_euclid(1.);
                 noise(p.floor()) * (1. - f) + noise(p.floor() + 1.) * f
             }
-            _ => 0.,
+            kind => wave_table(kind, time * frequency + phase).unwrap_or(0.),
         };
         base + amplitude * wave
     }
@@ -146,6 +154,12 @@ pub struct Stage {
     pub alpha: Option<Wave>,
     pub constant_alpha: Option<f32>,
     pub identity: bool,
+    /// The stage names no recognised `rgbGen`. The retail stage parser (`0x483040`, closing
+    /// brace at `0x484264`) then picks `identity` when the stage maps `$lightmap` or its source
+    /// blend factor is set and is neither `GL_ONE` nor `GL_SRC_ALPHA`, and `identityLighting`
+    /// otherwise. Neither is diffuse lighting: only an implicit shader built without a script
+    /// gets `lightingDiffuse` (`0x486ae9`).
+    pub rgb_default: bool,
     pub detail: bool,
     pub unsupported: bool,
     pub environment: bool,
@@ -159,8 +173,49 @@ pub struct Stage {
     pub alpha_reference: f32,
     pub depth_write: bool,
     pub depth_equal: bool,
+    /// `rgbGen entity`: the stage colour is the drawing entity's colour (white for the world).
+    pub entity_rgb: bool,
+    /// `alphaGen entity`: the stage alpha is the drawing entity's alpha (opaque for the world).
+    pub entity_alpha: bool,
+    /// How the far-plane fog treats this stage, set by the world loader (G0.2 3.3).
+    pub fog: StageFog,
+}
+/// Far-plane fog of one stage. Retail appends a fog pass to a shader whose first stage is opaque.
+/// When the first stage is blended it drops that pass and scales the stage colours instead, and a
+/// multiplicative first stage is not fogged at all (G0.2 3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageFog {
+    /// The per-blend mode the renderers always used.
+    #[default]
+    Blend,
+    /// Colour scaled by `1 - f`: additive light fades to nothing.
+    Fade,
+    /// No far-plane fog.
+    None,
+}
+/// `sort` keyword values (`0x484930`, G0.2 4.1). Anything else is read as a number.
+pub fn sort_value(word: &str) -> Option<f32> {
+    Some(match word {
+        "portal" => 1.,
+        "portalsky" => 2.,
+        "sky" => 3.,
+        "opaque" => 4.,
+        "decal" => 5.,
+        "seethrough" => 6.,
+        "banner" => 7.,
+        "underwater" => 9.,
+        "additive" => 11.,
+        "nearest" => 17.,
+        _ => return number(word),
+    })
 }
 impl Stage {
+    /// Whether a model or actor pass draws this stage without the diffuse light: an explicit
+    /// `rgbGen identity` or `identityLighting`, or no `rgbGen` at all (`rgb_default`). Retail
+    /// fills these with a constant colour, so the texture shows at full brightness.
+    pub fn model_unlit(&self) -> bool {
+        self.identity || self.rgb_default
+    }
     pub fn view_uv(&self, uv: Vec2, position: Vec3, normal: Vec3, eye: Vec3, time: f32) -> Vec2 {
         let uv = if let Some((s, t)) = self.vector_uv {
             vec2(position.dot(s), position.dot(t))
@@ -297,6 +352,34 @@ fn wave(t: &[String]) -> Option<Wave> {
     })
 }
 
+/// Applies one `alphaGen` line `t`. The stage holds a single alpha generator (`0x483040`
+/// overwrites the field at `+0x2b0` without a guard), so a recognised line replaces the one
+/// before it: the last line wins. Anything else changes nothing.
+fn alpha_generator(stage: &mut Stage, arg: &str, t: &[String]) {
+    if !matches!(arg, "wave" | "const" | "constant" | "vertex" | "fromentity" | "entity" | "dot" | "oneminusdot") {
+        return;
+    }
+    stage.alpha = None;
+    stage.constant_alpha = None;
+    stage.vertex_alpha = false;
+    stage.entity_alpha = false;
+    stage.dot_alpha = None;
+    stage.inverse_dot = false;
+    match arg {
+        "wave" => stage.alpha = wave(&t[2..]),
+        "const" | "constant" => stage.constant_alpha = t.get(2).and_then(|s| number(s)),
+        "vertex" | "fromentity" => stage.vertex_alpha = true,
+        "entity" => stage.entity_alpha = true,
+        _ => {
+            stage.dot_alpha = t
+                .get(2)
+                .and_then(|s| number(s))
+                .zip(t.get(3).and_then(|s| number(s)))
+                .map(|(a, b)| vec2(a, b));
+            stage.inverse_dot = arg == "oneminusdot";
+        }
+    }
+}
 pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
     let lines = lines(text);
     let mut out = BTreeMap::new();
@@ -313,6 +396,9 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
         if key == "{" {
             depth += 1;
             ensure!(depth <= 2, "Material nesting too deep");
+            if depth == 2 {
+                stage.rgb_default = true;
+            }
             continue;
         }
         if key == "}" {
@@ -353,11 +439,17 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                     "fog" => spec.hidden = true,
                     _ => {}
                 },
-                "fogonly" => spec.hidden = true,
+                "fogonly" => {
+                    spec.hidden = true;
+                    spec.fog_only = true;
+                }
+                "nomipmaps" => spec.nomipmaps = true,
+                "sort" => spec.sort = sort_value(arg),
                 "portalsky" => {
                     spec.sky = true;
                     spec.portal_sky = true;
                 }
+                "polygonoffset" => spec.polygon_offset = true,
                 "portal" => spec.camera_portal = true,
                 "skyparms" => {
                     spec.sky = true;
@@ -444,7 +536,19 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                 }
             }
             "rgbgen" => {
+                // The generators the retail parser accepts; anything else, or a missing
+                // argument, only warns there and leaves the default.
+                if !matches!(arg, "wave" | "colorwave" | "identity" | "identitylighting"
+                    | "global" | "entity" | "fromentity" | "oneminusentity" | "vertex" | "fromclient"
+                    | "exactvertex" | "lightingdiffuse" | "oneminusvertex" | "globalcolor" | "const" | "constant") {
+                    continue;
+                }
+                // The stage holds one colour generator (`0x483040`): the last recognised line wins.
+                stage.rgb_default = false;
+                stage.rgb = None;
+                stage.constant_rgb = None;
                 stage.identity = arg == "identity" || arg == "identitylighting";
+                stage.entity_rgb = arg == "entity";
                 if arg == "wave" {
                     stage.rgb = wave(&t[2..]);
                 }
@@ -459,20 +563,7 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                     }
                 }
             }
-            "alphagen" => match arg {
-                "wave" => stage.alpha = wave(&t[2..]),
-                "const" | "constant" => stage.constant_alpha = t.get(2).and_then(|s| number(s)),
-                "vertex" | "fromentity" => stage.vertex_alpha = true,
-                "dot" | "oneminusdot" => {
-                    stage.dot_alpha = t
-                        .get(2)
-                        .and_then(|s| number(s))
-                        .zip(t.get(3).and_then(|s| number(s)))
-                        .map(|(a, b)| vec2(a, b));
-                    stage.inverse_dot = arg == "oneminusdot";
-                }
-                _ => {}
-            },
+            "alphagen" => alpha_generator(&mut stage, arg, &t),
             "tcgen" => {
                 stage.environment = arg == "environment";
                 if arg == "vector" {
@@ -522,6 +613,12 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, MaterialSpec>> {
                     "rotate" => n(2).map(TcMod::Rotate),
                     "turb" => four(&t[2..]).map(TcMod::Turb),
                     "stretch" => wave(&t[2..]).map(TcMod::Stretch),
+                    // A fixed translation of the coordinates.
+                    "offset" => n(2).zip(n(3)).map(|(x, y)| TcMod::Transform([1., 0., 0., 1., x, y])),
+                    // Parsed so the stage is kept. The retail rule is not recovered yet, so the
+                    // coordinates stay unchanged. Only the `xtextures/detailtest*` shaders use it,
+                    // and no stock map references them.
+                    "macro" if n(2).zip(n(3)).is_some() => Some(TcMod::Transform([1., 0., 0., 1., 0., 0.])),
                     _ => None,
                 };
                 if let Some(m) = m {
@@ -711,6 +808,53 @@ mod tests {
             "rgbGen vertex/entity are lighting generators, not alpha generators");
     }
     #[test]
+    fn retail_wave_tables_start_the_triangle_at_zero_and_quantize_to_1024_steps() {
+        let tri = |x| wave_table("triangle", x).unwrap();
+        // G0.2 2.2: 0 at the start, 1 at a quarter, 0 at half, -1 at three quarters.
+        assert_eq!([tri(0.), tri(0.25), tri(0.5), tri(0.75), tri(1.)], [0., 1., 0., -1., 0.]);
+        assert_eq!(tri(0.125), 0.5);
+        assert_eq!(tri(-0.25), -1., "negative cycles wrap through the index mask");
+        // The sine step is 360/1023 degrees, so entry 1023 repeats entry 0.
+        assert!(wave_table("sin", 1023. / 1024.).unwrap().abs() < 1e-6);
+        assert!((wave_table("sin", 256. / 1024.).unwrap() - (256. * 360. / 1023_f64).to_radians().sin() as f32).abs() < 1e-7);
+        assert_eq!(wave_table("square", 511. / 1024.), Some(1.));
+        assert_eq!(wave_table("square", 0.5), Some(-1.));
+        assert_eq!(wave_table("sawtooth", 0.5), Some(0.5));
+        assert_eq!(wave_table("inversesawtooth", 0.25), Some(0.75));
+        // Nearest entry, no interpolation.
+        assert_eq!(wave_table("sawtooth", 0.4 / 1024.), Some(0.));
+        assert_eq!(wave_table("sawtooth", 0.6 / 1024.), Some(1. / 1024.));
+        assert_eq!(wave_table("noise", 0.), None);
+        let w = Wave { kind: "triangle".into(), values: [0.5, 0.5, 0., 1.] };
+        assert_eq!((w.sample(0.), w.sample(0.25)), (0.5, 1.));
+    }
+    #[test]
+    fn mipmap_sort_entity_and_offset_keywords_are_read() {
+        let m = parse("decal\n{\nnomipmaps\nnopicmip\nsort decal\n{\nmap a\nblendfunc blend\nrgbGen entity\nalphaGen entity\ntcmod offset 0 -1\ntcmod scale 1 0.25\n}\n}\n\
+            macro\n{\n{\nmap b\n}\n{\nmap c\nblendfunc filter\ntcMod macro 0.15 0.15\n}\n}\n\
+            additive\n{\nsort additive\n}\nnumber\n{\nsort 7.5\n}\nsky\n{\nskyparms - 512 -\n}\n\
+            glass\n{\n{\nmap g\nblendfunc blend\ndepthWrite\n}\n}\nfog\n{\nfogonly\n}\nwall\n{\npolygonOffset\n{\nmap w\n}\n}").unwrap();
+        let decal = &m["decal"];
+        assert!(decal.nomipmaps && decal.sort == Some(5.) && decal.sort_key() == 5.);
+        let s = &decal.stages[0];
+        assert!(s.entity_rgb && s.entity_alpha && !s.unsupported && !s.vertex_alpha);
+        assert_eq!(s.uv(vec2(0.5, 0.5), Vec3::ZERO, 0.), vec2(0.5, -0.125), "offset, then scale");
+        assert_eq!(m["macro"].stages.len(), 2);
+        assert!(!m["macro"].stages[1].unsupported, "tcMod macro keeps its stage");
+        assert_eq!(m["additive"].sort_key(), 11.);
+        assert_eq!(m["number"].sort_key(), 7.5);
+        assert_eq!(m["sky"].sort_key(), 3.);
+        assert_eq!(m["glass"].sort_key(), 6., "a blended first stage that writes depth");
+        assert_eq!(m["fog"].sort_key(), 8.);
+        assert_eq!(m["wall"].sort_key(), 5.);
+        assert_eq!(m["macro"].sort_key(), 4.);
+        for (word, value) in [("portal", 1.), ("portalsky", 2.), ("sky", 3.), ("opaque", 4.), ("decal", 5.),
+            ("seethrough", 6.), ("banner", 7.), ("underwater", 9.), ("additive", 11.), ("nearest", 17.)] {
+            assert_eq!(sort_value(word), Some(value), "{word}");
+        }
+        assert_eq!(sort_value("fast"), None);
+    }
+    #[test]
     fn explicit_alpha_thresholds_survive_material_parsing() {
         for (comparison, mode) in [
             ("greaterequal", 5),
@@ -724,5 +868,37 @@ mod tests {
             assert_eq!(material["test"].stages[0].alpha_test, mode);
             assert_eq!(material["test"].stages[0].alpha_reference, 0.3);
         }
+    }
+    /// W1: one alpha and one colour generator per stage; the last recognised line wins.
+    #[test]
+    fn the_last_generator_line_replaces_the_earlier_ones() {
+        let stage = |body: &str| parse(&format!("m\n{{\n{{\nmap a.tga\n{body}\n}}\n}}")).unwrap()["m"].stages[0].clone();
+        let s = stage("alphaGen constant .5\nalphaGen dot 0 .23");
+        assert_eq!((s.constant_alpha, s.dot_alpha), (None, Some(vec2(0., 0.23))));
+        let s = stage("alphaGen dot 0 .23\nalphaGen constant .5");
+        assert_eq!((s.constant_alpha, s.dot_alpha), (Some(0.5), None));
+        let s = stage("alphaGen oneMinusDot 0 1\nalphaGen wave sin 0 1 0 1\nalphaGen vertex");
+        assert!(s.vertex_alpha && s.alpha.is_none() && s.dot_alpha.is_none() && !s.inverse_dot);
+        let s = stage("alphaGen entity\nalphaGen portal 256");
+        assert!(s.entity_alpha, "an unknown generator leaves the earlier one");
+        let s = stage("rgbGen const ( 1 0 0 )\nrgbGen wave sin 0.5 0.5 0 1");
+        assert!(s.constant_rgb.is_none() && s.rgb.is_some() && !s.rgb_default);
+        let s = stage("rgbGen wave sin 0.5 0.5 0 1\nrgbGen identity");
+        assert!(s.rgb.is_none() && s.identity && !s.rgb_default);
+        let s = stage("rgbGen lightingDiffuse\nrgbGen bogus");
+        assert!(!s.identity && !s.rgb_default, "an unknown generator leaves the earlier one");
+    }
+    /// W1 on stock data: the light shafts keep only `alphaGen dot 0 .23`.
+    #[test]
+    fn stock_light_shafts_use_the_dot_alpha_alone() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        for name in ["textures/common/vol_light", "textures/common/vol_light_red", "textures/common/evening"] {
+            let [s] = specs[name].stages.as_slice() else { panic!("{name}") };
+            assert_eq!((s.constant_alpha, s.dot_alpha), (None, Some(vec2(0., 0.23))), "{name}");
+            assert!(s.alpha.is_none() && !s.vertex_alpha && !s.entity_alpha, "{name}");
+        }
+        Ok(())
     }
 }

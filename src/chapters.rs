@@ -47,10 +47,12 @@ impl Chapters {
         let hit = self.pointer_click(pointer_allowed, is_mouse_button_pressed(MouseButton::Left),
             ui::Canvas::new(screen_width(), screen_height()).pointer(Vec2::from(mouse_position())),
             get_time(), count);
+        let vita = crate::preferences::Preferences::vita_emulation();
         if difficulty_requested(
             hit,
             is_key_pressed(KeyCode::D),
             input.pad_pressed("Y"),
+            vita && (input.ui(KeyCode::Space) || input.ui(KeyCode::E)),
             cfg!(target_os = "vita"),
         ) {
             *difficulty = Difficulty::ALL[(*difficulty as usize + 1) % 4];
@@ -160,7 +162,7 @@ impl Chapters {
                 "{} - {} visits   ({} to change)",
                 difficulty.name(),
                 choices.len(),
-                if crate::preferences::Preferences::vita_emulation() { "touch" } else if pad { "Y" } else { "D / click" }
+                if crate::preferences::Preferences::vita_emulation() { "Square / touch" } else if pad { "Y" } else { "D / click" }
             ),
             DIFFICULTY,
             20.,
@@ -247,14 +249,17 @@ impl Chapters {
 
 /// The Vita backend reports the left stick as W/A/S/D, and this chooser is browsed
 /// with that stick. A synthesized D is navigation, not the desktop difficulty
-/// shortcut. Touch/click and controller Y stay explicit requests.
+/// shortcut. Touch/click, controller Y and, with the Vita controls, Square or
+/// Triangle (`vita_button`) stay explicit requests; neither button does anything
+/// else in the chooser.
 fn difficulty_requested(
     hit: Option<Hit>,
     keyboard_d: bool,
     pad_y: bool,
+    vita_button: bool,
     stick_emits_keys: bool,
 ) -> bool {
-    (keyboard_d && !stick_emits_keys) || pad_y || hit == Some(Hit::Difficulty)
+    (keyboard_d && !stick_emits_keys) || pad_y || vita_button || hit == Some(Hit::Difficulty)
 }
 
 #[cfg(test)]
@@ -279,16 +284,18 @@ mod tests {
     #[test]
     fn vita_stick_right_cannot_cycle_difficulty_but_explicit_changes_still_do() {
         let mut difficulty = Difficulty::Normal;
-        if difficulty_requested(None, true, false, true) {
+        if difficulty_requested(None, true, false, false, true) {
             difficulty = Difficulty::ALL[(difficulty as usize + 1) % 4];
         }
         assert_eq!(difficulty, Difficulty::Normal, "left stick right is navigation");
-        if difficulty_requested(None, true, false, false) {
+        if difficulty_requested(None, true, false, false, false) {
             difficulty = Difficulty::ALL[(difficulty as usize + 1) % 4];
         }
         assert_eq!(difficulty, Difficulty::Hard, "desktop D keeps the shortcut");
-        assert!(difficulty_requested(None, false, true, true), "pad Y");
-        assert!(difficulty_requested(Some(Hit::Difficulty), false, false, true), "touch/click");
+        assert!(difficulty_requested(None, false, true, false, true), "pad Y");
+        assert!(difficulty_requested(Some(Hit::Difficulty), false, false, false, true), "touch/click");
+        assert!(difficulty_requested(None, false, false, true, true), "Vita Square or Triangle");
+        assert!(!difficulty_requested(None, false, false, false, true), "no request");
     }
 
     #[test]

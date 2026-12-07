@@ -55,8 +55,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/campaign.rs:216` | `KEYS` | cache | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 217. |
 | `src/campaign_chain/graph.rs:118` | `ROWS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 754. |
 | `src/campaign_route.rs:38` | `LEGS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 172. |
-| `src/camera.rs:189` | `ON` | diagnostic | Host follow camera log switch, read once from `LOOKING_GLASS_CAMERA_LOG` on the sim step. Off by default; immutable after first read. See line 190. |
-| `src/camera.rs:206` | `STEP` | diagnostic | Host follow camera log line counter, sim step only, behind the same switch. Relaxed increment; never read by game state. See line 207. |
+| `src/camera.rs:244` | `ON` | diagnostic | Host follow camera log switch, read once from `LOOKING_GLASS_CAMERA_LOG` on the sim step. Off by default; immutable after first read. See line 190. |
+| `src/camera.rs:261` | `STEP` | diagnostic | Host follow camera log line counter, sim step only, behind the same switch. Relaxed increment; never read by game state. See line 207. |
 | `src/character/skinning/census.rs:6` | `FRAMES` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 7. |
 | `src/character/skinning/census.rs:15` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
 | `src/character/skinning/census.rs:16` | `CURRENT` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 20. |
@@ -96,10 +96,10 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/character/skinning.rs:61` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
 | `src/character/skinning.rs:92` | `CULL_OWES_BUDGET` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 102. |
 | `src/character/skinning.rs:92` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
-| `src/character/skinning.rs:187` | `WORKERS` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 199. |
-| `src/character/skinning.rs:187` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
-| `src/character/skinning.rs:458` | `BENCH` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 460. |
-| `src/character/skinning.rs:458` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
+| `src/character/skinning.rs:198` | `WORKERS` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 199. |
+| `src/character/skinning.rs:198` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
+| `src/character/skinning.rs:470` | `BENCH` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 460. |
+| `src/character/skinning.rs:470` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
 | `src/character.rs:2100` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/character.rs:2104` | `SKIN_MATERIAL` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 2107. |
 | `src/character/skinning/timing.rs:5` | `ROWS` | diagnostic | Skin timing rows and family registry use mutexes. The active kind is scoped to the calling thread. |
@@ -118,6 +118,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision/sah_probe.rs:5` | `ACTIVE` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
 | `src/collision/sah_probe.rs:6` | `OWNER` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 10. |
 | `src/collision/sah_probe.rs:7` | `QUERIES` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
+| `src/collision.rs:22` | `thread_local!` | diagnostic | Test thread owns the navigation sweep count. |
+| `src/collision.rs:22` | `TEST_SWEEPS` | counter | The path burst fixture takes a difference around each route search. |
 | `src/collision.rs:685` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 686. |
 | `src/collision.rs:691` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 692. |
 | `src/collision.rs:695` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
@@ -130,6 +132,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision.rs:740` | `R13_GEOMETRY_BYTES` | counter | Static geometry build/drop updates live allocation counters. Preserve atomic lifetime accounting. See line 793. |
 | `src/collision.rs:2375` | `LOG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 2377. |
 | `src/collision.rs:2375` | `thread_local!` | cache | TLS block. World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. |
+| `src/combat.rs:65` | `BLOOD` | state | The `com_blood` setting, written only by the preference owner between steps and read by the catch-fire gate (D23) in Stats and the Demon Dice receiver. Relaxed load; one value per process. Tests do not write it. |
+| `src/combat/navigation/pth/burst.rs:18` | `thread_local!` | diagnostic | Each test thread owns its path search measurements. |
+| `src/combat/navigation/pth/burst.rs:18` | `WORK` | counter | The blocked guard fixture drains this counter set at each batch boundary. |
 | `src/dismember.rs:53` | `RECIPES` | cache | Combat severs read validated recipes. Share the initialized immutable recipe table. See line 54. |
 | `src/electric.rs:24` | `CACHE` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 31. |
 | `src/electric.rs:24` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
@@ -190,7 +195,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/display_timing.rs:100` | `vsync_interval` | diagnostic | Foreign vitaGL global (`vgl.c:112`), written by `vglWaitVblankStart` on the game thread. The gate reads it before each gated swap and fails open unless it is 1. |
 | `src/hud.rs:544` | `ENABLED` | cache | Owner HUD tracing reads the cached host switch. Share its immutable value. See line 545. |
 | `src/input.rs:134` | `KEYS` | cache | No free-step poll. Owner capture resolves scripted binding fixtures into StepInput. See line 135. |
-| `src/interaction/hooks.rs:681` | `REG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 696. |
+| `src/interaction/hooks.rs:702` | `REG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 696. |
 | `src/interaction.rs:17` | `FACT_BUILDS` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 582. |
 | `src/interaction.rs:17` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
 | `src/kernel_alloc.rs:9` | `ACTIVE` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 11. |
@@ -205,19 +210,19 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/kernel_alloc.rs:50` | `ALLOCATOR` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. |
 | `src/kernel_alloc.rs:81` | `THREAD` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 90. |
 | `src/kernel_alloc.rs:82` | `CALLS` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 92. |
-| `src/level.rs:597` | `POOL` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 622. |
-| `src/level.rs:598` | `TEMPLE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 624. |
-| `src/level.rs:599` | `QUIET` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 623. |
+| `src/level.rs:711` | `POOL` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 622. |
+| `src/level.rs:712` | `TEMPLE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 624. |
+| `src/level.rs:713` | `QUIET` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 623. |
 | `src/levels/centipede1.rs:581` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/centipede2/data.rs:88` | `N` | cache | Fenced level load interns sound paths. Share the locked name pool and immutable resulting keys. See line 90. |
 | `src/levels/centipede2.rs:427` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/facade.rs:497` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/funhouse/motion.rs:533` | `LOGS` | counter | Mover obstruction tracing increments the print limit. Count in sim order and emit the stamped diagnostic on owner. See line 535. |
-| `src/levels/funhouse.rs:611` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/funhouse.rs:648` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/garden1.rs:576` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
-| `src/levels/garden2.rs:769` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
-| `src/levels/garden3.rs:592` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
-| `src/levels/garden4.rs:729` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/garden2.rs:777` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/garden3.rs:582` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/garden4.rs:722` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/grounds1.rs:4` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/grounds2.rs:416` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/hatter1.rs:659` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
@@ -233,9 +238,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/levels/mod.rs:465` | `WOODS` | state | No. Test fixture or override. Keep scoped to its test thread or harness. |
 | `src/levels/mod.rs:471` | `WOODS_RETURN` | state | No. Test fixture or override. Keep scoped to its test thread or harness. |
 | `src/levels/mod.rs:477` | `WOODS_CASES` | state | No. Test fixture or override. Keep scoped to its test thread or harness. |
-| `src/levels/potears2.rs:710` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/potears2.rs:722` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/qlair/data.rs:219` | `NAMES` | cache | Fenced level load interns sound paths. Share the locked name pool and immutable resulting keys. See line 221. |
-| `src/levels/qlair.rs:729` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
+| `src/levels/qlair.rs:821` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/rchess1.rs:55` | `REGISTRATION` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. |
 | `src/levels/reservations.rs:136` | `RESERVATIONS` | state | Visit dispatch resolves immutable authored registration, graph or reservation tables. Share read-only. See line 384. |
 | `src/levels/reservations.rs:712` | `GOOD` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 807. |
@@ -264,11 +269,16 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/light_profile.rs:94` | `HOST` | cache | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 95. |
 | `src/light_profile.rs:247` | `RING` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 249. |
 | `src/light_profile.rs:247` | `thread_local!` | diagnostic | TLS block. Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. |
-| `src/lighting.rs:16` | `thread_local!` | state | TLS block. Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. |
-| `src/lighting.rs:17` | `LIGHTS` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 99. |
-| `src/lighting.rs:18` | `SHADOW` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 194. |
-| `src/lighting.rs:19` | `FLARE` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 212. |
-| `src/lighting.rs:20` | `CROQUET` | state | Croquet projectile update reads authored lights in weapons.rs. Carry immutable visit lights into sim. See line 198. |
+| `src/lighting.rs:306` | `thread_local!` | state | TLS block. Scene install publishes the visit's BSP light data for the retail actor samplers. Install on the scene owner; clear on scene release. |
+| `src/lighting.rs:307` | `LEVEL` | state | Retail actor lighting (DR-08) reads the installed map's grid, sphere lights and leaf lists. Written once per visit by `install_level`, cleared by `release_scene`; samplers only clone the Arc. See line 310. |
+| `src/lighting.rs:344` | `SINE` | cache | Immutable 1,024-entry retail direction table, built once per process; the grid sampler only reads it. See line 343. |
+| `src/lighting.rs:628` | `thread_local!` | state | TLS block. Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. |
+| `src/lighting.rs:629` | `LIGHTS` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 629. |
+| `src/lighting.rs:630` | `SHADOW` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 630. |
+| `src/lighting.rs:631` | `FLARE` | state | Draw publishes selected lights, shadows and flares. Keep material and draw scopes on owner. See line 631. |
+| `src/lighting.rs:632` | `CROQUET` | state | Croquet projectile update reads authored lights in weapons.rs. Carry immutable visit lights into sim. See line 632. |
+| `src/lighting.rs:877` | `thread_local!` | state | TLS block. The Alice draw path publishes the model-derived shadow radius; the shadow resolver reads it on the same thread. |
+| `src/lighting.rs:877` | `PLAYER_SHADOW_RADIUS` | state | Retail Alice shadow radius (DR-12), published per Alice draw and consumed by the shadow trace on the draw thread. Reset to zero falls back to the caller's value. See line 879. |
 | `src/loading_screen.rs:28` | `thread_local!` | state | TLS block. Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. |
 | `src/loading_screen.rs:29` | `ACTIVE` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 57. |
 | `src/loading_screen.rs:30` | `SUPPRESS` | state | Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. See line 95. |
@@ -300,11 +310,13 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/npc/profile.rs:11` | `ACTIVE` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 104. |
 | `src/npc/profile.rs:88` | `STATE` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 95. |
 | `src/npc/profile.rs:88` | `thread_local!` | diagnostic | TLS block. Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. |
-| `src/npc.rs:2443` | `REPORTED` | diagnostic | World-free NPC draw reports skipped actors once. Keep fallback and diagnostic on graphics owner. See line 2444. |
-| `src/particles.rs:1641` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/particles.rs:1642` | `BURST_MATERIAL` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1652. |
-| `src/particles.rs:1755` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/particles.rs:1756` | `PARTICLE_MATERIALS` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1759. |
+| `src/npc.rs:2638` | `REPORTED` | diagnostic | World-free NPC draw reports skipped actors once. Keep fallback and diagnostic on graphics owner. See line 2444. |
+| `src/particles.rs:1879` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/particles.rs:1880` | `BURST_MATERIAL` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1652. |
+| `src/particles.rs:1993` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/particles.rs:1994` | `PARTICLE_MATERIALS` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 1759. |
+| `src/particles/emitter_language.rs:73` | `thread_local!` | cache | TLS block. Level art load or effect load reads the retail spritegen mode and spritescale table. Immutable after first build; cloned per load. Keep creation on the owner. |
+| `src/particles/emitter_language.rs:74` | `SPRITEGEN` | cache | Level art load or effect load reads the retail spritegen mode and spritescale table. Immutable after first build; cloned per load. Keep creation on the owner. See line 75. |
 | `src/pass_clock.rs:23` | `ON` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 44. |
 | `src/pass_clock.rs:24` | `FRAME` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 44. |
 | `src/pass_clock.rs:25` | `US` | diagnostic | Frame end or render-pass timing. Keep graphics hooks and frame completion on the owner. See line 61. |
@@ -340,11 +352,16 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render/vita_renderer/gxm.rs:384` | `CAPTURED` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 385. |
 | `src/render/vita_renderer/scale/gamma.rs:6` | `thread_local!` | cache | The render owner prepares the gamma material at startup or when applying settings. Presentation only reads the result. |
 | `src/render/vita_renderer/scale/gamma.rs:10` | `MATERIAL` | cache | The render thread owns the process-lived material and remembers a shader refusal for the rest of the session. |
+| `src/render/vita_renderer/scale.rs:10` | `MAP` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 18. |
+| `src/render/vita_renderer/scale.rs:13` | `EFFECTIVE_SCALE` | cache | Cached effective scale bits for the currently bound map, avoiding per-frame lock and string clone in prepare. See line 20. |
 | `src/render/vita_renderer/scale.rs:17` | `TARGET` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 28. |
 | `src/render/vita_renderer/scale.rs:17` | `thread_local!` | state | TLS block. World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. |
+| `src/render/vita_renderer/scale.rs:50` | `PINNED` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 51. |
 | `src/render/vita_renderer/scale.rs:208` | `ONCE` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 209. |
 | `src/render/vita_renderer/scale.rs:232` | `OPAQUE` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 234. |
 | `src/render/vita_renderer/scale.rs:233` | `ALPHA` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 234. |
+| `src/render/vita_renderer/scale.rs:127` | `REDIRECT` | state | DR-18 camera aperture pass override. Set and cleared on the graphics owner around one remote view; `None` outside it. |
+| `src/render/vita_renderer/scale.rs:127` | `thread_local!` | state | TLS block. DR-18 camera aperture pass override, graphics owner only. |
 | `src/render/vita_renderer/water_probe.rs:60` | `ON` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 61. |
 | `src/render/vita_renderer/water_probe.rs:65` | `FIRST` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 67. |
 | `src/render/vita_renderer/water_probe.rs:66` | `LAST` | cache | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 68. |
@@ -437,18 +454,18 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx.rs:1191` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx.rs:1192` | `ACTOR_MAX_LAYERS` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 1197. |
 | `src/render_fx.rs:1193` | `SURFACES` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 1202. |
-| `src/render_fx/retained/gpu_skin.rs:19` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:20` | `AVAILABLE` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:21` | `INPUTS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:23` | `REFUSED` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:346` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:346` | `CENSUS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:362` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:363` | `FAMILY` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:364` | `ROWS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:367` | `ON` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:381` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
-| `src/render_fx/retained/gpu_skin.rs:381` | `REFUSED` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:22` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:23` | `AVAILABLE` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:24` | `INPUTS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:26` | `REFUSED` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:439` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:439` | `CENSUS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:455` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:456` | `FAMILY` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:457` | `ROWS` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:460` | `ON` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:474` | `thread_local!` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
+| `src/render_fx/retained/gpu_skin.rs:474` | `REFUSED` | cache | Retained GPU skin input, refusal and census buffers stay on the graphics owner in TLS. The diagnostic configuration is cached once. |
 | `src/render_fx/retained/zero_glow.rs:16` | `thread_local!` | cache | Texture proofs and the CPU-bounded scope are owner-thread local, scoped around retained actor draws. |
 | `src/render_fx/retained/zero_glow.rs:17` | `TEXTURES` | cache | Texture proofs and the CPU-bounded scope are owner-thread local, scoped around retained actor draws. |
 | `src/render_fx/retained/zero_glow.rs:89` | `thread_local!` | cache | Texture proofs and the CPU-bounded scope are owner-thread local, scoped around retained actor draws. |
@@ -736,8 +753,10 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/ui.rs:198` | `SHARED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 201. |
 | `src/ui.rs:198` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/vita_sim.rs:74` | `CONFIG` | cache | Step and renderer read configured simulation levers. Share initialized configuration. See line 76. |
-| `src/weapons.rs:891` | `PROP_REUSE_TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 3969. |
-| `src/weapons.rs:891` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
+| `src/weapons.rs:1042` | `PROP_REUSE_TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 3969. |
+| `src/weapons.rs:1042` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
+| `src/world_marks.rs:62` | `ART` | cache | World impact-mark textures and their material blends, uploaded once on the first scene load and read by the draw on the graphics owner. Never written during a frame. |
+| `src/world_marks.rs:61` | `thread_local!` | state | TLS block. World impact-mark textures, graphics owner only. |
 | `src/viewer/sim_audit.rs:147` | `thread_local!` | diagnostic | The worker owns stack-depth samples. The owner never reads or changes this thread's sampler. |
 | `src/viewer/sim_audit.rs:148` | `STACK` | diagnostic | Caches this worker's OS stack bounds and deepest sampled marker. Only scalar measurements leave the thread. |
 | `src/viewer/sim_audit.rs:199` | `STACK_ARMED` | diagnostic | Set once when a worker arms stack sampling; unarmed builds return before the thread-local lookup. No simulation state. |

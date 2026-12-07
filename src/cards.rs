@@ -119,6 +119,13 @@ pub struct Shot {
     pub age: f32,
     pub victim: usize,
 }
+impl Shot {
+    pub(crate) fn light(&self) -> crate::lighting::Light {
+        // Heart and Spade projectile TIKs declare the same server dlight.
+        crate::lighting::Light::server_projectile(self.position, vec3(1., 0.2, 0.2), 150.)
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Impact {
     pub position: Vec3,
@@ -148,10 +155,17 @@ pub struct Guard {
     contacts: u8,
     cooldown: f32,
     pain: f32,
+    // Legacy/script approach, independent of the authoritative sight track.
     memory: f32,
+    #[serde(default)]
+    perception: combat::perception::Perception,
+    #[serde(default)]
+    ordered: bool,
     last_seen: Vec3,
     random: u32,
     serial: u32,
+    #[serde(default, skip_serializing_if = "combat::navigation::Detour::inactive")]
+    detour: combat::navigation::Detour,
 }
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -179,10 +193,16 @@ impl Guard {
             cooldown: 0.,
             pain: 0.,
             memory: 0.,
+            perception: combat::perception::Perception::seeded(seed),
+            ordered: false,
             last_seen: feet,
             random: seed as u32,
             serial: 0,
+            detour: Default::default(),
         }
+    }
+    pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
+        &mut self.perception.hearing
     }
     pub fn target(&self, id: usize) -> Target {
         let half = if self.kind == Kind::Heart {
@@ -215,6 +235,7 @@ impl Guard {
         }
         self.last_seen = eye;
         self.memory = 6.;
+        self.ordered = true;
         if self.phase == Phase::Idle {
             self.set(Phase::Chase);
         }
@@ -290,6 +311,11 @@ impl Guard {
             (1. - (self.time - rig.duration(self.kind.model(), self.clip())) / 2.).clamp(0., 1.)
         }
     }
+    /// True when a draw would emit nothing: the body has faded out and no severed piece
+    /// is left. The card draw then returns before sampling any pose.
+    pub(crate) fn draws_nothing(&self, rig: &impl Rig) -> bool {
+        !(self.fade(rig) > 0.) && self.dismember.fragment.is_none()
+    }
     fn sound(&self) -> Option<&'static str> {
         match (self.kind, self.phase) {
             (Kind::Heart, Phase::Alert) => Some("sound/character/cardguard/heart/alert1.wav"),
@@ -362,7 +388,9 @@ impl Guard {
         self.health = (self.health - hit.damage).max(0.);
         self.opponents.demon |= hit.kind.is_demon();
         self.recoil.hit(hit.knockback, 200.);
-        self.memory = 6.;
+        if self.health > 0. {
+            self.perception.pain_noise(self.target(0).center);
+        }
         if self.health == 0. {
             self.variant = self.random() % 12;
             self.frozen = hit.kind.means() == DamageKind::Ice;
@@ -370,9 +398,8 @@ impl Guard {
             self.set(Phase::Dead);
             return self.sound();
         }
-        self.pain += hit.damage;
-        if self.phase != Phase::Pain && (self.kind == Kind::Spade || self.pain >= 35.) {
-            self.pain = 0.;
+        let threshold = if self.kind == Kind::Spade { 20. } else { 35. };
+        if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, threshold) {
             self.variant = self.random() % 12;
             self.set(Phase::Pain);
             self.cooldown = 0.35;
@@ -477,6 +504,40 @@ impl Guard {
         });
     }
     pub fn step(&mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback) {
+        self.step_with_paths(world, eye, rig, out, None);
+    }
+    pub(crate) fn step_with_paths(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
+    ) {
+        self.step_inner(world, eye, rig, out, paths, None);
+    }
+    /// `step` with the movement sweeps answered through `nav`. The cache only narrows the
+    /// static broad phase; every trace is bit-identical to the uncached one.
+    pub(crate) fn step_with_navigation(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        nav: Option<&mut crate::collision::NavSweepCache>,
+    ) {
+        self.step_inner(world, eye, rig, out, None, nav);
+    }
+    /// True when `step` would leave this guard unchanged: dead and placed, no shot or impact
+    /// left, any severed piece gone, and the death clock already at the cap `step` holds it to.
+    pub(crate) fn settled_corpse(&self, rig: &impl Rig) -> bool {
+        self.health <= 0.
+            && self.placed
+            && self.shots.is_empty()
+            && self.impacts.is_empty()
+            && (!self.cut
+                || (self.dismember.severed
+                    && self.dismember.age == dismember::LIFE
+                    && self.dismember.fragment.is_none()))
+            && self.time == rig.duration(self.kind.model(), self.clip()) + 6.
+    }
+    fn step_inner(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
+        mut nav: Option<&mut crate::collision::NavSweepCache>,
+    ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
         self.projectiles(world, eye, out);
@@ -502,10 +563,11 @@ impl Guard {
         self.feet += self.recoil.step(STEP, world, body);
         let body = self.target(0);
         self.falling = (self.falling - 800. * STEP).max(-1000.);
-        let trace = world.sweep(
+        let trace = world.sweep_with_navigation(
             body.center,
             body.center + Vec3::Z * self.falling * STEP,
             body.half,
+            nav.as_deref_mut(),
         );
         if !trace.start_solid {
             self.feet.z += self.falling * STEP * trace.fraction;
@@ -527,53 +589,30 @@ impl Guard {
                 } else {
                     80. * self.scale
                 };
-        let (aim, notarget, victim) = self.opponents.aim(
-            world,
-            from,
-            eye,
-            self.notarget,
-            !self.loops() && self.phase != Phase::Alert,
-        );
-        crate::sim_maps::count("card_sight_requests", 1);
-        let delta = aim - from;
+        self.ordered &= self.memory > 0. && !self.notarget;
+        let fov = if self.kind == Kind::Heart { 300. } else { 280. };
+        let seen = self.perception.combat_update(STEP, world, from, self.yaw,
+            combat::perception::Vision::new(self.vision, fov),
+            eye, self.notarget, &mut self.opponents, self.ordered);
+        let visible = seen.visible;
+        let pursuing = seen.last_seen.is_some() || (self.memory > 0. && !self.notarget);
+        if let Some(at) = seen.last_seen {
+            self.last_seen = at;
+        }
+        let aim = seen.target.map_or(self.last_seen, |t| t.center);
+        let victim = seen.target.map_or(crate::dice::ALICE, |t| t.id);
+        let delta = if visible { aim } else { self.last_seen } - from;
         let distance = delta.truncate().length();
         let facing = vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero());
-        let candidate = !notarget && delta.length() < self.vision
-            && (self.memory > 0.
-                || facing > if self.kind == Kind::Heart { -0.866 } else { -0.766 });
-        let trace = if !crate::sim_maps::npc_sight_candidates() || candidate {
-            #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-            let _sight = crate::frame_profile::span("card_sight_query");
-            world.npc_sight(from, aim)
-        } else {
-            crate::sim_maps::count("card_sight_deferred", 1);
-            crate::collision::Trace::default()
-        };
-        let visible = !notarget
-            && delta.length() < self.vision
-            && !trace.start_solid
-            && trace.fraction >= 1.
-            && (self.memory > 0.
-                || facing
-                    > if self.kind == Kind::Heart {
-                        -0.866
-                    } else {
-                        -0.766
-                    });
         crate::sim_maps::count("card_visible", u64::from(visible));
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
-        crate::sim_maps::probe::npc_decision("card_sight", &(from, aim, notarget, victim, visible));
-        crate::sim_maps::count("card_sight_candidates", u64::from(candidate));
-        if visible {
-            self.memory = 6.;
-            self.last_seen = aim;
-        }
+        crate::sim_maps::probe::npc_decision("card_sight", &(from, aim, self.notarget, victim, visible));
         let movement = if self.phase == Phase::Flee {
             self.feet - self.last_seen
         } else {
             self.last_seen - self.feet
         };
-        if (visible || self.memory > 0.) && self.phase != Phase::Pain {
+        if (visible || pursuing) && self.phase != Phase::Pain {
             let d = if self.loops() { movement } else { delta };
             let angle = (d.y.atan2(d.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
@@ -594,7 +633,7 @@ impl Guard {
                 }
             }
             Phase::Chase | Phase::Run | Phase::Flee => {
-                if self.memory == 0. || notarget {
+                if !pursuing {
                     self.set(Phase::Idle);
                     return;
                 }
@@ -637,13 +676,36 @@ impl Guard {
                 }
                 if movement.truncate().length() > 50. {
                     let stride = rig.speed(self.kind.model(), self.clip()) * STEP * self.scale;
+                    let half = self.target(0).half;
                     let dir = movement.with_z(0.).normalize_or_zero();
+                    if self.phase != Phase::Flee {
+                        if let Some(paths) = paths {
+                            let direct = combat::walk_body(world, self.feet, dir * stride, half);
+                            if self.detour.has_waypoints() || direct == self.feet {
+                                let approach = self.feet + movement;
+                                let goal = world.actor_footing(approach, Vec3::Z * half.z, half, 128.);
+                                if let Some(goal) = goal {
+                                    let next = self.detour.authored_step(
+                                        world, paths, self.feet, goal, half, stride, STEP,
+                                    );
+                                    if next != self.feet {
+                                        self.feet = next;
+                                        return;
+                                    }
+                                }
+                            }
+                            if direct != self.feet {
+                                self.feet = direct;
+                                return;
+                            }
+                        }
+                    } else {
+                        self.detour.clear();
+                    }
                     for angle in [0., 0.65, -0.65, 1.1, -1.1] {
-                        let next = combat::walk_body(
-                            world,
-                            self.feet,
-                            Quat::from_rotation_z(angle) * dir * stride,
-                            self.target(0).half,
+                        let next = combat::walk_body_with_navigation(
+                            world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half, 0,
+                            nav.as_deref_mut(),
                         );
                         if (next - self.feet).truncate().length_squared() > 0.0001 {
                             self.feet = next;
@@ -672,6 +734,7 @@ impl Guard {
                             && facing > 0.5
                             && distance < 130. * self.scale
                             && delta.z.abs() < 96. * self.scale
+                            && combat::perception::clear_shot(world, from, aim)
                         {
                             out.strike(
                                 victim,
@@ -708,6 +771,9 @@ impl Guard {
                 }
             }
             Phase::Fire | Phase::Slam => {
+                // In-flight legacy windups have no saved perception track.
+                // Do not discard a frame-zero release before their first think.
+                if !self.perception.has_thought() { return; }
                 let events: &[f32] = if self.kind == Kind::Spade {
                     &[16., 30.]
                 } else if self.phase == Phase::Slam {
@@ -720,7 +786,7 @@ impl Guard {
                         && self.time >= frame * rig.frame(self.kind.model(), self.clip())
                     {
                         self.contacts |= 1 << i;
-                        if visible {
+                        if visible && combat::perception::clear_shot(world, from, aim) {
                             self.fire(rig, aim, frame, victim);
                         }
                     }
@@ -735,7 +801,8 @@ impl Guard {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.feet.is_finite()
+            self.detour.valid() && self.perception.valid()
+                && self.feet.is_finite()
                 && self.yaw.is_finite()
                 && (0.01..=10.).contains(&self.scale)
                 && (0. ..=self.kind.health()).contains(&self.health)

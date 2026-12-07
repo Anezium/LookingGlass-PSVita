@@ -12,6 +12,7 @@ pub(super) const CLIPS: &[&str] = &[
     "fly_attack_breath",
     "fly_attack_dive",
     "fly_attack_dive_hit",
+    "fly_attack_dive_miss",
     "fly_landing",
     "fly_pain1",
     "ready_idle1",
@@ -38,10 +39,15 @@ pub(super) enum Action {
     Walk,
     Alert,
     Takeoff,
+    Engage,
     Fly,
+    Climb,
+    Circle,
+    Search,
     FlyFire,
     Dive,
     DiveHit,
+    DiveMiss,
     Descend,
     Land,
     Punch,
@@ -149,9 +155,13 @@ impl Boss {
             Action::Alert => "alert1",
             Action::Takeoff => "takeoff",
             Action::Fly => "fly_1",
+            Action::Climb => "fly_2",
+            Action::Circle | Action::Search => "fly_glide",
+            Action::Engage => "fly_idle1",
             Action::FlyFire => "fly_attack_breath",
             Action::Dive => "fly_attack_dive",
             Action::DiveHit => "fly_attack_dive_hit",
+            Action::DiveMiss => "fly_attack_dive_miss",
             Action::Descend => "fly_idle1",
             Action::Land => "fly_landing",
             Action::Punch => "attack1d",
@@ -182,6 +192,9 @@ impl Boss {
             Action::Ready
                 | Action::Walk
                 | Action::Fly
+                | Action::Climb
+                | Action::Circle
+                | Action::Search
                 | Action::FlyFire
                 | Action::Fire
                 | Action::Beam
@@ -190,10 +203,19 @@ impl Boss {
         )
     }
     pub fn target(&self, id: usize) -> Target {
+        let (low, high) = if self.flying {
+            if matches!(self.action, Action::Dive | Action::DiveHit) {
+                (-96., 150.)
+            } else {
+                (-147., 108.)
+            }
+        } else {
+            (0., 246.)
+        };
         Target {
             id,
-            center: self.at + Vec3::Z * if self.flying { -19.5 } else { 114. },
-            half: vec3(72., 72., if self.flying { 127.5 } else { 114. }),
+            center: self.at + Vec3::Z * ((low + high) * 0.5),
+            half: vec3(72., 72., (high - low) * 0.5),
         }
     }
     pub fn hit(&mut self, h: Hit, kind: Kind) -> Option<&'static str> {
@@ -209,28 +231,93 @@ impl Boss {
             // The death scene clock owns this cue, including restore suppression.
             return None;
         }
-        if self.flying
-            && self.health <= 1000.
-            && !matches!(self.action, Action::Descend | Action::Land)
-        {
-            self.set(Action::Descend);
-        } else if h.damage >= 80.
-            && self.pain_wait <= 0.
-            && !matches!(
-                self.action,
-                Action::Descend | Action::Land | Action::Jump | Action::Fall
-            )
+        let can_pain = if self.flying {
+            matches!(self.action, Action::Fly | Action::Climb | Action::Circle | Action::Search)
+        } else { !matches!(
+            self.action,
+            Action::Pain | Action::Descend | Action::Land | Action::DiveMiss | Action::Takeoff
+                | Action::Alert | Action::Jump | Action::Fall
+        ) };
+        if can_pain && crate::combat::pain::roll(&mut self.random, h.damage, 80.)
         {
             self.set(Action::Pain);
-            self.pain_wait = 1.;
         }
         Some("sound/character/jabberwock/pain1.wav")
     }
-    fn move_air(&mut self, w: &World, delta: Vec3) {
+    fn move_air(&mut self, w: &World, delta: Vec3) -> bool {
         let b = self.target(0);
         let tr = w.sweep(b.center, b.center + delta, b.half);
         if !tr.start_solid {
             self.at += delta * tr.fraction;
+        }
+        !tr.start_solid && tr.fraction >= 1.
+    }
+    fn altitude(&self, world: &World) -> Option<f32> {
+        let end = self.at - Vec3::Z * 8092.;
+        let trace = world.sweep(self.at, end, Vec3::ZERO);
+        (!trace.start_solid).then_some(8092. * trace.fraction)
+    }
+    fn engage(&mut self, fov: bool, range: f32, altitude: Option<f32>) {
+        let phase = if self.health < 1000. {
+            Action::Descend
+        } else if fov && range > 450. && altitude.is_some_and(|h| h > 350.) && self.rand() < 0.333 {
+            Action::Dive
+        } else if fov {
+            Action::Fly
+        } else if !altitude.is_some_and(|h| h > 400.) {
+            Action::Climb
+        } else {
+            Action::Search
+        };
+        self.set(phase);
+    }
+    fn follow_air(&mut self, arena: &World, eye: Vec3, speed: f32, turn: f32) {
+        let delta = eye + Vec3::Z * 112. - self.at;
+        if delta.length_squared() > 0.01 {
+            let angle = delta.y.atan2(delta.x);
+            let error = (angle - self.yaw + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            self.yaw += error.clamp(-turn * STEP, turn * STEP);
+        }
+        let goal = eye + Vec3::Z * 112. - delta.truncate().normalize_or_zero().extend(0.) * 200.;
+        self.move_air(arena, (goal - self.at).clamp_length_max(speed * STEP));
+    }
+    fn dive(&mut self, arena: &World, world: &World, player: Option<Target>, out: &mut Feedback) {
+        let body = self.target(0);
+        let delta = (self.aim - self.at).clamp_length_max(750. * STEP);
+        if let Some(player) = player {
+            if !self.contact && combat::contact_box(
+                &combat::Context { world, targets: &[player] },
+                body.center, body.center + delta, body.half,
+            ).is_some() {
+                out.strike(player.id, 25., delta.normalize_or_zero() * 250., combat::DamageKind::Other);
+                self.contact = true;
+            }
+        }
+        let clear = self.move_air(arena, delta);
+        if !clear || self.contact || self.at.distance(self.aim) < 8. || self.time >= 2. {
+            if self.contact {
+                self.set(Action::DiveHit);
+            } else {
+                self.flying = false;
+                self.set(Action::DiveMiss);
+            }
+        }
+    }
+    fn descend(&mut self, arena: &World) {
+        let half = vec3(72., 72., 123.);
+        let ground = arena.actor_footing(self.at, Vec3::Z * half.z, half, 8092.);
+        let delta = if let Some(feet) = ground {
+            feet + Vec3::Z * 148. - self.at
+        } else {
+            (self.home - self.at).truncate().extend(0.)
+        };
+        if (ground.is_some() && delta.length() < 4.) || self.time >= 2. {
+            self.flying = false;
+            self.landed = true;
+            self.set(Action::Land);
+        } else {
+            self.move_air(arena, delta.clamp_length_max(400. * STEP));
         }
     }
     fn melee(&mut self, w: &World, eye: Vec3, damage: f32, push: f32, out: &mut Feedback) {
@@ -308,10 +395,12 @@ impl Boss {
         }
         let to = eye - self.at;
         let distance = to.truncate().length();
+        let fov = !ignore && to.truncate().normalize_or_zero()
+            .dot(vec2(self.yaw.cos(), self.yaw.sin())) >= (75_f32.to_radians()).cos();
         let sight = w.sweep(self.target(0).center, eye, Vec3::splat(0.5));
         let clear = !ignore && !sight.start_solid && sight.fraction >= 1.;
         if clear
-            && !matches!(
+            && !self.flying && !matches!(
                 self.action,
                 Action::Beam | Action::Dive | Action::Jump | Action::Fall
             )
@@ -434,75 +523,68 @@ impl Boss {
                 }
                 if self.time >= duration {
                     self.set(if self.flying {
-                        Action::Fly
+                        Action::Engage
                     } else {
                         Action::Ready
                     });
                     self.hold = 1.;
                 }
             }
-            Action::Fly | Action::FlyFire => {
-                if clear {
-                    let goal =
-                        eye + Vec3::Z * 350. - to.truncate().normalize_or_zero().extend(0.) * 330.;
-                    self.move_air(&d.arena, (goal - self.at).clamp_length_max(300. * dt));
+            Action::Engage => {
+                self.engage(fov, to.length(), self.altitude(&d.arena));
+                if self.action == Action::Dive { self.aim = eye - Vec3::Z * 20.; }
+            }
+            Action::Fly => {
+                if !fov {
+                    self.set(Action::Climb);
+                } else if to.length() < 550. && self.rand() < 0.2 {
+                    self.set(Action::FlyFire);
+                    self.hold = 2. + self.rand();
+                } else {
+                    self.follow_air(&d.arena, eye, 330., 8.);
                 }
-                if self.time >= self.hold {
-                    if self.health <= 1000. {
-                        self.set(Action::Descend);
-                    } else if clear
-                        && self.action == Action::Fly
-                        && self.rand() < 0.333
-                        && distance > 450.
-                    {
-                        self.aim = eye;
-                        self.set(Action::Dive);
-                    } else if clear && self.action == Action::Fly {
-                        self.set(Action::FlyFire);
-                        self.hold = 2. + self.rand();
-                    } else {
-                        self.set(Action::Fly);
+            }
+            Action::FlyFire => {
+                if self.time >= self.hold { self.set(Action::Engage); }
+                else if !ignore { self.follow_air(&d.arena, eye, 300., 6.); }
+            }
+            Action::Climb => {
+                if !self.altitude(&d.arena).is_some_and(|h| h < 800.)
+                    || !self.move_air(&d.arena, Vec3::Z * (330. * dt))
+                {
+                    if self.rand() < 0.666 {
+                        self.set(Action::Circle);
                         self.hold = 2. + 2. * self.rand();
-                    }
+                    } else { self.set(Action::Engage); }
                 }
             }
-            Action::Dive => {
-                let delta = (self.aim - self.at).clamp_length_max(750. * dt);
-                let old = self.at;
-                self.move_air(&d.arena, delta);
-                if !self.contact
-                    && self.target(0).center.distance(eye - Vec3::Z * 20.) < 150.
-                    && clear
-                {
-                    out.damage += 25.;
-                    out.impulse += to.normalize_or_zero() * 250.;
-                    self.contact = true;
-                }
-                if self.time > 2.
-                    || self.at.distance(self.aim) < 90.
-                    || old.distance(self.at) < 0.001
-                {
-                    self.set(Action::DiveHit);
+            Action::Circle => {
+                if self.time >= self.hold { self.set(Action::Engage); }
+                else {
+                    self.yaw += dt;
+                    self.move_air(&d.arena, vec3(self.yaw.cos(), self.yaw.sin(), 0.) * (270. * dt));
                 }
             }
-            Action::DiveHit if self.time >= duration => {
-                self.set(Action::Fly);
-                self.hold = 1.;
+            Action::Search => {
+                if fov { self.set(Action::Engage); }
+                else if ignore { self.set(Action::Descend); }
+                else { self.follow_air(&d.arena, eye, 270., 6.); }
             }
-            Action::Descend => {
-                // A checked home landing keeps disengagement away from chasms.
-                self.move_air(
-                    &d.arena,
-                    (self.home + Vec3::Z * 148. - self.at).clamp_length_max(400. * dt),
-                );
-                if self.at.distance(self.home + Vec3::Z * 148.) < 12. {
-                    self.at = self.home;
-                    self.flying = false;
-                    self.landed = true;
-                    self.set(Action::Land);
+            Action::Dive => self.dive(&d.arena, w,
+                (!ignore).then_some(Target { id: crate::dice::ALICE, center: eye - Vec3::Z * 20.,
+                    half: crate::collision::PLAYER_HALF }), out),
+            Action::DiveHit if self.time >= duration => self.set(Action::Engage),
+            Action::DiveMiss | Action::Land => {
+                // The ground hull drops under gravity after either hull swap.
+                self.velocity.z = (self.velocity.z - 800. * dt).max(-800.);
+                if !self.move_air(&d.arena, Vec3::Z * self.velocity.z * dt) {
+                    self.velocity.z = 0.;
+                }
+                if self.time >= duration {
+                    self.set(if self.action == Action::DiveMiss { Action::Takeoff } else { Action::Ready });
                 }
             }
-            Action::Land if self.time >= duration => self.set(Action::Ready),
+            Action::Descend => self.descend(&d.arena),
             Action::Ready | Action::Walk => {
                 if self.action == Action::Walk && clear && distance > 175. {
                     self.at = combat::walk_body(
@@ -610,7 +692,7 @@ impl Boss {
                 if self.time >= duration =>
             {
                 self.set(if self.flying {
-                    Action::Fly
+                    Action::Engage
                 } else if kind == Kind::Lair {
                     Action::Ready
                 } else {
@@ -777,14 +859,82 @@ mod tests {
         b.validate(Kind::Lair).unwrap();
     }
     #[test]
-    fn half_health_landing_takes_priority_over_pain() {
+    fn strict_health_gate_is_only_checked_on_engage_and_does_not_interrupt_breath() {
         let mut b = boss(Kind::Grounds);
         b.flying = true;
         b.set(Action::FlyFire);
         b.hit(hit(1000.), Kind::Grounds);
+        assert_eq!(b.action, Action::FlyFire);
+        b.engage(true, 450., Some(800.));
+        assert_eq!(b.action, Action::Fly);
+        b.set(Action::Dive);
+        b.hit(hit(1.), Kind::Grounds);
+        assert_eq!(b.action, Action::Dive);
+        b.engage(true, 1000., Some(800.));
         assert_eq!(b.action, Action::Descend);
-        b.hit(hit(100.), Kind::Grounds);
-        assert_eq!(b.action, Action::Descend);
+    }
+    #[test]
+    fn aerial_gate_orders_floor_altitude_before_rng() {
+        let mut b = boss(Kind::Grounds);
+        let w = World::fixture(&[(vec3(-800., -800., -40.), vec3(800., 800., 0.))]);
+        b.at.z = 350.;
+        let rng = b.random;
+        b.engage(true, 800., b.altitude(&w));
+        assert_eq!(b.action, Action::Fly);
+        assert_eq!(b.random, rng);
+        b.engage(false, 600., Some(400.));
+        assert_eq!(b.action, Action::Climb);
+        b.engage(false, 600., Some(401.));
+        assert_eq!(b.action, Action::Search);
+    }
+
+    #[test]
+    fn dive_hit_and_blocked_miss_use_distinct_hulls_and_landing_is_bounded() {
+        let mut b = boss(Kind::Grounds);
+        b.flying = true;
+        b.set(Action::Dive);
+        b.aim = Vec3::X * 100.;
+        let empty = World::fixture(&[]);
+        let player = Target { id: crate::dice::ALICE, center: vec3(85., 0., 27.), half: Vec3::splat(12.) };
+        let mut feedback = Feedback::default();
+        b.dive(&empty, &empty, Some(player), &mut feedback);
+        assert_eq!(b.action, Action::DiveHit);
+        assert_eq!(feedback.damage, 25.);
+        assert_eq!(b.target(0).center.z, 27.);
+
+        let blocked = World::fixture(&[(vec3(73., -200., -200.), vec3(90., 200., 260.))]);
+        let mut b = boss(Kind::Grounds);
+        b.flying = true;
+        b.set(Action::Dive);
+        b.aim = Vec3::X * 100.;
+        let mut feedback = Feedback::default();
+        b.dive(&blocked, &blocked, Some(player), &mut feedback);
+        assert_eq!(feedback.damage, 0.);
+        assert_eq!(b.action, Action::DiveMiss);
+        assert!(!b.flying && b.target(0).center.z == 123.);
+        b.flying = true;
+        b.set(Action::Descend);
+        b.time = 2.;
+        let at = b.at;
+        b.descend(&blocked);
+        assert_eq!(b.action, Action::Land);
+        assert!(!b.flying && b.landed && b.at == at);
+    }
+    #[test]
+    fn only_eligible_current_hits_interrupt_jabberwock() {
+        let mut b = boss(Kind::Grounds);
+        b.set(Action::Fire);
+        b.random = 57;
+        b.hit(hit(40.), Kind::Grounds);
+        b.hit(hit(40.), Kind::Grounds);
+        assert_eq!(b.action, Action::Fire);
+        b.set(Action::Land);
+        b.hit(hit(80.), Kind::Grounds);
+        assert_eq!(b.action, Action::Land);
+        b.set(Action::Fire);
+        b.pain_wait = 0.9; // Old checkpoint cooldown is not an immunity gate.
+        b.hit(hit(80.), Kind::Grounds);
+        assert_eq!(b.action, Action::Pain);
     }
     #[test]
     fn death_is_final_and_retires_attacks() {

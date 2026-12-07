@@ -52,6 +52,9 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
     if let Ok(bounds) = std::env::var("LOOKING_GLASS_POOL_PROBE") {
         return probe(&r, &bounds);
     }
+    if let Ok(goals) = std::env::var("LOOKING_GLASS_POOL_PLAN") {
+        return plan_chain(&r, &goals);
+    }
     let steps: Vec<serde_json::Value> = if let Ok(path) = std::env::var("LOOKING_GLASS_POOL_INPUT")
     {
         serde_json::from_slice(&std::fs::read(path)?)?
@@ -59,6 +62,9 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
         serde_json::from_str(route_input::STEPS)?
     };
     checkpoint(&r, "entry")?;
+    // `LOOKING_GLASS_POOL_STEPS=1` keeps a checkpoint under every step, so a frontier found in a
+    // full run can be resumed from the state just before the failing input.
+    let per_step = std::env::var_os("LOOKING_GLASS_POOL_STEPS").is_some();
     for (index, step) in steps.iter().enumerate() {
         println!(
             "POOL {index}: {step} from {:?}, sanity {}",
@@ -67,6 +73,9 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
         );
         let result = input(r, step);
         checkpoint(&r, "last")?;
+        if per_step && result.is_ok() {
+            checkpoint(&r, &format!("step-{index}"))?;
+        }
         result?;
         r.wait_for_cinematic()?;
         ensure!(r.stats.alive(), "Pool died at {:?}", r.player.feet);
@@ -146,10 +155,20 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
     } else if let Some(v) = s.get("board") {
         let i = v.as_u64().unwrap() as usize - 1;
         let name = format!("rideleaf{}obj", i + 1);
-        for _ in 0..120 * 30 {
+        let trace = std::env::var_os("LOOKING_GLASS_POOL_LEAVES").is_some();
+        for t in 0..120 * 120 {
             let p = r.interactions.pool.as_ref().unwrap();
-            let o = p.objects.iter().find(|o| o.name == name).unwrap();
-            let d = o.pose.0 + Vec3::Z * 8. - r.player.feet;
+            let center = p.objects.iter().find(|o| o.name == name).unwrap().pose.0;
+            let d = center + Vec3::Z * 8. - r.player.feet;
+            if trace && t % 120 == 0 {
+                println!(
+                    "  LEAF {} at {:?}, Alice {:?}, age {}",
+                    i + 1,
+                    center,
+                    r.player.feet,
+                    p.state.age
+                );
+            }
             if p.state.rides[i].is_some()
                 && r.player.grounded
                 && d.truncate().length() < 75.
@@ -157,11 +176,27 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
             {
                 return Ok(());
             }
+            // The leaf keeps to its own course: once it is out of reach it is gone for now, and
+            // following it only wades into the water. Stand on the last solid ground and take
+            // the leaf on its next pass.
+            let wait = r.player.grounded && d.truncate().length() > 150.;
             r.tick(Controls {
-                wish: (d.truncate() / 100.).clamp_length_max(1.),
-                swim: d.normalize_or_zero(),
-                rise: if r.player.immersion.level > 0 { 1. } else { 0. },
-                run: true,
+                wish: if wait {
+                    Vec2::ZERO
+                } else {
+                    (d.truncate() / 100.).clamp_length_max(1.)
+                },
+                swim: if wait {
+                    Vec3::ZERO
+                } else {
+                    d.normalize_or_zero()
+                },
+                rise: if !wait && r.player.immersion.level > 0 {
+                    1.
+                } else {
+                    0.
+                },
+                run: !wait,
                 ..Default::default()
             })?;
         }
@@ -186,7 +221,18 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
                 ..Default::default()
             })?;
         }
-        anyhow::bail!("Align {goal:?} stopped at {:?}", r.player.feet);
+        // A leaf or a pad the goal sits on can hold Alice a few units short. A standing
+        // position inside that reach is what the next command boards from, so accept it once
+        // the precise goal turns out not to be reachable.
+        let d = goal - r.player.feet;
+        ensure!(
+            d.truncate().length() < 12.
+                && d.z.abs() < 24.
+                && r.player.grounded
+                && r.player.velocity.truncate().length() < 10.,
+            "Align {goal:?} stopped at {:?}",
+            r.player.feet
+        );
     } else if let Some(v) = s.get("ride") {
         let g: [f32; 2] = serde_json::from_value(v.clone())?;
         let i = g[0] as usize - 1;
@@ -195,7 +241,8 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
             "Leaf {} not boarded",
             i + 1
         );
-        for _ in 0..120 * 120 {
+        let trace = std::env::var_os("LOOKING_GLASS_POOL_LEAVES").is_some();
+        for t in 0..120 * 120 {
             let p = r.interactions.pool.as_ref().unwrap();
             let name = format!("rideleaf{}obj", i + 1);
             if p.state.age
@@ -208,6 +255,16 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
             }
             let center = p.objects.iter().find(|o| o.name == name).unwrap().pose.0;
             let d = center - r.player.feet;
+            if trace && t % 60 == 0 {
+                println!(
+                    "  RIDE {} leaf {:?}, Alice {:?}, grounded {}, immersion {}",
+                    i + 1,
+                    center,
+                    r.player.feet,
+                    r.player.grounded,
+                    r.player.immersion.level
+                );
+            }
             r.tick(Controls {
                 wish: (d.truncate() / 60.).clamp_length_max(1.),
                 swim: d.normalize_or_zero(),
@@ -266,6 +323,11 @@ fn input(r: &mut Route, s: &serde_json::Value) -> Result<()> {
     }
     Ok(())
 }
+/// How far ahead of Alice's feet a steer looks for the ground, and how deep it looks for it: a
+/// bank that ends within this reach is hopped rather than walked off.
+const GAP_LOOK: f32 = 44.;
+const GAP_DROP: f32 = 120.;
+
 fn steer(r: &mut Route, goal: Vec3) -> Result<()> {
     let mut last = r.player.feet;
     for t in 0..120 * 18 {
@@ -280,11 +342,23 @@ fn steer(r: &mut Route, goal: Vec3) -> Result<()> {
         if t % 120 == 119 {
             last = r.player.feet;
         }
+        // A bank ends in a gap as often as in a step. Walking off one drops Alice out of the
+        // climb, so a grounded hop crosses the space the goal is beyond.
+        let wish = d.truncate().normalize_or_zero();
+        let gap = r.player.immersion.level == 0
+            && r.player.grounded
+            && wish != Vec2::ZERO
+            && d.truncate().length() >= GAP_LOOK
+            && {
+                let ahead = r.player.feet + wish.extend(0.) * GAP_LOOK + Vec3::Z * 16.;
+                let floor = r.world.body_trace(ahead, ahead - Vec3::Z * GAP_DROP);
+                !floor.start_solid && (floor.fraction >= 1. || floor.normal.z < 0.65)
+            };
         r.tick(Controls {
-            wish: d.truncate().normalize_or_zero(),
+            wish,
             swim: d.normalize_or_zero(),
             rise: if r.player.immersion.level > 0 { 1. } else { 0. },
-            jump: stuck,
+            jump: stuck || gap,
             run: true,
             ..Default::default()
         })?;
@@ -299,11 +373,58 @@ fn steer(r: &mut Route, goal: Vec3) -> Result<()> {
         r.player.ledge
     )
 }
+/// Plan a chain of goals without playing it: each goal is planned from the state the previous
+/// plan ends at, so a waypoint course can be tried before it is recorded as route input.
+fn plan_chain(r: &Route, goals: &str) -> Result<()> {
+    let goals: Vec<[f32; 3]> = serde_json::from_str(goals)?;
+    let mut p = r.player.clone();
+    for (index, g) in goals.iter().enumerate() {
+        let goal = Vec3::from_array(*g);
+        let (path, tolerance) = match Route::plan(&r.world, &p, goal, 22.) {
+            Ok(path) => (path, 22.),
+            Err(searched) => (
+                Route::plan(&r.world, &p, goal, 40.).map_err(|wide| {
+                    anyhow::anyhow!(
+                        "Goal {index} {goal:?} from {:?}: no route in {searched} and {wide} states",
+                        p.feet
+                    )
+                })?,
+                40.,
+            ),
+        };
+        for (input, _) in &path {
+            for t in 0..24 {
+                p.tick(
+                    &r.world,
+                    Controls {
+                        jump: input.jump && t == 0,
+                        ..input.clone()
+                    },
+                );
+            }
+        }
+        println!(
+            "PLAN {index}: {goal:?} in {} steps, tolerance {tolerance}, ends {:?} grounded {}",
+            path.len(),
+            p.feet,
+            p.grounded
+        );
+        ensure!(
+            p.feet.distance(goal) < tolerance + 2.,
+            "Goal {index} {goal:?} ended at {:?}",
+            p.feet
+        );
+    }
+    Ok(())
+}
 fn probe(r: &Route, bounds: &str) -> Result<()> {
-    let b: [i32; 6] = serde_json::from_str(bounds)?;
+    // Six bounds survey on a 32-unit grid; a seventh widens or narrows it.
+    let b: Vec<i32> = serde_json::from_str(bounds)?;
+    ensure!(b.len() == 6 || b.len() == 7, "Probe takes six or seven bounds");
+    let step = b.get(6).copied().filter(|s| *s > 0).unwrap_or(32);
     let mut points = vec![];
-    for x in (b[0]..=b[1]).step_by(32) {
-        for y in (b[2]..=b[3]).step_by(32) {
+    for x in (b[0]..=b[1]).step_by(step as usize) {
+        for y in (b[2]..=b[3]).step_by(step as usize) {
             let mut z = b[5] as f32;
             while z > b[4] as f32 {
                 let high = vec3(x as f32, y as f32, z);
@@ -361,7 +482,7 @@ pub async fn render(a: &mut Assets) -> Result<()> {
                     r.world
                         .traversal
                         .rope(g.id)
-                        .map(|rope| (rope.model, r.player.feet + Vec3::Z * 40.))
+                        .map(|rope| (rope.model, r.player.rope_hand()))
                 }),
                 &r.interactions.transforms(),
             );

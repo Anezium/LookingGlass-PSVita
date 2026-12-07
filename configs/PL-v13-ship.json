@@ -66,7 +66,20 @@
     "textures/special/teleporter2_1red",
     "textures/liquid/flowingwater1",
     "textures/liquid/darkflowingwater1",
-    "textures/detail/clockface4_1sh"
+    "textures/detail/clockface4_1sh",
+    "textures/chess/bw_window",
+    "textures/chess_red/bw_window",
+    "models/sky/chesssky1",
+    "models/sky/chesssky1_r",
+    "textures/detail/clockparts7_2sh",
+    "textures/liquid/flatwater2",
+    "textures/liquid/water5-nowave",
+    "textures/queen/stone_floorbloody1",
+    "textures/special/crystals",
+    "textures/special/crystals_nolight",
+    "textures/wall/hedgepost03ash",
+    "textures/wall/hedgepost04ash",
+    "textures/wall/hedgepost06ash"
   ],
   "sky_cube": false,
   "sky_cube_size": 256,
@@ -107,6 +120,7 @@
   "flat_actor_light": false,
   "max_texture_dimension": null,
   "draw_distance_cap": null,
+  "world_farplane_cull": true,
   "simple_fog": false,
   "simple_dynamic_lights": false,
   "gpu_state_probe": false,
@@ -221,7 +235,8 @@
   "mover_shape_reuse": true,
   "gpu_skin_actor_maps": [
     "wchess1",
-    "skool1"
+    "skool1",
+    "grounds2"
   ],
   "actor_glow_subset": true,
   "actor_glow_subset_maps": [
@@ -270,5 +285,11 @@
   "load_art_read_cache": true,
   "load_audio_summary_only": true,
   "load_fast_r2": true,
-  "load_fast_r3": true
+  "load_fast_r3": true,
+  "world_dlight": true,
+  "world_dlight_retail": true,
+  "world_detail_single_pass": true,
+  "per_map_render_scale": true,
+  "vita_camera_portals": true,
+  "world_lightmap_mode": "pc_lm"
 }

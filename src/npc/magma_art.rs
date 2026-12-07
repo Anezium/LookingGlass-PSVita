@@ -59,6 +59,13 @@ impl Skins {
         })
     }
 }
+/// The model-space bone pose a Magma Man is skinned with. Clips store each bone relative to
+/// its parent and the skin kernels read model-space bones, as every other actor's draw does
+/// through `global_pose`. Skinning the parent-relative transforms folds the body into a heap of
+/// triangles around the feet, half of it under the floor.
+pub(super) fn pose(data: &ModelData, g: &Magma) -> Vec<crate::skeletal::Transform> {
+    data.skeleton.global_pose(&data.clips[g.clip()].sample(g.sample_time(data), g.loops()))
+}
 impl ModelArt {
     pub(super) fn draw_magma(
         &mut self,
@@ -72,8 +79,7 @@ impl ModelArt {
             return;
         }
         let _identity = self.skin_identity.scope_unless_set();
-        let time = g.sample_time(self.data.as_ref());
-        let pose = self.data.clips[g.clip()].sample(time, g.loops());
+        let pose = pose(&self.data, g);
         let skins = self.magma_skins.as_ref().unwrap();
         let mut original = Vec::new();
         let mut removed = Vec::new();

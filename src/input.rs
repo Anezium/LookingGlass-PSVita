@@ -184,13 +184,19 @@ fn physical(name: &str, edge: bool) -> bool {
     }
 }
 pub fn capture_binding() -> Option<String> {
+    capture_binding_with(Preferences::vita_emulation(), is_key_pressed, |s| physical(s, true))
+}
+/// The Vita backend reports the left stick as W/A/S/D, and `action_with` reads those as the
+/// stick there, so an action bound to one could never fire. A rebind ignores them on the Vita.
+fn capture_binding_with(vita: bool, key: impl Fn(KeyCode) -> bool, other: impl Fn(&str) -> bool) -> Option<String> {
     KEYS.iter()
-        .find(|(_, k)| is_key_pressed(*k))
+        .filter(|(s, _)| !(vita && matches!(*s, "W" | "A" | "S" | "D")))
+        .find(|(_, k)| key(*k))
         .map(|(s, _)| (*s).to_owned())
         .or_else(|| {
             ["Mouse 1", "Mouse 2", "Mouse 3", "Wheel Up", "Wheel Down"]
                 .into_iter()
-                .find(|s| physical(s, true))
+                .find(|s| other(s))
                 .map(str::to_owned)
         })
 }
@@ -708,6 +714,18 @@ impl Input {
             || (handheld && self.focused
                 && !self.blocked.contains("Enter") && physical("Enter", false))
     }
+    /// "Retry / skip scene" on the death card. Cross confirms everywhere else on the Vita, so it
+    /// retries there too, as it skips a film (`film_skip_with`).
+    pub fn death_retry(&self, prefs: &Preferences) -> bool {
+        self.death_retry_with(prefs, Preferences::vita_emulation(), |name, edge| {
+            captured_binding(&self.frame, name, edge)
+        })
+    }
+    fn death_retry_with(&self, prefs: &Preferences, handheld: bool, physical: impl Fn(&str, bool) -> bool) -> bool {
+        self.action_with(prefs, "Enter", true, &physical) || self.pad_pressed("A")
+            || (handheld && self.focused
+                && !self.blocked.contains("Enter") && physical("Enter", true))
+    }
     pub fn film_skip_label(&self, prefs: &Preferences) -> String {
         if Preferences::vita_emulation() { format!("{} / Cross", self.label(prefs, "Enter")) }
         else if self.desktop_pad() { "A".into() }
@@ -717,13 +735,14 @@ impl Input {
         self.running_with(prefs, shift, Preferences::vita_emulation())
     }
     fn running_with(&self, prefs: &Preferences, shift: bool, handheld: bool) -> bool {
-        if handheld && (cfg!(target_os = "vita") || self.pad.move_axis != Vec2::ZERO) {
-            if prefs.always_run {
-                self.pad.move_axis != Vec2::ZERO
-            } else {
-                analog_run(self.pad.move_axis)
-            }
-        } else { prefs.run(shift) }
+        // The Vita preset leaves "Run / walk" unbound (L is the alternate attack), so the stick
+        // alone sets the gait there: a gentle push walks and a full one runs, or any push runs
+        // with Always run on. A rebound action keeps the modifier rule below.
+        let run_row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift");
+        if handheld && run_row.is_some_and(|i| prefs.bindings[i] == "None") {
+            return if prefs.always_run { self.pad.move_axis != Vec2::ZERO } else { analog_run(self.pad.move_axis) };
+        }
+        prefs.run(shift) && (!handheld || !prefs.always_run || analog_run(self.pad.move_axis))
     }
     pub fn movement(&self) -> Vec2 {
         self.pad.move_axis
@@ -865,6 +884,29 @@ mod tests {
         assert!(!input.film_skip_with(&prefs, true, |_, _| true));
     }
     #[test]
+    fn death_retry_takes_the_bound_action_and_cross_on_the_vita() {
+        let mut prefs = Preferences::default(); prefs.apply_vita_preset();
+        let mut input = Input { focused: true, ..Default::default() };
+        for key in ["Enter", "E"] {
+            assert!(input.death_retry_with(&prefs, true, |k, edge| edge && k == key), "{key}");
+        }
+        assert!(!input.death_retry_with(&prefs, true, |k, edge| !edge && k == "Enter"), "a held Cross is no new press");
+        assert!(!input.death_retry_with(&prefs, false, |k, _| k == "Enter"), "desktop keeps the bound key only");
+        input.blocked.insert("Enter".into());
+        assert!(!input.death_retry_with(&prefs, true, |k, _| k == "Enter"));
+        input.focused = false;
+        assert!(!input.death_retry_with(&prefs, true, |_, _| true));
+    }
+    #[test]
+    fn vita_rebind_ignores_the_stick_directions() {
+        for key in [KeyCode::W, KeyCode::A, KeyCode::S, KeyCode::D] {
+            assert_eq!(capture_binding_with(true, |k| k == key, |_| false), None, "{key:?}");
+            assert!(capture_binding_with(false, |k| k == key, |_| false).is_some(), "{key:?}");
+        }
+        assert_eq!(capture_binding_with(true, |k| k == KeyCode::D || k == KeyCode::E, |_| false).as_deref(), Some("E"));
+        assert_eq!(capture_binding_with(true, |k| k == KeyCode::W, |s| s == "Mouse 1").as_deref(), Some("Mouse 1"));
+    }
+    #[test]
     fn radial_sticks_are_quiet_at_centre_and_preserve_analog_speed() {
         assert_eq!(stick(3000, -4000, 0.24), Vec2::ZERO);
         let half = stick(0, 20000, 0.24);
@@ -953,6 +995,53 @@ mod vita_preset_tests {
         assert_eq!(resumed_axis(Vec2::X, &mut look_neutral), Vec2::X);
     }
     #[test]
+    fn handheld_run_uses_the_rebound_action() {
+        let mut p = Preferences::default();
+        p.apply_vita_preset();
+        let row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();
+        p.bindings[row] = "H".into();
+        let mut input = Input::default();
+        input.focused = true;
+        input.pad.move_axis = Vec2::X;
+        let shift = input.action_with(&p, "Shift", false, |key, edge| key == "H" && !edge);
+        assert!(input.running_with(&p, shift, true));
+    }
+
+    /// Fresh Vita installs and saved Vita preferences leave "Run / walk" unbound; the stick
+    /// must still run (playtest of v1.1-rc5, regression from the modifier rule).
+    #[test]
+    fn vita_preset_runs_from_the_stick_without_a_run_binding() {
+        let mut p = Preferences::default();
+        p.apply_vita_preset();
+        let row = crate::preferences::BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();
+        assert_eq!(p.bindings[row], "None", "the preset gives L to the alternate attack");
+        assert!(!p.always_run, "default preferences walk on a gentle push");
+        let mut input = Input::default();
+        input.focused = true;
+        for (always_run, axis, run) in [
+            (false, 0., false), (false, 0.35, false), (false, RUN_THRESHOLD, true), (false, 1., true),
+            (true, 0., false), (true, 0.35, true), (true, RUN_THRESHOLD, true), (true, 1., true),
+        ] {
+            p.always_run = always_run;
+            input.pad.move_axis = vec2(0., axis);
+            // No button can press the unbound action, and a stray Shift report changes nothing.
+            for shift in [false, true] {
+                assert_eq!(input.running_with(&p, shift, true), run, "always_run={always_run} axis={axis} shift={shift}");
+            }
+        }
+        // A rebound "Run / walk" keeps the modifier: it inverts Always run.
+        p.bindings[row] = "H".into();
+        input.pad.move_axis = vec2(0., 0.35);
+        p.always_run = false;
+        assert!(!input.running_with(&p, false, true));
+        assert!(input.running_with(&p, true, true));
+        p.always_run = true;
+        input.pad.move_axis = Vec2::Y;
+        assert!(input.running_with(&p, false, true));
+        assert!(!input.running_with(&p, true, true));
+    }
+
+    #[test]
     fn analog_walk_run_threshold_and_physical_prompt_names() {
         let mut needs_neutral = true;
         assert_eq!(resumed_axis(vec2(0., 1.), &mut needs_neutral), Vec2::ZERO);
@@ -962,20 +1051,21 @@ mod vita_preset_tests {
         assert!(!analog_run(vec2(0.64, 0.)));
         assert!(analog_run(vec2(0.65, 0.)));
         assert!(analog_run(vec2(0.5, 0.5)));
-        let p = Preferences::default();
+        let mut p = Preferences::default();
         let mut input = Input::default();
-        input.pad.move_axis = vec2(0.35, 0.);
-        assert!(!input.running_with(&p, false, true));
-        input.pad.move_axis = vec2(0., 1.);
-        assert!(input.running_with(&p, false, true));
-        assert!(!input.running_with(&p, false, false)); // Desktop preference behavior survives.
-        let mut p = p;
-        p.always_run = true;
-        input.pad.move_axis = vec2(0.01, 0.);
-        assert!(input.running_with(&p, false, true));
-        assert!(input.running_with(&p, true, true));
-        input.pad.move_axis = Vec2::ZERO;
-        assert!(!input.running_with(&p, true, true));
+        for axis in [0., 0.35, RUN_THRESHOLD, 1.] {
+            input.pad.move_axis = vec2(axis, 0.);
+            for (always_run, shift, handheld_run, desktop_run) in [
+                (false, false, false, false),
+                (false, true, true, true),
+                (true, false, axis >= RUN_THRESHOLD, true),
+                (true, true, false, false),
+            ] {
+                p.always_run = always_run;
+                assert_eq!(input.running_with(&p, shift, true), handheld_run);
+                assert_eq!(input.running_with(&p, shift, false), desktop_run);
+            }
+        }
         p.apply_vita_preset();
         input.using_pad = true; // Analog use must not switch prompts to XInput labels.
         for (action, label) in [("Space", "Cross"), ("E", "Square"), ("Enter", "Triangle"),

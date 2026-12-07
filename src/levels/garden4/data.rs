@@ -18,6 +18,9 @@ pub(super) struct Data {
     pub easy: bool,
     pub easy_altar: Collider,
     clips: BTreeMap<String, (f32, f32)>,
+    /// `world_quake1`, which `Garden4_Shake_World` triggers every 20 s while
+    /// the world is in its first position.
+    pub world_quake: crate::camera::quake::FuncQuake,
 }
 pub(super) fn at(e: &super::super::Entity) -> Transform {
     Transform {
@@ -102,7 +105,10 @@ impl Data {
                 clips.insert(format!("{model}/{n}"), (anim.duration(), anim.frame_time));
             }
         }
+        let world_quake = crate::camera::quake::FuncQuake::find(map, "world_quake1")
+            .context("Missing func_earthquake world_quake1")?;
         Ok(Self {
+            world_quake,
             alice,
             cater,
             cameras,

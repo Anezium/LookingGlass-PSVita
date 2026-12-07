@@ -378,6 +378,9 @@ impl Encounter {
 }
 
 impl LevelController for Encounter {
+    fn reticle_size(&self, id: usize) -> Option<f32> {
+        (id == BASE).then(|| crate::targeting::reticle_size("c_madhatter")).flatten()
+    }
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.arena);
     }
@@ -747,16 +750,32 @@ impl LevelController for Encounter {
         t
     }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
-        if h.id == BASE && !self.scripted() && self.scale() > 0.25 {
+        self.hit_outcome(&crate::combat::Contact::from_alice(h, crate::combat::Inflictor::Unknown)).sound
+    }
+    /// The Hatter's body takes damage without a sound, and an Automaton's
+    /// nonlethal hit is silent unless its pain roll succeeds. Both are pain.
+    fn hit_outcome(&mut self, c: &crate::combat::Contact) -> crate::combat::HitOutcome {
+        use crate::combat::HitOutcome;
+        let h = c.hit();
+        if h.id == BASE {
+            if self.scripted() || self.scale() <= 0.25 {
+                return HitOutcome::default();
+            }
+            let before = self.saved.boss.health;
             self.saved.boss.hit(h);
-            None
-        } else {
-            self.saved
-                .waves
-                .get_mut(h.id.checked_sub(BASE + 100)?)
-                .filter(|w| w.launch >= 1.5)
-                .and_then(|w| w.actor.hit(h))
+            return HitOutcome::debit(before, self.saved.boss.health, None);
         }
+        let Some(w) = h
+            .id
+            .checked_sub(BASE + 100)
+            .and_then(|i| self.saved.waves.get_mut(i))
+            .filter(|w| w.launch >= 1.5)
+        else {
+            return HitOutcome::default();
+        };
+        let before = w.actor.health;
+        let sound = w.actor.hit(h);
+        HitOutcome::debit(before, w.actor.health, sound)
     }
     fn combat(&mut self, c: &mut Combat<'_>) -> Feedback {
         let mut out = Feedback::default();
@@ -920,3 +939,41 @@ impl LevelController for Encounter {
 }
 
 pub(crate) use check::drive as drive_route;
+
+#[cfg(test)]
+mod pain_music {
+    use super::*;
+    use crate::combat::{Contact, DamageKind, Inflictor};
+
+    /// MU04: the Hatter's body hit removes health and returns no sound. It is
+    /// still Actor pain inflicted by the Player, so combat music must score it.
+    #[test]
+    fn silent_hatter_hit_scores_and_summon_hit_does_not() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter2.bsp")?)?;
+        let mut e = Encounter::load(&mut a, &map)?;
+        e.start_fight();
+        let hit = Hit { id: BASE, damage: 40., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let contact = Contact::from_alice(hit, Inflictor::Projectile);
+        let before = e.saved.boss.health;
+        let outcome = e.hit_outcome(&contact);
+        assert_eq!(outcome.sound, None);
+        assert_eq!(e.hit(hit), None, "the legacy sound path stays silent");
+        assert!(outcome.pain && outcome.accepted == 40.);
+        assert_eq!(e.saved.boss.health, before - 80.);
+        assert_eq!(outcome.music_score(&contact), 10.);
+        // The summon's strike debits health, but its attacker is not the Player.
+        let demon = Contact::from_alice(Hit { kind: DamageKind::DemonFire, ..hit }, Inflictor::Body);
+        let delivered = Contact { kind: DamageKind::DemonFire.means(), ..demon };
+        let summoned = e.hit_outcome(&delivered);
+        assert!(summoned.pain);
+        assert_eq!(summoned.music_score(&demon), 0.);
+        // A scripted Hatter is not a target and refuses the hit.
+        e.saved.phase = Phase::Gryphon;
+        let refused = e.hit_outcome(&contact);
+        assert!(!refused.pain && refused.accepted == 0.);
+        assert_eq!(refused.music_score(&contact), 0.);
+        Ok(())
+    }
+}

@@ -985,6 +985,7 @@ impl School2 {
                 self.boojum_timing,
             );
             feedback.summon_hits.extend(f.summon_hits);
+            feedback.player_hits.extend(f.player_hits);
             feedback.damage += f.damage;
             feedback.impulse += f.impulse;
             feedback
@@ -1003,6 +1004,7 @@ impl School2 {
                 };
                 let f = g.advance(dt, world, target, self.guard_timing);
                 feedback.summon_hits.extend(f.summon_hits);
+                feedback.player_hits.extend(f.player_hits);
                 if self.guard_angry[i] {
                     feedback.damage += f.damage;
                     feedback.impulse += f.impulse;
@@ -1016,6 +1018,7 @@ impl School2 {
             for g in &mut self.reinforcements {
                 let f = g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
                 feedback.summon_hits.extend(f.summon_hits);
+                feedback.player_hits.extend(f.player_hits);
                 feedback.damage += f.damage;
                 feedback.impulse += f.impulse;
                 feedback

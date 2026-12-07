@@ -9,6 +9,8 @@ pub(super) struct Spec {
     pub force: f32,
     pub life: f32,
     pub half: Vec3,
+    pub center_offset: Vec3,
+    pub gravity: f32,
     pub seeker: f32,
     pub kind: DamageKind,
     pub explosion: Option<String>,
@@ -68,22 +70,22 @@ impl Spec {
         };
         // Explosion is a separately constructed entity: projectile radius is not inherited.
         let splash = b("radiusdamage", 0.);
-        let half = p
+        let (half, center_offset) = p
             .get("setsize")
             .and_then(|v| {
-                Some(
-                    (crate::interaction::vector(v.get(1)?)?
-                        - crate::interaction::vector(v.first()?)?)
-                        * 0.5,
-                )
+                let min = crate::interaction::vector(v.first()?)?;
+                let max = crate::interaction::vector(v.get(1)?)?;
+                Some(((max - min) * 0.5, (min + max) * 0.5))
             })
-            .unwrap_or(Vec3::splat(8.));
+            .unwrap_or((Vec3::splat(8.), Vec3::ZERO));
         let out = Self {
             speed: number("speed", 800.),
             damage: number("hitdamage", 10.),
             force: number("knockback", 100.),
             life: number("life", 5.).min(15.),
             half,
+            center_offset,
+            gravity: number("gravity", 0.),
             seeker: number("seeker", 0.),
             kind: match p
                 .get("meansofdeath")
@@ -92,7 +94,10 @@ impl Spec {
             {
                 Some("frozen") => DamageKind::Ice,
                 Some("eyebeam" | "electric") => DamageKind::Electric,
-                Some("on_fire" | "fire") => DamageKind::Fire,
+                Some("on_fire") => DamageKind::OnFire,
+                Some("fire") => DamageKind::Fire,
+                Some("acid") => DamageKind::Acid,
+                Some("poison") => DamageKind::Poison,
                 _ => DamageKind::Other,
             },
             explosion,
@@ -160,31 +165,7 @@ fn splash(
     ctx: &combat::Context<'_>,
     out: &mut Feedback,
 ) {
-    for body in ctx.targets {
-        if Some(body.id) == direct {
-            continue;
-        }
-        let offset = body.center - origin;
-        let distance = offset.length();
-        let falloff = (1. - distance / spec.radius.max(1.)).max(0.);
-        let inner = if body.id == crate::dice::ALICE {
-            0.25
-        } else {
-            0.5
-        };
-        if falloff <= 0.
-            || (distance >= spec.radius * inner
-                && ctx.world.sweep(origin, body.center, Vec3::ZERO).fraction < 1.)
-        {
-            continue;
-        }
-        out.strike(
-            body.id,
-            spec.splash * falloff,
-            offset.normalize_or_zero() * spec.blast_force * falloff,
-            spec.kind,
-        );
-    }
+    combat::splash(ctx, origin, direct, spec.radius, spec.splash, spec.blast_force, spec.kind, out);
 }
 impl battle::Shot {
     pub fn pose(&self) -> Transform {
@@ -229,6 +210,7 @@ impl Queen {
             targets: bodies,
         };
         let mut impacts = Vec::new();
+        let mut fragments = Vec::new();
         self.saved.projectiles.retain_mut(|shot| {
             if shot.end.is_some() {
                 shot.age += dt;
@@ -241,6 +223,9 @@ impl Queen {
             else {
                 return false;
             };
+            let carrier = shot.model_key() == combat::projectile::ACID_CARRIER_MODEL;
+            let acid = carrier || shot.model == "prj_centipede_fragment";
+            let center_offset = if acid { spec.center_offset } else { Vec3::ZERO };
             let mut left = dt;
             while left > 0.000001 && shot.age < shot.life {
                 if spec.seeker > 0. && shot.age + 0.000001 >= shot.seek_at {
@@ -251,15 +236,21 @@ impl Queen {
                     }
                     shot.seek_at += 0.1;
                 }
-                let step = left.min(shot.life - shot.age).min(if spec.seeker > 0. {
+                let before_split = carrier && shot.age < combat::projectile::ACID_SPLIT_AT;
+                let until_split = if before_split { combat::projectile::ACID_SPLIT_AT - shot.age }
+                    else { f32::INFINITY };
+                let step = left.min(shot.life - shot.age).min(until_split).min(if spec.seeker > 0. {
                     (shot.seek_at - shot.age).max(0.000001)
                 } else {
                     left
                 });
                 shot.record();
+                if acid {
+                    shot.velocity.z -= 800. * spec.gravity * step;
+                }
                 let end = shot.at + shot.velocity * step;
-                let contact = combat::contact_box(&ctx, shot.at, end, spec.half);
-                let wall = world.sweep(shot.at, end, spec.half);
+                let contact = combat::contact_box(&ctx, shot.at + center_offset, end + center_offset, spec.half);
+                let wall = world.sweep(shot.at + center_offset, end + center_offset, spec.half);
                 shot.at = shot.at.lerp(end, contact.map_or(wall.fraction, |(_, f)| f));
                 shot.age += step;
                 left -= step;
@@ -313,9 +304,23 @@ impl Queen {
                     });
                     return false;
                 }
+                if before_split && step + 0.000001 >= until_split {
+                    shot.age = combat::projectile::ACID_SPLIT_AT;
+                    let model = combat::projectile::ACID_FRAGMENT_MODEL;
+                    let frag = &self.data.projectiles[model];
+                    for (at, velocity) in combat::projectile::acid_fragments(shot.at, shot.velocity, spec.half.x) {
+                        fragments.push(battle::Shot {
+                            model: model.trim_end_matches(".tik").into(), at, velocity, age: 0.,
+                            damage: frag.damage, force: frag.force, life: frag.life, end: None,
+                            seek_at: first_seek(), victim: None, trail: Vec::new(),
+                        });
+                    }
+                }
             }
             shot.age < shot.life
         });
+        let free = 255usize.saturating_sub(self.saved.projectiles.len());
+        self.saved.projectiles.extend(fragments.into_iter().take(free));
         self.saved.impacts.extend(impacts);
         if self.saved.impacts.len() > 128 {
             self.saved.impacts.drain(..self.saved.impacts.len() - 128);

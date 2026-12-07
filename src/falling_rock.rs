@@ -254,7 +254,19 @@ impl Spec {
         self.activate(s);
         self.advance(s, time.min(120.), &[]);
     }
+    /// A spawnflag-4 rock shakes the camera when it lands on a path node, with
+    /// its map `magnitude` attenuated over its map `distance` the way
+    /// `Entity::Earthquake` attenuates (`player` is the player origin). G0.3
+    /// does not trace this call: the 0.5 s decaying duration is the port's
+    /// estimate, kept from the shake it replaces. `at` is the landing point.
+    pub fn land_quake(&self, s: &mut State, at: Vec3, player: Vec3) {
+        if self.flags & 4 != 0 && self.distance > 0. {
+            let quake = crate::camera::scene::Earthquake::new(self.magnitude, 0.5, Some(self.distance), true);
+            s.quake.fire(quake, at.distance(player));
+        }
+    }
     pub fn validate(&self, s: &State) -> Result<()> {
+        ensure!(s.quake.valid(), "Invalid falling rock earthquake");
         ensure!(
             s.node <= self.nodes.len()
                 && s.callbacks <= self.nodes.len()
@@ -294,6 +306,9 @@ pub struct State {
     pub elapsed: f32,
     pub callbacks: usize,
     pub blocked: bool,
+    /// The latest landing earthquake (spawnflag 4).
+    #[serde(default)]
+    pub quake: crate::camera::quake::Shot,
 }
 impl State {
     pub fn new(spec: &Spec, visible: bool, solid: bool) -> Self {
@@ -312,6 +327,7 @@ impl State {
             elapsed: 0.,
             callbacks: 0,
             blocked: false,
+            quake: Default::default(),
         }
     }
 }

@@ -352,6 +352,44 @@ pub(super) fn step_a(
     (job, result)
 }
 
+/// Resident NPCs still report a message and a sound. A chess shield's block
+/// is audible but refuses the damage, so it is not pain.
+fn npc_outcome(message: &str, sound: &'static str, damage: f32) -> crate::combat::HitOutcome {
+    if message == "Shield blocked the hit" {
+        crate::combat::HitOutcome::blocked(Some(sound))
+    } else {
+        crate::combat::HitOutcome::from_sound(damage, Some(sound))
+    }
+}
+
+fn apply_world_hazard(
+    stats: &mut crate::inventory::Stats, player: &mut Player, events: &interaction::Events,
+) -> bool {
+    if events.fatal_fall && stats.alive() {
+        player.begin_fatal_fall();
+        false
+    } else if events.damage > 0. {
+        stats.damage(events.damage);
+        true
+    } else {
+        false
+    }
+}
+
+fn advance_world_fall(
+    stats: &mut crate::inventory::Stats, player: &mut Player, world: &World, dt: f32,
+) {
+    let ended = player.advance_fatal_fall(world, dt);
+    if player.fatal_fall_frozen() {
+        stats.god = false;
+    }
+    if ended && stats.alive() {
+        // A placed fatal fall finishes with the script's explicit health
+        // change, not with ordinary damage subject to gameplay mitigation.
+        let _ = stats.set_health(0.);
+    }
+}
+
 /// Gameplay movement when its arm is active, followed by the common story suffix.
 pub(super) fn step_a_in_place(
     sim: &mut StepState<'_>,
@@ -393,6 +431,7 @@ pub(super) fn step_a_in_place(
     let force_checkpoint = false;
     let mut advance_dialogue = step.advance_dialogue;
     let mut pending_transition = step.pending_transition.take();
+    sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
     macro_rules! pressed {
         ($key:expr) => {
             focused && !console_input && sim.input.key(preferences, $key, true)
@@ -404,7 +443,7 @@ pub(super) fn step_a_in_place(
         };
     }
     let result = (|| -> Result<_> {
-        if gameplay {
+        if gameplay && !sim.player.in_fatal_fall() {
             if !scripted_view && !bench {
                 #[cfg(target_os = "vita")]
                 sim.input
@@ -431,7 +470,7 @@ pub(super) fn step_a_in_place(
             if !scripted_view && held!(KeyCode::Down) {
                 *sim.pitch -= dt;
             }
-            *sim.pitch = sim.pitch.clamp(-1.5, 1.5);
+            *sim.pitch = sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
             let forward = vec3(
                 sim.yaw.cos() * sim.pitch.cos(),
                 sim.yaw.sin() * sim.pitch.cos(),
@@ -481,7 +520,7 @@ pub(super) fn step_a_in_place(
                     .interactions
                     .pandemonium
                     .as_ref()
-                    .is_some_and(|p| p.prompt(&sim.world, sim.player.eye()).is_some());
+                    .is_some_and(|p| p.prompt_for(&sim.world, sim.player).is_some());
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
                 {
                     scopes.frame("frame_interaction_search");
@@ -544,8 +583,7 @@ pub(super) fn step_a_in_place(
                     aim,
                     use_pressed && owner == UseOwner::World,
                 )?);
-                if events.damage > 0. {
-                    sim.stats.damage(events.damage);
+                if apply_world_hazard(sim.stats, sim.player, &events) {
                     hud_ops.push(HudOp::Announce("Hazard / Sanity lost".into()));
                 }
                 for event in events.story {
@@ -556,7 +594,7 @@ pub(super) fn step_a_in_place(
                     hud_ops.push(HudOp::Announce(message.into()));
                 }
                 if let Some(sound) = events.sound {
-                    audio_step.effect(sound, None);
+                    audio_step.interaction_sound(sim.interactions, sound);
                 }
                 scopes.census(crate::phase_census::Region::Movers);
                 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -649,6 +687,7 @@ pub(super) fn step_a_in_place(
                 let before_drowning = sim.player.breath.hits;
                 let before_air_warning = sim.player.breath.warning_age().is_some();
                 sim.stats.prepare_player(sim.player);
+                sim.player.set_gait_context(*sim.yaw, *sim.pitch, sim.stats.equipped(), sim.alice.gait_clips());
                 let before_grounded = sim.player.grounded;
                 // A supported spawn has already landed before its first tick.
                 // Its first later fall must receive ordinary fall damage.
@@ -678,7 +717,7 @@ pub(super) fn step_a_in_place(
                 let mut control = Controls {
                     use_pressed: use_pressed
                         && matches!(owner, UseOwner::SharedRope | UseOwner::Traversal),
-                    wish: wish.clamp_length_max(1.),
+                    wish,
                     swim: movement.clamp_length_max(1.),
                     rise: f32::from(held!(KeyCode::Space)) - f32::from(held!(KeyCode::LeftControl)),
                     jump: !overlay_before && pressed!(KeyCode::Space),
@@ -722,7 +761,7 @@ pub(super) fn step_a_in_place(
                         control = Controls::default();
                         sim.player.velocity = Vec3::ZERO;
                     }
-                    if sim.alice.attack_movement_locked() {
+                    if sim.alice.attack_movement_locked() || sim.stats.pain_locks_movement() {
                         control = Controls::default();
                     }
                     drop(control_hooks.take());
@@ -743,15 +782,33 @@ pub(super) fn step_a_in_place(
                 }
                 drop(control_hooks);
                 *sim.pos = sim.player.eye();
-                audio_step.ops.push(AudioOp::Movement {
-                    distance: (sim.player.feet - before_feet).truncate().length(),
-                    grounded: sim.player.grounded
-                        && before_grounded
-                        && sim.player.immersion.level == 0
-                        && !sim.input.running(preferences, held!(KeyCode::LeftShift)),
-                    jumped: sim.player.jumps > before_jumps,
-                    landed: sim.player.landings > before_landings && before_fall < -90.,
-                });
+                let jumped = sim.player.jumps > before_jumps && !sim.player.running_launch;
+                let landed = !sim.player.uses_retail_motion()
+                    && sim.player.landings > before_landings && before_fall < -90.;
+                // A run clip, whoever selected it, owns the feet through its
+                // TIKI frame sounds; the distance fallback only covers walks.
+                let fallback_feet = sim.player.grounded
+                    && before_grounded
+                    && sim.player.immersion.level == 0
+                    && !crate::audio::footstep::clip_owns_feet(
+                        sim.player.gait_pose().map(|(clip, _)| clip),
+                        sim.input.running(preferences, held!(KeyCode::LeftShift)),
+                    );
+                let step = audio_step
+                    .feet
+                    .advance(
+                        (sim.player.feet - before_feet).truncate().length(),
+                        fallback_feet,
+                        jumped || landed,
+                    )
+                    .map(|foot| crate::audio::footstep::Step {
+                        foot,
+                        surface: crate::audio::footstep::select(footstep_floor(
+                            &sim.world,
+                            sim.player.feet,
+                        )),
+                    });
+                audio_step.ops.push(AudioOp::Movement { step, jumped, landed });
                 audio_step.ops.push(AudioOp::Water {
                     dt,
                     before: before_water.level,
@@ -763,8 +820,12 @@ pub(super) fn step_a_in_place(
                         "Swimming / Space rise / Ctrl dive / look and W to swim".into(),
                     ));
                 }
-                let liquid_damage = std::mem::take(&mut sim.player.liquid_damage);
-                sim.stats.damage(liquid_damage);
+                sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
+                let mut liquid_damage = 0.;
+                for (kind, amount) in sim.player.take_liquid_hits() {
+                    liquid_damage += amount;
+                    sim.stats.liquid_damage(amount, kind);
+                }
                 if sim.player.breath.hits != before_drowning {
                     audio_step.effect("sound/character/alice/choke1.wav", None);
                 }
@@ -782,7 +843,7 @@ pub(super) fn step_a_in_place(
                     let lost = if *sim.spawn_landing {
                         0.
                     } else {
-                        sim.stats.fall(sim.player.landing_speed)
+                        sim.stats.fall_event(sim.player.landing_event)
                     };
                     *sim.spawn_landing = false;
                     if lost > 0. {
@@ -797,8 +858,7 @@ pub(super) fn step_a_in_place(
                 for event in &events.story {
                     sim.story.trigger(event);
                 }
-                if events.damage > 0. {
-                    sim.stats.damage(events.damage);
+                if apply_world_hazard(sim.stats, sim.player, &events) {
                     hud_ops.push(HudOp::Announce("Hazard / Sanity lost".into()));
                 }
                 if let Some(message) = events.message {
@@ -807,7 +867,9 @@ pub(super) fn step_a_in_place(
                 if let Some(sound) = events.sound {
                     audio_step.effect(sound, None);
                 }
-                if sim.stats.alive() {
+                if sim.player.in_fatal_fall() {
+                    pending_transition = None;
+                } else if sim.stats.alive() {
                     pending_transition = events.transition.or(pending_transition.take());
                     if let Some((feet, angle)) = events.teleport {
                         if sim.world.body_clear(feet) {
@@ -832,14 +894,16 @@ pub(super) fn step_a_in_place(
                         }
                     }
                 }
-                if !in_transport && recovery::outside_world(&sim.world, sim.player.feet) {
+                if !in_transport && !sim.player.in_fatal_fall()
+                    && recovery::outside_world(&sim.world, sim.player.feet)
+                {
                     sim.stats.damage(10000.);
                     pending_transition = None;
                     hud_ops.push(HudOp::Announce(
                         "Lost beyond the level / Enter to retry".into(),
                     ));
                 }
-                if sim.stats.alive() {
+                if sim.stats.alive() && !sim.player.in_fatal_fall() {
                     let dice_before = sim.stats.copies(6);
                     let rage_before = sim.stats.powers.rage;
                     if let Some(s) = &mut sim.interactions.school {
@@ -884,7 +948,8 @@ pub(super) fn step_a_in_place(
             && !console_input
             && focused
             && !*sim.flying
-            && sim.stats.alive();
+            && sim.stats.alive()
+            && !sim.player.in_fatal_fall();
         if simulate {
             scopes.census(crate::phase_census::Region::StoryWeapons);
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -979,7 +1044,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &feedback.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.damage(feedback.damage);
+                sim.stats.feedback_damage(&feedback);
                 if feedback.will_drain > 0. {
                     sim.stats
                         .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1018,7 +1083,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &f.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.damage(f.damage);
+                sim.stats.feedback_damage(&f);
                 sim.player.knockback(f.impulse);
                 audio_step.feedback(f);
                 if before_stage == crate::duchess::Stage::Waiting && d.cinematic() {
@@ -1241,10 +1306,11 @@ pub(super) fn step_b_in_place(
         && !console_input
         && focused
         && !*sim.flying
-        && sim.stats.alive();
+        && sim.stats.alive()
+        && !sim.player.in_fatal_fall();
     if active && simulate {
         *sim.played = true;
-        sim.stats.update(dt);
+        sim.stats.update_for_visit(dt, loot_visit);
         *sim.pickup_clock += dt;
     }
     // Keep conversation participants safe while listening. Exploration continues;
@@ -1322,7 +1388,7 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.damage(f.damage);
+            sim.stats.feedback_damage(&f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
@@ -1367,12 +1433,16 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.damage(f.damage);
+            sim.stats.feedback_damage(&f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
         crate::spike_log::sim(crate::spike_log::Sim::Npcs);
         sim.npcs.summon(sim.alice.ally_target());
+        sim.npcs.victim_health(crate::snark::VictimHealth {
+            alice: Some(sim.stats.sanity()),
+            summon: sim.alice.summon_health(),
+        });
         sim.npcs.activate_levels(&sim.interactions.levels);
         sim.npcs.notarget(sim.stats.ignores_alice());
         if active && !sim.story.busy() && !sim.interactions.scripted() && world_dt > 0. {
@@ -1412,7 +1482,7 @@ pub(super) fn step_b_in_place(
         for &hit in &feedback.summon_hits {
             sim.alice.hit_summon(hit);
         }
-        sim.stats.damage(feedback.damage);
+        sim.stats.feedback_damage(&feedback);
         if feedback.will_drain > 0. {
             sim.stats
                 .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1434,14 +1504,18 @@ pub(super) fn step_b_in_place(
             step.weapon_click = None;
             sim.weapon_buttons.block();
         }
-        if !sim.stats.alive() {
+        if !sim.stats.alive() || sim.player.in_fatal_fall() {
             if sim.alice.die() {
                 art_ops.push(ArtOp::ClearAliceEffects);
             }
         }
     } // simulation: combat, encounters and NPC poses
-    let death_animation =
-        !sim.stats.alive() && focused && !*sim.paused && !menu && !inventory_menu && !console_input;
+    let death_animation = (!sim.stats.alive() || sim.player.in_fatal_fall())
+        && focused && !*sim.paused && !menu && !inventory_menu && !console_input;
+    if simulate && death_animation && sim.player.in_fatal_fall() {
+        advance_world_fall(sim.stats, sim.player, &sim.world, dt);
+        *sim.pos = sim.player.eye();
+    }
     crate::spike_log::sim(crate::spike_log::Sim::Alice);
     #[cfg(target_os = "vita")]
     if simulate {
@@ -1498,10 +1572,23 @@ pub(super) fn step_b_in_place(
             },
             Some(sim.stats),
         );
+        let recoil = sim.alice.take_blunderbuss_recoil();
+        if recoil != Vec3::ZERO {
+            let hit = sim.world.body_trace(sim.player.feet, sim.player.feet + recoil);
+            if !hit.start_solid {
+                sim.player.feet += recoil * hit.fraction;
+            }
+        }
         if let Some(message) = sim.alice.take_weapon_notice() {
             hud_ops.push(HudOp::Announce(message.into()));
         }
-        for mut hit in sim.alice.take_hits() {
+        for contact in sim.alice.take_contacts() {
+            use crate::combat::HitOutcome;
+            let mut hit = contact.hit();
+            hit.damage = sim.stats.weapon_hit_amount(hit);
+            // The dispatch below normalizes summoned damage kinds to their
+            // means of death. The contact keeps the original attacker for scoring.
+            let contact = crate::combat::Contact { damage: hit.damage, ..contact };
             if sim.alice.hit_ice(hit) {
                 continue;
             }
@@ -1510,8 +1597,8 @@ pub(super) fn step_b_in_place(
                 .find(|t| t.id == hit.id)
                 .map_or(sim.player.eye(), |t| t.center);
             if hit.id == crate::dice::ALICE {
-                sim.stats.damage(hit.damage);
-                sim.player.knockback(hit.knockback * 2.5);
+                sim.stats.weapon_damage(hit);
+                sim.stats.kick_player(sim.player, hit);
                 continue;
             }
             if hit.id == crate::dice::SUMMON {
@@ -1533,30 +1620,33 @@ pub(super) fn step_b_in_place(
                     }
                 }
                 hit.kind = hit.kind.means();
-            } else {
-                hit.damage = sim.stats.attack_damage(hit.damage);
             }
+            let delivered = crate::combat::Contact { kind: hit.kind, ..contact };
+            let score = |audio_step: &mut AudioStep, outcome: &HitOutcome| {
+                audio_step.alice_inflicted_pain(&contact, outcome);
+                if let Some(sound) = outcome.sound {
+                    audio_step.effect(sound, Some(hit_origin));
+                }
+            };
             if hit.id == crate::duchess::ID {
                 // A projectile still in flight after Alice dies must not lock retry in a defeat cinematic.
                 if !sim.stats.alive() {
                     continue;
                 }
-                if let Some(sound) = sim
-                    .interactions
-                    .duchess
-                    .as_mut()
-                    .and_then(|d| d.hit(hit.damage))
-                {
-                    audio_step.effect(sound, Some(hit_origin));
+                if let Some(outcome) = sim.interactions.duchess.as_mut().map(|d| d.hit_outcome(hit.damage)) {
+                    score(audio_step, &outcome);
                 }
                 continue;
             }
             // Each registration's exact hit range comes before the `>= encounters::BASE`
             // catch-all below, which would otherwise swallow every registry id.
-            if let Some(sound) = sim.interactions.hit_level(hit) {
-                if let Some(sound) = sound {
-                    audio_step.effect(sound, Some(hit_origin));
-                }
+            // Same order as `Interactions::hit_level`: Pool's ants, then the registry.
+            let level = match sim.interactions.pool.as_mut().and_then(|p| p.hit(hit)) {
+                Some(sound) => Some(HitOutcome::from_sound(hit.damage, sound)),
+                None => crate::level::hit_outcome(&mut sim.interactions.levels, &delivered),
+            };
+            if let Some(outcome) = level {
+                score(audio_step, &outcome);
                 continue;
             }
             if hit.id >= crate::encounters::BASE {
@@ -1566,7 +1656,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit(hit))
                 {
-                    audio_step.effect(sound, Some(hit_origin));
+                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
@@ -1588,13 +1678,14 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit_attack(hit))
                 {
-                    audio_step.effect(sound, Some(hit_origin));
+                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
             if let Some((message, sound)) = sim.npcs.hit(hit) {
+                let outcome = npc_outcome(&message, sound, hit.damage);
                 hud_ops.push(HudOp::Announce(message.into()));
-                audio_step.effect(sound, Some(hit_origin));
+                score(audio_step, &outcome);
             }
         }
         sim.world.set_weapon_obstacles(sim.alice.ice_targets());
@@ -1840,18 +1931,27 @@ pub(super) fn step_b_in_place(
             if active { dt } else { 0. },
         )
     })();
-    let quake = sim
-        .interactions
-        .pool
-        .as_ref()
-        .map_or(Vec3::ZERO, |p| p.quake_offset())
-        + sim
-            .interactions
-            .levels
-            .iter()
-            .map(|s| s.ctl.quake_offset())
-            .sum::<Vec3>();
-    let (camera, target) = (view.eye + quake, view.target + quake);
+    // Retail earthquakes: the levels report their sources, the global state
+    // draws the 20 Hz view-angle jitter. The eye does not move.
+    let mut quake_feed = crate::camera::quake::Feed::default();
+    if let Some(pool) = sim.interactions.pool.as_ref() {
+        pool.earthquakes(&mut quake_feed);
+    }
+    for s in sim.interactions.levels.iter() {
+        s.ctl.earthquakes(&mut quake_feed);
+    }
+    let quake = sim.camera_handoff.quakes.step(if active { dt } else { 0. }, &quake_feed);
+    // C4: publish the scene state the renderer will draw from in Phase 2.
+    // Nothing below reads it for the picture yet.
+    sim.camera_handoff.scene.publish(crate::camera::scene::Step {
+        cinematic: sim.interactions.scripted(),
+        scripted_camera: scripted_camera.is_some(),
+        lens: sim.interactions.beyond.as_ref().and_then(|b| b.scene_lens()),
+        fade: [fade.r, fade.g, fade.b, fade.a],
+        shake: quake,
+        dt: if active { dt } else { 0. },
+    });
+    let (camera, target) = (view.eye, view.target);
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     let (camera, target) = crate::sim_maps::probe::moving_view(frame, camera, target);
     #[cfg(target_os = "vita")]
@@ -1875,7 +1975,7 @@ pub(super) fn step_b_in_place(
             target,
             gameplay_alice,
             show_alice,
-            scripted_camera.is_some(),
+            &sim.camera_handoff.scene,
         );
     }
     let liquid_contents = if simulate {
@@ -1907,10 +2007,14 @@ pub(super) fn step_b_in_place(
     };
     let presentation =
         crate::presentation_input::PresentationInput::capture(liquid_contents, &sim.interactions);
+    let up = pand_camera.map_or_else(|| crate::camera::gameplay_up(camera, target, *sim.yaw), |c| c.up);
+    #[cfg(target_os = "vita")]
+    let quake = if bench_camera.is_some() { Vec3::ZERO } else { quake };
+    let (target, up) = crate::camera::quake::shaken(camera, target, up, quake);
     let camera_out = CameraOut {
         position: camera,
         target,
-        up: pand_camera.map_or(Vec3::Z, |c| c.up),
+        up,
         fovy: sim
             .interactions
             .beyond
@@ -1922,7 +2026,9 @@ pub(super) fn step_b_in_place(
                     .iter()
                     .find_map(|s| s.ctl.scene_fovy(aspect))
             })
-            .unwrap_or(75.0f32.to_radians()),
+            .unwrap_or_else(|| crate::camera::gameplay_fovy(
+                aspect, liquid_contents & crate::collision::LIQUID_MASK != 0, *sim.environment_clock,
+            )),
     };
     // Restore the pre-overlap census boundary: the transform capture keeps
     // billing to camera_transforms_ropes, under camera_scene, as it did
@@ -1934,12 +2040,13 @@ pub(super) fn step_b_in_place(
     let dynamic = crate::render_snapshot::DynamicInput {
         alice_feet: sim.player.feet,
         alice_visible: show_alice
+            && sim.player.fatal_fall_scale() > 0.
             && !sim
                 .interactions
                 .school
                 .as_ref()
                 .is_some_and(|s| s.cinematic()),
-        alice_shadow: show_alice && sim.stats.invisible <= 0.,
+        alice_shadow: show_alice && sim.player.fatal_fall_scale() > 0. && sim.stats.invisible <= 0.,
         alice_ghost: sim.stats.invisible > 0.,
         alice_effects: show_alice,
         environment_clock: *sim.environment_clock,
@@ -1969,11 +2076,50 @@ fn sync_water(sim: &mut StepState<'_>, art_ops: &mut Vec<ArtOp>) {
     }
 }
 
+/// The cgame footstep trace (`0x300220f0`): a point trace 32 units down from
+/// the feet, liquid contents at its end and 16 units above, and the shader
+/// surface flags of the static face it hit. Only run on a due footstep.
+fn footstep_floor(world: &crate::collision::World, feet: Vec3) -> crate::audio::footstep::Floor {
+    use crate::audio::footstep::{Floor, TRACE_DEPTH, WADE_PROBE};
+    let end = feet - Vec3::Z * TRACE_DEPTH;
+    let trace = world.sweep(feet, end, Vec3::ZERO);
+    if trace.start_solid || trace.fraction >= 1. {
+        return Floor::default();
+    }
+    let at = feet.lerp(end, trace.fraction);
+    Floor {
+        hit: true,
+        contents: world.liquid_at(at),
+        contents_above: world.liquid_at(at + Vec3::Z * WADE_PROBE),
+        surface_flags: world
+            .static_surface(feet, end, Vec3::ZERO, trace)
+            .map_or(0, |material| material.flags),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{level::LevelController, story::Story};
     use std::any::Any;
+
+    /// MU04: an audible shield block is not pain, a silent accepted hit is.
+    #[test]
+    fn audible_block_scores_nothing_and_silent_pain_scores_a_quarter() {
+        use crate::combat::{Contact, DamageKind, Hit, HitOutcome, Inflictor};
+        let hit = Hit { id: 3, damage: 40., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let contact = Contact::from_alice(hit, Inflictor::Projectile);
+        let mut audio = AudioStep::default();
+        let blocked = npc_outcome("Shield blocked the hit", "sound/shield.wav", hit.damage);
+        assert!(blocked.blocked && blocked.sound.is_some() && !blocked.pain);
+        audio.alice_inflicted_pain(&contact, &blocked);
+        assert!(audio.ops.is_empty());
+        let silent = HitOutcome::debit(300., 260., None);
+        audio.alice_inflicted_pain(&contact, &silent);
+        assert!(matches!(audio.ops.as_slice(), [AudioOp::CombatScore(s)] if *s == 10.));
+        let audible = npc_outcome("Enemy hit / 20 health", "sound/pain.wav", hit.damage);
+        assert!(audible.pain && !audible.blocked);
+    }
 
     struct Checkpoint {
         pending: bool,
@@ -2011,6 +2157,29 @@ mod tests {
             }),
         });
         interactions
+    }
+
+    #[test]
+    fn fatal_volume_presents_before_committing_the_health_change() {
+        let mut stats = crate::inventory::Stats::for_level("gvillage", None);
+        let mut player = Player::new(Vec3::Z * 128.);
+        let world = World::fixture(&[]);
+        player.velocity.z = -120.;
+        stats.god = true;
+        let event = interaction::Events { damage: 10000., fatal_fall: true, ..Default::default() };
+        assert!(!apply_world_hazard(&mut stats, &mut player, &event));
+        assert!(player.in_fatal_fall() && stats.alive() && stats.god);
+        for _ in 0..2 {
+            advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        }
+        assert!(stats.alive() && !stats.god);
+        for _ in 0..39 {
+            advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        }
+        assert!(stats.alive() && player.fatal_fall_scale() > 0.);
+        advance_world_fall(&mut stats, &mut player, &world, 0.05);
+        assert!(!stats.alive());
+        assert_eq!(player.fatal_fall_scale(), 0.);
     }
 
     #[test]

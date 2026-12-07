@@ -1,6 +1,7 @@
 use super::*;
 use crate::{npc::Puppet, weapons::Prop};
 pub(super) struct Art {
+    grenade_lights: crate::particles::model_lights::GrenadeLights,
     alice: Puppet,
     rabbit: Puppet,
     hatter: Puppet,
@@ -14,6 +15,7 @@ impl Art {
     pub fn load(a: &mut Assets) -> Result<Self> {
         let specs = crate::texture::read_materials(a)?;
         Ok(Self {
+            grenade_lights: crate::particles::model_lights::GrenadeLights::load(a),
             alice: Puppet::load(a, "alice", ALICE, &specs)?,
             rabbit: Puppet::load(a, "c_whiterabbit", RABBIT, &specs)?,
             hatter: Puppet::load(a, "c_madhatter", HATTER, &specs)?,
@@ -32,6 +34,11 @@ impl Art {
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        let o = level.downcast_ref::<Garden>().unwrap();
+        for ant in o.saved.ants.iter().filter(|a| a.enabled) { self.grenade_lights.ant(ant, out); }
+    }
+
     fn story_pose(&mut self, s: &Story) {
         self.alice.mouth(s.mouth(&["fakeplayer", "alice"]));
         self.rabbit.mouth(s.mouth(&["rabbit_actor"]));

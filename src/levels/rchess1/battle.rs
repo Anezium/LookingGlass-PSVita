@@ -49,22 +49,41 @@ mod tests {
         assert_eq!(b.health, 1260.);
     }
     #[test]
-    fn energy_can_punish_a_counter_and_damage_reacts_once_per_threshold() {
+    fn energy_punishes_counter_and_pain_does_not_accumulate_or_restart() {
         let mut b = king();
         b.set(Action::Shield);
         b.time = 0.3;
         b.hit(hit(DamageKind::Ice, -Vec3::X));
         assert_eq!(b.health, 1280.);
-        for _ in 0..3 {
+        b.set(Action::Walk);
+        b.random = 57;
+        for _ in 0..2 {
             b.hit(hit(DamageKind::Ice, -Vec3::X));
         }
+        assert_eq!(b.action, Action::Walk);
+        let mut heavy = hit(DamageKind::Ice, -Vec3::X);
+        heavy.damage = 65.;
+        b.hit(heavy);
         assert_eq!(b.action, Action::Pain);
         b.time = 0.2;
-        for _ in 0..4 {
-            b.hit(hit(DamageKind::Ice, -Vec3::X));
-        }
-        assert_eq!(b.time, 0.2, "Cooldown prevents a permanent pain lock");
+        b.hit(heavy);
+        assert_eq!(b.time, 0.2, "A hit does not restart the pain clip");
+        b.set(Action::Walk);
+        b.hit(heavy);
+        assert_eq!(b.action, Action::Pain, "There is no post-clip cooldown");
     }
+    #[test]
+    fn ranged_selector_uses_strict_less_than_1000_with_shadowed_grenade() {
+        let mut b = king();
+        for (hp, next) in [
+            (1300., Action::Diamond), (1000., Action::Diamond),
+            (999., Action::Beam), (500., Action::Beam), (499., Action::Beam),
+        ] {
+            b.health = hp;
+            assert_eq!(b.ranged(), next, "{hp} HP");
+        }
+    }
+
     #[test]
     fn lethal_ice_cancels_hazards_and_keeps_its_death_variant() {
         let mut b = king();
@@ -221,11 +240,9 @@ impl Boss {
         (self.random >> 8) as f32 / 16777216.
     }
     pub fn ranged(&self) -> Action {
-        // Ordered descending HEALTH conditions are treated as lower bounds; this keeps all three branches reachable.
-        if self.health >= 1000. {
+        // The native <500 grenade branch follows <1000, so it cannot win.
+        if self.health < 1000. {
             Action::Beam
-        } else if self.health >= 500. {
-            Action::Grenade
         } else {
             Action::Diamond
         }
@@ -258,10 +275,7 @@ impl Boss {
             self.beams.clear();
             return;
         }
-        self.pain = (self.pain + h.damage).min(1300.);
-        if self.pain >= 65. && self.pain_wait == 0. {
-            self.pain = 0.;
-            self.pain_wait = 1.;
+        if self.action != Action::Pain && combat::pain::roll(&mut self.random, h.damage, 65.) {
             self.set(Action::Pain);
         }
     }
@@ -313,6 +327,7 @@ impl Boss {
     ) {
         let old = self.time;
         self.time = (self.time + STEP).min(60.);
+        // Legacy save fields are read but no longer used as gameplay cooldowns.
         self.pain_wait = (self.pain_wait - STEP).max(0.);
         self.shield_wait = (self.shield_wait - STEP).max(0.);
         self.projectiles(w, eye, out);

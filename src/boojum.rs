@@ -69,13 +69,20 @@ pub struct Boojum {
     pub waves: Vec<Wave>,
     pub attacks: u32,
     pub shots: u32,
+    #[serde(default = "default_vision")]
+    pub(crate) vision: f32,
+    #[serde(default)]
+    perception: combat::perception::Perception,
     home: Vec3,
     wait: f32,
     next_shot: usize,
     accumulator: f64,
     drift: f32,
     fall: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pain_rng: Option<u32>,
 }
+fn default_vision() -> f32 { 3000. }
 impl Boojum {
     pub fn validate_save(&self) -> Result<()> {
         anyhow::ensure!(
@@ -86,6 +93,8 @@ impl Boojum {
                 && self.waves.len() <= 256
                 && self.feet.is_finite()
                 && self.recoil.valid()
+                && (1. ..=4000.).contains(&self.vision)
+                && self.perception.valid()
                 && (0. ..=crate::electric::LIFE).contains(&self.electric)
                 && (!self.frozen || self.health == 0.)
                 && self.home.is_finite()
@@ -120,12 +129,15 @@ impl Boojum {
             waves: Vec::new(),
             attacks: 0,
             shots: 0,
+            vision: default_vision(),
+            perception: combat::perception::Perception::seeded(feet.x.to_bits() as usize),
             home: feet,
             wait: delay,
             next_shot: 0,
             accumulator: 0.,
             drift: delay,
             fall: 0.,
+            pain_rng: None,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -163,11 +175,23 @@ impl Boojum {
             self.state(State::Dead);
             Some("sound/character/boojum/death.wav")
         } else {
-            if self.state != State::Pain {
+            self.perception.pain_noise(self.target(0).center);
+            if self.state != State::Pain
+                && combat::pain::roll(
+                    self.pain_rng.get_or_insert_with(|| combat::pain::placement_seed(self.home)),
+                    damage,
+                    20.,
+                )
+            {
                 self.state(State::Pain);
+                Some("sound/character/boojum/pain01.wav")
+            } else {
+                None
             }
-            Some("sound/character/boojum/pain01.wav")
         }
+    }
+    pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
+        &mut self.perception.hearing
     }
     pub fn clip(&self, timing: Timing) -> (&'static str, f32, bool) {
         if self.frozen {
@@ -235,23 +259,19 @@ impl Boojum {
             return;
         }
         let center = self.target(0).center;
-        let (eye, notarget, _) = self.opponents.aim(
-            world,
-            center,
-            eye,
-            self.notarget,
-            self.state == State::Scream,
-        );
-        let delta = eye - center;
+        let seen = self.perception.combat_update(dt, world, center, self.yaw,
+            combat::perception::Vision::new(self.vision, 270.),
+            eye, self.notarget, &mut self.opponents, false);
+        let watch = seen.last_seen.unwrap_or(center);
+        let delta = watch - center;
         let distance = delta.length();
-        let sight = world.sweep(center, eye, Vec3::splat(0.5));
-        let visible = !notarget && !sight.start_solid && sight.fraction >= 1. && distance < 1200.;
+        let visible = seen.visible;
         let angle = delta.y.atan2(delta.x);
         let turn = (angle - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
-        if !notarget {
+        if seen.last_seen.is_some() {
             self.yaw += turn.clamp(-4. * dt, 4. * dt);
-        } else if self.state == State::Scream {
+        } else if self.notarget && seen.target.is_none() && self.state == State::Scream {
             self.state(State::Fly);
             self.wait = 0.35;
         }
@@ -269,16 +289,18 @@ impl Boojum {
                     && self.time >= timing.frame * (16. + 2. * self.next_shot as f32)
                 {
                     let big = self.next_shot == 5;
-                    let muzzle = center + Vec3::Z * 15.;
-                    self.waves.push(Wave {
-                        position: muzzle,
-                        direction: (eye - muzzle).normalize_or_zero(),
-                        age: 0.,
-                        speed: if big { 900. } else { 600. },
-                        damage: if big { 7. } else { 2. },
-                    });
                     self.next_shot += 1;
-                    self.shots += 1;
+                    if let Some(at) = seen.last_seen {
+                        let muzzle = center + Vec3::Z * 15.;
+                        self.waves.push(Wave {
+                            position: muzzle,
+                            direction: (at - muzzle).normalize_or_zero(),
+                            age: 0.,
+                            speed: if big { 900. } else { 600. },
+                            damage: if big { 7. } else { 2. },
+                        });
+                        self.shots += 1;
+                    }
                 }
                 if self.time >= timing.attack {
                     self.state(State::Fly);
@@ -309,8 +331,8 @@ impl Boojum {
                             0.
                         }
                         + side * 45.
-                        + Vec3::Z * ((eye.z + 30. - center.z) * 2.).clamp(-65., 65.)
-                } else if !notarget && distance < 1200. {
+                        + Vec3::Z * ((watch.z + 30. - center.z) * 2.).clamp(-65., 65.)
+                } else if seen.last_seen.is_some() {
                     direction * 100.
                 } else {
                     (self.home - self.feet).normalize_or_zero() * 50.
@@ -376,7 +398,8 @@ mod tests {
             assert_eq!(f.damage, 0.);
             damage += f.summon_hits.iter().map(|h| h.damage).sum::<f32>();
         }
-        assert!(damage > 0. && b.opponents.demon);
+        assert!(damage > 0.);
+        assert!(!b.opponents.demon, "ordinary sight must not become a forced assignment");
     }
     fn timing() -> Timing {
         Timing {
@@ -386,6 +409,17 @@ mod tests {
             death: 0.7,
         }
     }
+    #[test]
+    fn light_hits_do_not_force_scream_to_restart() {
+        let mut b = Boojum::new(Vec3::ZERO, 0.);
+        b.active = true;
+        b.state(State::Scream);
+        assert!(b.hit(1.).is_none());
+        assert_eq!(b.state, State::Scream);
+        assert!(b.hit(20.).is_some());
+        assert_eq!(b.state, State::Pain);
+    }
+
     #[test]
     fn dormant_paused_pain_and_dead_states_do_not_attack() {
         let world = World::fixture(&[]);
@@ -409,6 +443,18 @@ mod tests {
         }
         assert_eq!(b.shots, 0);
         assert_eq!(b.health, 0.);
+    }
+    #[test]
+    fn authored_sight_range_and_fov_control_acquisition() {
+        let world = World::fixture(&[]);
+        for (x, vision, moved) in [(2400., 3000., true), (-2400., 3000., false),
+            (3400., 3000., false), (3400., 4000., true)] {
+            let mut b = Boojum::new(Vec3::ZERO, 0.);
+            b.active = true;
+            b.vision = vision;
+            b.advance(0.1, &world, Vec3::X * x, timing());
+            assert_eq!(b.feet.x > 0., moved);
+        }
     }
     #[test]
     fn notarget_stops_pursuit_turning_and_unreleased_screams_then_resumes() {

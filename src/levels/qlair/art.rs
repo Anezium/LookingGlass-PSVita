@@ -95,7 +95,7 @@ impl Art {
                 "Finale projectile {model} has neither a mesh nor an effect"
             );
         }
-        Ok(Self {
+        let art = Self {
             ui: crate::ui::Ui::load(a)?,
             effects: effects::Art::load(a, o)?,
             puppets,
@@ -103,7 +103,15 @@ impl Art {
             essence: crate::loot_art::Art::load(a, &specs)?,
             particles,
             halo: Prop::load(a, "alice_halo", &specs)?,
-        })
+        };
+        #[cfg(debug_assertions)]
+        {
+            let headless = o.lights();
+            let mut with_art = headless.clone();
+            art.effect_lights(o, &mut with_art);
+            debug_assert_eq!(with_art, headless);
+        }
+        Ok(art)
     }
     fn actor(
         &mut self,
@@ -615,4 +623,77 @@ fn capture_hud(
         _ => return,
     };
     paint.boss( "QUEEN OF HEARTS", remaining);
+}
+
+#[cfg(test)]
+#[test]
+fn queen_impact_light_matches_only_the_blaster_explosion_lifetime() {
+    assert!(is_blaster_impact("fx_queen1blaster_splode", 0.));
+    assert!(!is_blaster_impact("prj_queen1_blaster1", 0.25));
+    assert!(!is_blaster_impact("fx_queen1blaster_splode", 0.5));
+}
+
+#[cfg(test)]
+#[test]
+fn owned_queen_strobes_follow_visit_time_and_body_clip_gates() -> Result<()> {
+    use crate::particles::light_style::{End, Style};
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/qlair.bsp")?)?;
+    let mut queen = Queen::load(&mut assets, &map)?;
+    let style = Style::load(&mut assets, "gfx/light/ls_strobe.tga")?.unwrap();
+    assert!(queen.lights().is_empty());
+    queen.saved.phase = Phase::Queen2;
+    queen.saved.attack = battle::Attack::Spore;
+    let opened = queen.data.rigs["c_q2_body"].duration("attack_slit_spore_open");
+    queen.saved.attack_time = opened;
+    for time in [0.125, 0.3, 0.525] {
+        queen.saved.clock = time;
+        let out = queen.lights();
+        let rgba = style.rgba(time, End::Wrap);
+        let (clip, clock, pose) = queen.body_performance();
+        assert_eq!(clip, "attack_slit_spore_fire1");
+        let slit = queen.data.rigs["c_q2_body"].tag("tag_slit_spore", clip, clock, pose, true);
+        assert!(out.iter().any(|light| light.position == slit.translation
+            && light.color == rgba.truncate() && light.radius == 300. * rgba.w && !light.only_models));
+        assert!(out.iter().any(|light| light.color == rgba.truncate()
+            && light.radius == 3000. * rgba.w && light.only_models));
+    }
+    queen.saved.attack = battle::Attack::Idle;
+    let out = queen.lights();
+    assert!(out.iter().all(|light| light.only_models));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn owned_queen_magic_and_blaster_impact_use_separate_authored_emitters() -> Result<()> {
+    use crate::particles::model_lights::ModelLights;
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let pose = Transform { translation: Vec3::Z, rotation: Quat::IDENTITY };
+    let mut out = Vec::new();
+    for clip in ["idle", "light", "nolight"] {
+        let flight = ModelLights::load(&mut assets, "prj_queen1_blaster1", clip, false)?;
+        flight.append(pose, 0., &mut out);
+        assert!(out.is_empty(), "The flight {clip} clip does not enable its light");
+    }
+    let impact = ModelLights::load(&mut assets, "fx_queen1blaster_splode", "idle", false)?;
+    impact.append(pose, 0., &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].position, out[0].radius), (pose.translation, 125.));
+    out.clear();
+    let magic = ModelLights::load(&mut assets, "fx_queenlight", "rise", false)?;
+    magic.append(pose, 0., &mut out);
+    assert_eq!(out.len(), 2);
+    assert_ne!(out[0].position, out[1].position);
+    assert_eq!((out[0].color, out[1].color), (vec3(0.7, 1., 0.9), vec3(0.7, 0.7, 1.)));
+    out.clear();
+    magic.append(pose, 30., &mut out);
+    assert!(out.is_empty());
+    let halo = ModelLights::load(&mut assets, "alice_halo", "idle", true)?;
+    halo.append(pose, 0.1, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|light| light.only_models && light.radius == 300.));
+    Ok(())
 }

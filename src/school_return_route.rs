@@ -103,7 +103,7 @@ pub fn drive(r: &mut Route) -> Result<()> {
     ] {
         r.walk(goal, goal.y == 4304.)?;
     }
-    r.ride_to(64.)?;
+    crate::school_route::ride_spiral(r)?;
     for goal in [vec3(272., 4160., 64.), vec3(0., 4096., 64.)] {
         r.walk(goal, false)?;
     }
@@ -114,9 +114,11 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.walk(vec3(692., 4096., 384.), false)?;
     r.walk(vec3(692., 4170., 384.), false)?;
     r.wait(1.5)?;
-    r.walk(vec3(692., 4360., 416.), false)?;
+    // Crossing the boarding trigger can start the ascent before Alice reaches
+    // the centre. Stay over the deck as its height changes.
+    r.walk_xy(vec2(692., 4360.))?;
     r.wait_for_cinematic()?;
-    r.wait(6.)?;
+    r.ride_to(1016.)?;
     println!("AT OBSERVATORY {:?}", r.player.feet);
     r.walk(vec3(692., 4160., 1024.), false)?;
     r.walk(vec3(692., 3860., 1024.), false)?;

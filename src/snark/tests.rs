@@ -200,7 +200,7 @@ fn shots_obey_cover_and_acid_has_three_bounded_ticks() {
         let eye = vec3(150., 0., 20.);
         let a = run(&mut p, &pool(32), eye, 600);
         let b = run(&mut restored, &pool(32), eye, 600);
-        assert_eq!(a.damage, if kind == Kind::Fire { 25. } else { 20. });
+        assert_eq!(a.damage, if kind == Kind::Fire { 25. } else { 15. });
         assert_eq!(a.damage, b.damage);
         assert!(p.shots.is_empty() && p.acid.is_empty());
         assert_eq!(
@@ -373,4 +373,48 @@ fn zero_delta_movement_matches_off_bits_with_signed_zero_feet() {
         p.movement(&w, Vec3::ZERO, false);
     });
     assert_eq!(feet_bits(&p), [0.0f32.to_bits(); 3]);
+}
+/// D30: an independent acid attachment stops, without a further pulse, once
+/// its victim is below one point of health. The cutoff input is republished by
+/// the scene each frame, so a reload continues identically.
+#[test]
+fn acid_stops_without_a_pulse_when_its_victim_drops_below_one_health() {
+    let w = pool(32);
+    let eye = vec3(400., 0., 20.);
+    let summon = Target { id: crate::dice::SUMMON, center: vec3(300., 0., 20.), half: Vec3::splat(20.) };
+    let start = |alice: f32, demon: f32| {
+        let mut p = fish(Kind::Water);
+        p.health = 0.;
+        p.set(Phase::Dead);
+        p.opponents.summon = Some(summon);
+        for victim in [crate::dice::ALICE, crate::dice::SUMMON] {
+            p.acid.push(Acid { victim, time: 0., ticks: 0 });
+        }
+        p.victim_health = VictimHealth { alice: Some(alice), summon: Some(demon) };
+        p
+    };
+    let pulses = |f: &Feedback| (f.damage, f.summon_hits.iter().map(|h| h.damage).sum::<f32>());
+    // Exactly one point is still alive: both attachments pulse three times.
+    let mut p = start(1., 1.);
+    assert_eq!(pulses(&run(&mut p, &w, eye, 120)), (15., 15.));
+    assert!(p.acid.is_empty());
+    // After the first pulse Alice falls to half a point; the demon is unaffected.
+    let mut p = start(50., 50.);
+    assert_eq!(pulses(&run(&mut p, &w, eye, 30)), (5., 5.));
+    p.victim_health.alice = Some(0.5);
+    let mut restored: Snark = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    assert!(restored.victim_health.alice.is_none(), "the cutoff input is not saved");
+    // The scene republishes both live inputs on the first frame after a load.
+    restored.victim_health = p.victim_health;
+    restored.opponents.summon = p.opponents.summon;
+    for s in [&mut p, &mut restored] {
+        assert_eq!(pulses(&run(s, &w, eye, 90)), (0., 10.));
+        assert!(s.acid.is_empty());
+        s.validate().unwrap();
+    }
+    assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::to_value(&restored).unwrap());
+    // An unpublished health keeps the pre-D30 behaviour.
+    let mut p = start(50., 50.);
+    p.victim_health = VictimHealth::default();
+    assert_eq!(pulses(&run(&mut p, &w, eye, 120)), (15., 15.));
 }

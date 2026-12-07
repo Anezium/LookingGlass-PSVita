@@ -66,6 +66,7 @@ impl Interactions {
     pub fn prepare_player(&mut self, stats: &mut crate::inventory::Stats, player: &mut Player) {
         let _hook=crate::phase_census::span(crate::phase_census::Region::PlayerHooks);
         crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerHooks,1);
+        player.grip_impaired = stats.pain.current.is_some() || !stats.alive();
         stats.minimum_sanity = 0.;
         for s in &mut self.levels {
             s.ctl.prepare_player(stats, player);
@@ -402,6 +403,11 @@ impl Interactions {
             .fold(normal, |entry, s| s.ctl.recovery_entry(entry))
     }
     /// Targets the registered controllers publish, each inside its own hit range.
+    /// The `reticlesize` of the controller target that owns `id`, if it declares one.
+    pub fn reticle_size(&self, id: usize) -> Option<f32> {
+        self.levels.iter().find(|s| s.hit_range().is_some_and(|r| r.contains(&id)))
+            .and_then(|s| s.ctl.reticle_size(id))
+    }
     pub fn levels_targets(&self) -> Vec<Target> {
         let mut targets = level::targets(&self.levels);
         targets.extend(self.pool.iter().flat_map(|p| p.targets()));

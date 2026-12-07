@@ -33,6 +33,13 @@ impl Actor {
             electric: 0.,
         }
     }
+    pub(super) fn bolt_lights(&self, out: &mut Vec<crate::lighting::Light>) {
+        if self.spawned {
+            out.extend(self.body.shots.iter().map(|bolt| {
+                crate::lighting::Light::server_projectile(bolt.position, vec3(1., 0.2, 0.2), 150.)
+            }));
+        }
+    }
     fn launch(&mut self, velocity: Vec3, w: &World) {
         self.spawned = true;
         let feet = self.body.feet;
@@ -94,6 +101,20 @@ impl Actor {
         }
     }
 }
+/// The most frame time one call simulates, the 50 ms retail frame clamp. A frame slower
+/// than 20 FPS slows the guards down instead of buying more 120 Hz substeps.
+pub(super) const CATCH_UP: f32 = 0.05;
+/// Adds one frame to the fixed-step remainder and returns how many substeps are due.
+/// From any remainder below one step this is at most 6 at `cards::STEP`.
+pub(super) fn catch_up(accumulator: &mut f64, dt: f32) -> u32 {
+    *accumulator += dt.min(CATCH_UP) as f64;
+    let mut steps = 0;
+    while *accumulator >= crate::cards::STEP as f64 {
+        *accumulator -= crate::cards::STEP as f64;
+        steps += 1;
+    }
+    steps
+}
 impl Royale {
     pub(super) fn step_waves(
         &mut self,
@@ -104,9 +125,15 @@ impl Royale {
             return out;
         }
         self.data.arena.copy_dynamic_from(c.world);
-        self.saved.accumulator += c.dt.min(0.1) as f64;
-        while self.saved.accumulator >= crate::cards::STEP as f64 {
-            self.saved.accumulator -= crate::cards::STEP as f64;
+        // One broad-phase window per guard for this call's substeps. The arena's static
+        // geometry cannot change inside the call; emptying the windows first keeps them from
+        // outliving a static rebuild between frames.
+        if crate::combat::navigation::sweep_cache_enabled() {
+            self.nav.resize_with(self.saved.actors.len(), Default::default);
+            self.nav.iter_mut().for_each(crate::collision::NavSweepCache::clear);
+        }
+        let eye = c.player.eye();
+        for _ in 0..catch_up(&mut self.saved.accumulator, c.dt) {
             let dt = crate::cards::STEP;
             let mut offset = 0;
             for (k, total) in TOTAL.into_iter().enumerate() {
@@ -123,6 +150,16 @@ impl Royale {
                                 .launch(self.data.launches[k], &self.data.arena);
                             g.count += 1;
                             g.wait = 1.1;
+                            // Retail `SpawnerNN` sends `$spawnbadNN.attackplayer()` once per
+                            // launch and never again. The name is shared by the company, so
+                            // every live member takes the order; one that then loses Alice
+                            // for the 6 s memory stops pursuing.
+                            if !c.notarget {
+                                for a in &mut self.saved.actors[offset..offset + g.count] {
+                                    a.body.notarget = false;
+                                    a.body.attack_player(eye);
+                                }
+                            }
                         } else {
                             g.wait = 1.;
                         }
@@ -130,7 +167,7 @@ impl Royale {
                 }
                 offset += total;
             }
-            for a in &mut self.saved.actors {
+            for (i, a) in self.saved.actors.iter_mut().enumerate() {
                 if !a.spawned {
                     continue;
                 }
@@ -142,14 +179,72 @@ impl Royale {
                     a.hazards(&self.data.arena);
                     continue;
                 }
-                if !c.notarget {
-                    a.body.attack_player(c.player.eye());
+                // A settled corpse's step and hazards change nothing.
+                if self.rig.settled(&a.body) {
+                    continue;
                 }
-                self.rig
-                    .step(&mut a.body, &self.data.arena, c.player.eye(), &mut out);
+                self.rig.step_with_navigation(
+                    &mut a.body,
+                    &self.data.arena,
+                    eye,
+                    &mut out,
+                    self.nav.get_mut(i),
+                );
                 a.hazards(&self.data.arena);
             }
         }
         out
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const STEP: f64 = crate::cards::STEP as f64;
+    fn old_catch_up(accumulator: &mut f64, dt: f32) -> u32 {
+        *accumulator += dt.min(0.1) as f64;
+        let mut steps = 0;
+        while *accumulator >= STEP {
+            *accumulator -= STEP;
+            steps += 1;
+        }
+        steps
+    }
+    #[test]
+    fn catch_up_is_bounded_at_fifty_milliseconds() {
+        for k in 0..=64 {
+            let remainder = STEP * k as f64 / 64.;
+            let remainder = if remainder >= STEP { STEP.next_down() } else { remainder };
+            for dt in [0.0501f32, 0.06, 0.0667, 0.1, 0.25, 1., 30., f32::MAX, f32::INFINITY] {
+                let mut a = remainder;
+                let steps = catch_up(&mut a, dt);
+                assert!(steps <= 6, "dt={dt} remainder={remainder} steps={steps}");
+                assert!((0. ..STEP).contains(&a) && a <= 0.009, "remainder {a}");
+            }
+            // At 20 FPS and faster nothing changes.
+            for dt in [1. / 144., 1. / 60., 1. / 30., 0.04, 0.05] {
+                let (mut a, mut b) = (remainder, remainder);
+                assert_eq!(catch_up(&mut a, dt), old_catch_up(&mut b, dt), "dt={dt}");
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    #[test]
+    fn slow_frames_do_not_spiral() {
+        // Ten seconds at 10 FPS: the old clamp simulated all of it, twelve substeps a frame.
+        let (mut a, mut b) = (0., 0.);
+        let (mut new, mut old) = (0, 0);
+        for _ in 0..100 {
+            let steps = catch_up(&mut a, 0.1);
+            assert!((5..=6).contains(&steps));
+            new += steps;
+            old += old_catch_up(&mut b, 0.1);
+        }
+        assert!((595..=600).contains(&new), "{new}");
+        assert!((1195..=1200).contains(&old), "{old}");
+        // At 30 FPS both run four substeps a frame.
+        let (mut a, mut b) = (0., 0.);
+        for _ in 0..300 {
+            assert_eq!(catch_up(&mut a, 1. / 30.), old_catch_up(&mut b, 1. / 30.));
+        }
     }
 }

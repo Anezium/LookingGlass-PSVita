@@ -33,6 +33,24 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(0.5)?;
     println!("Pandemonium normal start {:?}", r.player.feet);
     r.walk(vec3(-3400., 2190., -32.), false)?;
+    let target = vec2(-3552., 2032.);
+    let launch = if r.player.uses_retail_motion() {
+        // The narrow vine must intersect the upright body while the player is
+        // still above its lower end. Check running takeoff on the actual lip.
+        (0..100).find(|&launch| {
+            let mut probe = r.player.clone();
+            for frame in 0..200 {
+                let wish = (target - probe.feet.truncate()).normalize_or_zero();
+                if let Some(rope) = probe.swings.available(&r.world, &probe, wish, true) {
+                    if probe.swings.mount(&r.world, rope, &mut probe.feet).is_some() { return true; }
+                }
+                probe.tick(&r.world, crate::movement::Controls { wish, run: true,
+                    jump: frame == launch, ..Default::default() });
+                if probe.feet.z < -180. { break; }
+            }
+            false
+        }).ok_or_else(|| anyhow::anyhow!("No running takeoff reaches the first Pandemonium rope from {:?}", r.player.feet))?
+    } else { 0 };
     for tick in 0..400 {
         let can_grab = r
             .interactions
@@ -41,11 +59,11 @@ pub fn drive(r: &mut Route) -> Result<()> {
             .unwrap()
             .prompt(&r.world, r.player.eye())
             .is_some();
-        r.use_pressed = can_grab;
+        r.use_pressed = can_grab && !r.player.uses_retail_motion();
         r.tick(crate::movement::Controls {
-            wish: (vec2(-3552., 2032.) - r.player.feet.truncate()).normalize_or_zero(),
+            wish: (target - r.player.feet.truncate()).normalize_or_zero(),
             run: true,
-            jump: tick == 0,
+            jump: tick == launch,
             ..Default::default()
         })?;
         if r.interactions.pandemonium.as_ref().unwrap().controlled() {
@@ -127,8 +145,8 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(3.)?;
     println!("RETURN {:?} teleports {}", r.player.feet, r.teleports);
     r.walk_xy(vec2(-3600., 1100.))?;
-    r.walk_xy(vec2(-3600., 1700.))?;
-    r.navigate(vec3(-3800., 1900., -384.))?;
+    // Cross the return basin on a physics-input path. The old tape waded
+    // straight into a shoreline corner before it allowed the planner to steer.
     r.navigate(vec3(-3920., 2300., -280.))?;
     r.walk(vec3(-3968., 2560., -232.), false)?;
     r.walk(vec3(-3968., 2624., -232.), false)?;
@@ -151,4 +169,24 @@ pub fn drive(r: &mut Route) -> Result<()> {
         "Route missed Cards or combat"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_strict_chain_reaches_the_fortress_within_the_slime_budget() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let (legs, arrival) = crate::campaign_route::chain(
+            &mut assets, 0..2, crate::powerups::Difficulty::Normal, true, false,
+        )?;
+        let authored = &crate::campaign_route::LEGS[1];
+        assert!(legs[1].hazard_ticks <= authored.slime);
+        assert_eq!(legs[1].teleports, authored.portals);
+        assert!(arrival.world.body_clear(arrival.player.feet));
+        assert!(arrival.stats.copies(1) > 0);
+        Ok(())
+    }
 }

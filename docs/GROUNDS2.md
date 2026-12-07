@@ -15,7 +15,13 @@ Repeated trigger or death callbacks cannot reset the quota. Every emitted guard
 has a permanent identity, so deaths, projectiles, loot and saved progress remain
 attached to the same actor.
 
-Guards receive the scripted attack order and use the existing card combat,
+Guards receive the scripted attack order once per launch, as retail's
+`SpawnerNN` loops send `$spawnbadNN.attackplayer()` after each spawn and never
+repeat it. Every live member of the company takes it, and one that then loses
+Alice for its 6-second memory stops pursuing. The companies run at 120 Hz with
+at most 50 ms of frame time per update, so frames slower than 20 FPS slow them
+down instead of adding substeps. Settled corpses skip their step and draw. Guards
+use the existing card combat,
 electricity, dismemberment and loot systems. Their launches and the map's native
 enemies use solid/monster collision instead of the invisible ceiling intended
 only to contain Alice. Dynamic obstacles still participate in those traces.

@@ -1,4 +1,5 @@
-//! Authored distance atmosphere and bounded fog volumes; the density curve is provisional.
+//! Authored distance atmosphere and bounded fog volumes. The far-plane fog is linear in planar eye
+//! depth from 0 to the far plane (`0x46da80`, DR-14), as the G0.1 Windows captures measured.
 use crate::{assets::Assets, bsp::Bsp, texture::MaterialSpec};
 use anyhow::Result;
 use macroquad::prelude::*;
@@ -15,6 +16,10 @@ pub struct Atmosphere {
     pub distance: Vec4,
     pub volumes: Vec<Volume>,
     pub liquid: Vec4,
+    /// Worldspawn `farplane_cull`: retail culls geometry beyond an active far plane unless the
+    /// key turns it off (the world setup sets the flag to 1, G0.2 3.1).
+    #[cfg_attr(not(feature = "vita_renderer"), allow(dead_code))]
+    pub far_cull: bool,
 }
 impl Atmosphere {
     pub fn load(
@@ -24,11 +29,13 @@ impl Atmosphere {
         specs: &BTreeMap<String, MaterialSpec>,
     ) -> Result<Self> {
         let script = format!("maps/{name}.scr");
+        let worldspawn = map.world_farplane()?;
         let distance = if assets.contains(&script) {
             literal_farplane(&String::from_utf8_lossy(&assets.read(&script)?))
         } else {
             None
         }
+        .or_else(|| worldspawn_farplane(&worldspawn))
         .unwrap_or(Vec4::ZERO);
         let mut volumes = Vec::new();
         for fog in &map.fogs {
@@ -74,6 +81,7 @@ impl Atmosphere {
             distance,
             volumes,
             liquid: Vec4::ZERO,
+            far_cull: worldspawn.cull.unwrap_or(true),
         })
     }
     pub fn apply(&self, material: &Material, camera: Vec3) {
@@ -100,6 +108,13 @@ impl Atmosphere {
             Color::from_hex(0x202633)
         }
     }
+}
+/// The worldspawn `farplane` and `farplane_color` keys (DR-15): centipede1 2500 and utemple 1500.
+/// A colour without a distance (hedge2, hedge3) draws no fog, as retail does at distance 0. A
+/// distance without a colour takes the `r_farplane_color` default, mid grey.
+pub fn worldspawn_farplane(far: &crate::bsp::FarPlane) -> Option<Vec4> {
+    let distance = far.distance.filter(|d| *d > 0.)?;
+    Some(far.color.unwrap_or(Vec3::splat(0.5)).extend(distance))
 }
 /// Read only an unambiguous literal declaration. Conditional/changing settings need the future VM.
 pub fn literal_farplane(text: &str) -> Option<Vec4> {
@@ -158,7 +173,8 @@ pub fn fragment(source: &str) -> String {
 /// precision qualifiers and order for every live factor and mix.
 #[cfg(feature = "vita_renderer")]
 pub(crate) fn opaque_fog(source: &str, volume_slots: usize) -> String {
-    let mut block = FOG.replace(" vec3 neutral=additive>2.5?vec3(0.5):vec3(1.0);\n", "")
+    let mut block = FOG.replace(" if(additive<-0.5)return rgb;\n", "")
+        .replace(" vec3 neutral=additive>2.5?vec3(0.5):vec3(1.0);\n", "")
         .replace("vec3 fogged(vec3 rgb,float additive)", "vec3 fogged(vec3 rgb)")
         .replace("additive>1.5?neutral:", "")
         .replace(".rgb*(1.0-additive)", ".rgb");
@@ -196,10 +212,10 @@ pub(crate) fn vertex_fog(source: &str) -> String {
     let block = format!(r#"precision mediump float;
 varying mediump vec4 FogFactors;
 {helpers}
-vec4 fogFactors(){{
+vec4 fogFactors(float planar){{
  float dist=length(worldPosition-FogEye);
  vec4 factors=vec4(0.0);
- if(DistanceFog.w>0.0)factors.x=clamp((dist-DistanceFog.w*0.35)/(DistanceFog.w*0.65),0.0,1.0);
+ if(DistanceFog.w>0.0)factors.x=clamp(planar/DistanceFog.w,0.0,1.0);
  if(FogA.w>0.0)factors.y=clamp(fogLength(FogAMin,FogAMax)/FogA.w,0.0,1.0);
  if(FogB.w>0.0)factors.z=clamp(fogLength(FogBMin,FogBMax)/FogB.w,0.0,1.0);
  if(LiquidFog.w>0.0)factors.w=clamp(0.12+dist/LiquidFog.w,0.0,0.96);
@@ -207,8 +223,12 @@ vec4 fogFactors(){{
 }}
 precision highp float;
 void main(){{"#);
+    // The clip-space w of the vertex is its planar eye depth. Recompute it rather than read
+    // gl_Position back.
+    const POSITION: &str = " gl_Position=Mvp*vec4(p,1.0);";
+    assert_eq!(source.matches(POSITION).count(), 1, "vertex fog needs the world vertex position");
     source.replace("void main(){", &block)
-        .replace(" worldPosition=world.xyz;", " worldPosition=world.xyz;\n FogFactors=fogFactors();")
+        .replace(POSITION, &format!("{POSITION}\n FogFactors=fogFactors((Mvp*vec4(p,1.0)).w);"))
 }
 
 #[cfg(feature = "vita_renderer")]
@@ -242,11 +262,16 @@ float fogLength(vec3 lo,vec3 hi){
  return max(0.0,b-a)*length(d)*valid;
 }
 vec3 fogged(vec3 rgb,float additive){
+ // A negative mode is a stage retail leaves unfogged: the multiplicative
+ // first stage of a blended shader.
+ if(additive<-0.5)return rgb;
  // Multiplicative layers fade toward their blend's neutral value, never a
  // second layer of coloured fog. Additive light fades toward black.
  vec3 neutral=additive>2.5?vec3(0.5):vec3(1.0);
  float dist=length(worldPosition-FogEye);
- if(DistanceFog.w>0.0){float a=clamp((dist-DistanceFog.w*0.35)/(DistanceFog.w*0.65),0.0,1.0);rgb=mix(rgb,additive>1.5?neutral:DistanceFog.rgb*(1.0-additive),a);}
+ // Far-plane fog is linear in planar eye depth from 0 (DR-14). Under a
+ // perspective projection gl_FragCoord.w is 1/w, and w is that depth.
+ if(DistanceFog.w>0.0){float a=clamp(1.0/(gl_FragCoord.w*DistanceFog.w),0.0,1.0);rgb=mix(rgb,additive>1.5?neutral:DistanceFog.rgb*(1.0-additive),a);}
  if(FogA.w>0.0)rgb=mix(rgb,additive>1.5?neutral:FogA.rgb*(1.0-additive),clamp(fogLength(FogAMin,FogAMax)/FogA.w,0.0,1.0));
  if(FogB.w>0.0)rgb=mix(rgb,additive>1.5?neutral:FogB.rgb*(1.0-additive),clamp(fogLength(FogBMin,FogBMax)/FogB.w,0.0,1.0));
  if(LiquidFog.w>0.0)rgb=mix(rgb,additive>1.5?neutral:LiquidFog.rgb*(1.0-additive),clamp(0.12+dist/LiquidFog.w,0.0,0.96));
@@ -266,5 +291,90 @@ mod tests {
         );
         assert!(literal_farplane("setfarplane('0 0 0', 3);\nsetfarplane('0 0 0', 4);").is_none());
         assert!(literal_farplane("setfarplane( color, distance );").is_none());
+    }
+    #[test]
+    fn worldspawn_far_plane_needs_a_distance_and_defaults_to_grey() {
+        use crate::bsp::FarPlane;
+        let colour = vec3(0., 0.082353, 0.168627);
+        assert_eq!(worldspawn_farplane(&FarPlane { distance: Some(2500.), color: Some(colour), cull: None }),
+            Some(colour.extend(2500.)));
+        assert_eq!(worldspawn_farplane(&FarPlane { distance: None, color: Some(Vec3::splat(0.2)), cull: None }), None);
+        assert_eq!(worldspawn_farplane(&FarPlane { distance: Some(0.), color: Some(colour), cull: None }), None);
+        assert_eq!(worldspawn_farplane(&FarPlane { distance: Some(1500.), color: None, cull: Some(false) }),
+            Some(vec4(0.5, 0.5, 0.5, 1500.)));
+    }
+    #[test]
+    fn far_plane_fog_is_linear_in_planar_depth_from_zero() {
+        // DR-14: retail never writes GL_FOG_START, and G0.1 measured planar eye depth.
+        assert!(FOG.contains("clamp(1.0/(gl_FragCoord.w*DistanceFog.w),0.0,1.0)"));
+        assert!(!FOG.contains("0.35") && !FOG.contains("0.65"));
+        // The opaque specialization has no fog mode, so it drops the unfogged-stage exit.
+        #[cfg(feature = "vita_renderer")]
+        {
+            let vertex = vertex_fog("varying highp vec3 worldPosition;\nvoid main(){\n vec3 p=position;\n worldPosition=world.xyz;\n gl_Position=Mvp*vec4(p,1.0);\n}");
+            assert!(vertex.contains("factors.x=clamp(planar/DistanceFog.w,0.0,1.0);"));
+            assert!(vertex.contains(" gl_Position=Mvp*vec4(p,1.0);\n FogFactors=fogFactors((Mvp*vec4(p,1.0)).w);"));
+            for slots in 0..=2 {
+                let opaque = opaque_fog("// FOG\nvoid main(){gl_FragColor=vec4(fogged(rgb,Alpha.z),1.0);}", slots);
+                assert!(!opaque.contains("additive"), "{opaque}");
+                assert!(opaque.contains("clamp(1.0/(gl_FragCoord.w*DistanceFog.w),0.0,1.0)"));
+            }
+        }
+    }
+}
+
+/// The player screen blend is separate from view-space distance fog.
+#[derive(Clone, Copy)]
+pub(crate) struct LiquidScreenColors {
+    water: Vec4,
+    lava: Vec4,
+}
+impl Default for LiquidScreenColors {
+    fn default() -> Self {
+        // Player blend globals initialized at fgame 0x10101cfe–0x10101d45.
+        Self { water: vec4(0., 0., 1., 0.1), lava: vec4(1., 0.3, 0.3, 0.6) }
+    }
+}
+impl LiquidScreenColors {
+    pub(crate) fn from_worldspawn(entities: &[BTreeMap<String, String>]) -> Self {
+        let mut out = Self::default();
+        let Some(world) = entities.first() else { return out; };
+        for (color, alpha, blend) in [
+            ("watercolor", "wateralpha", &mut out.water),
+            ("lavacolor", "lavaalpha", &mut out.lava),
+        ] {
+            let rgb = world.get(color).and_then(|s| crate::interaction::vector(s))
+                .filter(|rgb| rgb.is_finite()).map(|rgb| rgb.clamp(Vec3::ZERO, Vec3::ONE))
+                .unwrap_or(blend.truncate());
+            let alpha = world.get(alpha).and_then(|s| s.parse::<f32>().ok())
+                .filter(|a| a.is_finite()).map_or(blend.w, |a| a.clamp(0., 1.));
+            *blend = rgb.extend(alpha);
+        }
+        out
+    }
+
+    pub(crate) fn for_contents(self, contents: i32) -> Vec4 {
+        // The player-eye point query rejects solid, then gives lava precedence
+        // over water. Slime has no associated fullscreen blend here.
+        if contents & 1 != 0 { Vec4::ZERO }
+        else if contents & 8 != 0 { self.lava }
+        else if contents & 32 != 0 { self.water }
+        else { Vec4::ZERO }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn liquid_screen_blend_has_independent_rgba_and_rejects_dry_or_slime() {
+    let entities = [BTreeMap::from([
+        ("watercolor".into(), "0.2 0.5 0.7".into()),
+        ("wateralpha".into(), "0.25".into()),
+        ("lavaalpha".into(), "NaN".into()),
+    ])];
+    let colors = LiquidScreenColors::from_worldspawn(&entities);
+    assert_eq!(colors.for_contents(0x20), vec4(0.2, 0.5, 0.7, 0.25));
+    assert_eq!(colors.for_contents(0x20 | 8), vec4(1., 0.3, 0.3, 0.6));
+    for contents in [0, 0x20 | 1, 0x10] {
+        assert_eq!(colors.for_contents(contents), Vec4::ZERO);
     }
 }

@@ -123,7 +123,10 @@ pub(super) fn outside_skin_bounds(cull: bool, bounds: &[(Vec3, Vec3)],
 }
 
 /// Rebuild normals before any later shell, environment UV or dot-alpha layer.
-fn shade_arrays(vertices: &mut [Vertex], indices: &[u16], flat: bool, fullbright: bool, alpha: f32) {
+/// `light` is the actor's retail sphere-light cube sample (DR-08); the flat lean
+/// path keeps its own fixed value and never samples.
+fn shade_arrays(vertices: &mut [Vertex], indices: &[u16], flat: bool, fullbright: bool, alpha: f32,
+    light: crate::lighting::CubeLight) {
     if flat {
         let light = if fullbright { 255 } else { 217 };
         for v in &mut *vertices {
@@ -133,7 +136,7 @@ fn shade_arrays(vertices: &mut [Vertex], indices: &[u16], flat: bool, fullbright
         return;
     }
     normals(vertices, indices);
-    colors(vertices, fullbright, alpha);
+    colors(vertices, fullbright, alpha, light);
 }
 fn normals(vertices: &mut [Vertex], indices: &[u16]) {
     for tri in indices.chunks_exact(3) {
@@ -143,14 +146,16 @@ fn normals(vertices: &mut [Vertex], indices: &[u16]) {
         for i in [a, b, c] { vertices[i].normal += n.extend(0.); }
     }
 }
-fn colors(vertices: &mut [Vertex], fullbright: bool, alpha: f32) {
+/// Retail per-vertex colour on the `betterlighting` path: the cube sample's face
+/// for each axis, weighted by `|normal[axis]|` (`0x4a5400`), plus the kept dynamic
+/// lights per vertex when the sample has any (`0x4a4fb0`). Fullbright draws the
+/// identity byte, as the flagged path does.
+fn colors(vertices: &mut [Vertex], fullbright: bool, alpha: f32, light: crate::lighting::CubeLight) {
+    let dynamic = light.has_dlights();
     for v in &mut *vertices {
         let n = v.normal.truncate().normalize_or_zero();
-        let light = if fullbright { 1. } else {
-            0.65 + 0.35 * n.dot(vec3(0.3, -0.5, 1.).normalize()).max(0.)
-        };
-        v.color = [(light * 255.) as u8, (light * 255.) as u8,
-            (light * 255.) as u8, (alpha.clamp(0., 1.) * 255.) as u8];
+        let rgb = if fullbright { [255; 3] } else if dynamic { light.shade_vertex(v.position, n) } else { light.shade(n) };
+        v.color = [rgb[0], rgb[1], rgb[2], (alpha.clamp(0., 1.) * 255.) as u8];
     }
 }
 
@@ -162,6 +167,7 @@ pub(super) struct Job<'a> {
 pub(super) struct Params<'a> {
     pub pose: &'a [Transform], pub scales: &'a [f32], pub palette: &'a [(Mat3, Vec3)],
     pub transform: Transform, pub scale: f32, pub flat: bool, pub fullbright: bool, pub alpha: f32,
+    pub light: crate::lighting::CubeLight,
 }
 pub(super) fn positions(job: &mut Job<'_>, p: Params<'_>) {
     for (src, dst) in job.input.iter().zip(&mut *job.vertices) {
@@ -176,16 +182,17 @@ pub(super) fn positions(job: &mut Job<'_>, p: Params<'_>) {
 pub(super) fn kernel(job: &mut Job<'_>, p: Params<'_>) {
     let timing=timing::start();
     positions(job, p);
-    shade_arrays(job.vertices, job.indices, p.flat, p.fullbright, p.alpha);
+    shade_arrays(job.vertices, job.indices, p.flat, p.fullbright, p.alpha, p.light);
     timing::skin(timing,timing::current(),p.pose.len(),job.vertices.len(),false);
 }
-pub(super) fn shade(mesh: &mut Mesh, flat: bool, fullbright: bool, alpha: f32) {
+pub(super) fn shade(mesh: &mut Mesh, flat: bool, fullbright: bool, alpha: f32,
+    light: crate::lighting::CubeLight) {
     let mesh = &mut **mesh;
-    if flat { shade_arrays(&mut mesh.vertices, &mesh.indices, flat, fullbright, alpha); return; }
+    if flat { shade_arrays(&mut mesh.vertices, &mesh.indices, flat, fullbright, alpha, light); return; }
     let timer = crate::frame_profile::characters_span("characters_skinning_normals");
     normals(&mut mesh.vertices, &mesh.indices); drop(timer);
     let timer = crate::frame_profile::characters_span("characters_skinning_shading");
-    colors(&mut mesh.vertices, fullbright, alpha); drop(timer);
+    colors(&mut mesh.vertices, fullbright, alpha, light); drop(timer);
 }
 // A persistent thread borrows only plain CPU arrays. Stack closure lives until wait.
 thread_local! { static WORKERS: std::cell::RefCell<Vec<crate::skin_worker::Worker>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -369,6 +376,7 @@ impl FixedBatch {
             flat: self.flat,
             fullbright: self.fullbright,
             alpha: self.alpha,
+            light: crate::lighting::CubeLight::IDENTITY,
         };
         for surface in &mut self.surfaces {
             kernel(
@@ -568,7 +576,7 @@ pub(crate) fn workers_check(assets: &mut crate::assets::Assets) -> anyhow::Resul
             let pal=if palette_on {palette(&pose,&scales)} else {vec![]};
             let params=Params {pose:&pose,scales:&scales,palette:&pal,
                 transform:Transform {rotation:Quat::from_rotation_z(0.731),translation:vec3(100.,-200.,30.)},
-                scale:-0.75,flat,fullbright,alpha:0.731};
+                scale:-0.75,flat,fullbright,alpha:0.731,light:crate::lighting::CubeLight::IDENTITY};
             let initial=skeleton.surfaces.iter().map(|s|s.vertices.iter().map(|v|Vertex {
                 position:Vec3::ZERO,uv:v.uv,color:[0;4],normal:Vec4::ZERO }).collect::<Vec<_>>()).collect::<Vec<_>>();
             let mut reference=initial.clone();
@@ -674,7 +682,7 @@ mod tests {
             weights:vec![Weight {bone:0,amount:1.,offset}]});
         let mut vertices=input.iter().map(|v|Vertex {position:Vec3::ZERO,uv:v.uv,normal:Vec4::ZERO,color:[0;4]}).collect::<Vec<_>>();
         let jobs=[Some(Job {input:&input,vertices:&mut vertices,indices:&[0,1,2]})];
-        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:0.7};
+        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:false,fullbright:false,alpha:0.7,light:crate::lighting::CubeLight::IDENTITY};
         let mut batch=Box::new(FixedBatch::capture(&jobs,p));
         let mut worker=crate::skin_worker::Worker::measured(0,false);
         let capacities=(batch.surfaces.as_ptr(),batch.surfaces[0].output.as_ptr(),batch.pose.as_ptr());
@@ -699,7 +707,7 @@ mod tests {
         let input=[SkinVertex {uv:Vec2::ZERO,weights:vec![Weight {bone:0,amount:1.,offset:Vec3::X}]}];
         let mut vertices=[Vertex {position:Vec3::ZERO,uv:Vec2::ZERO,normal:Vec4::ZERO,color:[0;4]}];
         let jobs=[Some(Job {input:&input,vertices:&mut vertices,indices:&[]})];
-        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:true,fullbright:false,alpha:1.};
+        let p=Params {pose:&pose,scales:&[],palette:&[],transform:pose[0],scale:1.,flat:true,fullbright:false,alpha:1.,light:crate::lighting::CubeLight::IDENTITY};
         let mut b=Bench::new(false); b.batch=Some(Box::new(std::cell::UnsafeCell::new(FixedBatch::capture(&jobs,p))));
         for frame in 1..=5 {b.begin(); assert!(b.pending); b.end(); assert!(!b.pending); assert_eq!(b.frame,frame);
             assert_eq!(b.main.malloc_calls,0); assert_eq!(b.idle.malloc_calls,0);
@@ -737,11 +745,12 @@ mod tests {
                 }
             }
             for v in dst {
-                let light = if p.fullbright {1.} else if p.flat {217. / 255.} else {
-                    0.65+0.35*v.normal.truncate().normalize_or_zero().dot(vec3(0.3,-0.5,1.).normalize()).max(0.)
-                };
-                let color = if p.flat && !p.fullbright {217} else {(light*255.) as u8};
-                v.color=[color,color,color,(p.alpha.clamp(0.,1.)*255.) as u8];
+                // The same retail rule `shade_arrays` applies: fullbright keeps the
+                // identity byte, the flat lean value stays fixed, everything else
+                // shades through the actor's cube sample.
+                let rgb = if p.fullbright {[255;3]} else if p.flat {[217;3]}
+                    else {p.light.shade_vertex(v.position,v.normal.truncate().normalize_or_zero())};
+                v.color=[rgb[0],rgb[1],rgb[2],(p.alpha.clamp(0.,1.)*255.) as u8];
             }
         }
         let indices=[0,1,2,0,2,3];
@@ -756,7 +765,7 @@ mod tests {
                 let pal=if palette_on {palette(&pose,&scales)} else {vec![]};
                 let params=Params {pose:&pose,scales:&scales,palette:&pal,
                     transform:Transform {rotation:Quat::from_rotation_y(0.73)*0.99,translation:vec3(1e3,-200.,30.)},
-                    scale:if frame%2==0 {-0.75} else {1.5},flat,fullbright,alpha:frame as f32/12.};
+                    scale:if frame%2==0 {-0.75} else {1.5},flat,fullbright,alpha:frame as f32/12.,light:crate::lighting::CubeLight::IDENTITY};
                 let initial=input.iter().map(|v|Vertex {position:Vec3::ZERO,uv:v.uv,normal:Vec4::ONE,color:[11;4]}).collect::<Vec<_>>();
                 let mut expected=initial.clone(); reference(&input,&mut expected,&indices,params);
                 for count in [1,2,5] { for workers in [0,1,2] {
@@ -838,14 +847,14 @@ mod tests {
             indices: vec![0, 1, 2], texture: None,
         });
         let mut reference = mesh();
-        shade(&mut reference, false, false, 0.7);
+        shade(&mut reference, false, false, 0.7, crate::lighting::CubeLight::IDENTITY);
         let mut lean = mesh();
-        shade(&mut lean, true, false, 0.7);
+        shade(&mut lean, true, false, 0.7, crate::lighting::CubeLight::IDENTITY);
         assert!(lean.vertices.iter().all(|v| v.normal == Vec4::ZERO));
         let _overlay = CullGuard::preserve(true);
         let mut protected = mesh();
         let (_, flat) = visual_options(true, true, &[]);
-        shade(&mut protected, flat, false, 0.7);
+        shade(&mut protected, flat, false, 0.7, crate::lighting::CubeLight::IDENTITY);
         for (expected, actual) in reference.vertices.iter().zip(&protected.vertices) {
             assert_eq!(actual.normal, expected.normal);
             assert_eq!(actual.color, expected.color);

@@ -24,6 +24,181 @@ use std::{
     pin::Pin,
 };
 
+/// A typed map owner can post work against simulation time and suspend a
+/// continuation on a particular move, not on whichever receiver ends first.
+/// Only the owner commits motion and supplies completion after publication.
+pub(crate) mod timeline {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct Token {
+        owner: u16,
+        sequence: u32,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Pending<E> {
+        order: u32,
+        ready: Option<u64>,
+        waiting: Option<Token>,
+        event: E,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct Timeline<E> {
+        owner: u16,
+        sequence: u32,
+        pending: Vec<Pending<E>>,
+    }
+
+    impl<E> Timeline<E> {
+        pub(crate) fn new(owner: u16) -> Self {
+            Self { owner, sequence: 0, pending: Vec::new() }
+        }
+
+        pub(crate) fn token(&mut self) -> Token {
+            self.sequence = self.sequence.checked_add(1).expect("script sequence exhausted");
+            Token { owner: self.owner, sequence: self.sequence }
+        }
+
+        pub(crate) fn post(&mut self, time: u64, event: E) {
+            let order = self.token().sequence;
+            self.pending.push(Pending { order, ready: Some(time), waiting: None, event });
+        }
+
+        pub(crate) fn wait_for(&mut self, token: Token, event: E) {
+            assert_eq!(token.owner, self.owner);
+            let order = self.token().sequence;
+            self.pending.push(Pending { order, ready: None, waiting: Some(token), event });
+        }
+
+        pub(crate) fn complete(&mut self, token: Token, time: u64) {
+            for event in &mut self.pending {
+                if event.waiting == Some(token) {
+                    event.waiting = None;
+                    event.ready = Some(time);
+                }
+            }
+        }
+
+        pub(crate) fn cancel(&mut self, token: Token) {
+            self.pending.retain(|e| e.waiting != Some(token));
+        }
+
+        pub(crate) fn pop_ready(&mut self, time: u64) -> Option<E> {
+            let (index, _) = self.pending.iter().enumerate()
+                .filter_map(|(i, e)| Some((i, (e.ready?, e.order))))
+                .filter(|(_, key)| key.0 <= time)
+                .min_by_key(|(_, key)| *key)?;
+            Some(self.pending.remove(index).event)
+        }
+
+        pub(crate) fn validate(&self, owner: u16, max_pending: usize) -> anyhow::Result<()> {
+            let mut last = 0;
+            anyhow::ensure!(owner == self.owner && self.pending.len() <= max_pending,
+                "Invalid script timeline owner or queue size");
+            for item in &self.pending {
+                anyhow::ensure!(
+                    item.order > last && item.order <= self.sequence
+                        && item.ready.is_some() != item.waiting.is_some()
+                        && item.waiting.is_none_or(|t| t.owner == owner && t.sequence < item.order),
+                    "Invalid script timeline event"
+                );
+                last = item.order;
+            }
+            Ok(())
+        }
+    }
+
+    /// A script may wait a fixed time, then waitfor a particular moving brush.
+    /// Completion is acknowledged only after the pusher commits its trial pose.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct MoveWait {
+        events: Timeline<bool>,
+        token: Token,
+        due: bool,
+        done: bool,
+    }
+
+    impl MoveWait {
+        pub(crate) fn new(owner: u16, due: u64) -> Self {
+            let mut events = Timeline::new(owner);
+            let token = events.token();
+            events.post(due, false);
+            events.wait_for(token, true);
+            Self {
+                events,
+                token,
+                due: false,
+                done: false,
+            }
+        }
+
+        pub(crate) fn advance(&mut self, now: u64, committed: bool) -> bool {
+            if committed && !self.done {
+                self.events.complete(self.token, now);
+            }
+            while let Some(completion) = self.events.pop_ready(now) {
+                if completion {
+                    self.done = true;
+                } else {
+                    self.due = true;
+                }
+            }
+            self.due && self.done
+        }
+
+        pub(crate) fn validate(&self, owner: u16) -> anyhow::Result<()> {
+            self.events.validate(owner, 2)?;
+            anyhow::ensure!(
+                self.token.owner == owner
+                    && self.token.sequence > 0
+                    && self.token.sequence <= self.events.sequence
+                    && self.events.pending.iter().filter(|e| e.event).count()
+                        == usize::from(!self.done)
+                    && self.events.pending.iter().filter(|e| !e.event).count()
+                        == usize::from(!self.due)
+                    && self.events.pending.iter().all(|e| if e.event {
+                        e.waiting == Some(self.token)
+                    } else {
+                        e.ready.is_some()
+                    }),
+                "Invalid saved move waiter"
+            );
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn stable_due_order_move_acknowledgement_cancellation_and_restore() {
+        let mut a = Timeline::new(1);
+        let mut b = Timeline::<&str>::new(2);
+        let first = a.token();
+        let other_owner = b.token();
+        let cancelled = a.token();
+        a.wait_for(first, "camera");
+        a.wait_for(cancelled, "stale");
+        a.post(20, "door");
+        a.post(10, "start");
+        a.post(20, "solid");
+        a.complete(other_owner, 0);
+        a.cancel(cancelled);
+        assert!(a.pop_ready(9).is_none());
+        assert_eq!(a.pop_ready(10), Some("start"));
+        let saved = serde_json::to_string(&a).unwrap();
+        let mut a: Timeline<&str> = serde_json::from_str(&saved).unwrap();
+        a.validate(1, 3).unwrap();
+        assert_eq!(a.pop_ready(20), Some("door"));
+        assert_eq!(a.pop_ready(20), Some("solid"));
+        assert!(a.pop_ready(50).is_none());
+        a.complete(first, 50);
+        a.complete(first, 51);
+        assert_eq!(a.pop_ready(50), Some("camera"));
+        assert!(a.pop_ready(100).is_none());
+    }
+}
+
 pub mod reservations;
 pub mod state;
 #[cfg(test)]

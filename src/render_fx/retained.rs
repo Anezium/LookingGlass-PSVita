@@ -12,7 +12,6 @@ mod fill_cuts;
 mod add_program;
 mod actor_lean;
 pub(crate) mod gpu_gate;
-pub(super) use actor_lean::FogCache;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
 use state_cache::{vertices_equal, UploadPlan, UniformCache, SubmitCache};
@@ -143,6 +142,17 @@ fn meta() -> ShaderMeta {
     }
 }
 fn uniforms(p: &Pass, f: &Frame) -> [f32; UNIFORM_FLOATS] {
+    let mut output = frame_uniforms(p, f);
+    lighting_words(p, f.fullbright, &mut output);
+    output
+}
+/// `Fullbright` (34), `Lit` (35) and `FxModel` (47) for `p` (`render_fx::lighting_words`).
+fn lighting_words(p: &Pass, fullbright: bool, u: &mut [f32; UNIFORM_FLOATS]) {
+    let [fullbright, lit, fx_model] = super::lighting_words(p, fullbright);
+    u[34] = fullbright; u[35] = lit; u[47] = fx_model;
+}
+/// The payload with the frame's own `Fullbright`, `Lit = p.lit` and `FxModel = p.model`.
+fn frame_uniforms(p: &Pass, f: &Frame) -> [f32; UNIFORM_FLOATS] {
     let mut output = [0.; UNIFORM_FLOATS];
     let mut cursor = 0;
     let mut append = |values: &[f32]| {
@@ -205,9 +215,12 @@ pub(crate) const UNIFORM_FIELDS: &[(&str, usize)] = &[
 /// Material/appearance fields remain live per pass; the whole payload still uploads.
 fn prepared_uniforms(p: &Pass, templates: &mut [Option<[f32; UNIFORM_FLOATS]>; 4]) -> [f32; UNIFORM_FLOATS] {
     let key=usize::from(p.model)*2+usize::from(p.lit);
-    let mut u=*templates[key].get_or_insert_with(|| FRAME.with(|f|uniforms(p,&f.borrow())));
-    u[35]=f32::from(p.lit); u[36]=f32::from(p.clamp); u[37]=p.cutout; u[38]=p.cutout_reference;
-    u[39..43].copy_from_slice(&p.gain.to_array()); u[43]=p.fog; u[47]=f32::from(p.model);
+    // The template keeps the frame's `Fullbright`: only the per-pass words below change it.
+    let mut u=*templates[key].get_or_insert_with(|| FRAME.with(|f|frame_uniforms(p,&f.borrow())));
+    let fullbright=u[34]!=0.;
+    u[36]=f32::from(p.clamp); u[37]=p.cutout; u[38]=p.cutout_reference;
+    u[39..43].copy_from_slice(&p.gain.to_array()); u[43]=p.fog;
+    lighting_words(p,fullbright,&mut u);
     u[48..52].copy_from_slice(&[p.appearance.dissolve,f32::from(p.appearance.ghost),p.appearance.power,p.filter_fade]);
     u
 }
@@ -446,10 +459,13 @@ fn add_route(p: &Pass, programs: [bool; 2], fog_free: impl FnOnce() -> bool) -> 
     if !programs[0] || !add_program::lean_pass(p) { return None; }
     Some(if programs[1] && fog_free() { Route::AddFogFree } else { Route::AddLean })
 }
-fn route(p: &Pass, opaque: bool, specialized: bool) -> Route {
+/// `specialized` is the compiled lean program, if any. `FX_LITE_FRAGMENT` has no `Lit` term and
+/// multiplies by the vertex colour whenever `FxModel > 0.5`, so it cannot draw an `unlit_white`
+/// layer (`Lit = 1`, `FxModel = 1`); unlit exact keeps the full program's guard and can.
+fn route(p: &Pass, opaque: bool, specialized: Option<Specialized>) -> Route {
     if opaque {
         Route::CorpseOpaque
-    } else if specialized && lite_pass(p) {
+    } else if specialized.is_some_and(|s| s == Specialized::UnlitExact || !p.unlit_white) && lite_pass(p) {
         Route::Lite
     } else {
         Route::Full
@@ -497,6 +513,7 @@ pub(crate) struct Gpu {
     range_storage: Vec<std::ops::Range<usize>>,
     shared_storage: std::collections::HashMap<usize, usize>,
     alpha_storage: Vec<(f32, Source)>,
+    alpha_sort: Vec<(f32, Source, usize)>,
     opaque_storage: Vec<(f32, Source)>,
     recycle_storage: Vec<usize>,
     uniform_cache: UniformCache<UNIFORM_FLOATS>,
@@ -662,6 +679,7 @@ impl Gpu {
             preparation: Default::default(), packet_storage: Vec::new(),
             range_storage: Vec::new(), shared_storage: Default::default(),
             alpha_storage: Vec::new(), opaque_storage: Vec::new(), recycle_storage: Vec::new(),
+            alpha_sort: Vec::new(),
             uniform_cache: UniformCache::default(), submit_cache: SubmitCache::default(),
             field_uniforms: crate::render::uniform_fields::Cache::new(meta()),
             merge_cache: Default::default(),
@@ -884,7 +902,8 @@ impl Gpu {
         }
 
         let program = add_route(p, [self.fx_add[0].is_some(), self.fx_add[1].is_some()], || add_program::fog_free(p, u))
-            .unwrap_or_else(|| route(p, opaque, self.lite.is_some()));
+            .unwrap_or_else(|| route(p, opaque, self.lite.is_some()
+                .then(|| specialized_program(c.fx_lite, c.fx_unlit_exact)).flatten()));
         let lean = self.lean_routes(key);
         // Both admission guards below are pure in (p, u); the two facts they
         // share are evaluated at most once per draw, by whichever guard runs.
@@ -1226,11 +1245,20 @@ impl WorldContinuity {
         continuation
     }
 }
-fn order(mut list: Vec<(f32, Source)>, sort: bool) -> Vec<(f32, Source)> {
-    // Stable sort keeps authored world layer ties and actor group submission ties.
-    if sort {
-        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+fn order_with_scratch(list: &mut [(f32, Source)], scratch: &mut Vec<(f32, Source, usize)>, sort: bool) {
+    if !sort || list.len() < 2 { return; }
+    scratch.clear();
+    scratch.extend(list.iter().enumerate().map(|(i, &(depth, source))| (depth, source, i)));
+    // Include original ordinal as the tie-break. An unstable sort of this total order has
+    // the same output as the old stable sort, without allocating a temporary each frame.
+    scratch.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    for (dst, &(depth, source, _)) in list.iter_mut().zip(scratch.iter()) {
+        *dst = (depth, source);
     }
+}
+#[cfg(test)]
+fn order(mut list: Vec<(f32, Source)>, sort: bool) -> Vec<(f32, Source)> {
+    order_with_scratch(&mut list, &mut Vec::new(), sort);
     list
 }
 fn center(mesh: &Mesh) -> Vec3 {
@@ -1256,6 +1284,7 @@ fn same_packet(a: &Pass, b: &Pass) -> bool {
         && a.gain == b.gain
         && a.fog == b.fog
         && a.model == b.model
+        && a.unlit_white == b.unlit_white
         && a.appearance == b.appearance
         && a.filter_fade == b.filter_fade
 }
@@ -1291,7 +1320,7 @@ fn packet_key(p: &Pass) -> PacketKey {
             p.gain.z.to_bits(),
             p.gain.w.to_bits(),
             p.fog.to_bits(),
-            u32::from(p.model),
+            u32::from(p.model) | u32::from(p.unlit_white) << 1,
             p.appearance.dissolve.to_bits(),
             u32::from(p.appearance.ghost),
             p.appearance.power.to_bits(),
@@ -1317,12 +1346,14 @@ struct MergeCache {
     previous_signature: Vec<Signature>,
     steps: Vec<(usize, usize)>,
     kept: Vec<Source>,
-    destinations: Vec<(usize, Vec<usize>)>,
+    // Only the prefix named by destination_ids is live. Reuse each list by slot
+    // even when an alpha reorder or a newly born projectile changes its target.
+    destinations: Vec<Vec<usize>>,
     versions: BTreeMap<usize, Vec<super::prepared::Version>>,
     // A local certificate is valid only for this exact recycled output, even
     // when a target crosses between transparent and opaque merge banks.
     outputs: BTreeMap<usize, super::prepared::Version>,
-    version_scratch: BTreeMap<usize, Vec<super::prepared::Version>>,
+    version_scratch: Vec<super::prepared::Version>,
     destination_ids: Vec<usize>,
     candidates: Vec<(usize, usize, usize, PacketKey, bool)>,
     packing: Vec<PackSource>,
@@ -1477,18 +1508,27 @@ fn merge_cached_options<'a>(
         }
         cache.candidates = candidates;
         cache.previous_signature.clone_from(&signature);
-        cache.destinations.clear();
+        cache.destination_ids.clear();
         for &(target, source) in &cache.steps {
-            if let Some((_, sources)) = cache.destinations.iter_mut().find(|(t,_)| { crate::sim_maps::count("fx_merge_destination_comparisons", 1); *t == target }) { sources.push(source); }
-            else { cache.destinations.push((target, vec![source])); }
+            if let Some(slot) = cache.destination_ids.iter().position(|&id| {
+                crate::sim_maps::count("fx_merge_destination_comparisons", 1);
+                id == target
+            }) {
+                cache.destinations[slot].push(source);
+            } else {
+                let slot = cache.destination_ids.len();
+                cache.destination_ids.push(target);
+                if slot == cache.destinations.len() { cache.destinations.push(Vec::new()); }
+                let sources = &mut cache.destinations[slot];
+                sources.clear();
+                sources.push(source);
+            }
         }
         if !local_reuse { cache.versions.clear(); cache.outputs.clear(); }
         else {
-            cache.versions.retain(|id,_| cache.destinations.iter().any(|(target,_)| target == id));
-            cache.outputs.retain(|id,_| cache.destinations.iter().any(|(target,_)| target == id));
+            cache.versions.retain(|id,_| cache.destination_ids.contains(id));
+            cache.outputs.retain(|id,_| cache.destination_ids.contains(id));
         }
-        cache.destination_ids.clear();
-        cache.destination_ids.extend(cache.destinations.iter().map(|(id,_)| *id));
     }
     cache.signature = signature;
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1498,11 +1538,11 @@ fn merge_cached_options<'a>(
     crate::phase_census::path_count(crate::phase_census::Counter::MergeDestinations, cache.destinations.len() as u64);
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
     let _copy_span = crate::frame_profile::span("fx_merge_copy");
-    for (target, sources) in &cache.destinations {
-        let target = *target;
-        let mut version_storage = std::mem::take(cache.version_scratch.entry(target).or_default());
+    let mut version_storage = std::mem::take(&mut cache.version_scratch);
+    let versioned = crate::render::vita_renderer::config().fx_prepare_cache;
+    for (&target, sources) in cache.destination_ids.iter().zip(&cache.destinations) {
         version_storage.clear();
-        let certified = crate::render::vita_renderer::config().fx_prepare_cache &&
+        let certified = versioned &&
             std::iter::once(target).chain(sources.iter().copied()).all(|id| {
                 if let Some(g) = &groups[id].passes[0].geometry { version_storage.push(g.version); true } else { false }
             });
@@ -1534,7 +1574,6 @@ fn merge_cached_options<'a>(
                 }
                 count("vita_fx_unchanged_merged_groups", 1);
                 crate::phase_census::path_count(crate::phase_census::Counter::MergeUnchanged, 1);
-                cache.version_scratch.insert(target, version_storage);
                 continue;
             }
         }
@@ -1634,8 +1673,14 @@ fn merge_cached_options<'a>(
         }
         }
         if certified {
-            let previous = cache.versions.insert(target, version_storage).unwrap_or_default();
-            cache.version_scratch.insert(target, previous);
+            let previous = cache.versions.entry(target).or_default();
+            // The keyed certificate owns the exact versions. Keep scratch storage at
+            // the maximum warmed width even when a different target is encountered.
+            if previous.capacity() >= version_storage.capacity() {
+                std::mem::swap(previous, &mut version_storage);
+            } else {
+                previous.clone_from(&version_storage);
+            }
             let texture = groups[target].passes[0].mesh.texture.clone();
             let surface = groups[target].passes[0].mesh.surface.clone();
             let upload_identity = groups[target].passes[0].mesh.upload_identity;
@@ -1643,8 +1688,9 @@ fn merge_cached_options<'a>(
             let geometry = super::prepared::Geometry::merged(mesh, if certified_hit {old_version} else {None}, same_topology);
             if local_reuse { cache.outputs.insert(target, geometry.version); }
             groups[target].passes[0].geometry = Some(std::rc::Rc::new(geometry));
-        } else { cache.version_scratch.insert(target, version_storage); cache.outputs.remove(&target); }
+        } else { cache.outputs.remove(&target); }
     }
+    cache.version_scratch = version_storage;
     count("vita_fx_merged_meshes", cache.steps.len() as u64);
     list.clear();
     list.extend(cache.kept.iter().map(|&s| (0., s)));
@@ -1831,7 +1877,8 @@ pub(crate) fn finish_world(
         debug_assert_eq!(next_puff, puffs.len());
         drop(list_time);
         let _sort_time = crate::sim_maps::timer("r26_joint_sort_ns");
-        order(list, crate::render::vita_renderer::config().sort_alpha)
+        order_with_scratch(&mut list, &mut gpu.alpha_sort, crate::render::vita_renderer::config().sort_alpha);
+        list
     };
     let merge_leaf=crate::phase_census::span(crate::phase_census::Region::FinishMergePack);
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -2129,6 +2176,9 @@ pub(crate) fn finish_world(
         }
     }
     gpu.merge_meshes[gpu.ring_phase].retain(|id, _| recycled.contains(id));
+    if c.actor_deferred_layers {
+        super::actor_publication::recycle_deferred(&mut groups, super::actor_max_layers(c));
+    }
     if c.actor_layer_reuse || c.actor_single_prepare {
         for group in &mut groups {super::actor_cache::recycle(&mut group.passes);}
     }
@@ -2364,6 +2414,32 @@ mod tests {
         }
     }
     #[test]
+    fn joint_alpha_sort_matches_stable_bits_without_warm_allocations() {
+        let mut scratch = Vec::new();
+        let mut list = Vec::with_capacity(600);
+        let mut reference = Vec::with_capacity(600);
+        let depths = [3., -0., 0., f32::from_bits(0x7fc00003), -1., f32::NEG_INFINITY, 3.];
+        let fill = |out: &mut Vec<_>, phase| {
+            out.clear();
+            out.extend((0..600).map(|i| (depths[(i + phase) % depths.len()], match i % 3 {
+                0 => Source::World(i), 1 => Source::Actor(i), _ => Source::Puff(i),
+            })));
+        };
+        fill(&mut list, 0);
+        order_with_scratch(&mut list, &mut scratch, true);
+        let stats = crate::kernel_alloc::Scope::begin();
+        for phase in 0..15 {
+            fill(&mut list, phase);
+            reference.clone_from(&list);
+            order_with_scratch(&mut list, &mut scratch, true);
+            // Reference sort is checked outside the allocation scope below.
+        }
+        assert_eq!(stats.finish(), 0);
+        reference.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert!(list.iter().zip(&reference).all(|(a, b)| a.0.to_bits() == b.0.to_bits() && a.1 == b.1));
+    }
+
+    #[test]
     fn versioned_merge_matches_uncached_output_on_reorder_topology_and_vertex_changes() {
         let mut cache=MergeCache::default(); let mut pool=BTreeMap::new();
         let mut publications=(0..3).map(|_|super::super::prepared::Cache::default()).collect::<Vec<_>>();
@@ -2594,7 +2670,9 @@ mod tests {
             (30., Source::Actor(0)),
             (10., Source::Actor(1)),
         ];
-        let sorted = order(input.clone(), true);
+        let mut scratch = Vec::new();
+        let mut sorted = input.clone();
+        order_with_scratch(&mut sorted, &mut scratch, true);
         assert_eq!(
             sorted.iter().map(|p| p.1).collect::<Vec<_>>(),
             vec![
@@ -2604,7 +2682,9 @@ mod tests {
                 Source::Actor(1)
             ]
         );
-        assert_eq!(order(input.clone(), false), input);
+        let mut unsorted = input.clone();
+        order_with_scratch(&mut unsorted, &mut scratch, false);
+        assert_eq!(unsorted, input);
     }
     #[test]
     fn actor_ranges_reject_truncated_and_out_of_bounds_indices() {
@@ -2644,7 +2724,7 @@ mod tests {
                 fog: 0.,
                 model: true,
                 appearance: Default::default(),
-                filter_fade: 0.,
+                filter_fade: 0., unlit_white: false,
             }],
         }
     }
@@ -2818,8 +2898,8 @@ mod tests {
             }
         });
         crate::lighting::fixture_lights(vec![
-            crate::lighting::Light { position: vec3(1., 2., 3.), color: vec3(0.6, 0.7, 0.8), radius: 9., only_models: false, flare: false },
-            crate::lighting::Light { position: vec3(-4., 5., 6.), color: vec3(0.1, 0.2, 0.3), radius: 7., only_models: true, flare: false },
+            crate::lighting::Light { position: vec3(1., 2., 3.), color: vec3(0.6, 0.7, 0.8), radius: 9., only_models: false, flare: false, additive: false },
+            crate::lighting::Light { position: vec3(-4., 5., 6.), color: vec3(0.1, 0.2, 0.3), radius: 7., only_models: true, flare: false, additive: false },
         ]);
     }
     fn clear_lights() {
@@ -2859,6 +2939,91 @@ mod tests {
         assert_eq!(Specialized::UnlitExact.fragment(), exact);
         assert_ne!(Specialized::Lite.fragment(), exact);
     }
+    /// D39 jlair2: the actor programs keep the rc5 vertex colour guard. An `unlit_white` layer
+    /// is expressed in its payload words, not by a third `FxModel` comparison in every program.
+    #[test]
+    fn unlit_model_layers_keep_the_rc5_programs() {
+        let full = crate::render::FRAGMENT;
+        assert_eq!(full.matches("rgb*=color.rgb;").count(), 1);
+        assert!(full.contains(" if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;\n"));
+        assert!(full.contains(" vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;\n"));
+        let lite = crate::render::FX_LITE_FRAGMENT;
+        assert_eq!(lite.matches("rgb*=color.rgb;").count(), 1);
+        assert!(lite.contains(" if(FxModel>0.5)rgb*=color.rgb;\n"));
+        let lean = actor_lean::sources();
+        for source in [full.to_owned(), lite.to_owned(), unlit_exact_fragment(), lean[0].clone(), lean[1].clone(),
+            actor_lean::lit_source(false), actor_lean::fog_free_source(false)] {
+            assert!(!source.contains("FxModel<1.5"), "{source}");
+        }
+        let mut p = effect_pass(false, true);
+        let words = |p: &Pass, fullbright| super::super::lighting_words(p, fullbright);
+        assert_eq!(words(&p, false), [0., 0., 1.]);
+        assert_eq!(words(&p, true), [1., 0., 1.]);
+        p.unlit_white = true;
+        // `Lit*(1.0-Fullbright)` is exactly zero and `Lit<0.5` fails: no light, no colour product.
+        for fullbright in [false, true] {
+            let [f, l, m] = words(&p, fullbright);
+            assert_eq!((l * (1. - f)).to_bits(), 0f32.to_bits());
+            assert!(m > 0.5 && !(l < 0.5) && m < 1.5);
+        }
+        // `FX_LITE` multiplies whenever `FxModel > 0.5`: the layer keeps unlit exact or the full program.
+        assert!(lite_pass(&p));
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite);
+        assert_eq!(route(&p, false, Some(Specialized::Lite)), Route::Full);
+        p.unlit_white = false;
+        assert_eq!(route(&p, false, Some(Specialized::Lite)), Route::Lite);
+        p.model = false;
+        p.unlit_white = true;
+        assert_eq!(words(&p, false), [0., 0., 0.], "a world pass never reads the unlit words");
+        // The payload: the per-pass words replace the template's without leaking into it.
+        let mut templates = [None; 4];
+        let mut glow = effect_pass(false, true);
+        glow.effect = false;
+        glow.unlit_white = true;
+        let mut plain = effect_pass(false, true);
+        plain.effect = false;
+        FRAME.with(|f| f.borrow_mut().projection = Some(Mat4::IDENTITY));
+        let u = prepared_uniforms(&glow, &mut templates);
+        assert_eq!((u[34], u[35], u[47]), (1., 1., 1.));
+        let u = prepared_uniforms(&plain, &mut templates);
+        assert_eq!((u[34], u[35], u[47]), (0., 0., 1.));
+        assert_eq!(FRAME.with(|f| uniforms(&glow, &f.borrow())), prepared_uniforms(&glow, &mut templates));
+    }
+    /// D39 jlair2 on stock data: the Jabberwock glow (`skin01g.tga`, additive, no `rgbGen`) is
+    /// unlit, and its payload stays on the base layer's actor lean program with the rc5 source.
+    #[test]
+    fn jabberwock_unlit_glow_stays_on_the_rc5_lean_program() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let specs = crate::texture::read_materials(&mut assets)?;
+        let (stages, transparent) = super::super::surface_stages(specs.get("models/characters/jabberwock/skin01"));
+        assert!(!transparent);
+        let [skin, glow] = stages.as_slice() else { panic!("{stages:?}") };
+        assert!(!skin.model_unlit() && glow.model_unlit() && glow.rgb_default);
+        let layer = |stage: &crate::materials::Stage| {
+            let mut p = effect_pass(!stage.model_unlit(), true);
+            p.effect = false;
+            p.unlit_white = stage.model_unlit();
+            p.blend_index = crate::render::blend_index(stage.blend);
+            p.cutout = stage.alpha_test as f32;
+            p.fog = super::super::fog(stage.blend);
+            p
+        };
+        let (skin, glow) = (layer(skin), layer(glow));
+        FRAME.with(|f| f.borrow_mut().projection = Some(Mat4::IDENTITY));
+        let mut templates = [None; 4];
+        let (su, gu) = (prepared_uniforms(&skin, &mut templates), prepared_uniforms(&glow, &mut templates));
+        assert_eq!((su[34], su[35], su[47]), (0., 1., 1.), "the skin keeps its vertex light");
+        assert_eq!((gu[34], gu[35], gu[47]), (1., 1., 1.), "the glow ignores it");
+        // Both payloads take the same unlit lean program, so the glow subset still certifies.
+        assert!(actor_lean::admitted(&skin, &su) && actor_lean::admitted(&glow, &gu));
+        assert!(!actor_lean::has_lights(&gu, 0));
+        assert!(!add_program::lean_pass_with(&glow, true), "not an effect: never the additive lean program");
+        assert_eq!(route(&glow, false, Some(Specialized::UnlitExact)), Route::Full, "actor packets go to the actor lean routes");
+        let lean = actor_lean::sources();
+        assert!(lean.iter().all(|s| s.contains(" if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;") && !s.contains("FxModel<1.5")));
+        Ok(())
+    }
     #[test]
     fn specialized_program_precedence_and_fallback_are_explicit() {
         assert_eq!(specialized_program(false, false), None);
@@ -2869,13 +3034,13 @@ mod tests {
         assert_eq!(Specialized::UnlitExact.name(), "retained-fx-unlit-exact");
         let mut p = effect_pass(false, true);
         assert!(lite_pass(&p));
-        assert_eq!(route(&p, false, true), Route::Lite);
-        assert_eq!(route(&p, false, false), Route::Full, "missing program falls back");
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite);
+        assert_eq!(route(&p, false, None), Route::Full, "missing program falls back");
         p.lit = true;
-        assert_eq!(route(&p, false, true), Route::Full, "lit pass never uses either lean program");
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full, "lit pass never uses either lean program");
         p.lit = false;
         p.effect = false;
-        assert_eq!(route(&p, false, true), Route::Full, "non-effect pass is not an FX specialization");
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full, "non-effect pass is not an FX specialization");
     }
     // RC10 merges two branches that each selected one opt-in program. Pin the whole
     // truth table so neither source branch's selection is lost in the union.
@@ -2921,10 +3086,10 @@ mod tests {
             ("negative filter fade", |p: &mut Pass| p.filter_fade = -0.25),
         ] {
             let mut p = base();
-            assert_eq!(route(&p, false, true), Route::Lite, "control {name}");
+            assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite, "control {name}");
             adjust(&mut p);
             assert!(!lite_pass(&p), "{name} was admitted");
-            assert_eq!(route(&p, false, true), Route::Full, "{name} used the lean program");
+            assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full, "{name} used the lean program");
         }
         let mut sequence = Vec::new();
         for lit in [true, false, true, false] {
@@ -2937,7 +3102,7 @@ mod tests {
         harmless.appearance.power = 0.5;
         sequence.push(harmless);
         let counts = sequence.iter().fold([0u64; 3], |mut counts, p| {
-            counts[match route(p, false, true) { Route::Full => 0, Route::Lite => 1, Route::CorpseOpaque => 2,
+            counts[match route(p, false, Some(Specialized::UnlitExact)) { Route::Full => 0, Route::Lite => 1, Route::CorpseOpaque => 2,
                 Route::AddLean | Route::AddFogFree | Route::ActorLean | Route::ActorLeanOpaque | Route::ActorLeanLit | Route::ActorLeanLitOpaque
                 | Route::ActorLeanFogFree | Route::ActorLeanOpaqueFogFree =>
                     unreachable!("route never returns an additive or a lean actor program") }] += 1;
@@ -2954,7 +3119,7 @@ mod tests {
         assert_eq!(lit[35], 1.);
         assert!(nonzero_lights(&lit));
         assert_eq!(prepared_uniforms(&p, &mut templates).map(f32::to_bits), lit.map(f32::to_bits));
-        assert_eq!(route(&p, false, true), Route::Full);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full);
         // The same payload switches to unlit: the packed lights become zero and
         // the draw changes program. Switching back restores the lit payload.
         p.lit = false;
@@ -2962,20 +3127,20 @@ mod tests {
         assert_eq!(unlit[35], 0.);
         assert!(!nonzero_lights(&unlit));
         assert_eq!(prepared_uniforms(&p, &mut templates).map(f32::to_bits), unlit.map(f32::to_bits));
-        assert_eq!(route(&p, false, true), Route::Lite);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite);
         p.lit = true;
         let lit_again = FRAME.with(|f| uniforms(&p, &f.borrow()));
         assert!(nonzero_lights(&lit_again));
         assert_eq!(lit_again.map(f32::to_bits), lit.map(f32::to_bits));
-        assert_eq!(route(&p, false, true), Route::Full);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full);
         // Fullbright zeroes the packed payload but must never admit a lit pass.
         FRAME.with(|f| f.borrow_mut().fullbright = true);
         let fullbright = FRAME.with(|f| uniforms(&p, &f.borrow()));
         assert_eq!(fullbright[34], 1.);
         assert!(!nonzero_lights(&fullbright));
-        assert_eq!(route(&p, false, true), Route::Full);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full);
         p.lit = false;
-        assert_eq!(route(&p, false, true), Route::Lite);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite);
         // Non-model passes exclude models-only lights; lit non-model passes
         // still keep the full program and their allowed lights.
         FRAME.with(|f| f.borrow_mut().fullbright = false);
@@ -2985,7 +3150,7 @@ mod tests {
         assert!(nonzero_lights(&non_model));
         assert_eq!(&non_model[52..56], &[1., 2., 3., 9.]);
         assert_eq!(&non_model[64..68], &[0.; 4], "models-only light leaked into a non-model pass");
-        assert_eq!(route(&p, false, true), Route::Full);
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full);
         clear_lights();
     }
     #[test]
@@ -2995,9 +3160,9 @@ mod tests {
             // lm.xy are atlas coordinates and lm.z selects the lightmap tile.
             v.normal = vec4(0.25, 0.5, 2., 0.);
         }
-        assert_eq!(route(&p, false, true), Route::Lite, "unlit lightmapped FX must stay specialized");
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Lite, "unlit lightmapped FX must stay specialized");
         p.lit = true;
-        assert_eq!(route(&p, false, true), Route::Full, "lit lightmapped FX must keep the full program");
+        assert_eq!(route(&p, false, Some(Specialized::UnlitExact)), Route::Full, "lit lightmapped FX must keep the full program");
         // The retained lightmap branch is still present in the exact source; it is
         // multiplied through Lit=0 for an admitted pass instead of being removed.
         assert!(unlit_exact_fragment().contains("lm.z>0.5&&FxModel<0.5"));
@@ -3096,8 +3261,11 @@ mod tests {
     fn lit_material_producers_keep_lighting_and_electric_frozen_and_tints_stay_full() {
         use super::super::Appearance;
         let shock = parsed_stage("shock\n{\n{\nalphatest greaterequal 0.3\nmap lightning.tga\nblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA\nalphaGen wave inversesawtooth -2 3 0 1\n}\n}", "shock");
+        // `powerups/shock1` names no `rgbGen`: retail fills it with `identityLighting`, so the
+        // shell is unlit (`Stage::rgb_default`). Its alpha test keeps it out of `fx_lite`.
+        assert!(shock.rgb_default && shock.model_unlit());
         let (effect, lit, admitted) = produced_classification(shock, 0x7f01, true, Appearance::default());
-        assert!(effect && lit);
+        assert!(effect && !lit);
         assert!(!admitted, "electric shell entered the unlit program");
         for (index, generator) in ["lightingdiffuse", "vertex", "entity"].into_iter().enumerate() {
             let stage = parsed_stage(&format!("lit\n{{\n{{\nmap {generator}.tga\nrgbGen {generator}\n}}\n}}"), "lit");
@@ -3106,10 +3274,11 @@ mod tests {
             assert!(lit, "rgbGen {generator} lost its lighting classification");
             assert!(!admitted, "rgbGen {generator} entered the unlit program");
         }
+        // No `rgbGen` with an alpha generator LG does not draw: the colour is unlit, and unlit
+        // exact draws it as the full program does (both skip the product for `Lit = 1`).
         let alpha_lit = parsed_stage("lit\n{\n{\nmap alpha.tga\nalphaGen lightingSpecular\n}\n}", "lit");
         let (effect, lit, admitted) = produced_classification(alpha_lit, 0x7f20, true, Appearance::default());
-        assert!(effect && lit);
-        assert!(!admitted, "lighting-dependent alpha entered the unlit program");
+        assert!(effect && !lit && admitted);
         for (index, material) in ["powerups/iceblock1", "powerups/iceblock2"].into_iter().enumerate() {
             let name = material.rsplit('/').next().unwrap();
             let stage = parsed_stage(&format!("{material}\n{{\n{{\nmap ice.tga\nblendFunc GL_ONE GL_ONE\nrgbGen entity\n}}\n}}"), material);
@@ -3157,7 +3326,7 @@ mod tests {
             let (route, has_lights, lit) = FRAME.with(|f| {
                 let f = f.borrow();
                 let p = &f.groups[0].passes[0];
-                (route(p, false, true), nonzero_lights(&uniforms(p, &f)), p.lit)
+                (route(p, false, Some(Specialized::UnlitExact)), nonzero_lights(&uniforms(p, &f)), p.lit)
             });
             routes.push(route);
             if lit && !fullbright {

@@ -39,7 +39,7 @@ impl Garden {
     pub(super) fn scene_camera(&self) -> Option<crate::cinematic::Camera> {
         let s = self.saved.scene.as_ref()?;
         let t = s.elapsed();
-        let mut c = if s.kind.bridge() {
+        let c = if s.kind.bridge() {
             let cut = self.data.collapse() - 1.3;
             let (a, b) = if s.kind == Kind::Second {
                 ("garden2_jump3", "garden2_jump4")
@@ -86,22 +86,20 @@ impl Garden {
                 ),
             }
         };
-        // Source quakes, deterministic and restricted to the cinematic camera.
-        let age = if s.kind.bridge() {
-            s.clock.time - (self.data.collapse() - 0.8)
-        } else if s.phase == Phase::Squish {
-            t - 12.1
-        } else {
-            -1.
-        };
-        if (0. ..1.5).contains(&age) {
-            let q = vec3((age * 71.).sin(), (age * 89.).sin(), (age * 59.).cos())
-                * 1.2
-                * (1. - age / 1.5);
-            c.eye += q;
-            c.target += q;
-        }
         Some(c)
+    }
+    /// The Hatter's jump quake (`hatter_jquake1`, 1.5 s, magnitude 1.2): at the
+    /// bridge collapse and at the squish. Returns the trigger instance and the
+    /// seconds since it fired.
+    pub(super) fn jump_quake(&self) -> Option<(u32, f32)> {
+        let s = self.saved.scene.as_ref()?;
+        if s.kind.bridge() {
+            Some((1, s.clock.time - (self.data.collapse() - 0.8)))
+        } else if s.phase == Phase::Squish {
+            Some((2, s.elapsed() - 12.1))
+        } else {
+            None
+        }
     }
     pub(super) fn scene_fade(&self) -> Option<(Color, f32)> {
         let Some(s) = &self.saved.scene else {

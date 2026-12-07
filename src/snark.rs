@@ -117,6 +117,24 @@ pub struct Shot {
     pub direction: Vec3,
     pub age: f32,
 }
+/// Live health of the bodies an acid glob can stick to, supplied by the
+/// owning scene before each step. `None` means the scene did not publish it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VictimHealth {
+    pub alice: Option<f32>,
+    pub summon: Option<f32>,
+}
+impl VictimHealth {
+    fn of(&self, id: usize) -> Option<f32> {
+        if id == crate::dice::ALICE {
+            self.alice
+        } else if id == crate::dice::SUMMON {
+            self.summon
+        } else {
+            None
+        }
+    }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Acid {
     victim: usize,
@@ -149,6 +167,9 @@ pub struct Snark {
     fall: f32,
     rise_to: f32,
     ranged_tongue: bool,
+    /// D30 input; not saved because the scene republishes it every frame.
+    #[serde(skip)]
+    pub victim_health: VictimHealth,
 }
 impl Snark {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -176,6 +197,7 @@ impl Snark {
             fall: 0.,
             rise_to: feet.z,
             ranged_tongue: false,
+            victim_health: VictimHealth::default(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -338,18 +360,26 @@ impl Snark {
         tally!("snark_projectile_calls", 1);
         tally!("snark_projectile_target_scans", 1);
         let targets = self.opponents.bodies(eye);
+        let health = self.victim_health;
+        // D30: fgame `0x100ffe3e`-`0x100ffeab` ends an attachment whose victim
+        // is dead or below one point of health, without a further pulse.
+        let living = |id: usize| {
+            targets.iter().any(|t| t.id == id) && health.of(id).is_none_or(|h| h >= 1.)
+        };
         for acid in &mut self.acid {
             acid.time += STEP;
-            if acid.time >= 1. {
-                acid.time -= 1.;
+            // The native status ticks every five 20-Hz server frames.
+            if acid.time + 1e-7 >= 0.25 {
+                // Older saves can have nearly a second accumulated. Never
+                // catch up those old clocks by doing several ticks at once.
+                acid.time = 0.;
                 acid.ticks += 1;
-                if targets.iter().any(|t| t.id == acid.victim) {
+                if living(acid.victim) {
                     out.strike(acid.victim, 5., Vec3::ZERO, DamageKind::Other);
                 }
             }
         }
-        self.acid
-            .retain(|a| a.ticks < 3 && targets.iter().any(|t| t.id == a.victim));
+        self.acid.retain(|a| a.ticks < 3 && living(a.victim));
         let kind = self.kind;
         self.shots.retain_mut(|s| {
             let end = s.position + s.direction * kind.speed() * STEP;
@@ -367,18 +397,9 @@ impl Snark {
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             if let Some((id, _)) = hit {
-                out.strike(
-                    id,
-                    if kind == Kind::Fire { 25. } else { 5. },
-                    s.direction * 30.,
-                    if kind == Kind::Fire {
-                        DamageKind::FireSword
-                    } else {
-                        DamageKind::Other
-                    },
-                );
-                if kind != Kind::Fire {
-                    self.acid.retain(|a| a.victim != id);
+                if kind == Kind::Fire {
+                    out.strike(id, 25., s.direction * 30., DamageKind::FireSword);
+                } else {
                     self.acid.push(Acid {
                         victim: id,
                         time: 0.,
@@ -644,7 +665,7 @@ impl Snark {
                 && self.rise_to.is_finite()
                 && self.tongue.is_none_or(|p| p.is_finite())
                 && self.shots.len() <= 4
-                && self.acid.len() <= 2,
+                && self.acid.len() <= 32,
             "Invalid Snark state"
         );
         ensure!(
@@ -673,17 +694,59 @@ impl Snark {
                 "Invalid Snark projectile"
             );
         }
-        ids.clear();
         for a in &self.acid {
             ensure!(
                 self.kind == Kind::Water
                     && matches!(a.victim, crate::dice::ALICE | crate::dice::SUMMON)
-                    && ids.insert(a.victim as u32)
                     && (0. ..1.).contains(&a.time)
                     && a.ticks < 3,
                 "Invalid Snark acid"
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod acid_parity {
+    use super::*;
+
+    #[test]
+    fn acid_contact_is_free_then_ticks_on_steps_30_60_and_90() {
+        let w = World::fixture(&[]);
+        let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
+        let eye = vec3(32., 0., 20.);
+        snark.shots.extend((1..=2).map(|serial| Shot { serial, position: Vec3::ZERO, direction: Vec3::X, age: 0. }));
+        let mut out = Feedback::default();
+        snark.projectiles(&w, eye, &mut out);
+        assert!(snark.shots.is_empty());
+        assert_eq!(out.damage, 0.);
+        for step in 1..=91 {
+            let mut out = Feedback::default();
+            snark.projectiles(&w, eye, &mut out);
+            assert_eq!(out.damage, if [30, 60, 90].contains(&step) { 10. } else { 0. }, "step {step}");
+        }
+        assert!(snark.acid.is_empty());
+    }
+
+    #[test]
+    fn staggered_contacts_keep_independent_acid_ticks_after_restore() {
+        let w = World::fixture(&[]);
+        let mut snark = Snark::new(Kind::Water, Vec3::ZERO, 0., 1., 1);
+        let eye = vec3(32., 0., 20.);
+        for step in 0..=105 {
+            if matches!(step, 0 | 15) {
+                snark.shots.push(Shot { serial: step + 1, position: Vec3::ZERO, direction: Vec3::X, age: 0. });
+            }
+            if step == 20 {
+                snark = serde_json::from_slice(&serde_json::to_vec(&snark).unwrap()).unwrap();
+                snark.validate().unwrap();
+                assert_eq!(snark.acid.len(), 2);
+            }
+            let mut out = Feedback::default();
+            snark.projectiles(&w, eye, &mut out);
+            assert_eq!(out.damage, if matches!(step, 30 | 45 | 60 | 75 | 90 | 105) { 5. } else { 0. });
+        }
+        assert!(snark.acid.is_empty());
     }
 }

@@ -196,7 +196,6 @@ impl Automaton {
         self.health = (self.health - hit.damage).max(0.);
         self.opponents.demon |= hit.kind.is_demon();
         self.recoil.hit(hit.knockback, 500.);
-        self.pain = (self.pain + hit.damage).min(400.);
         self.memory = 3.;
         self.last_seen = self.feet - hit.knockback.normalize_or_zero() * 100.;
         if self.health == 0. {
@@ -211,8 +210,7 @@ impl Automaton {
                 ][self.variant],
             );
         }
-        if self.pain >= 65. && self.phase != Phase::Pain {
-            self.pain = 0.;
+        if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, 65.) {
             self.variant = (self.random() >> 16) as usize % 3;
             self.set(Phase::Pain);
             return Some(
@@ -289,6 +287,15 @@ impl Automaton {
                 out.strike(id, 10., f.direction * 150., DamageKind::Other);
             }
             if hit.is_some() || wall.start_solid || wall.fraction < 1. {
+                if !wall.start_solid || hit.is_some() {
+                    let normal = if hit.is_some() { -f.direction } else { wall.normal };
+                    combat::splash(
+                        &combat::Context { world, targets: &bodies },
+                        f.position + normal * 0.1,
+                        hit.map(|(id, _)| id),
+                        85., 25., 200., DamageKind::Other, out,
+                    );
+                }
                 if self.impacts.len() < 8 {
                     self.impacts.push(Impact {
                         position: f.position,
@@ -321,14 +328,15 @@ impl Automaton {
                 continue;
             }
             let delta = victim.center - origin;
-            let along = delta.dot(forward);
-            let side = (delta - forward * along).truncate().length();
-            let clear = along >= 0.
-                && along <= 320. * self.scale
-                && side <= 16. * self.scale + along * 0.18 + victim.half.x
-                && delta.z.abs() < 24. * self.scale + victim.half.z
+            let side = Vec3::Z.cross(forward);
+            let local = vec3(delta.dot(forward), delta.dot(side), delta.z);
+            let half = vec3(victim.half.dot(forward.abs()), victim.half.dot(side.abs()), victim.half.z);
+            let clear = combat::segment_box(
+                Vec3::ZERO, Vec3::X * (320. * self.scale), local,
+                half + vec3(0., 16., 8.) * self.scale,
+            ).is_some()
                 && {
-                    let t = world.sweep(origin, victim.center, Vec3::splat(0.5));
+                    let t = world.sweep_except(origin, victim.center, Vec3::ZERO, Some(victim.id));
                     !t.start_solid && t.fraction >= 1.
                 };
             if clear {
@@ -468,7 +476,7 @@ impl Automaton {
                     }
                 }
                 if self.time >= duration {
-                    if !self.repeat && visible && self.random() % 100 < 15 {
+                    if self.random() % 100 < 15 {
                         self.repeat = true;
                         self.set(Phase::FistFire);
                     } else {
@@ -484,7 +492,7 @@ impl Automaton {
             Phase::SteamFire => {
                 self.steam(world, player_eye, data, out);
                 if self.time >= duration {
-                    if !self.repeat && visible && self.random() % 100 < 15 {
+                    if self.random() % 100 < 15 {
                         self.repeat = true;
                         self.set(Phase::SteamFire);
                     } else {

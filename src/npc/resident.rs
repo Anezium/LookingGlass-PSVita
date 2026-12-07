@@ -67,6 +67,9 @@ impl Resident {
             "c_boojum" => {
                 ensure!(spawn.scale == 1., "Unsupported scaled Boojum placement");
                 let mut b = boojum::Boojum::new(spawn.origin, 0.);
+                if name == "fortress2" && spawn.name == "boojum3" {
+                    b.vision = 4000.;
+                }
                 b.yaw = spawn.yaw;
                 b.active = true;
                 Body::Boojum(b)
@@ -264,8 +267,8 @@ impl Resident {
             Body::Wildlife(b) => b.target(id),
         }
     }
-    pub fn grade(&self) -> crate::loot::Grade {
-        match &self.body {
+    pub fn grade(&self) -> Option<crate::loot::Grade> {
+        Some(match &self.body {
             Body::Card(b) => {
                 if b.kind == crate::cards::Kind::Heart {
                     crate::loot::Grade::Large
@@ -280,7 +283,7 @@ impl Resident {
                     crate::loot::Grade::Medium
                 }
             }
-            Body::Snark(_) => crate::loot::Grade::Medium,
+            Body::Snark(b) => return snark_grade(b.kind),
             Body::Wildlife(b) => {
                 if b.kind == crate::wildlife::Kind::Phantom {
                     crate::loot::Grade::Large
@@ -297,6 +300,12 @@ impl Resident {
                     crate::loot::Grade::Medium
                 }
             }
+        })
+    }
+    pub fn death_finalized(&self) -> bool {
+        match &self.body {
+            Body::Ladybug(b) => b.death_finalized(),
+            _ => self.health() <= 0.,
         }
     }
     pub fn validate(&self, spawn: &Spawn) -> Result<()> {
@@ -379,6 +388,14 @@ impl Resident {
                 _ => true,
             }
     }
+    pub(super) fn hearing(&mut self) -> Option<&mut combat::perception::Hearing> {
+        match &mut self.body {
+            Body::Boojum(b) => Some(b.hearing()),
+            Body::Card(b) => Some(b.hearing()),
+            Body::Wildlife(b) => Some(b.hearing()),
+            _ => None,
+        }
+    }
     pub fn hit(&mut self, hit: combat::Hit) -> Option<&'static str> {
         if !self.active {
             return None;
@@ -425,18 +442,27 @@ impl Resident {
         data: &ModelData,
         out: &mut combat::Feedback,
     ) {
+        self.update_with_paths(dt, world, eye, data, out, None);
+    }
+    pub(super) fn update_with_paths(
+        &mut self, dt: f32, world: &World, eye: Vec3, data: &ModelData,
+        out: &mut combat::Feedback, paths: Option<combat::navigation::pth::Paths<'_>>,
+    ) {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(world, eye, data, out);
+            self.step(world, eye, data, out, paths);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             crate::sim_maps::probe::npc_decision("resident_substep", &(self as &Self, &*out));
         }
     }
-    fn step(&mut self, world: &World, eye: Vec3, data: &ModelData, out: &mut combat::Feedback) {
+    fn step(
+        &mut self, world: &World, eye: Vec3, data: &ModelData, out: &mut combat::Feedback,
+        paths: Option<combat::navigation::pth::Paths<'_>>,
+    ) {
         const DT: f32 = 1. / 120.;
         match &self.body {
             Body::Card(_) => {
@@ -528,7 +554,7 @@ impl Resident {
             }
             Body::Card(g) => {
                 let mut f = combat::Feedback::default();
-                g.step(world, eye, data, &mut f);
+                g.step_with_paths(world, eye, data, &mut f, paths);
                 f
             }
             Body::Plant(b) => {
@@ -551,6 +577,7 @@ impl Resident {
         out.cue_sounds.extend(f.cue_sounds);
         out.impulse += f.impulse;
         out.summon_hits.extend(f.summon_hits);
+        out.player_hits.extend(f.player_hits);
         out.spatial_sounds.extend(f.spatial_sounds);
         out.spatial_sounds
             .extend(f.sounds.into_iter().map(|s| (s, self.position())));
@@ -780,4 +807,20 @@ fn diamond_timing(data: &ModelData) -> combat::Timing {
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_1"].duration(),
     }
+}
+fn snark_grade(kind: crate::snark::Kind) -> Option<crate::loot::Grade> {
+    use crate::{loot::Grade, snark::Kind};
+    match kind {
+        Kind::Water | Kind::BiteOnly => Some(Grade::Medium),
+        Kind::Fire => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_aquatic_snark_profiles_configure_mana() {
+    use crate::{loot::Grade, snark::Kind};
+    assert_eq!(snark_grade(Kind::Water), Some(Grade::Medium));
+    assert_eq!(snark_grade(Kind::BiteOnly), Some(Grade::Medium));
+    assert_eq!(snark_grade(Kind::Fire), None);
 }

@@ -231,6 +231,7 @@ impl Game {
             "Saved campaign is too large"
         );
         for (key, level) in &self.campaign.levels {
+            if let Some(music) = &level.story.music { music.validate()?; }
             ensure!(
                 *key == level.key()
                     && crate::interaction::destination(&level.map).is_some()
@@ -1409,6 +1410,7 @@ impl Restored {
         crate::transition_memory::fault("scene")?;
         // The fresh scene still owns the only map handle during restore.
         scene.map_mut().difficulty = game.stats.difficulty;
+        crate::lighting::ensure_level(&scene.map);
         let Logic {
             interactions,
             story,
@@ -1480,6 +1482,402 @@ impl Restored {
 
 #[cfg(test)]
 pub(crate) mod format12;
+
+#[cfg(test)]
+mod continuity {
+    use super::*;
+    use crate::movement::{Controls, FIXED_DT};
+    use serde_json::{json, Value};
+
+    // The writer keeps its live controller and runs on. A fresh copy of the test
+    // executable reads only the slot and must reproduce the whole observed sequence.
+    fn compare<T>(
+        setup: impl FnOnce(Option<Game>) -> Result<(Game, T)>,
+        advance: impl FnOnce(&mut Game, &mut T) -> Result<Value>,
+    ) -> Result<()> {
+        const READER: &str = "LOOKING_GLASS_SV01_READER";
+        if let Some(dir) = std::env::var_os(READER) {
+            let dir = PathBuf::from(dir);
+            let store = Store::new(dir.clone(), "synthetic-game-data".into());
+            let slot = store.read(Slot::Quick)?;
+            ensure!(!slot.backup, "Expected the primary slot");
+            let (mut game, mut state) = setup(Some(slot.game))?;
+            let observed = advance(&mut game, &mut state)?;
+            let expected: Value = serde_json::from_slice(&fs::read(dir.join("expected.json"))?)?;
+            assert_eq!(observed, expected);
+        } else {
+            let thread = thread::current();
+            let name = thread.name().context("Missing test name")?;
+            let dir = format12::Scratch::new(&name.replace(':', "-"));
+            let (mut game, mut state) = setup(None)?;
+            game.view.position = game.player.eye();
+            dir.store().write(Slot::Quick, &game)?;
+            let expected = advance(&mut game, &mut state)?;
+            fs::write(dir.0.join("expected.json"), serde_json::to_vec(&expected)?)?;
+            let reader = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name, "--nocapture"])
+                .env(READER, &dir.0)
+                .output()?;
+            ensure!(
+                reader.status.success()
+                    && String::from_utf8_lossy(&reader.stdout).contains("1 passed"),
+                "Continuation reader failed: {}",
+                String::from_utf8_lossy(&reader.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    fn game(map: &str) -> Game {
+        format12::game(vec![format12::level(map, None, Value::Null)])
+    }
+
+    #[test]
+    fn queued_takeoff_survives_disk() -> Result<()> {
+        compare(
+            |saved| {
+                let world = World::fixture(&[(Vec3::splat(-500.), vec3(500., 500., 0.))]);
+                let game = saved.unwrap_or_else(|| {
+                    let mut game = game("gvillage");
+                    game.player = Player::retail(Vec3::Z * 0.04);
+                    game.player.tick(
+                        &world,
+                        Controls {
+                            jump: true,
+                            ..Default::default()
+                        },
+                    );
+                    assert!(game.player.jump_pose().is_some() && game.player.jumps == 0);
+                    game
+                });
+                Ok((game, world))
+            },
+            |game, world| {
+                let mut trajectory = Vec::new();
+                for _ in 0..120 {
+                    game.player.tick(world, Default::default());
+                    trajectory.push((game.player.feet, game.player.velocity, game.player.jumps));
+                }
+                assert_eq!(game.player.jumps, 1);
+                Ok(json!(trajectory))
+            },
+        )
+    }
+
+    #[test]
+    fn deferred_liquid_damage_survives_disk() -> Result<()> {
+        compare(
+            |saved| {
+                let game = saved.unwrap_or_else(|| {
+                    let mut game = game("gvillage");
+                    let mut world = World::fixture(&[]);
+                    world.add_liquid(Vec3::splat(-80.), Vec3::splat(80.), 8, None);
+                    game.player = Player::retail(Vec3::ZERO);
+                    game.player.tick(&world, Default::default());
+                    game.player.feet = Vec3::X * 100.;
+                    game.player.tick(&world, Default::default());
+                    game
+                });
+                Ok((game, ()))
+            },
+            |game, _| {
+                let hits: Vec<_> = game.player.take_liquid_hits().collect();
+                assert_eq!(hits, [(crate::water::Liquid::Lava, 30.)]);
+                for &(kind, amount) in &hits {
+                    game.stats.liquid_damage(amount, kind);
+                }
+                assert_eq!(game.player.take_liquid_hits().count(), 0);
+                Ok(json!([hits, game.stats.sanity()]))
+            },
+        )
+    }
+
+    #[test]
+    fn watch_thaw_survives_disk() -> Result<()> {
+        compare(
+            |saved| {
+                let game = saved.unwrap_or_else(|| {
+                    let mut game = game("gvillage");
+                    game.stats
+                        .apply(crate::inventory::PickupKind::Weapon(9), 1.);
+                    game.stats.watch().unwrap();
+                    game.stats.update(19.875);
+                    game
+                });
+                Ok((game, ()))
+            },
+            |game, _| {
+                let mut slices = Vec::new();
+                for dt in [0.0625, 0.09375, 0.0625] {
+                    let will = game.stats.will();
+                    assert!(game.stats.watch().is_err());
+                    assert_eq!(game.stats.will(), will);
+                    slices.push(game.stats.powers.world_dt(dt));
+                    game.stats.update(dt);
+                }
+                assert_eq!(slices, [0., 0.03125, 0.0625]);
+                Ok(json!([slices, game.stats]))
+            },
+        )
+    }
+
+    struct Visit {
+        map: Bsp,
+        world: World,
+        interactions: Interactions,
+        story: Story,
+    }
+
+    fn visit(
+        map: &str,
+        saved: Option<Game>,
+        setup: impl FnOnce(&mut Game, &mut Visit) -> Result<()>,
+    ) -> Result<(Game, Visit)> {
+        let base = std::env::var_os("ALICE_BASE_DIR").context("Missing test archives")?;
+        let mut assets = Assets::open(Path::new(&base))?;
+        let bsp = Bsp::parse(&assets.read(&format!("maps/{map}.bsp"))?)?;
+        let mut interactions = Interactions::load(&bsp)?;
+        interactions.set_entry(&mut assets, &bsp, map, None)?;
+        let mut visit = Visit {
+            world: World::from_bsp(&bsp)?,
+            interactions,
+            story: Story::load(&mut assets, map),
+            map: bsp,
+        };
+        let game = if let Some(game) = saved {
+            visit
+                .interactions
+                .restore(&game.level()?.interactions, &visit.map)?;
+            game
+        } else {
+            let mut game = game(map);
+            setup(&mut game, &mut visit)?;
+            game.campaign
+                .levels
+                .get_mut(&game.current)
+                .unwrap()
+                .interactions = visit.interactions.snapshot();
+            game
+        };
+        visit.interactions.sync(&mut visit.world);
+        Ok((game, visit))
+    }
+
+    fn lift_step(g: &mut Game, v: &mut Visit) -> Result<()> {
+        v.interactions
+            .advance_school(FIXED_DT, &v.map, &mut v.world, &mut g.player)?;
+        g.player.tick(&v.world, Controls::default());
+        Ok(())
+    }
+
+    fn lift_continuation(waiting: bool) -> Result<()> {
+        if std::env::var_os("ALICE_BASE_DIR").is_none() {
+            return Ok(());
+        }
+        compare(
+            |saved| {
+                visit("skool1", saved, |g, v| {
+                    g.player = Player::new(vec3(-276., 4280., 432.04));
+                    g.player.grounded = true;
+                    v.interactions
+                        .school
+                        .as_mut()
+                        .unwrap()
+                        .event("Skool1_Elevator_Up")
+                        .unwrap();
+                    for _ in 0..if waiting { 1000 } else { 190 } {
+                        lift_step(g, v)?;
+                    }
+                    Ok(())
+                })
+            },
+            |g, v| {
+                let start = g.player.feet.z;
+                let mut path = Vec::new();
+                for _ in 0..180 {
+                    lift_step(g, v)?;
+                    path.push(g.player.feet.z);
+                }
+                if waiting {
+                    assert_eq!(path[0], start);
+                    assert!(g.player.feet.z < start - 10.);
+                } else {
+                    assert!(path[0] > start && g.player.feet.z > start + 100.);
+                }
+                Ok(json!([
+                    path,
+                    v.interactions.school.as_ref().unwrap().snapshot()
+                ]))
+            },
+        )
+    }
+
+    #[test]
+    fn moving_lift_survives_disk() -> Result<()> {
+        lift_continuation(false)
+    }
+
+    #[test]
+    fn pending_lift_waiter_survives_disk() -> Result<()> {
+        lift_continuation(true)
+    }
+
+    fn pin_floor(feet: Vec3) -> World {
+        World::fixture(&[(feet - vec3(80., 80., 20.), feet + vec3(80., 80., -0.04))])
+    }
+
+    #[test]
+    fn blocked_crusher_survives_disk_with_one_pending_impact() -> Result<()> {
+        if std::env::var_os("ALICE_BASE_DIR").is_none() {
+            return Ok(());
+        }
+        compare(
+            |saved| {
+                visit("hedge3", saved, |g, v| {
+                    let model: usize = v
+                        .map
+                        .entities
+                        .iter()
+                        .find(|e| e.get("targetname").is_some_and(|s| s == "pendulum02"))
+                        .unwrap()["model"]
+                        .trim_start_matches('*')
+                        .parse()?;
+                    let ctl = &mut v
+                        .interactions
+                        .levels
+                        .iter_mut()
+                        .find(|s| s.ctl.id() == "hedge3")
+                        .unwrap()
+                        .ctl;
+                    let (_, top, _) = ctl.transforms().into_iter().find(|t| t.0 == model).unwrap();
+                    g.player = Player::new(
+                        top - Vec3::Z * (151. + crate::collision::PLAYER_HALF.z * 2. + 0.1),
+                    );
+                    let mut floor = pin_floor(g.player.feet);
+                    ctl.advance(FIXED_DT, &v.map, &mut floor, &mut g.player, &[])?;
+                    assert_eq!(ctl.snapshot()["crush"], true);
+                    Ok(())
+                })
+            },
+            |g, v| {
+                let ctl = &mut v
+                    .interactions
+                    .levels
+                    .iter_mut()
+                    .find(|s| s.ctl.id() == "hedge3")
+                    .unwrap()
+                    .ctl;
+                let mut floor = pin_floor(g.player.feet);
+                let mut impacts = Vec::new();
+                for tick in 0..65 {
+                    if tick > 0 {
+                        ctl.advance(FIXED_DT, &v.map, &mut floor, &mut g.player, &[])?;
+                    }
+                    let f = ctl.combat(&mut crate::level::Combat {
+                        dt: FIXED_DT,
+                        world: &floor,
+                        player: &mut g.player,
+                        stats: &mut g.stats,
+                        story: &mut v.story,
+                        notarget: false,
+                        summon: None,
+                        threatens: &|_| false,
+                    });
+                    if f.damage != 0. {
+                        impacts.push((tick, f.damage));
+                    }
+                }
+                assert_eq!(impacts, [(0, 1000.), (60, 1000.)]);
+                Ok(json!([impacts, ctl.snapshot(), g.player]))
+            },
+        )
+    }
+
+    #[test]
+    fn head_bite_survives_disk_after_first_damage_cue() -> Result<()> {
+        if std::env::var_os("ALICE_BASE_DIR").is_none() {
+            return Ok(());
+        }
+        compare(
+            |saved| {
+                visit("potears3", saved, |g, v| {
+                    v.interactions.duchess.as_mut().unwrap().fixture(
+                        "duchess-bite",
+                        &v.map,
+                        &mut v.world,
+                        &mut g.player,
+                        &mut g.stats,
+                        &mut v.story,
+                    )
+                })
+            },
+            |g, v| {
+                let d = v.interactions.duchess.as_mut().unwrap();
+                let mut impacts = Vec::new();
+                for tick in 0..600 {
+                    let feedback = d.update(
+                        FIXED_DT,
+                        &v.world,
+                        &mut g.player,
+                        &mut g.stats,
+                        &mut v.story,
+                    );
+                    if feedback.damage > 0. {
+                        impacts.push((tick, feedback.damage));
+                    }
+                    g.stats.damage(feedback.damage);
+                    if d.state.action != crate::duchess::Action::Bite {
+                        break;
+                    }
+                }
+                assert_eq!(impacts.iter().map(|x| x.1).collect::<Vec<_>>(), [5., 5.]);
+                assert!(g.player.velocity.z > 0. && !d.controlled());
+                Ok(json!([impacts, d.snapshot(), g.stats, g.player]))
+            },
+        )
+    }
+
+    #[test]
+    fn armed_ladybug_death_drops_one_acorn_after_disk_resume() -> Result<()> {
+        if std::env::var_os("ALICE_BASE_DIR").is_none() {
+            return Ok(());
+        }
+        compare(
+            |saved| {
+                visit("potears1", saved, |_, v| {
+                    let cast = v.interactions.encounters.as_mut().unwrap();
+                    cast.activate("lady3");
+                    let actor = cast.actors.iter_mut().find(|a| a.name == "lady3").unwrap();
+                    let crate::encounters::Enemy::Ladybug(b) = &mut actor.enemy else {
+                        unreachable!()
+                    };
+                    assert!(b.carrying && b.drops == 0);
+                    assert!(b.hit(100.).is_some());
+                    Ok(())
+                })
+            },
+            |g, v| {
+                let cast = v.interactions.encounters.as_mut().unwrap();
+                let index = cast.actors.iter().position(|a| a.name == "lady3").unwrap();
+                let mut releases = Vec::new();
+                let mut previous = 0;
+                for tick in 0..480 {
+                    cast.update(FIXED_DT, &v.world, g.player.eye());
+                    let crate::encounters::Enemy::Ladybug(b) = &cast.actors[index].enemy else {
+                        unreachable!()
+                    };
+                    if b.drops != previous {
+                        releases.push((tick, b.drops));
+                    }
+                    previous = b.drops;
+                }
+                assert_eq!(releases, [(0, 1)]);
+                Ok(json!([releases, cast.actors[index]]))
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

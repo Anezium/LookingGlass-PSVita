@@ -61,6 +61,9 @@ pub struct Pass {
     pub model: bool,
     pub appearance: Appearance,
     pub filter_fade: f32,
+    /// A model layer drawn without the actor light in its vertex colour (`Stage::model_unlit`):
+    /// its payload words (`lighting_words`) make the programs skip the vertex light.
+    pub unlit_white: bool,
 }
 #[cfg(feature="vita_renderer")]
 impl Pass {
@@ -132,6 +135,10 @@ pub(crate) fn release_scene() {
         actor_cache::release_storage();
     }
     FRAME.with(|f| *f.borrow_mut() = Frame::default());
+    crate::lighting::clear_level();
+    // The retiring map no longer sizes the 3D target; the next load binds its own.
+    #[cfg(feature="vita_renderer")]
+    crate::render::vita_renderer::bind_render_scale_map(None);
 
 }
 const MAX_VERTICES: usize = 1_000_000;
@@ -141,6 +148,40 @@ fn actor_max_layers(c: &crate::render::vita_renderer::Config) -> usize {
     #[cfg(test)]
     if let Some(limit) = test_support::ACTOR_MAX_LAYERS.with(std::cell::Cell::get) { return limit; }
     c.actor_max_layers
+}
+/// DR-24 scoped exception to the actor layer cap. The Magma Man's cooling shaders draw their
+/// crust as the third stage (`alphaGen fromEntity` over the molten core and lava), so under the
+/// ship cap of 2 the body never fades to rock and pops between forms. The listed shaders keep
+/// one layer over the cap; every other actor surface keeps the configured cap.
+#[cfg(any(feature = "vita_renderer", test))]
+pub(crate) const EXTRA_ACTOR_LAYER_SHADERS: [&str; 7] = [
+    "models/characters/magmamen/skin01",
+    "models/characters/magmamen/skin01a",
+    "models/characters/magmamen/magmaskin03",
+    "models/characters/magmamen/skin03a",
+    // The Torch Gnome lantern glass (`ball.tga`) and the Centipede boss glow spots are the
+    // third stage too: one surface per actor, at most four gnomes or one boss on screen.
+    "torchgnome_ball",
+    "models/characters/centipede/skin02",
+    // The Rage Box pickup draws its box and cage art (`skin01.tga`) over two glow stages.
+    // Without it the world pickup and the scripted `beyond` pickup are a bare glow block.
+    "models/weapons/ragebox/skin01",
+];
+/// The actor layer cap for one surface: the configured cap, plus one for the DR-24 shaders.
+#[cfg(feature = "vita_renderer")]
+fn actor_layer_cap(c: &crate::render::vita_renderer::Config, surface: &Surface) -> usize {
+    actor_max_layers(c) + usize::from(surface.extra_actor_layer)
+}
+/// The `Fullbright`, `Lit` and `FxModel` words of pass `p` when the frame's fullbright flag is
+/// `fullbright`. A model layer that ignores the vertex light (`unlit_white`) sends `Lit = 1` and
+/// `Fullbright = 1`: the lighting factor `Lit*(1.0-Fullbright)` is then exactly zero, as it is
+/// for `Lit = 0`, and `FxModel>0.5&&Lit<0.5` skips the vertex colour product. The programs keep
+/// the rc5 guard text: a third `FxModel` comparison in every actor program cost the jlair2
+/// Jabberwock about 2 ms of draw time on the console (D39). Its lights stay off because `lit`
+/// is false, so `dynamicLight` adds zero.
+pub(crate) fn lighting_words(p: &Pass, fullbright: bool) -> [f32; 3] {
+    if p.model && p.unlit_white { [1., 1., 1.] }
+    else { [f32::from(fullbright), f32::from(p.lit), f32::from(p.model)] }
 }
 pub fn copy_mesh(m: &Mesh) -> Mesh {
     Mesh::new(crate::mesh::MeshData { upload_identity: m.upload_identity, surface: m.surface.clone(),
@@ -293,6 +334,7 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
         && a.gain == b.gain
         && a.fog == b.fog
         && a.model == b.model
+        && a.unlit_white == b.unlit_white
         && a.appearance == b.appearance
         && a.filter_fade == b.filter_fade
 }
@@ -306,15 +348,16 @@ fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
         let f = f.borrow();
         let m = p.material.as_ref().expect("legacy pass material");
         f.atmosphere.apply(m, f.camera);
-        m.set_uniform("Fullbright", if f.fullbright { 1_f32 } else { 0. });
-        m.set_uniform("Lit", if p.lit { 1_f32 } else { 0. });
+        let [fullbright, lit, fx_model] = lighting_words(p, f.fullbright);
+        m.set_uniform("Fullbright", fullbright);
+        m.set_uniform("Lit", lit);
         m.set_uniform("ClampUV", if p.clamp { 1_f32 } else { 0. });
         m.set_uniform("Cutout", p.cutout);
         m.set_uniform("CutoutReference", p.cutout_reference);
         m.set_uniform("Gain", p.gain);
         m.set_uniform("FogMode", p.fog);
         m.set_uniform("SkyFade", 0_f32);
-        m.set_uniform("FxModel", if p.model { 1_f32 } else { 0. });
+        m.set_uniform("FxModel", fx_model);
         m.set_uniform(
             "FxAppearance",
             vec4(
@@ -386,7 +429,8 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
     #[cfg(feature = "vita_renderer")]
     if retained_active() {
         let c=crate::render::vita_renderer::config();
-        let limit=if passes.iter().all(|p|p.effect){c.fx_max_layers}else{actor_max_layers(c)};
+        let limit=if passes.iter().all(|p|p.effect){c.fx_max_layers}else{
+            passes.first().and_then(|p|p.mesh.surface.as_deref()).map_or(actor_max_layers(c),|s|actor_layer_cap(c,s))};
         let mut passes = passes;
         if passes.len() > limit {
             retained::count("vita_fx_dropped_layers", (passes.len() - limit) as u64);
@@ -585,6 +629,7 @@ pub fn finish() -> (usize, usize) {
                         model: p.model,
                         appearance: p.appearance,
                         filter_fade: p.filter_fade,
+                        unlit_white: p.unlit_white,
                     },
                     None,
                 );
@@ -632,9 +677,14 @@ pub fn finish() -> (usize, usize) {
     gl_use_default_material();
     (order.len(), dropped)
 }
+/// Fog mode of an effect stage. Mode 1 fades the source toward black with fog, which is
+/// right for additive stages and for `GL_ZERO GL_ONE_MINUS_SRC_COLOR` (`Factors(0, 3)`),
+/// where the source colour is the darkening amount: mixing it toward the fog colour (mode 0)
+/// would darken the whole quad, corners included. The world path classes the same blend
+/// as `StageFog::Fade` (`render.rs`).
 pub fn fog(blend: Blend) -> f32 {
     match blend {
-        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
+        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd | Blend::Factors(0, 3) => 1.,
         Blend::Filter => 2.,
         Blend::DoubleFilter => 3.,
         Blend::AlphaColor => 4.,
@@ -704,6 +754,7 @@ fn pass_at(
         model,
         appearance,
         filter_fade: 0.,
+        unlit_white: false,
     })
 }
 pub fn effect(mesh: &Mesh, blend: Blend) {
@@ -904,6 +955,9 @@ pub struct Surface {
     label: (bool, Option<String>),
     #[cfg(feature="vita_renderer")]
     actors:RefCell<std::collections::HashMap<usize,actor_cache::State>>,
+    /// The shader is one of `EXTRA_ACTOR_LAYER_SHADERS` (DR-24).
+    #[cfg(feature="vita_renderer")]
+    extra_actor_layer: bool,
 }
 impl Surface {
     pub(crate) fn reset_actor_cache(&self) {
@@ -923,21 +977,12 @@ pub(crate) fn register_identified(
     assets: &mut Assets, base: &Texture2D, base_identity: Option<u64>,
     names: &[String], specs: &BTreeMap<String, texture::MaterialSpec>,
 ) -> Result<Rc<Surface>> {
-    let spec = names.iter().find_map(|n| {
-        let key = n.to_lowercase();
-        specs
-            .get(&key)
-            .or_else(|| key.rsplit_once('.').and_then(|(s, _)| specs.get(s)))
-    });
-    let stages = spec.map(|s| s.stages.clone()).unwrap_or_default();
-    let transparent = spec.is_some_and(|s| s.transparent)
-        || stages
-            .first()
-            .is_some_and(|s| s.blend != Blend::Opaque && s.alpha_test == 0 && !s.depth_write);
+    let (spec_name, spec) = surface_spec(names, specs).unzip();
+    #[cfg(not(feature = "vita_renderer"))]
+    let _ = spec_name;
+    let (stages, transparent) = surface_stages(spec);
     let mut layers = Vec::new();
-    for (layer_index, stage) in stages.into_iter().filter(|s| {
-        !s.unsupported && !s.images.is_empty() && !s.images.iter().any(|n| n == "$lightmap")
-    }).enumerate() {
+    for (layer_index, stage) in stages.into_iter().enumerate() {
         let mut textures = Vec::new();
         let mut upload_identities = Vec::new();
         for (frame_index, name) in stage.images.iter().enumerate() {
@@ -960,10 +1005,7 @@ pub(crate) fn register_identified(
     }
     if layers.is_empty() {
         layers.push(Layer {
-            stage: Stage {
-                alpha_test: 4,
-                ..Default::default()
-            },
+            stage: fallback_stage(),
             textures: vec![base.clone()],
             upload_identities: vec![base_identity],
         });
@@ -978,8 +1020,54 @@ pub(crate) fn register_identified(
         actors:RefCell::default(),
         #[cfg(feature="vita_renderer")]
         glow_subset: None,
+        #[cfg(feature="vita_renderer")]
+        extra_actor_layer: spec_name.is_some_and(|n| extra_actor_layer(n)),
     });
     Ok(surface)
+}
+/// The shader a model surface draws with: the first of `names` with a script, matched whole or
+/// without its file extension.
+pub(crate) fn surface_spec<'a>(
+    names: &[String], specs: &'a BTreeMap<String, texture::MaterialSpec>,
+) -> Option<(&'a String, &'a texture::MaterialSpec)> {
+    names.iter().find_map(|n| {
+        let key = n.to_lowercase();
+        specs
+            .get_key_value(&key)
+            .or_else(|| key.rsplit_once('.').and_then(|(s, _)| specs.get_key_value(s)))
+    })
+}
+/// The stages a model surface keeps as layers, and whether the surface is transparent. Layers
+/// whose images all resolve are drawn in this order.
+pub(crate) fn surface_stages(spec: Option<&texture::MaterialSpec>) -> (Vec<Stage>, bool) {
+    let stages = spec.map(|s| s.stages.clone()).unwrap_or_default();
+    let transparent = spec.is_some_and(|s| s.transparent)
+        || stages
+            .first()
+            .is_some_and(|s| s.blend != Blend::Opaque && s.alpha_test == 0 && !s.depth_write);
+    // A world-style model shader (`king_ball/skin01`, `heartstaff/skin01`): an opaque `$lightmap`
+    // base, then the skin as `blendfunc filter`. With the lightmap gone the skin is the first
+    // layer, and drawn as authored it would multiply the frame. It covers it, as the world
+    // loader's first-layer rule does; its `rgbGen identity` keeps it unlit.
+    let lightmap_base = !transparent && stages.first().is_some_and(|s| {
+        s.blend == Blend::Opaque && s.images.iter().any(|n| n == "$lightmap")
+    });
+    let mut kept: Vec<Stage> = stages.into_iter().filter(|s| {
+        !s.unsupported && !s.images.is_empty() && !s.images.iter().any(|n| n == "$lightmap")
+    }).collect();
+    if let Some(first) = kept.first_mut().filter(|s| lightmap_base && s.blend == Blend::Filter) {
+        first.blend = Blend::Opaque;
+    }
+    (kept, transparent)
+}
+/// The one lit layer of a surface whose shader keeps no stage, or that has no shader script.
+pub(crate) fn fallback_stage() -> Stage {
+    Stage { alpha_test: 4, ..Default::default() }
+}
+/// Whether shader `name` is one of `EXTRA_ACTOR_LAYER_SHADERS` (DR-24).
+#[cfg(any(feature = "vita_renderer", test))]
+pub(crate) fn extra_actor_layer(name: &str) -> bool {
+    EXTRA_ACTOR_LAYER_SHADERS.contains(&name)
 }
 /// The Puppet loader gives each mesh its own material recipe. Skinning changes
 /// positions, normals and lighting on this mesh while preserving its UVs and
@@ -994,6 +1082,8 @@ pub(crate) fn certify_actor_glow_subset(surface: &mut Rc<Surface>, source: &crat
 fn skin_stage_needs_normals(stage: &Stage) -> bool {
     stage.environment || stage.dot_alpha.is_some()
 }
+#[cfg(test)]
+mod actor_stage_tests;
 #[cfg(test)]
 mod skin_preservation_tests {
     use super::*;
@@ -1130,7 +1220,7 @@ fn skin_timed_produced(mesh: &Mesh, clock: Option<f32>, alpha: f32,
     }
     #[cfg(feature = "vita_renderer")]
     let limit = if retained_active() {
-        {let c=crate::render::vita_renderer::config();if clock.is_some(){c.fx_max_layers}else{actor_max_layers(c)}}
+        {let c=crate::render::vita_renderer::config();if clock.is_some(){c.fx_max_layers}else{actor_layer_cap(c,&surface)}}
     } else {
         usize::MAX
     };
@@ -1186,7 +1276,8 @@ fn layer_passes(vertices: &[Vertex], indices: &[u16], surface: &Rc<Surface>, cam
             if fade {if s.blend==Blend::Opaque{s.blend=Blend::Alpha;}s.alpha_test=0;s.depth_write=false;s.depth_equal=false;}
             std::borrow::Cow::Owned(s)
         };
-        if let Ok(mut p) = pass_at(copy, &stage, true, !stage.identity, appearance, time) {
+        if let Ok(mut p) = pass_at(copy, &stage, true, !stage.model_unlit(), appearance, time) {
+            p.unlit_white = stage.model_unlit();
             #[cfg(feature="vita_renderer")]
             if fast&&fade {if stage.blend==Blend::Opaque{p.blend_index=crate::render::blend_index(Blend::Alpha);}p.cutout=0.;p.depth_equal=false;}
             // Multiplicative layers ignore source alpha. Fade their colour to
@@ -1253,6 +1344,8 @@ pub(crate) mod test_support {
             actors: RefCell::default(),
             #[cfg(feature="vita_renderer")]
             glow_subset: None,
+            #[cfg(feature="vita_renderer")]
+            extra_actor_layer: false,
         });
         SURFACES.with(|s| s.borrow_mut().push((base.clone(), Rc::downgrade(&surface))));
         surface
@@ -1506,7 +1599,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
         color: vec3(0.4, 0., 0.),
         radius: 10.,
         only_models: false,
-        flare: false,
+        flare: false, additive: false,
     }];
     crate::lighting::fixture_lights(lights);
     clear_background(BLACK);
@@ -1545,7 +1638,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
             color: vec3(0.4, 0., 0.),
             radius: 10.,
             only_models: true,
-            flare: false,
+            flare: false, additive: false,
         }]);
         clear_background(BLACK);
         set_camera(&camera);
@@ -1726,6 +1819,19 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn fog_table_fades_subtractive_marks_like_additive_stages() {
+        // `markShadow` draws `GL_ZERO GL_ONE_MINUS_SRC_COLOR`: fog must fade its darkening
+        // to nothing, as the world path does, never mix it toward the fog colour.
+        assert_eq!(fog(Blend::Factors(0, 3)), 1.);
+        for blend in [Blend::Add, Blend::AlphaAdd, Blend::ColorAdd] { assert_eq!(fog(blend), 1.); }
+        assert_eq!(fog(Blend::Filter), 2.);
+        assert_eq!(fog(Blend::DoubleFilter), 3.);
+        assert_eq!(fog(Blend::AlphaColor), 4.);
+        assert_eq!(fog(Blend::Alpha), 0.);
+        // Other factor pairs keep the default mode.
+        assert_eq!(fog(Blend::Factors(4, 0)), 0.);
+    }
+    #[test]
     fn clip_rejection_preserves_crossing_triangles() {
         assert!(outside([
             vec4(2., 0., 0., 1.),
@@ -1767,7 +1873,7 @@ mod tests {
             label: (false, None),
             layers: (0..3).map(|_| Layer { stage: Stage::default(), textures: Vec::new(), upload_identities: Vec::new() }).collect(),
             transparent: false, preserve_skin: false, actors: RefCell::default(),
-            glow_subset: None,
+            glow_subset: None, extra_actor_layer: false,
         });
         assert_eq!(crate::render::vita_renderer::config().actor_max_layers, 2);
         let per_draw = mesh.vertices.len() * 2;
@@ -1927,6 +2033,56 @@ mod material_identity_tests {
         assert!(weak.upgrade().is_none());
         ts::end_frame(); ts::clear();
     }
+
+    /// DR-24 and R1: a three-layer actor surface keeps its third layer through `skin` (the
+    /// world pickup) and through a direct `submit` (the scripted `beyond` pickup) only when its
+    /// shader is in `EXTRA_ACTOR_LAYER_SHADERS`. The exception is one layer over the cap.
+    #[test]
+    fn extra_actor_layer_surface_submits_one_layer_over_the_cap() {
+        crate::game_thread::assert_current();
+        assert_eq!(crate::render::vita_renderer::config().actor_max_layers, 2);
+        let textures = [ts::texture(903), ts::texture(904), ts::texture(905)];
+        let stages = [Stage::default(), Stage { blend: Blend::Add, ..Default::default() },
+            Stage { blend: Blend::Alpha, ..Default::default() }];
+        let surface = |extra_actor_layer| Rc::new(Surface {
+            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
+            label: (false, None),
+            layers: stages.iter().cloned().zip(&textures)
+                .map(|(stage, t)| Layer { stage, textures: vec![t.clone()], upload_identities: vec![None] }).collect(),
+            transparent: false, preserve_skin: false, actors: RefCell::default(), glow_subset: None, extra_actor_layer,
+        });
+        let mesh = |surface| Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: Some(surface),
+            texture: Some(textures[0].clone()), vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3], indices: vec![0, 1, 2] });
+        // One frame: the textures of each submitted group and the layers the cap dropped.
+        let frame = |draw: &dyn Fn()| {
+            ts::begin_direct(Vec3::ZERO, Vec3::Z, 0., Appearance::default());
+            retained::host_reset();
+            draw();
+            let s = ts::snapshot();
+            (s.groups.into_iter().map(|(_, passes)| passes.into_iter().map(|p| p.texture.unwrap()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                s.dropped_layers)
+        };
+        let listed = mesh(surface(true));
+        let other = mesh(surface(false));
+        for (m, kept) in [(&listed, 3), (&other, 2)] {
+            assert_eq!(actor_layer_cap(crate::render::vita_renderer::config(), m.surface.as_ref().unwrap()), kept);
+            let expected = (vec![textures[..kept].to_vec()], (3 - kept) as u64);
+            assert_eq!(frame(&|| skin(m)), expected, "skin, {kept} layers");
+            assert_eq!(frame(&|| {
+                let passes = layer_passes(&m.vertices, &m.indices, m.surface.as_ref().unwrap(), Vec3::Z,
+                    0., 1., Appearance::default(), true, None, usize::MAX);
+                assert_eq!(passes.len(), 3);
+                submit(passes, false);
+            }), expected, "submit, {kept} layers");
+        }
+        // Fresh surfaces: the actor layer cache keeps the layer count it first saw, and the
+        // configured cap never changes in a build.
+        ts::with_actor_max_layers(1, || {
+            assert_eq!(frame(&|| skin(&mesh(surface(true)))), (vec![textures[..2].to_vec()], 1));
+            assert_eq!(frame(&|| skin(&mesh(surface(false)))), (vec![textures[..1].to_vec()], 2));
+        });
+        ts::end_frame(); ts::clear();
+    }
 }
 
 /// One actor draw's GPU skin palette, shared by its surfaces: create one per skeleton
@@ -1938,20 +2094,22 @@ pub(crate) type GpuSkinShare = retained::gpu_skin::Share;
 /// `gpu_skin_ants` admits the army-ant pair; a visit can admit every skinned model.
 #[cfg(feature="vita_renderer")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32)->bool {
+pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32,light:crate::lighting::CubeLight)->bool {
     let c=crate::render::vita_renderer::config();
     if !(c.gpu_skin_ants && source.gpu_ant || FRAME.with(|f| f.borrow().gpu_skin_actors)) {return false;}
-    let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha);
+    let verdict=gpu_skin_payload(c,source,mesh,share,pose,scales,transform,scale,fullbright,alpha,light);
     retained::gpu_skin::census::note(verdict.as_ref().err().copied().unwrap_or(retained::gpu_skin::Reason::Gpu),mesh.vertices.len());
     let Ok((surface,payload))=verdict else {return false;};
     let (time,appearance)=FRAME.with(|f|{let f=f.borrow();(f.time,f.appearance)});
     // Layers over the cap are charged as the CPU layer paths charge them.
-    if surface.layers.len()>actor_max_layers(c) {retained::count("vita_fx_dropped_layers",(surface.layers.len()-actor_max_layers(c)) as u64);}
-    let mut passes=Vec::with_capacity(actor_max_layers(c).min(surface.layers.len()));
-    for layer in surface.layers.iter().take(actor_max_layers(c)) {
+    let cap=actor_layer_cap(c,&surface);
+    if surface.layers.len()>cap {retained::count("vita_fx_dropped_layers",(surface.layers.len()-cap) as u64);}
+    let mut passes=Vec::with_capacity(cap.min(surface.layers.len()));
+    for layer in surface.layers.iter().take(cap) {
         let frame=if layer.stage.images.is_empty() {0} else {layer.stage.frame(time)};
         let mesh=Mesh::new(crate::mesh::MeshData {upload_identity:layer.upload_identities.get(frame).copied().flatten(),surface:Some(surface.clone()),vertices:Vec::new(),indices:Vec::new(),texture:Some(layer.textures[frame].clone())});
-        let Ok(mut pass)=pass_at(mesh,&layer.stage,true,!layer.stage.identity,appearance,time) else {return false;};
+        let Ok(mut pass)=pass_at(mesh,&layer.stage,true,!layer.stage.model_unlit(),appearance,time) else {return false;};
+        pass.unlit_white=layer.stage.model_unlit();
         pass.geometry=Some(payload.placeholder());
         pass.gpu_skin=Some(retained::gpu_skin::Skin {occurrence:payload.clone(),environment:layer.stage.environment});
         passes.push(pass);
@@ -1960,7 +2118,7 @@ pub(crate) fn gpu_skin_ant(source:&crate::skeletal::Surface,mesh:&Mesh,share:&mu
 }
 #[cfg(feature="vita_renderer")]
 #[allow(clippy::too_many_arguments)]
-fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32)
+fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skeletal::Surface,mesh:&Mesh,share:&mut GpuSkinShare,pose:&[crate::skeletal::Transform],scales:&[f32],transform:crate::skeletal::Transform,scale:f32,fullbright:bool,alpha:f32,light:crate::lighting::CubeLight)
     ->Result<(Rc<Surface>,Rc<retained::gpu_skin::Occurrence>),retained::gpu_skin::Reason> {
     use retained::gpu_skin::Reason;
     if c.actor_opaque_shader || c.flat_actor_light || c.packet_min_pixels>0. || !retained_active() || !c.actor_fast_path
@@ -1972,11 +2130,11 @@ fn gpu_skin_payload(c:&crate::render::vita_renderer::Config,source:&crate::skele
     let Some(surface)=&mesh.surface else {return Err(Reason::Material);};
     // Plain layers, or an environment reflection with no other coordinate or alpha source.
     let layer_ok=|s:&Stage| actor_cache::simple(s) || s.environment && s.vector_uv.is_none() && s.dot_alpha.is_none() && s.mods.is_empty();
-    if surface.transparent || surface.layers.iter().take(actor_max_layers(c)).any(|l|!layer_ok(&l.stage)) {return Err(Reason::Material);}
+    if surface.transparent || surface.layers.iter().take(actor_layer_cap(c,surface)).any(|l|!layer_ok(&l.stage)) {return Err(Reason::Material);}
     let input=retained::gpu_skin::input(source.cpu())?;
     gpu_skin_topology(source, mesh, c.actor_cpu_fast)?;
     let eye=FRAME.with(|f|f.borrow().camera);
-    let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye)?;
+    let payload=retained::gpu_skin::occurrence(input,share,pose,scales,transform,scale,fullbright,alpha,eye,light)?;
     Ok((surface.clone(),payload))
 }
 

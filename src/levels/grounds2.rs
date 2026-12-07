@@ -98,6 +98,8 @@ struct Royale {
     data: data::Data,
     solids: Vec<Collider>,
     rig: crate::npc::CardRig,
+    /// Per guard movement sweep windows, emptied at the start of every `step_waves`.
+    nav: Vec<crate::collision::NavSweepCache>,
 }
 impl Royale {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
@@ -121,6 +123,7 @@ impl Royale {
             data,
             solids: vec![],
             rig: crate::npc::CardRig::load(a, crate::cards::Kind::Spade)?,
+            nav: Vec::new(),
         };
         s.rebuild(map)?;
         Ok(s)

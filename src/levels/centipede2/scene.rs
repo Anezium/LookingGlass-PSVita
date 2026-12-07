@@ -304,7 +304,7 @@ impl Centipede {
                 color: vec3(1., 0.2, 0.2),
                 radius: 250.,
                 only_models: false,
-                flare: false,
+                flare: false, additive: false,
             }]
         } else {
             vec![]

@@ -16,6 +16,19 @@ pub enum Grade {
     Super,
 }
 impl Grade {
+    pub(crate) fn authored(text: &str) -> Result<Option<Self>> {
+        Ok(crate::inventory::server_commands(text)?
+            .into_iter()
+            .filter(|command| command[0] == "primary" && command[1] == "manatype")
+            .last()
+            .and_then(|command| match command[2].to_ascii_lowercase().as_str() {
+                "small" => Some(Self::Small),
+                "medium" => Some(Self::Medium),
+                "large" => Some(Self::Large),
+                "super" => Some(Self::Super),
+                _ => None,
+            }))
+    }
     pub fn amount(self) -> f32 {
         match self {
             Self::Small => 15.,
@@ -36,7 +49,8 @@ impl Grade {
         match self {
             Self::Small => 40.,
             Self::Medium => 20.,
-            _ => 10.,
+            Self::Large => 10.,
+            Self::Super => 5.,
         }
     }
     fn smaller(self) -> Option<Self> {
@@ -55,6 +69,12 @@ pub struct Source {
     pub grade: Grade,
     pub dead: bool,
 }
+impl Source {
+    pub(crate) fn with_authored_grade(mut self, grade: Option<Grade>) -> Option<Self> {
+        self.grade = grade?;
+        Some(self)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drop {
     pub id: usize,
@@ -67,6 +87,30 @@ pub struct Loot {
     pub awarded: BTreeSet<usize>,
     pub drops: Vec<Drop>,
 }
+fn corpse_drop_origin(world: &World, feet: Vec3) -> Vec3 {
+    let point = feet + Vec3::Z * 12.;
+    let hull = Vec3::splat(3.);
+    let down = |start: Vec3, distance: f32| {
+        let end = start - Vec3::Z * distance;
+        let floor = world.sweep(start, end, hull);
+        (!floor.start_solid && !floor.all_solid && floor.fraction < 1. && floor.normal.z > 0.)
+            .then(|| start.lerp(end, floor.fraction))
+    };
+    if let Some(at) = down(point, 128.) {
+        return at;
+    }
+    // A fallen/retracted mover can leave the corpse sample inside a solid.
+    // Probe nearby clearance before trying the independent long floor path.
+    // We only have saved feet here, not the native dying actor's bones/hull.
+    for offset in [Vec3::ZERO, Vec3::X * 16., -Vec3::X * 16., Vec3::Y * 16., -Vec3::Y * 16.] {
+        let sample = point + offset;
+        if let Some(at) = down(sample, 512.) {
+            return at;
+        }
+    }
+    point
+}
+
 impl Loot {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -81,7 +125,8 @@ impl Loot {
                     && d.origin.is_finite()
                     && d.origin.abs().max_element() <= 100000.
                     && d.remaining > 0.
-                    && d.remaining <= d.grade.duration(),
+                    // Older saves may contain an already spawned ten-second Super drop.
+                    && d.remaining <= if d.grade == Grade::Super { 10. } else { d.grade.duration() },
                 "Invalid saved enemy drop"
             );
         }
@@ -109,13 +154,7 @@ impl Loot {
             if !before.iter().any(|b| b.id == s.id && !b.dead) || !self.awarded.insert(s.id) {
                 continue;
             }
-            let start = s.feet + Vec3::Z * 12.;
-            let floor = world.sweep(start, start - Vec3::Z * 4096., Vec3::splat(3.));
-            let origin = if floor.start_solid || floor.fraction == 1. {
-                start
-            } else {
-                start.lerp(start - Vec3::Z * 4096., floor.fraction)
-            };
+            let origin = corpse_drop_origin(world, s.feet);
             self.drops.push(Drop {
                 id: s.id,
                 origin,
@@ -240,6 +279,22 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn super_drop_steps_down_at_five_and_old_drops_remain_valid() {
+        let mut loot = Loot {
+            awarded: BTreeSet::from([1]),
+            drops: vec![Drop { id: 1, grade: Grade::Super, origin: Vec3::ZERO, remaining: 10. }],
+        };
+        loot.validate().unwrap();
+        assert_eq!(Grade::Super.duration(), 5.);
+        loot.drops[0].remaining = Grade::Super.duration();
+        loot.update(4.99);
+        assert_eq!(loot.drops[0].grade, Grade::Super);
+        loot.update(0.02);
+        assert_eq!(loot.drops[0].grade, Grade::Large);
+        assert!((loot.drops[0].remaining - 9.99).abs() < 1e-4);
+    }
+
+    #[test]
     fn dropped_essence_is_reachable_from_a_step_after_reload() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
@@ -286,7 +341,7 @@ mod tests {
             (vec3(-30., -30., 0.), true),
             (vec3(31.1, 0., 0.), false),
             (vec3(0., 0., 64.1), false),
-            (vec3(0., 0., -56.1), false),
+            (vec3(0., 0., -64.1), false),
         ] {
             let mut stats = Stats::default();
             stats.spend_will(50.);
@@ -311,7 +366,7 @@ mod tests {
         }
     }
     #[test]
-    fn enemy_death_collection_occlusion_and_no_duplicate_after_reload() {
+    fn enemy_death_collection_trigger_and_no_duplicate_after_reload() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
             (vec3(8., -100., 0.), vec3(12., 100., 100.)),
@@ -335,7 +390,7 @@ mod tests {
             0.1,
             &before,
             &after,
-            vec3(0., 0., 0.1),
+            vec3(-12., 0., 0.1),
             &world
         )
         .is_empty());
@@ -391,5 +446,29 @@ mod tests {
         b.update(40.);
         assert!(b.drops.is_empty());
         assert!(b.awarded.contains(&7));
+    }
+    #[test]
+    fn corpse_placement_can_escape_a_stranded_drop_probe() {
+        let world = World::fixture(&[
+            (vec3(-110., -110., -20.), vec3(110., 110., 0.)),
+            (vec3(-4., -4., 1.), vec3(4., 4., 20.)),
+        ]);
+        let at = corpse_drop_origin(&world, Vec3::ZERO);
+        assert!((at.z - 3.).abs() < 0.2 && at.x == 16.);
+        assert!(!world.sweep(at, at, Vec3::splat(3.)).start_solid);
+    }
+
+    #[test]
+    fn authored_mana_excludes_a_commented_model_and_uses_an_independent_drop_probe() {
+        assert_eq!(Grade::authored("init { server { //manatype small\n } }").unwrap(), None);
+        assert_eq!(Grade::authored("init { server { manatype medium } client { manatype super } }").unwrap(), Some(Grade::Medium));
+        let body = Source { id: 8, feet: Vec3::Z * 260., grade: Grade::Small, dead: false };
+        assert!(body.with_authored_grade(None).is_none());
+        let reward = body.with_authored_grade(Some(Grade::Medium)).unwrap();
+        let world = World::fixture(&[(vec3(-100., -100., -10.), vec3(100., 100., 0.))]);
+        let mut loot = Loot::default();
+        loot.defeated(&[reward], &[Source { dead: true, ..reward }], &world);
+        assert_eq!(loot.drops[0].grade, Grade::Medium);
+        assert!((loot.drops[0].origin.z - 3.).abs() < 0.2);
     }
 }

@@ -1,6 +1,9 @@
 //! Projection shared by the desktop and retained portal sky passes.
 use glam::{Mat4, Vec2, Vec3};
 
+/// DR-17: retail draws the sky room shaders, so the desktop build does too
+/// unless `private/vita_renderer.json` sets `sky_room_sky` false. The Vita
+/// renderer keeps its configured tier.
 pub(super) fn enabled() -> bool {
     #[cfg(feature = "vita_renderer")]
     {
@@ -9,14 +12,16 @@ pub(super) fn enabled() -> bool {
     #[cfg(not(feature = "vita_renderer"))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::fs::read("private/vita_renderer.json")
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|config| config.get("sky_room_sky")?.as_bool())
-                .unwrap_or(false)
-        })
+        *ENABLED.get_or_init(|| host_enabled(std::fs::read("private/vita_renderer.json").ok().as_deref()))
     }
+}
+
+#[cfg_attr(feature = "vita_renderer", allow(dead_code))]
+fn host_enabled(config: Option<&[u8]>) -> bool {
+    config
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .and_then(|config| config.get("sky_room_sky")?.as_bool())
+        .unwrap_or(true)
 }
 
 /// Use the sky camera's ray to sample the cloud shell. The camera sits on
@@ -50,6 +55,15 @@ pub(super) fn far_projection(mut view: Mat4) -> Mat4 {
 mod tests {
     use super::*;
     use glam::Vec4;
+
+    #[test]
+    fn host_room_sky_is_on_unless_the_private_config_turns_it_off() {
+        assert!(host_enabled(None));
+        assert!(host_enabled(Some(b"{}")));
+        assert!(host_enabled(Some(b"not json")));
+        assert!(host_enabled(Some(br#"{"sky_room_sky": true}"#)));
+        assert!(!host_enabled(Some(br#"{"sky_room_sky": false}"#)));
+    }
 
     #[test]
     fn uv_keeps_the_surface_uv_without_a_cloud_height() {

@@ -109,7 +109,7 @@ fn run(r: &mut Route, secret: bool) -> Result<()> {
         }
         r.clear(700.)?;
     }
-    r.ride_to(64.)?;
+    ride_spiral(r)?;
     for goal in [
         vec3(272., 4160., 64.),
         vec3(700., 4096., 64.),
@@ -196,4 +196,28 @@ fn run(r: &mut Route, secret: bool) -> Result<()> {
         "School route did not exit"
     );
     Ok(())
+}
+
+/// Keep walking onto the deck as it rotates. Stopping at the first contact can leave
+/// the rider on the rim, where the underside of the upper landing blocks the lift.
+pub(crate) fn ride_spiral(r: &mut Route) -> Result<()> {
+    let model: usize = r.map.entities.iter()
+        .find(|e| e.get("targetname").is_some_and(|s| s == "library_spiral_lift"))
+        .and_then(|e| e.get("model"))
+        .and_then(|m| m.strip_prefix('*'))
+        .ok_or_else(|| anyhow::anyhow!("Missing spiral lift brush"))?.parse()?;
+    for _ in 0..3600 {
+        if r.exited() { return Ok(()); }
+        let (_, pivot, rotation) = r.interactions.school.as_ref().unwrap()
+            .transforms().find(|(id, _, _)| *id == model)
+            .ok_or_else(|| anyhow::anyhow!("Missing spiral lift pose"))?;
+        let deck = pivot + rotation * vec3(-64., 72., 4.);
+        let delta = (deck - r.player.feet).truncate();
+        if r.player.grounded && (r.player.feet.z - 64.).abs() < 0.1 { return Ok(()); }
+        r.tick(crate::movement::Controls {
+            wish: if delta.length() > 3. { delta.normalize() } else { Vec2::ZERO },
+            ..Default::default()
+        })?;
+    }
+    anyhow::bail!("Missed spiral lift landing at {:?}", r.player.feet)
 }

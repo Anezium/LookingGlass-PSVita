@@ -544,8 +544,9 @@ impl Route {
         if self.player.liquid_damage > 0. {
             trace(|| format!("liquid t{} -{}", self.ticks, self.player.liquid_damage));
         }
-        self.stats
-            .damage(std::mem::take(&mut self.player.liquid_damage));
+        for (kind, amount) in self.player.take_liquid_hits() {
+            self.stats.liquid_damage(amount, kind);
+        }
         self.jumps += self.player.jumps - jumps;
         if self.player.landings > landings {
             let lost = self.stats.fall(self.player.landing_speed);
@@ -618,7 +619,7 @@ impl Route {
                         )
                     });
                 }
-                self.stats.damage(f.damage);
+                self.stats.feedback_damage(&f);
                 self.player.knockback(f.impulse);
                 self.damage += f.damage;
             }
@@ -642,7 +643,7 @@ impl Route {
                     )
                 });
             }
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }
@@ -675,7 +676,7 @@ impl Route {
                     )
                 });
             }
-            self.stats.damage(f.damage);
+            self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
             self.damage += f.damage;
         }
@@ -910,14 +911,14 @@ impl Route {
                 }
             }
             for mut hit in hits {
+                hit.damage = self.stats.weapon_hit_amount(hit);
                 if hit.id == crate::dice::ALICE {
                     let damage = hit.damage;
                     self.stats.damage(damage);
-                    self.player.knockback(hit.knockback);
+                    self.player.knockback(self.stats.weapon_hit_impulse(hit));
                     self.damage += damage;
                     continue;
                 }
-                hit.damage = self.stats.attack_damage(hit.damage);
                 trace(|| format!("hit t{} id {} damage {}", self.ticks, hit.id, hit.damage));
                 if hit.damage > 0. {
                     self.fight.landed(hit.id, self.ticks);

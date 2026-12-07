@@ -1,4 +1,6 @@
 use super::*;
+mod pth_burst;
+mod royale_perf;
 struct Clips;
 impl crate::ant::Timing for Clips {
     fn duration(&self, _: &str, _: &str) -> f32 {
@@ -86,22 +88,28 @@ fn cover_and_notarget_cancel_committed_damage() {
     }
 }
 #[test]
-fn pain_threshold_does_not_change_a_running_heart_attack() {
+fn each_heart_and_spade_hit_rolls_at_its_own_threshold() {
     let mut g = guard(Kind::Heart);
     g.set(Phase::Melee);
     g.variant = 3;
     g.time = 0.8;
+    g.random = 0x5041_494e;
     g.hit(hit(20., DamageKind::Other));
     assert_eq!(g.clip(), "attack4");
     assert_eq!(g.time, 0.8);
     g.hit(hit(15., DamageKind::Other));
+    assert_eq!(g.phase, Phase::Melee, "Two misses never accumulate");
+    g.hit(hit(35., DamageKind::Other));
     assert_eq!(g.phase, Phase::Pain);
     for d in [f32::NAN, f32::INFINITY, -1., 0.] {
         g.hit(hit(d, DamageKind::Other));
     }
-    assert_eq!(g.health, 165.);
+    assert_eq!(g.health, 130.);
     let mut g = guard(Kind::Spade);
+    g.random = 0;
     g.hit(hit(1., DamageKind::Other));
+    assert_eq!(g.phase, Phase::Idle);
+    g.hit(hit(20., DamageKind::Other));
     assert_eq!(g.phase, Phase::Pain);
 }
 #[test]

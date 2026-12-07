@@ -210,9 +210,10 @@ impl Prep {
         }
     }
 
-    pub(super) fn upload(&mut self, assets: &mut Assets, path: &str) -> Result<super::Texture2D> {
+    pub(super) fn upload(&mut self, assets: &mut Assets, path: &str, mipmaps: bool) -> Result<super::Texture2D> {
+        let upload = |image| super::upload_sampled(image, mipmaps);
         if self.pending.as_deref() != Some(path) {
-            return texture::decode(assets, path).map(super::upload);
+            return texture::decode(assets, path).map(upload);
         }
         self.pending = None;
         let time = Instant::now();
@@ -222,7 +223,7 @@ impl Prep {
         // remaining owner-side layer and sampler work.
         self.prime(assets);
         let Ok(result) = ready else {
-            return texture::decode(assets, path).map(super::upload);
+            return texture::decode(assets, path).map(upload);
         };
         let Prepared {
             image,
@@ -239,7 +240,7 @@ impl Prep {
             image.width,
             image.height,
             dxt,
-            || super::upload(image),
+            || upload(image),
         ));
         #[cfg(not(target_os = "vita"))]
         {
@@ -255,7 +256,7 @@ impl Prep {
                 }
             }
             std::hint::black_box(dxt);
-            Ok(super::upload(image))
+            Ok(upload(image))
         }
     }
 }

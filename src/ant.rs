@@ -58,6 +58,7 @@ pub const CORPORAL: &[&str] = &[
     "walk_medium",
     "retreat_1",
     "attack_1",
+    "attack_2",
     "attack_3",
     "pain1",
     "pain2",
@@ -92,6 +93,7 @@ pub enum Phase {
     Chase,
     Retreat,
     Melee,
+    Saber,
     Ready,
     Fire,
     Recover,
@@ -130,6 +132,10 @@ pub struct Ant {
     #[serde(default)]
     memory: f32,
     #[serde(default)]
+    perception: crate::combat::perception::Perception,
+    #[serde(default)]
+    idle_look: crate::combat::perception::Perception,
+    #[serde(default)]
     detour: crate::combat::navigation::Detour,
     #[serde(skip)]
     pub notarget: bool,
@@ -162,6 +168,8 @@ impl Ant {
             scale: 1.,
             last_seen: None,
             memory: 0.,
+            perception: crate::combat::perception::Perception::seeded(id),
+            idle_look: crate::combat::perception::Perception::seeded(id),
             detour: Default::default(),
             notarget: false,
             id,
@@ -212,6 +220,9 @@ impl Ant {
             "c_armyant"
         }
     }
+    pub(crate) fn hearing(&mut self) -> &mut crate::combat::perception::Hearing {
+        &mut self.perception.hearing
+    }
     pub fn target(&self, id: usize) -> Target {
         Target {
             id,
@@ -225,6 +236,7 @@ impl Ant {
             Phase::Chase => "walk_medium",
             Phase::Retreat => "retreat_1",
             Phase::Melee => "attack_1",
+            Phase::Saber => "attack_2",
             Phase::Ready if self.corporal => "attack_3",
             Phase::Ready => "attack_3_idle_2fire",
             Phase::Fire if self.corporal => "attack_3",
@@ -249,8 +261,13 @@ impl Ant {
         self.health = (self.health - hit.damage).max(0.);
         self.recoil.hit(hit.knockback, 100.);
         crate::electric::hit(&mut self.electric, hit);
-        // Repeated damage does not restart pain every frame and stunlock forever.
-        if self.phase != Phase::Pain || self.health == 0. {
+        let lethal = self.health == 0.;
+        if !lethal {
+            self.perception.pain_noise(self.target(0).center);
+        }
+        let stagger = !lethal && self.phase != Phase::Pain
+            && crate::combat::pain::roll(&mut self.random, hit.damage, 20.);
+        if lethal || stagger {
             self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
             self.variant = self.random as usize % 3;
         }
@@ -258,16 +275,19 @@ impl Ant {
             self.frozen = hit.kind.means() == DamageKind::Ice;
             self.set(Phase::Dead);
             Some(self.sound(true))
-        } else {
-            if self.phase != Phase::Pain {
-                self.set(Phase::Pain);
-            }
+        } else if stagger {
+            self.set(Phase::Pain);
             Some(self.sound(false))
+        } else {
+            None
         }
     }
     fn sound(&self, death: bool) -> &'static str {
         let sounds = sounds(self.corporal);
         sounds[usize::from(death) * 3 + self.variant.min(2)]
+    }
+    fn retreat_health(&self) -> bool {
+        self.health < if self.corporal { 25. } else { 45. }
     }
     fn chance(&mut self) -> bool {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -315,6 +335,7 @@ impl Ant {
         let _gravity_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::GravityRecoil);
         let half = HALF * self.scale;
         self.feet += self.recoil.step(dt, world, self.target(0));
+        let before = self.time;
         self.time += dt;
         self.falling = (self.falling + 800. * dt).min(800.);
         let body = self.target(0);
@@ -406,14 +427,16 @@ impl Ant {
                 self.set(Phase::Idle);
             }
             // Keep the existing ambient look response without starting an encounter.
-            let delta = player_eye - self.target(0).center;
-            let _sight_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
-            let sight = world.sight_sweep(self.target(0).center, player_eye, Vec3::splat(0.5));
-            if self.phase == Phase::Idle
-                && delta.length() < 400.
-                && !sight.start_solid
-                && sight.fraction == 1.
-            {
+            let center = self.target(0).center;
+            // A script gate blocks acquisition, not the clock that debounces pain.
+            self.perception.update(dt, world, center, self.yaw,
+                crate::combat::perception::Vision::default(), &[], None);
+            let delta = player_eye - center;
+            let alice = Target { id: crate::dice::ALICE, center: player_eye, half: Vec3::ZERO };
+            let sight = self.idle_look.update(dt, world, center, self.yaw,
+                crate::combat::perception::Vision::new(400., 360.),
+                &std::slice::from_ref(&alice)[..usize::from(!self.notarget)], None);
+            if self.phase == Phase::Idle && sight.visible {
                 let turn = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
                     .rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
@@ -421,36 +444,24 @@ impl Ant {
             }
             return;
         }
-        let _sight_category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
-        let (eye, notarget, victim) = self.opponents.aim(
-            world,
-            self.target(0).center,
-            player_eye,
-            self.notarget,
-            matches!(self.phase, Phase::Melee | Phase::Ready | Phase::Fire),
-        );
-        let mut delta = eye - self.target(0).center;
+        let center = self.target(0).center;
+        // The two soldier models override the Actor default.
+        let range = self.sight_range.unwrap_or(if self.corporal { 1200. } else { 1000. });
+        let seen = self.perception.combat_update(dt, world, center, self.yaw,
+            crate::combat::perception::Vision::new(range, 150.),
+            player_eye, self.notarget, &mut self.opponents, false);
+        let eye = seen.target.map_or(player_eye, |t| t.center);
+        let victim = seen.target.map_or(crate::dice::ALICE, |t| t.id);
+        let visible = seen.visible;
+        self.memory = if self.notarget { 0. } else { (self.memory - dt).max(0.) };
+        if let Some(at) = seen.last_seen {
+            self.last_seen = Some(at);
+        }
+        let retained = seen.last_seen.or(self.last_seen.filter(|_| self.memory > 0.));
+        let pursuing = visible || retained.is_some();
+        let delta = if visible { eye } else { retained.unwrap_or(center) } - center;
         let distance = delta.truncate().length();
-        let sight = world.sight_sweep(self.target(0).center, eye, Vec3::splat(0.5));
-        drop(_sight_category);
-        let visible = !notarget
-            && delta.length() < self.sight_range.unwrap_or(if self.corporal { 1200. } else { 1000. })
-            && !sight.start_solid
-            && sight.fraction >= 1.;
-        if visible {
-            self.last_seen = Some(eye);
-            self.memory = 3.;
-        } else {
-            self.memory = (self.memory - dt).max(0.);
-            if self.notarget {
-                self.memory = 0.;
-            }
-        }
-        let pursuing = visible || self.memory > 0.;
-        if !visible && pursuing {
-            delta = self.last_seen.unwrap_or(eye) - self.target(0).center;
-        }
-        if pursuing && !matches!(self.phase, Phase::Melee | Phase::Fire | Phase::Pain) {
+        if pursuing && !matches!(self.phase, Phase::Melee | Phase::Saber | Phase::Fire | Phase::Pain) {
             let difference = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
@@ -460,26 +471,26 @@ impl Ant {
             vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero()) > 0.7;
         let duration = data.duration(self.model(), self.clip());
         match self.phase {
-            Phase::Melee => {
+            Phase::Melee | Phase::Saber => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                if !self.fired
-                    && self.time
-                        >= data.frame(self.model(), "attack_1")
-                            * if self.corporal { 13. } else { 15. }
-                {
-                    self.fired = true;
+                let saber = self.phase == Phase::Saber;
+                let frames: &[f32] = if saber { &[9.] } else if self.corporal { &[13., 14., 15.] } else { &[15.] };
+                let frame_time = data.frame(self.model(), self.clip());
+                if !self.fired && frames.iter().any(|frame| before < frame * frame_time && self.time >= frame * frame_time) {
                     if visible
                         && distance < 120. * self.scale
                         && delta.z.abs() < 72. * self.scale
+                        && crate::combat::perception::clear_shot(world, center, eye)
                         && vec2(self.yaw.cos(), self.yaw.sin())
                             .dot(delta.truncate().normalize_or_zero())
                             > 0.5
                     {
+                        self.fired = true;
                         out.strike(
                             victim,
-                            20.,
-                            delta.normalize_or_zero() * 50.,
-                            DamageKind::Other,
+                            if saber { 15. } else { 20. },
+                            delta.normalize_or_zero() * if self.corporal && !saber { 150. } else { 50. },
+                            if self.corporal { DamageKind::Impale } else { DamageKind::Other },
                         );
                     }
                 }
@@ -527,14 +538,18 @@ impl Ant {
                 }
             }
             Phase::Idle | Phase::Chase if pursuing => {
-                if visible && self.health < 45. && distance < 400. && self.time > 0.5 {
+                if visible && self.retreat_health() && distance < 400. && self.time > 0.5 {
                     self.set(Phase::Retreat);
                 } else if visible
                     && facing
                     && distance < 110. * self.scale
                     && delta.z.abs() < 72. * self.scale
                 {
-                    self.set(Phase::Melee);
+                    let attack = if self.corporal {
+                        self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if self.random < (1 << 31) { Phase::Melee } else { Phase::Saber }
+                    } else { Phase::Melee };
+                    self.set(attack);
                 } else if visible
                     && facing
                     && (self.phase == Phase::Idle || self.time >= duration)
@@ -567,9 +582,10 @@ impl Ant {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.detour.valid() && self.variant < 3
+            self.detour.valid() && self.perception.valid() && self.idle_look.valid() && self.variant < 3
                 && self.scale.is_finite()
                 && self.sight_range.is_none_or(|r| r.is_finite() && (1. ..=10000.).contains(&r))
+                && (self.corporal || self.phase != Phase::Saber)
                 && (0.01..=10.).contains(&self.scale)
                 && self.memory.is_finite()
                 && (0. ..=3.).contains(&self.memory)
@@ -808,12 +824,34 @@ mod tests {
         serde_json::from_value::<Ant>(old).unwrap().validate().unwrap();
     }
     #[test]
+    fn corporal_retreats_below_25_and_musket_ant_below_45() {
+        for (corporal, boundary) in [(true, 25.), (false, 45.)] {
+            let mut a = Ant::new(1, corporal, Vec3::ZERO, 0.);
+            a.health = boundary;
+            assert!(!a.retreat_health());
+            a.health = boundary - 1.;
+            assert!(a.retreat_health());
+        }
+    }
+
+    #[test]
+    fn chip_damage_can_leave_the_ant_in_its_windup() {
+        let mut a = Ant::new(57, false, Vec3::ZERO, 0.);
+        a.set(Phase::Fire);
+        assert!(a.hit(hit(10., DamageKind::Other)).is_none());
+        assert!(a.hit(hit(10., DamageKind::Other)).is_none());
+        assert_eq!(a.phase, Phase::Fire);
+        assert!(a.hit(hit(20., DamageKind::Other)).is_some());
+        assert_eq!(a.phase, Phase::Pain);
+    }
+
+    #[test]
     fn scripted_ants_take_damage_without_starting_their_encounter() {
         let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
         a.script_wait = script_wait("centipede1", "ant_runner1");
         assert!(a.script_wait);
         assert_eq!(tick(&mut a, &floor(), vec3(75., 0., 48.), 5, 60).damage, 0.);
-        assert!(a.hit(hit(10., DamageKind::Other)).is_some());
+        assert!(a.hit(hit(20., DamageKind::Other)).is_some());
         assert_eq!(a.phase, Phase::Pain);
         let mut restored: Ant = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
         assert_eq!(
@@ -856,6 +894,14 @@ mod tests {
                     // A mover crossing the ants' sight lines, published like a door.
                     let door = vec3(450., -350. + 140. * (t * 0.8).sin().abs() * 5., 0.);
                     world.set_dynamic(vec![crate::collision::Collider::box_bounds(door, door + vec3(20., 60., 160.))]);
+                    // The LOS scheduler no longer emits a duplicate trace on
+                    // each physics substep. Keep a repeated contact query in
+                    // this fixture so the scope memo is still exercised.
+                    world.with_sight_reuse(|| {
+                        for _ in 0..4 {
+                            world.sight_sweep(vec3(550., 0., 48.), vec3(350., 0., 48.), Vec3::splat(0.5));
+                        }
+                    });
                     // A destructible crate that appears and breaks, as weapon obstacles do.
                     world.set_weapon_obstacles(if (frame / 25) % 3 == 1 {
                         vec![Target { id: 77, center: vec3(500., 120., 50.), half: Vec3::splat(40.) }]
@@ -903,46 +949,37 @@ mod tests {
         }
         assert!(on_states.iter().any(|s| s.contains("\"grenade\":true")), "no grenade in flight");
     }
-    /// Release-mode check that entries end with their update. Nothing is
-    /// published between the two updates, so a memo kept past the first one
-    /// would answer the second update's first query from the first update.
-    /// In release `with_sight_reuse` has no debug_assert to trip, so this
-    /// counts executed sweeps instead of inspecting memo state.
     #[test]
-    fn identical_sight_query_in_the_next_update_runs_a_fresh_sweep() {
+    fn identical_sight_query_in_the_next_scope_runs_a_fresh_sweep() {
         crate::sim_maps::with_sight_query_reuse(true, || {
-            let world = World::fixture(&[(vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.))]);
-            let mut ant = Ant::new(0, false, vec3(600., 0., 0.1), std::f32::consts::PI);
-            ant.script_wait = true;
-            let eye = vec3(0., 0., 48.);
-            let mut update = || {
+            let world = World::fixture(&[]);
+            let query = || {
                 let before = world.sight_memo_counts();
-                let (_, log) = crate::collision::sight_log::capture(|| {
-                    ant.update(3. / 120., &world, eye, &Clips, &mut Feedback::default());
+                world.with_sight_reuse(|| {
+                    for _ in 0..3 {
+                        world.sight_sweep(Vec3::ZERO, Vec3::X, Vec3::splat(0.5));
+                    }
                 });
                 let after = world.sight_memo_counts();
-                (log, after.0 - before.0, after.1 - before.1)
+                (after.0 - before.0, after.1 - before.1)
             };
-            let keys = |log: &[crate::collision::sight_log::Record]| log.iter().map(|r| r.key).collect::<Vec<_>>();
-            // Let the ant land and settle until two consecutive updates issue
-            // the same sight queries; those two updates are the test.
-            let (mut first, mut first_hits, mut first_misses) = update();
-            let mut settled = None;
-            for _ in 0..240 {
-                let next = update();
-                if keys(&next.0) == keys(&first) { settled = Some(next); break; }
-                (first, first_hits, first_misses) = next;
-            }
-            let (second, second_hits, second_misses) = settled.expect("ant never settled");
-            assert!(first.len() >= 2, "{} sight queries in one update", first.len());
-            let distinct = keys(&first).into_iter().collect::<std::collections::HashSet<_>>().len() as u64;
-            assert!(distinct < first.len() as u64, "no repeat inside an update, so reuse is not exercised");
-            for (hits, misses) in [(first_hits, first_misses), (second_hits, second_misses)] {
-                assert_eq!(misses, distinct, "each distinct query runs one fresh sweep per update");
-                assert_eq!(hits + misses, first.len() as u64);
-            }
-            for r in &second { assert_eq!(r.returned, r.fresh); }
+            assert_eq!(query(), (2, 1));
+            assert_eq!(query(), (2, 1));
         });
+    }
+
+    #[test]
+    fn scripted_ambient_look_starts_on_the_first_server_boundary() {
+        let world = floor();
+        let mut ant = Ant::new(1, false, Vec3::Z * 0.1, 0.);
+        ant.script_wait = true;
+        let eye = vec3(100., 100., 48.);
+        let mut out = Feedback::default();
+        for _ in 0..5 { ant.update(1. / 120., &world, eye, &Clips, &mut out); }
+        assert_eq!(ant.yaw, 0.);
+        ant.update(1. / 120., &world, eye, &Clips, &mut out);
+        assert!(ant.yaw > 0.);
+        assert_eq!(ant.phase, Phase::Idle);
     }
     fn hit(damage: f32, kind: DamageKind) -> Hit {
         Hit {
@@ -983,6 +1020,31 @@ mod tests {
         }
     }
     #[test]
+    fn corporal_late_mandible_contact_and_saber_have_distinct_cues() {
+        let mut ant = Ant::new(1, true, Vec3::Z * 0.1, 0.);
+        ant.set(Phase::Melee);
+        let world = floor();
+        let mut out = Feedback::default();
+        let step = 1. / 120.;
+        let frame = Clips.frame(ant.model(), ant.clip());
+        while ant.time < 13. * frame {
+            ant.update(step, &world, vec3(500., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 0.);
+        while ant.time < 15. * frame + step {
+            ant.update(step, &world, vec3(75., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 20.);
+        assert!(out.impulse.x > 140.);
+        let mut out = Feedback::default();
+        ant.set(Phase::Saber);
+        while ant.time < 9. * frame {
+            ant.update(step, &world, vec3(75., 0., 48.), &Clips, &mut out);
+        }
+        assert_eq!(out.damage, 15.);
+        assert!(out.impulse.x < 51.);
+    }
+    #[test]
     fn pursuit_and_attacks_match_at_30_60_144_hz() {
         for corporal in [false, true] {
             let mut values = Vec::new();
@@ -1021,7 +1083,7 @@ mod tests {
         for corporal in [false, true] {
             for kind in [DamageKind::Other, DamageKind::Ice] {
                 let mut a = Ant::new(1, corporal, Vec3::Z * 0.1, 0.);
-                assert!(a.hit(hit(10., DamageKind::Other)).is_some());
+                assert!(a.hit(hit(20., DamageKind::Other)).is_some());
                 a.time = 0.5;
                 a.hit(hit(10., DamageKind::Other));
                 assert_eq!(a.time, 0.5);

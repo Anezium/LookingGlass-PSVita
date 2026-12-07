@@ -1,6 +1,7 @@
 //! Numeric per-view snapshot; resources and publications stay on the game thread.
 use crate::mesh::Mesh;
 use super::{EmitterVisual, RenderPuffs};
+use super::emitter_language::{sprite_axes, SpriteOrientation};
 use crate::render_snapshot::ParticleInput;
 use macroquad::prelude::*;
 use crate::render_fx::prepared::Geometry;
@@ -10,23 +11,28 @@ struct Recipe {
     position: Vec3, size: f32, growth: f32, age: f32, life: f32, roll: f32,
     alpha: f32, fade: bool, fade_in: f32, color: Vec3, camera: Vec3,
     right: Vec3, up: Vec3, per_puff_basis: bool,
+    orientation: SpriteOrientation, frame: Quat, travel: Vec3,
 }
 fn basis(direction: Vec3) -> (Vec3, Vec3) {
     let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
     (right, right.cross(direction).normalize_or_zero())
 }
-fn recipe(p: &ParticleInput, e: &EmitterVisual, camera: Vec3, axes: (Vec3, Vec3)) -> Recipe {
+fn recipe(p: &ParticleInput, e: &EmitterVisual, camera: Vec3, axes: (Vec3, Vec3),
+    orientation: SpriteOrientation, frame: Quat, travel: Vec3) -> Recipe {
     // A compounding emitter arrives with its growth already in the size.
     let (size, growth) = if e.spec.growth_compounds { (e.spec.grown(p.size, p.age), 0.) } else { (p.size, e.spec.growth) };
     Recipe { position: p.position, size, growth, age: p.age,
         life: p.life, roll: p.roll, alpha: e.spec.alpha, fade: e.spec.fade,
-        fade_in: e.spec.fade_in, color: e.spec.color, camera, right: axes.0, up: axes.1, per_puff_basis: false }
+        fade_in: e.spec.fade_in, color: e.spec.color, camera, right: axes.0, up: axes.1, per_puff_basis: false,
+        orientation, frame, travel }
 }
 fn quad(p: &Recipe) -> [Vertex; 4] {
     let radius = p.size * (1. + p.growth * p.age).max(0.);
-    let (right, up) = if p.per_puff_basis { basis((p.position-p.camera).normalize_or_zero()) } else { (p.right, p.up) };
-    let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
-    let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
+    // The shared or per-puff view basis, the same arithmetic as `puff_mesh`. A
+    // sprite retail skips collapses to a zero-area quad, keeping the indices.
+    let view = if p.per_puff_basis { basis((p.position-p.camera).normalize_or_zero()) } else { (p.right, p.up) };
+    let (x, y) = sprite_axes(p.orientation, view, p.frame, p.travel, p.roll)
+        .map_or((Vec3::ZERO, Vec3::ZERO), |(x, y)| (x * radius, y * radius));
     let opacity = p.alpha * if p.fade { 1. - p.age / p.life } else { 1. }
         * (p.age / p.fade_in.max(0.02)).min(1.)
         * (p.camera.distance(p.position) / 28.).min(1.);
@@ -65,11 +71,13 @@ impl Buffer {
         let axes = direction.map(basis); // Shared world camera basis, exactly the old arithmetic.
         // Per-puff bases are pure arithmetic on the recipe, so the kernel can do them off the game thread.
         if raw && axes.is_none() && crate::sim_maps::fx_attached_persist() {
-            self.recipes.extend(puffs.iter().map(|p| Recipe { per_puff_basis: true,
-                ..recipe(&p, &emitters[p.emitter], camera, (Vec3::ZERO, Vec3::ZERO)) }));
+            self.recipes.extend(puffs.iter().enumerate().map(|(i, p)| Recipe { per_puff_basis: true,
+                ..recipe(&p, &emitters[p.emitter], camera, (Vec3::ZERO, Vec3::ZERO),
+                    emitters[p.emitter].orientation, puffs.frame_at(i), puffs.travel_at(i)) }));
         } else {
-            self.recipes.extend(puffs.iter().map(|p| recipe(&p, &emitters[p.emitter], camera,
-                axes.unwrap_or_else(|| basis((p.position-camera).normalize_or_zero())))));
+            self.recipes.extend(puffs.iter().enumerate().map(|(i, p)| recipe(&p, &emitters[p.emitter], camera,
+                axes.unwrap_or_else(|| basis((p.position-camera).normalize_or_zero())),
+                emitters[p.emitter].orientation, puffs.frame_at(i), puffs.travel_at(i))));
         }
         self.output.resize(puffs.len(), [Vertex::new(0.,0.,0.,0.,0.,WHITE);4]);
         let config = crate::render::vita_renderer::config();
@@ -135,6 +143,7 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Range;
     #[test]
     fn inline_particle_boundary_preserves_large_jobs_and_worker_kill_switch() {
         for n in [0,1,31,32,255,256,257,4096] {
@@ -174,6 +183,55 @@ mod tests {
             let scope=crate::kernel_alloc::Scope::begin();kernel(recipes,output);assert_eq!(scope.finish(),0);
         },||{});
         buffer.prepare(RenderPuffs::Live(&[]),&steam.art.emitters,camera,Some(Vec3::Z));assert!(buffer.geometry(0).is_none());
+    }
+    #[test]
+    fn non_billboard_quads_match_puff_mesh_in_both_producer_paths() {
+        let mut fixture = super::super::tests::attached_fixture(2);
+        {
+            let e = &mut fixture.steam.sim.emitters[0];
+            e.spec.rate = 10.;
+            e.spec.life = Range::fixed(2.);
+            e.spec.start_off = false;
+            e.spec.angles = [Range::fixed(90.), Range::fixed(0.), Range::fixed(0.)];
+        }
+        fixture.steam.art.emitters[0].orientation = SpriteOrientation::AxisAligned(false);
+        {
+            let e = &mut fixture.steam.sim.emitters[1];
+            e.spec.rate = 10.;
+            e.spec.life = Range::fixed(2.);
+            e.spec.start_off = false;
+            e.spec.velocity = [Range::default(), Range::default(), Range::fixed(-40.)];
+        }
+        fixture.steam.art.emitters[1].orientation = SpriteOrientation::ParallelOriented(true);
+        let pose = |_: f32, _: Option<&str>| crate::skeletal::Transform {
+            translation: vec3(0., 0., 3.), rotation: Quat::IDENTITY,
+        };
+        fixture.sample(1., 1., pose, |_, _, _| true);
+        assert!(!fixture.steam.sim.puffs.is_empty());
+        let camera = vec3(17., -23., 8.);
+        let steam = fixture.steam;
+        for (world, direction) in [(true, Vec3::X), (false, Vec3::ZERO)] {
+            let mut buffer = Buffer::default();
+            if world {
+                buffer.prepare_world(RenderPuffs::Live(&steam.sim.puffs), &steam.art.emitters, camera, direction);
+            } else {
+                buffer.prepare(RenderPuffs::Live(&steam.sim.puffs), &steam.art.emitters, camera, None);
+            }
+            for i in 0..steam.sim.puffs.len() {
+                let per_puff = (steam.sim.puffs[i].position - camera).normalize_or_zero();
+                let reference = steam.live_draw().puff_mesh(i, camera, if world { direction } else { per_puff });
+                // The world producer keeps raw quads; the plain producer
+                // publishes geometry unless the persisted raw path is on.
+                let produced: &[Vertex] = if world {
+                    &buffer.raw_quad(i).unwrap()
+                } else if crate::sim_maps::fx_attached_persist() {
+                    &buffer.raw_quad(i).unwrap()
+                } else {
+                    &buffer.geometry(i).unwrap().vertices
+                };
+                assert!(same(&reference.vertices, produced), "puff {i} world {world}");
+            }
+        }
     }
     #[test]
     fn world_and_attached_quads_match_legacy_bits_and_keep_snapshots() {

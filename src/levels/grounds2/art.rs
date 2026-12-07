@@ -7,7 +7,10 @@ pub(super) struct Art {
     pawn: Puppet,
     bolt: crate::weapons::Prop,
     trail: Option<crate::particles::Attached>,
-    trails: std::collections::BTreeMap<(usize, u32), crate::particles::Attached>,
+    // Visit-owned, indexed by actor slot. Every live projectile still owns its own
+    // births and emitter clock, keyed by serial within that slot.
+    trails: Vec<Vec<(u32, crate::particles::Attached)>>,
+    guard_pose: Vec<Transform>,
 }
 fn action(model: &str) -> &'static str {
     match model {
@@ -54,11 +57,18 @@ impl Art {
             pawn: Puppet::load(a, "c_chess_pawn", &["idle"], &specs)?,
             bolt: crate::weapons::Prop::load_animation(a, "prj_spade", "idle", &specs)?,
             trail: crate::particles::Attached::load(a, "prj_spade", &specs)?,
-            trails: Default::default(),
+            trails: (0..o.saved.actors.len()).map(|_| Vec::new()).collect(),
+            guard_pose: Vec::new(),
         })
     }
 }
 impl LevelArt for Art {
+    fn effect_lights(&self, level: &dyn LevelController, out: &mut Vec<crate::lighting::Light>) {
+        for actor in &level.downcast_ref::<Royale>().unwrap().saved.actors {
+            actor.bolt_lights(out);
+        }
+    }
+
     fn draw(
         &mut self,
         l: &dyn LevelController,
@@ -105,53 +115,44 @@ impl LevelArt for Art {
                 self.pawn.draw("idle", age, true, at, 1., bright);
             }
         }
-        self.trails.retain(|(id, serial), _| {
-            o.saved.actors[*id]
-                .body
-                .shots
-                .iter()
-                .any(|s| s.serial == *serial)
-        });
-        for (id, a) in o.saved.actors.iter().enumerate() {
+        self.trails.resize_with(o.saved.actors.len(), Vec::new);
+        for (a, trails) in o.saved.actors.iter().zip(&mut self.trails) {
+            trails.retain(|(serial, _)| a.body.shots.iter().any(|shot| shot.serial == *serial));
             if !a.spawned {
                 continue;
             }
             let electric_consumer = self.guards.electric_consumer(a.electric);
-            self.guards.draw_card(&a.body, bright, camera, atmo);
+            self.guards.draw_royale_card(&a.body, bright, camera, atmo, &mut self.guard_pose);
             drop(electric_consumer);
             self.guards.draw_electric(a.electric);
             for s in &a.body.shots {
-                self.bolt.draw_frame(
-                    Transform {
-                        translation: s.position,
-                        rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
-                    },
-                    1.,
-                    bright,
-                    s.age,
-                    true,
-                );
+                let shot_pose = Transform {
+                    translation: s.position,
+                    rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
+                };
+                self.bolt.draw_frame(shot_pose, 1., bright, s.age, true);
                 if let Some(template) = &self.trail {
-                    self.trails
-                        .entry((id, s.serial))
-                        .or_insert_with(|| template.fork())
-                        .draw(
-                            s.age,
-                            1.,
-                            |time, tag| {
-                                let mut pose = Transform {
-                                    translation: s.position - s.direction * 850. * (s.age - time),
-                                    rotation: Quat::from_rotation_arc(Vec3::X, s.direction),
-                                };
-                                if let Some(tag) = tag {
-                                    pose.translation = self.bolt.point(pose, tag, 1.);
-                                }
-                                pose
-                            },
-                            |_, _, default| default,
-                            camera,
-                            atmo,
-                        );
+                    let slot = trails.iter().position(|(id, _)| *id == s.serial).unwrap_or_else(|| {
+                        trails.push((s.serial, template.fork_cached()));
+                        trails.len() - 1
+                    });
+                    trails[slot].1.draw(
+                        s.age,
+                        1.,
+                        |time, tag| {
+                            let mut pose = Transform {
+                                translation: s.position - s.direction * 850. * (s.age - time),
+                                rotation: shot_pose.rotation,
+                            };
+                            if let Some(tag) = tag {
+                                pose.translation = self.bolt.point(pose, tag, 1.);
+                            }
+                            pose
+                        },
+                        |_, _, default| default,
+                        camera,
+                        atmo,
+                    );
                 }
             }
         }
@@ -161,5 +162,31 @@ impl LevelArt for Art {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+    #[test]
+    fn royale_bolts_are_packed_and_survive_the_shooter() {
+        let mut actor = super::super::waves::Actor::new(Transform {
+            translation: Vec3::ZERO, rotation: Quat::IDENTITY,
+        }, 0);
+        actor.body.shots.push(crate::cards::Shot {
+            serial: 1, position: Vec3::X, direction: Vec3::Y, age: 0.2, victim: 0,
+        });
+        let mut out = Vec::new();
+        actor.bolt_lights(&mut out);
+        assert!(out.is_empty());
+        actor.spawned = true;
+        actor.body.health = 0.;
+        actor.bolt_lights(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].position, out[0].radius, out[0].color), (Vec3::X, 144., vec3(1., 0.2, 0.2)));
+        out.clear();
+        actor.body.shots.clear();
+        actor.bolt_lights(&mut out);
+        assert!(out.is_empty());
     }
 }

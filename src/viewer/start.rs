@@ -70,7 +70,7 @@ pub async fn choose(
                 Err(e) => menu.message = format!("Load failed: {e:#}"),
             },
             Action::Quit => return Start::Quit,
-            Action::Save(_) | Action::Resume => unreachable!("No game exists at the front end"),
+            Action::Save(_) | Action::Resume | Action::Recover => unreachable!("No game exists at the front end"),
         }
     }
 }

@@ -75,6 +75,8 @@ pub struct State {
 #[derive(Default)]
 pub struct Controller {
     pub state: State,
+    /// Map script declaration for the simulation's world state.
+    pub(crate) initial_farplane: Option<Vec4>,
     skies: BTreeMap<String, Vec3>,
     events: BTreeMap<String, Action>,
     fog_owned: bool,
@@ -99,7 +101,7 @@ impl Controller {
 
     pub fn load(assets: &mut Assets, map: &Bsp, name: &str) -> Result<Self> {
         let text = script(assets, name)?;
-        let mut c = Self::default();
+        let mut c = Self { initial_farplane: crate::environment::literal_farplane(&text), ..Self::default() };
         if name == "grounds1" {
             for (event, name) in [
                 ("JabberSkyLava", "sky_lava"),

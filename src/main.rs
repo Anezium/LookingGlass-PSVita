@@ -16,6 +16,7 @@ mod display_gate;
 #[cfg(target_os = "vita")]
 mod display_timing;
 mod pass_clock;
+mod server_clock;
 mod sim_maps;
 #[allow(dead_code)] // The viewer wires the protocol in I2.
 mod sim_pipeline;
@@ -53,6 +54,7 @@ mod clockwork;
 mod collision;
 mod combat;
 mod console;
+mod decals;
 mod decorations;
 mod dice;
 mod dismember;
@@ -96,6 +98,7 @@ mod model_detail;
 mod movement;
 mod movie;
 mod npc;
+mod npc_shadow;
 mod pandemonium;
 mod pandemonium_render;
 mod pandemonium_route;
@@ -177,6 +180,7 @@ mod water_art;
 mod weapon_rules;
 mod weapons;
 mod wildlife;
+mod world_marks;
 
 use anyhow::{bail, Context, Result};
 use assets::Assets;
@@ -744,7 +748,7 @@ fn run() -> Result<()> {
     #[cfg(feature = "vita_renderer")]
     let (reopen, buffered, override_pack) = {
         let config = render::vita_renderer::config();
-        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language)
+        (config.pk3_reopen_on_enodev, config.load_pk3_buffer, config.pack_language.clone())
     };
     #[cfg(not(feature = "vita_renderer"))]
     let (reopen, buffered, override_pack) = (false, false, None);

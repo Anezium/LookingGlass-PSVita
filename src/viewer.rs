@@ -83,6 +83,7 @@ struct Entered {
 /// whole group on every kind of level change, including the Tab/console chooser.
 #[derive(Default)]
 struct LevelArt {
+    indexed_lights: crate::particles::indexed_lights::IndexedLights,
     snapshot_visit: crate::render_snapshot::RenderVisit,
     fortress: Option<crate::fortress::cinema::Art>,
     village: Option<crate::village::cinema::Art>,
@@ -202,6 +203,7 @@ async fn rebuild_outgoing(
     loop {
         // Nothing from a failed load outlives its window into this retirement.
         crate::texture::release_shared();
+        // The caller's `unload_scene!` already unbound the world marks pool.
         crate::render_fx::release_scene();
         crate::transition_memory::released().await;
         // Partial resources drop together on error, before the next retirement; the
@@ -214,6 +216,7 @@ async fn rebuild_outgoing(
                 let Loaded { mut scene, mut world } = Scene::load(assets, &level.map)?;
                 // The recovered scene still owns the only map handle before cast loading.
                 scene.map_mut().difficulty = difficulty;
+                crate::lighting::ensure_level(&scene.map);
                 interactions.restore_static_worlds(&scene.map)?;
                 interactions.sync(&mut world);
                 let mut cast = crate::npc::Npcs::load(assets, &scene.map, &level.map,
@@ -304,6 +307,8 @@ impl LevelArt {
         i: &Interactions,
         cat: bool,
     ) -> Result<()> {
+        self.indexed_lights = crate::particles::model_lights::optional(
+            "indexed world lights", crate::particles::indexed_lights::IndexedLights::load(assets, &scene.map));
         if i.fortress.is_some() && self.fortress.is_none() {
             self.fortress = Some(crate::fortress::cinema::Art::load(assets)?);
         }
@@ -557,6 +562,16 @@ impl LevelArt {
                     assert!(art.effects_snapshot(camera, atmosphere));
                 }
             }
+        }
+    }
+
+    fn append_lights(&self, interactions: &Interactions, lights: &mut Vec<crate::lighting::Light>) {
+        for (index, slot) in interactions.levels.iter().enumerate() {
+            let mut owned = slot.ctl.lights();
+            if let Some(Some(art)) = self.levels.get(index) {
+                art.effect_lights(&*slot.ctl, &mut owned);
+            }
+            lights.extend(owned);
         }
     }
 
@@ -1135,7 +1150,7 @@ struct SnapshotInputs {
 fn snapshot_inputs(
     level_art: &mut LevelArt, npcs: &mut crate::npc::Npcs, alice: &mut Character,
     steam: &mut crate::particles::Steam, power_art: &mut crate::powerups::Art,
-    pickup_input: &mut crate::powerups::PickupInput, aim_pointer: &mut crate::targeting::Pointer,
+    pickup_input: &mut crate::powerups::PickupInput, pickup_lights: &crate::particles::model_lights::PickupLights, aim_pointer: &mut crate::targeting::Pointer,
     dynamic_input: &mut crate::render_snapshot::DynamicInput,
     wave_input: &mut Vec<crate::render_snapshot::WaveInput>,
     handoff_return: &mut crate::render_snapshot::HandoffReturn, handoff_minimum_frame: &mut u64,
@@ -1147,7 +1162,7 @@ fn snapshot_inputs(
     current: usize, entry_spawn: Option<&str>, frame: u64, snapshot_log: bool, steam_visit: u64,
     world_only: bool, third_person: bool, flying: bool, pand_cinematic: bool,
     scripted_camera_none: bool, menu: bool, inventory_menu: bool, console_open: bool,
-    pickup_clock: f32,
+    pickup_clock: f32, environment_clock: f32,
 ) -> SnapshotInputs {
     // Shared transform/view input. Particle and pickup consumers now own
     // their dedicated arenas; do not duplicate their old census payloads.
@@ -1169,7 +1184,10 @@ fn snapshot_inputs(
         let mut lights = steam.lights();
         lights.extend(alice.lights());
         lights.extend(npcs.lights());
-        for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
+        level_art.append_lights(interactions, &mut lights);
+        level_art.indexed_lights.append(&interactions.event_world, &dynamic_input.transforms, environment_clock, &mut lights);
+        let visit = save::visit_key(&maps[current], entry_spawn);
+        pickup_lights.append(pickups, stats, &visit, pickup_clock, &mut lights);
         let selection = crate::lighting::resolve(lights, camera, world);
         if let Some(timing) = timing {
             let (us, allocations) = timing.finish();
@@ -1281,7 +1299,8 @@ fn snapshot_inputs(
         let (generation, rules) = aim_pointer.capture_rules();
         let input = crate::targeting::Input::capture(
             &rules, &crate::combat::Context { world, targets },
-            crate::targeting::Sight { eye: player.eye(), direction, weapon: can_aim.then(|| stats.equipped()).flatten() },
+            &crate::targeting::Sight { eye: player.eye(), direction, weapon: can_aim.then(|| stats.aim_weapon()).flatten(), alternate: alice.alternate_attack(),
+                reticle: &|id| interactions.reticle_size(id).or_else(|| npcs.reticle_size(id)) },
             generation, level_art.snapshot_visit.id(),
         );
         if let Some(timing) = timing {
@@ -1442,7 +1461,7 @@ pub async fn run(
     }
     let mut escape_menu = crate::menu::Menu::load(&mut assets).context("Loading original menus")?;
     eprintln!("[lg/startup] menu done elapsed_ms={:.3}",startup.elapsed().as_secs_f64()*1000.);
-    escape_menu.set_languages(preferences.language, available_languages);
+    escape_menu.set_languages(preferences.language.clone(), available_languages);
     #[cfg(feature = "vita_renderer")]
     escape_menu.set_startup_frame_limit(crate::render::vita_renderer::config().sim_overlap_cap_30);
     let mut preferences = std::sync::Arc::new(preferences);
@@ -1715,6 +1734,8 @@ pub async fn run(
     };
     let mut menu = false;
     let mut inventory_menu = false;
+    // "Safe footing" chosen in the pause menu, read by this frame's `recover`.
+    let mut menu_recover = false;
     let mut help_until = 0.0;
     let mut fullbright = false;
     let mut selected = current;
@@ -1745,6 +1766,9 @@ pub async fn run(
     let mut interactions: Interactions;
     let mut entry_spawn: Option<String>;
     let mut npcs: crate::npc::Npcs;
+    // World impact marks (DR-19): the pool follows `scene.map`, the queue Alice's weapons.
+    let mut world_marks = crate::world_marks::WorldMarks::new();
+    let mut pending_marks: Vec<crate::world_marks::Mark> = Vec::with_capacity(crate::world_marks::PENDING);
     let catalog: Catalog;
     let mut stats: Stats;
     let mut hud: Hud;
@@ -1864,6 +1888,7 @@ pub async fn run(
             restore_install_yield!($($guards)?);
             skip_scene = crate::cinematic::Skip::default();
             audio.load(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+            if let Some(music) = level.story.music { audio.restore_music(&mut assets, music); }
             audio.install_story_voices(&mut story, &maps[current]);
             install_timing.mark("audio_load");
             scene.prepare_level_gpu();
@@ -2098,6 +2123,7 @@ pub async fn run(
         #[cfg(feature = "native_timing")]
         timing_ready!(crate::native_timing::Reason::Fresh);
     }
+    let pickup_lights = crate::particles::model_lights::PickupLights::load(&mut assets);
     let mut preview_throttle = crate::frame_profile::PreviewThrottle::default();
     #[cfg(target_os = "vita")]
     let mut bench_camera: Option<(Vec3, Vec3, bool)> = None;
@@ -2109,7 +2135,11 @@ pub async fn run(
                 entry: entry_spawn.clone(),
                 interactions: $interactions,
                 npcs: npcs.snapshot(),
-                story: story.snapshot(),
+                story: {
+                    let mut presentation = story.snapshot();
+                    presentation.music = Some(audio.music_snapshot());
+                    presentation
+                },
                 hints: hints.snapshot(),
                 environment_clock,
                 pickup_clock,
@@ -2239,6 +2269,8 @@ pub async fn run(
             // before budgeting the destination build.
             if sim_overlap { drop(acoustic_view.take()); }
             crate::render_fx::release_scene();
+            // The marks pool drops its brush index and map handle with the scene.
+            world_marks.unbind();
             let resources = (level_art, npcs, steam, Loaded { scene, world });
             if crate::transition_memory::legacy_overlap() { Some(resources) } else {
                 drop(resources);
@@ -2253,6 +2285,8 @@ pub async fn run(
             let character = if let Some((art, cast, particles, level)) = $outgoing.take() {
                 level_art = art; npcs = cast; steam = particles;
                 Loaded { scene, world } = level;
+                #[cfg(feature = "vita_renderer")]
+                scene.bind_render_scale();
                 None
             } else {
                 // This is a live resource checkpoint, not an external saved game.
@@ -3051,6 +3085,10 @@ pub async fn run(
                 Action::Resume => {
                     paused = false;
                 }
+                Action::Recover => {
+                    paused = false;
+                    menu_recover = true;
+                }
                 Action::Quit => { if throttle_normal { quit_after_frame = true; } else { flush_audio!("escape-quit"); break; } },
                 Action::Chapters => {
                     flush_audio!("chapter-picker");
@@ -3568,8 +3606,9 @@ pub async fn run(
                 level_choices.len(),
             );
         }
-        let inventory_opened = inventory_toggle(pressed!(KeyCode::I) && focused, menu, &mut inventory_menu);
-        if inventory_opened || (!menu && pressed!(KeyCode::I) && focused) {
+        let inventory_key = inventory_key(pressed!(KeyCode::I) && focused, inventory_menu, input.ui(KeyCode::Down));
+        let inventory_opened = inventory_toggle(inventory_key, menu, &mut inventory_menu);
+        if inventory_opened || (!menu && inventory_key) {
             menu = false;
             help_until = 0.;
             clock.pause();
@@ -3733,11 +3772,12 @@ pub async fn run(
         }
         if host_retry
             && new_campaign_memory.is_none() && pending_menu_newgame.is_none() { stats.damage(10000.); }
-        let recover = host_retry || focused
+        let chosen_recover = std::mem::take(&mut menu_recover);
+        let recover = host_retry || chosen_recover || focused
             && !menu
             && !inventory_menu
             && !console_input
-            && ((!stats.alive() && (pressed!(KeyCode::Enter) || input.pad_pressed("A")))
+            && ((!stats.alive() && input.death_retry(&preferences))
                 || (!paused && pressed!(KeyCode::R)));
         let restart =
             focused && !menu && !inventory_menu && !console_input && pressed!(KeyCode::Home);
@@ -4621,7 +4661,7 @@ pub async fn run(
                         .rope
                         .as_ref()
                         .and_then(|g| world.traversal.rope(g.id))
-                        .map(|r| (r.model, player.feet + Vec3::Z * 40.))
+                        .map(|r| (r.model, player.rope_hand()))
                 });
             scene.update_ropes(&world, world_dt, rope_hand, &dynamic_input.transforms);
         }
@@ -4831,6 +4871,9 @@ interactions
         let snapshot_log = crate::render::vita_renderer::config().snapshot_log_enabled();
         #[cfg(not(feature="vita_renderer"))]
         let snapshot_log = false;
+        // The retail server samples the player view origin, even when a third-person
+        // or cinematic camera is positioned elsewhere.
+        let liquid_screen = crate::render_snapshot::LiquidScreenBlend::capture(&world, player.eye(), &scene.map);
         let hud_snapshot_timing = snapshot_log.then(SnapshotTiming::start);
         let hud_snapshot = snapshot_enabled.then(|| crate::render_snapshot::HudInput {
             visit: level_art.snapshot_visit.id(),
@@ -4904,13 +4947,13 @@ interactions
         let steam_visit = level_art.snapshot_visit.id();
         let snapshot_input = if snapshot_enabled {
             snapshot_inputs(
-                &mut level_art, &mut npcs, &mut alice, &mut steam, &mut power_art, &mut pickup_input,
+                &mut level_art, &mut npcs, &mut alice, &mut steam, &mut power_art, &mut pickup_input, &pickup_lights,
                 &mut aim_pointer, &mut dynamic_input, &mut wave_input, &mut handoff_return,
                 &mut handoff_minimum_frame, &mut snapshot_frames, &mut snapshot_rejected,
                 &interactions, &story, &hints, &scene.atmosphere, &world_camera, camera, target, direction,
                 &world, &targets, &player, &stats, &pickups, &maps, current, entry_spawn.as_deref(),
                 frame, snapshot_log, steam_visit, world_only, third_person, flying, pand_cinematic,
-                scripted_camera.is_none(), menu, inventory_menu, console.open, pickup_clock,
+                scripted_camera.is_none(), menu, inventory_menu, console.open, pickup_clock, environment_clock,
             )
         } else {
             if snapshots_were_enabled {
@@ -5001,9 +5044,13 @@ interactions
         }
         // All simulation queries and rejection decisions precede this boundary.
         // Remaining families/failures keep the conservative end-of-3D marker.
+        // The damage flash reads the health this frame's simulation left.
+        hud_ops.push(HudOp::Health(stats.sanity()));
         let captured_hud_view = snapshot_world_free.then(|| HudView::capture(&input));
         if spike_world_reads { crate::spike_log::world_last_read(); }
         let lag_free = lag_dispatch && worker_complete && snapshot_world_free && active && focused
+            && !liquid_screen.visible() // the retained lag tail does not carry a pre-HUD blend
+            && camera_handoff.scene.letterbox.fraction() <= 0. // nor the letterbox bars
             && stats.alive() && !paused && !menu && !inventory_menu && !console.open && !console_input
             && !lag_control::mute_fences_lag(normal_key, audio.settings.muted)
             && context_before == (menu, inventory_menu, console.open, paused)
@@ -5134,7 +5181,10 @@ interactions
             let mut lights = steam.lights();
             lights.extend(alice.lights());
             lights.extend(npcs.lights());
-            for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
+            level_art.append_lights(&interactions, &mut lights);
+            level_art.indexed_lights.append(&interactions.event_world, transforms, environment_clock, &mut lights);
+            let visit = save::visit_key(&maps[current], entry_spawn.as_deref());
+            pickup_lights.append(&pickups, &stats, &visit, pickup_clock, &mut lights);
             Some(lights)
         };
         #[cfg(target_os = "vita")]
@@ -5198,6 +5248,11 @@ interactions
             }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherNpcs);
             npcs.draw(camera, (target-camera).normalize_or_zero(), &scene.atmosphere, fullbright, snapshot_world_free);
+            if draw_world { npcs.draw_shadows(&world, camera); }
+            if !crate::character::skinning::overlap::gather_only() {
+                alice.drain_marks(&mut pending_marks);
+                world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
+            }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherLevelArt);
             level_art.draw_dispatch(&interactions, level_dispatch.as_ref(), &hints, &scene.atmosphere, camera, fullbright);
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherDispatch);
@@ -5282,6 +5337,9 @@ interactions
                 fullbright,
                 snapshot_world_free,
             );
+            if draw_world { npcs.draw_shadows(&world, camera); }
+            alice.drain_marks(&mut pending_marks);
+            world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
         }
         {
             let _characters_profile = crate::frame_profile::span("characters_level_art");
@@ -5413,7 +5471,9 @@ interactions
                     crate::targeting::Sight {
                         eye: player.eye(),
                         direction,
-                        weapon: can_aim.then(|| stats.equipped()).flatten(),
+                        weapon: can_aim.then(|| stats.aim_weapon()).flatten(),
+                        alternate: alice.alternate_attack(),
+                        reticle: &|id| interactions.reticle_size(id).or_else(|| npcs.reticle_size(id)),
                     },
                     if active { dt } else { 0. },
                     camera,
@@ -5519,6 +5579,13 @@ interactions
         let mut hud_path=crate::phase_census::span(crate::phase_census::Region::HudDraw);
         crate::phase_census::count_under(crate::phase_census::Region::Hud,crate::phase_census::Counter::HudDraw,1);
         set_default_camera();
+        liquid_screen.draw();
+        if !world_only {
+            // Retail 2D pass over the unchanged 3D view: the screen blend
+            // (damage flash), then the letterbox bars, then the HUD.
+            hud.draw_damage_flash();
+            crate::hud::draw_letterbox(camera_handoff.scene.letterbox.fraction());
+        }
         let hud_timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Hud);
         #[cfg(feature = "vita_renderer")]
         let mut hud_submitted = false;
@@ -6476,6 +6543,12 @@ pub(crate) async fn check_renderer_host(assets: &mut Assets, options: &Options) 
     Ok(())
 }
 // The chapter chooser owns Down while open; the inventory-opening edge cannot cycle.
+/// The "Inventory" action this frame. While the inventory is open, D-pad Down moves its
+/// selection; the Vita preset binds the action to that button, so the same press does not also
+/// close the screen. Escape, Circle and Start still close it.
+fn inventory_key(pressed: bool, open: bool, down: bool) -> bool {
+    pressed && !(open && down)
+}
 fn inventory_toggle(pressed: bool, menu: bool, inventory: &mut bool) -> bool {
     if pressed && !menu { *inventory = !*inventory; return *inventory; }
     false
@@ -6727,11 +6800,17 @@ mod reference_input_tests {
     #[test]
     fn inventory_down_opens_without_cycling_then_navigates() {
         let mut inventory = false;
-        let opened = inventory_toggle(true, false, &mut inventory);
+        // Vita: D-pad Down is both the "Inventory" action and menu Down.
+        let opened = inventory_toggle(inventory_key(true, inventory, true), false, &mut inventory);
         assert!(inventory && opened);
         assert_eq!(inventory_cycle(opened, false, true), (false, false));
+        // The next Down press moves the selection and keeps the screen open.
+        let key = inventory_key(true, inventory, true);
+        assert!(!key && !inventory_toggle(key, false, &mut inventory));
+        assert!(inventory);
         assert_eq!(inventory_cycle(false, false, true), (false, true));
-        assert!(!inventory_toggle(true, false, &mut inventory));
+        // A key that is not menu Down (desktop I) still closes it.
+        assert!(!inventory_toggle(inventory_key(true, inventory, false), false, &mut inventory));
         assert!(!inventory);
     }
     #[test]

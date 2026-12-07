@@ -74,6 +74,7 @@ fn batch(faces: &[usize]) -> Batch {
             textures: Vec::new(),
             material: 0,
             lit: true,
+            detail_before_lightmap: false,
         }],
     };
     b.prepare_visibility();
@@ -650,6 +651,8 @@ pub(super) fn scene_fixture() -> Scene {
         #[cfg(feature = "vita_renderer")]
         retained: None,
         #[cfg(feature = "vita_renderer")]
+        scale_map: String::new(),
+        #[cfg(feature = "vita_renderer")]
         authored_sky: false,
         #[cfg(feature = "vita_renderer")]
         sky_cube: None,
@@ -685,4 +688,14 @@ fn map_mut_panics_when_shared() {
     let mut scene = scene_fixture();
     let _other_owner = Arc::clone(&scene.map);
     scene.map_mut();
+}
+
+#[test]
+fn map_mut_succeeds_after_lighting_install_level() {
+    let mut scene = scene_fixture();
+    crate::lighting::install_level(&scene.map);
+    scene.map_mut().difficulty = crate::powerups::Difficulty::Hard;
+    assert_eq!(scene.map.difficulty, crate::powerups::Difficulty::Hard);
+    crate::lighting::ensure_level(&scene.map);
+    crate::lighting::clear_level();
 }

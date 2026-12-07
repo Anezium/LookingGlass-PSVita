@@ -303,7 +303,10 @@ impl Encounters {
                     id: BASE + i,
                     feet,
                     grade,
-                    dead: health <= 0.,
+                    dead: match &a.enemy {
+                        Enemy::Ladybug(b) => b.death_finalized(),
+                        _ => health <= 0.,
+                    },
                 }
             })
             .collect()
@@ -367,6 +370,7 @@ impl Encounters {
                 Enemy::Ladybug(b) => b.advance(dt, world, eye, self.ladybug.unwrap()),
             };
             out.summon_hits.extend(f.summon_hits);
+            out.player_hits.extend(f.player_hits);
             out.damage += f.damage;
             out.impulse += f.impulse;
             let origin = match &a.enemy {

@@ -1,6 +1,10 @@
 //! Small, persistent ground detours. Every edge uses the actor's real supported hull.
 use super::*;
 use crate::collision::NavSweepCache;
+pub(crate) mod pth;
+/// Stagger phases of authored route searches. Slots that share a phase may
+/// search on the same tick, so more than eight blocked residents pair up.
+const STAGGER_SLOTS: usize = 8;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Detour {
@@ -18,6 +22,47 @@ impl Detour {
                 .all(|p| p.is_finite() && p.abs().max_element() < 100_000.)
             && self.retry.is_finite()
             && (0. ..=0.5).contains(&self.retry)
+    }
+    pub(crate) fn inactive(&self) -> bool {
+        self.path.is_empty() && self.goal.is_none() && self.retry == 0.
+    }
+    pub(crate) fn has_waypoints(&self) -> bool { !self.path.is_empty() }
+    /// The wait before a route search that starts from rest. Slots are spread
+    /// one 50 ms server frame apart, so residents blocked on the same tick
+    /// search on different frames and keep those phases through the 0.5 s retry.
+    /// Slot 0 searches at once; the longest wait is 0.35 s plus one step.
+    pub(crate) fn stagger(slot: usize) -> f32 {
+        (slot % STAGGER_SLOTS) as f32 * 0.05
+    }
+    pub(crate) fn authored_step(
+        &mut self, world: &World, paths: pth::Paths<'_>, feet: Vec3, goal: Vec3,
+        half: Vec3, stride: f32, dt: f32,
+    ) -> Vec3 {
+        // A running retry or wait keeps this resident's phase. Only a detour
+        // at rest takes its slot's wait before searching.
+        let mut at_rest = self.retry == 0.;
+        self.retry = (self.retry - dt).max(0.);
+        if self.goal.is_some_and(|p| p.distance_squared(goal) > 96. * 96.) {
+            self.clear();
+            at_rest = true;
+        }
+        self.goal = Some(goal);
+        if self.path.is_empty() && self.retry == 0. {
+            let wait = Self::stagger(paths.slot);
+            if at_rest && wait > 0. {
+                self.retry = wait;
+            } else {
+                paths.graph.grounded_route(world, feet, goal, half, &mut self.path);
+                self.retry = 0.5;
+            }
+        }
+        while self.path.first().is_some_and(|at| at.distance_squared(feet) < 3. * 3.) {
+            self.path.remove(0);
+        }
+        let Some(&next) = self.path.first() else { return feet; };
+        let moved = walk_body(world, feet, (next - feet).with_z(0.).clamp_length_max(stride), half);
+        if moved == feet { self.path.clear(); }
+        moved
     }
     pub fn clear(&mut self) {
         *self = Self::default();
@@ -85,13 +130,17 @@ fn edge(
     Some(p)
 }
 
+/// Whether movement sweeps go through a `NavSweepCache` (the `nav_sweep_cache` switch).
+pub(crate) fn sweep_cache_enabled() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    return crate::render::vita_renderer::config().nav_sweep_cache;
+    #[cfg(not(feature = "vita_renderer"))]
+    false
+}
 fn plan(world: &World, feet: Vec3, goal: Vec3, half: Vec3) -> Vec<Vec3> {
     let timer = crate::spike_log::on().then(std::time::Instant::now);
     let mut tests = 0u32;
-    #[cfg(feature = "vita_renderer")]
-    let mut nav = crate::render::vita_renderer::config().nav_sweep_cache.then(NavSweepCache::default);
-    #[cfg(not(feature = "vita_renderer"))]
-    let mut nav = None;
+    let mut nav = sweep_cache_enabled().then(NavSweepCache::default);
     let mut edge = |from: Vec3, aim: Vec3| {
         tests += 1;
         edge(world, from, aim, half, nav.as_mut())

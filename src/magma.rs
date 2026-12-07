@@ -1,5 +1,4 @@
-//! Magma Man combat from supplied clip/cue data. Cooling time is an approximation:
-//! the native MagmaMan class that drove STAGE is not present in the supplied scripts.
+//! Magma Man state and combat from supplied clip, cue, and native timing evidence.
 use crate::{
     clockwork::Rig,
     collision::World,
@@ -56,6 +55,8 @@ pub struct Magma {
     pub time: f32,
     pub form: u8,
     pub cooling: f32,
+    #[serde(default)]
+    thermal: ThermalClock,
     pub frozen: bool,
     pub variant: usize,
     pub opponents: Opponents,
@@ -73,6 +74,13 @@ pub struct Magma {
     serial: u32,
     recoil: Recoil,
 }
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ThermalClock {
+    step: u16,
+    medium_ticks: u16,
+    lava: Option<bool>,
+}
+
 impl Magma {
     pub fn new(feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
         Self {
@@ -84,6 +92,7 @@ impl Magma {
             time: 0.,
             form: 0,
             cooling: 0.,
+            thermal: ThermalClock::default(),
             frozen: false,
             variant: 0,
             opponents: Default::default(),
@@ -263,6 +272,46 @@ impl Magma {
             }
         }
     }
+    fn lava_footing(&self, world: &World) -> bool {
+        // The hull can straddle the lava bank even with its origin on dry ground.
+        let half = self.target(0).half;
+        let sole = self.feet + Vec3::Z;
+        let x = Vec3::X * (half.x - 1.);
+        let y = Vec3::Y * (half.y - 1.);
+        !world.liquid_box_clear(sole - x - y, sole + x + y)
+            && [sole, sole - x - y, sole - x + y, sole + x - y, sole + x + y]
+                .into_iter().any(|point| world.liquid_at(point) & 8 != 0)
+    }
+
+    fn advance_thermal(&mut self, in_lava: bool) {
+        let clock = &mut self.thermal;
+        clock.step = (clock.step + 1) % 120;
+        if clock.lava != Some(in_lava) {
+            clock.medium_ticks = 0;
+            clock.lava = Some(in_lava);
+        }
+        if clock.step % 6 != 0 {
+            return;
+        }
+        if in_lava && clock.step == 0 {
+            self.health = (self.health + 5.).min(200.);
+        }
+        clock.medium_ticks += 1;
+        let old_form = self.form;
+        if clock.medium_ticks > 200 {
+            self.form = if in_lava { self.form.saturating_sub(1) } else { (self.form + 1).min(2) };
+            clock.medium_ticks = 0;
+        }
+        // The published skin coordinate has six visual units per form. Derive
+        // its fractional blend from the native ten-second medium timer.
+        let blend = clock.medium_ticks as f32 / 200.;
+        let visual_form = self.form as f32 + if in_lava { -blend } else { blend };
+        self.cooling = visual_form.clamp(0., 2.) * 6.;
+        if self.form != old_form && self.loops() {
+            self.time = 0.;
+        }
+    }
+
     pub fn step(&mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback) {
         self.shots(world, eye, out);
         if self.health <= 0. {
@@ -277,20 +326,7 @@ impl Magma {
         }
         self.cooldown = (self.cooldown - DT).max(0.);
         self.pain = (self.pain - DT).max(0.);
-        self.cooling = (self.cooling
-            + if world.liquid_at(self.feet + Vec3::Z * 4.) & 8 != 0 {
-                -4. * DT
-            } else {
-                DT
-            })
-        .clamp(0., 12.);
-        if self.loops() {
-            let form = (self.cooling / 6.).floor().min(2.) as u8;
-            if form != self.form {
-                self.form = form;
-                self.time = 0.;
-            }
-        }
+        self.advance_thermal(self.lava_footing(world));
         let recoil = self.recoil.step(DT, world, self.target(0));
         self.feet = combat::walk_body_liquids(world, self.feet, recoil, self.target(0).half, 8);
         let b = self.target(0);
@@ -501,6 +537,8 @@ impl Magma {
                 && (0. ..=86400.).contains(&self.time)
                 && self.form < 3
                 && (0. ..=12.).contains(&self.cooling)
+                && self.thermal.step < 120
+                && self.thermal.medium_ticks <= 200
                 && self.variant < 3
                 && (0. ..=0.4).contains(&self.cooldown)
                 && (0. ..=0.4).contains(&self.pain)
@@ -534,3 +572,16 @@ impl Magma {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn heat_follows_scaled_feet_at_a_lava_bank() {
+    let mut world = World::fixture(&[]);
+    let mut actor = Magma::new(Vec3::ZERO, 0., 1., 7);
+    world.add_liquid(vec3(40., 40., 0.), vec3(60., 60., 8.), 8, None);
+    assert!(actor.lava_footing(&world));
+    actor.scale = 0.5;
+    assert!(!actor.lava_footing(&world));
+    world.add_liquid(Vec3::splat(-5.), Vec3::splat(5.), 32, None);
+    assert!(!actor.lava_footing(&world));
+}

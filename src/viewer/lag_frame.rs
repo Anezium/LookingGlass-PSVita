@@ -245,6 +245,9 @@ impl FrameTail {
             return;
         }
         let _timer = crate::light_profile::render_timer(crate::light_profile::RenderPhase::Hud);
+        // The lag frame is fenced while the letterbox is visible; the damage
+        // flash still goes under the HUD here, as on the direct path.
+        hud.draw_damage_flash();
         let input = &self.hud_input;
         let view = &self.hud_view;
         let preferences = &self.preferences;

@@ -12,8 +12,7 @@ pub(crate) enum VoiceRequest {
 
 pub(crate) enum AudioOp {
     Movement {
-        distance: f32,
-        grounded: bool,
+        step: Option<super::footstep::Step>,
         jumped: bool,
         landed: bool,
     },
@@ -28,11 +27,16 @@ pub(crate) enum AudioOp {
         origin: Option<Vec3>,
     },
     Animation(events::Cue),
+    CombatScore(f32),
+    MusicScene { override_mood: bool, volume_ramp: bool, get_smart: bool },
+    Speaker(&'static str),
     Voice(VoiceRequest),
     World {
         clocks: Vec<world::Clock>,
         mood: Option<&'static str>,
         loops: Vec<LoopCue>,
+        /// Targetnames of toggled map speakers that are currently on.
+        speakers: Vec<&'static str>,
     },
     Player {
         sanity: f32,
@@ -55,6 +59,9 @@ pub(crate) enum AudioOp {
 pub(crate) struct AudioStep {
     pub frame: u64,
     pub ops: Vec<AudioOp>,
+    /// Walk-fallback stride, advanced on the simulation side so the floor is
+    /// only traced on the tick a footstep actually falls due.
+    pub(crate) feet: super::footstep::Stride,
 }
 
 const _: fn() = || {
@@ -70,6 +77,16 @@ impl AudioStep {
         });
     }
 
+    pub fn interaction_sound(&mut self, interactions: &Interactions, path: String) {
+        if interactions.beyond.is_some() {
+            if let Some(i) = crate::beyond::SOUNDS.iter().position(|&cue| cue == path) {
+                self.ops.push(AudioOp::Speaker(super::GET_SMART_SPEAKERS[i]));
+                return;
+            }
+        }
+        self.effect(path, None);
+    }
+
     pub fn feedback(&mut self, feedback: Feedback) {
         for (path, origin) in feedback.cue_sounds {
             self.effect(path, Some(origin));
@@ -82,13 +99,39 @@ impl AudioStep {
         }
     }
 
+    /// fgame's Actor pain handler adds 1/4 of positive damage to the Player
+    /// attacker. The receiver's outcome decides pain, not whether it made a
+    /// sound; summon damage and blocked hits score nothing.
+    pub fn alice_inflicted_pain(
+        &mut self,
+        contact: &crate::combat::Contact,
+        outcome: &crate::combat::HitOutcome,
+    ) {
+        let score = outcome.music_score(contact);
+        if score > 0. {
+            self.ops.push(AudioOp::CombatScore(score));
+        }
+    }
+
     pub fn world(&mut self, interactions: &Interactions, mut loops: Vec<LoopCue>) {
         let clocks = world::collect(interactions, &mut loops);
         let mood = interactions.levels.iter().find_map(|s| s.ctl.music_mood());
+        self.ops.push(AudioOp::MusicScene {
+            override_mood: interactions.scripted(),
+            volume_ramp: interactions.levels.iter().any(|slot| {
+                slot.reg.id == "funhouse" && slot.ctl.scene_id().is_some_and(|scene| scene != "Cat_Jack_Dialog")
+            }),
+            get_smart: interactions.beyond.as_ref().is_some_and(|b| b.state.puzzle_started),
+        });
+        let mut speakers = Vec::new();
+        if let Some(p) = &interactions.pandemonium {
+            p.speakers_on(&mut speakers);
+        }
         self.ops.push(AudioOp::World {
             clocks,
             mood,
             loops,
+            speakers,
         });
     }
 
@@ -118,13 +161,8 @@ impl AudioStep {
         let _lazy_profile = crate::collision::lazy_profile::enter(crate::collision::lazy_profile::Lane::Audio);
         for op in self.ops.drain(..) {
             match op {
-                AudioOp::Movement {
-                    distance,
-                    grounded,
-                    jumped,
-                    landed,
-                } => {
-                    audio.movement(distance, grounded, jumped, landed);
+                AudioOp::Movement { step, jumped, landed } => {
+                    audio.movement(step, jumped, landed);
                 }
                 AudioOp::Water {
                     dt,
@@ -138,6 +176,13 @@ impl AudioStep {
                 } => audio.world_effect_at(&path, origin),
                 AudioOp::Effect { path, origin: None } => audio.world_effect(&path),
                 AudioOp::Animation(cue) => audio.animation(cue),
+                AudioOp::CombatScore(score) => audio.director.score(score),
+                AudioOp::MusicScene { override_mood, volume_ramp, get_smart } => {
+                    audio.mood_override = override_mood;
+                    audio.director.scene(volume_ramp);
+                    if get_smart { audio.director.get_smart(); }
+                }
+                AudioOp::Speaker(target) => audio.trigger_speaker(target),
                 AudioOp::Voice(VoiceRequest::Play {
                     path,
                     offset_seconds,
@@ -149,7 +194,8 @@ impl AudioStep {
                     clocks,
                     mood,
                     loops,
-                } => audio.world(assets, clocks, mood, loops),
+                    speakers,
+                } => audio.world(assets, clocks, mood, loops, &speakers),
                 AudioOp::Player {
                     sanity,
                     swimming,
@@ -168,6 +214,7 @@ impl AudioStep {
                     voice_paused,
                 } => {
                     audio.prepare(assets, world, listener, submerged, dt);
+                    audio.tick_director(assets, if paused { 0. } else { dt });
                     audio.update_clocks(dt, world_dt, listener, yaw, paused, voice_paused);
                 }
             }
@@ -181,6 +228,71 @@ mod tests {
     use crate::audio::{output, Playback};
     use crate::collision::World;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn actor_pain_scores_the_player_attacker_not_aggregate_feedback() {
+        use crate::combat::{Contact, DamageKind, Hit, HitOutcome, Inflictor};
+        let hit = Hit { id: 2, kind: DamageKind::Knife, damage: 60., knockback: Vec3::ZERO };
+        let pain = HitOutcome::debit(100., 40., None);
+        let mut step = AudioStep::default();
+        step.feedback(Feedback { damage: 100., ..Default::default() });
+        let alice = |h| Contact::from_alice(h, Inflictor::Body);
+        step.alice_inflicted_pain(&alice(Hit { kind: DamageKind::DemonFire, ..hit }), &pain);
+        step.alice_inflicted_pain(&alice(Hit { damage: f32::NAN, ..hit }), &pain);
+        // An audible shield block and a refused hit are not pain.
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::blocked(Some("sound/block.wav")));
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::default());
+        assert!(step.ops.is_empty());
+        // Silent accepted pain scores exactly like audible pain.
+        step.alice_inflicted_pain(&alice(hit), &pain);
+        step.alice_inflicted_pain(&alice(hit), &HitOutcome::debit(100., 40., Some("sound/pain.wav")));
+        assert!(matches!(step.ops.as_slice(), [AudioOp::CombatScore(15.), AudioOp::CombatScore(15.)]));
+    }
+
+    #[test]
+    fn owned_get_smart_binds_start_gain_and_trigger_only_bsp_notes() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/fortress2.bsp")?)?;
+        let spec = crate::audio::level_spec(&mut assets, "fortress2", &map)?;
+        let script = assets.read("maps/fortress2.scr")?;
+        let script = std::str::from_utf8(&script)?;
+        let commands = script.lines().map(|line| line.split("//").next().unwrap().trim());
+        assert_eq!(commands.clone().filter(|l| l.starts_with("musicvolume(")).collect::<Vec<_>>(),
+            ["musicvolume( .3, 2 );"]);
+        assert!(!commands.clone().any(|l| l.starts_with("restoremusicvolume(")));
+        let (mut interactions, mut world, mut player) = crate::beyond::cinema_check::setup(
+            &mut assets, &map, crate::beyond::cinema::Beat::Demonstration,
+        )?;
+        let mut audio = Audio::new(true, None);
+        let (mixer, _source) = output::mixer();
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        audio.triggered = spec.triggered;
+        let mut step = AudioStep::default();
+        step.world(&interactions, Vec::new());
+        step.apply(&mut audio, &mut assets, &world);
+        audio.director.advance(1., true);
+        assert_eq!(audio.director.gain(), 0.65);
+        let mut story = crate::story::Story::load(&mut assets, "fortress2");
+        assert!(interactions.skip_cinematic(&map, &mut world, &mut player, &mut story)?);
+        step.world(&interactions, Vec::new());
+        for path in crate::beyond::SOUNDS { step.interaction_sound(&interactions, path.into()); }
+        step.apply(&mut audio, &mut assets, &world);
+        audio.director.advance(1., false);
+        assert!((audio.director.gain() - 0.3).abs() < 1e-6);
+        assert_eq!(audio.pending.len(), 3);
+        for (i, pending) in audio.pending.iter().enumerate() {
+            let target = super::super::GET_SMART_SPEAKERS[i];
+            assert!(commands.clone().any(|line| line == format!("trigger( \"${target}\" );")));
+            assert_eq!(pending.path, crate::beyond::SOUNDS[i]);
+            assert_eq!(pending.origin, Some(Vec3::new(2560., 896. - 64. * i as f32, 128.)));
+            assert_eq!(pending.distance.min, 10000.);
+        }
+        audio.release_level();
+        audio.trigger_speaker("gs_sound3a");
+        assert!(audio.pending.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn ordered_step_matches_direct_calls_at_admission_and_mix() -> anyhow::Result<()> {
@@ -254,11 +366,12 @@ mod tests {
                 })
                 .collect()
         };
-        direct.world(&mut assets, Vec::new(), None, loops());
+        direct.world(&mut assets, Vec::new(), None, loops(), &[]);
         step.ops.push(AudioOp::World {
             clocks: Vec::new(),
             mood: None,
             loops: loops(),
+            speakers: Vec::new(),
         });
         direct.stop_voice();
         step.ops.push(AudioOp::Voice(VoiceRequest::Stop));
@@ -274,7 +387,7 @@ mod tests {
         }
         assert_eq!(replay.loops.len(), 32);
         assert!(direct.loops.keys().eq(replay.loops.keys()));
-        assert!(replay.voice.is_none());
+        assert!(replay.dialogue.story().is_none());
 
         for _ in 0..3 {
             direct.prepare(&mut assets, &world, Vec3::ZERO, false, DT);

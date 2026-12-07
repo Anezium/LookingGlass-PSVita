@@ -18,7 +18,10 @@ frame_total_only = ["vita_renderer"]
 # Passive bounded phase1 timing evidence; also requires private config opt-in.
 native_timing = []
 vita_renderer = ["dep:once_cell"]
-# Select the embedded 30 fps release renderer profile.
+# Select the embedded uncapped release renderer profile. The 30 fps profile is
+# the default (owner decision #2, 2026-12).
+release_uncapped = ["vita_renderer"]
+# Kept so older build commands still resolve: the 30 fps profile is the default.
 release_cap30 = ["vita_renderer"]
 # Optional actor publication counters; no calls or argument work in regular builds.
 actor_diagnostics = ["vita_renderer"]
@@ -71,7 +74,7 @@ build_std = "std,panic_unwind"
 vita_make_fself_flags = ["-s"]
 # APP_VER is the version LiveArea shows. vita-mksfoex writes title_name to both TITLE (128-byte
 # field) and STITLE (52-byte field, the name under the LiveArea bubble), each with its NUL.
-vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00"]
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.10"]
 
 [package.metadata.vita.profile.release]
 # vita-elf-create reads sceUserMainThreadStackSize by name; strip-unneeded removes it.

@@ -2,6 +2,9 @@
 use crate::collision::World;
 use macroquad::prelude::*;
 pub(crate) mod navigation;
+pub(crate) mod pain;
+pub(crate) mod perception;
+pub(crate) mod projectile;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
@@ -27,6 +30,9 @@ pub enum DamageKind {
     Knife,
     Cards,
     Electric,
+    Poison,
+    Acid,
+    Impale,
     Fire,
     FireSword,
     Ice,
@@ -35,6 +41,8 @@ pub enum DamageKind {
     DemonElectric,
     DemonFire,
     DemonIce,
+    /// Periodic burn status, distinct from direct fire and Fire Sword damage.
+    OnFire,
 }
 impl DamageKind {
     pub fn is_demon(self) -> bool {
@@ -53,6 +61,141 @@ impl DamageKind {
         }
     }
 }
+/// `com_blood`. Retail defaults it on; with it off nothing catches fire.
+static BLOOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn blood_enabled() -> bool {
+    BLOOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The preference owner binds this to the `com_blood` setting.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_blood(on: bool) {
+    BLOOD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Who a contact is credited to. Retail keeps the attacker apart from the
+/// entity that delivered the damage: a summoned demon's strike is not the
+/// Player's, even though Alice threw the dice. Actor and world attackers
+/// join when their producers publish contacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attacker {
+    Alice,
+    Summon,
+}
+
+/// The entity class that delivered a contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inflictor {
+    /// A swing, bite or touch by the attacker's own body.
+    Body,
+    /// A launched projectile, including fragments and thrown blades.
+    Projectile,
+    /// Radius damage from an explosion or burst.
+    Blast,
+    /// Older producers that flattened the contact before this contract.
+    Unknown,
+}
+
+/// C3 contact: one delivery of damage to one victim, as the attacker's
+/// simulation published it. It is independent of any receiver's sound.
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    pub victim: usize,
+    pub attacker: Attacker,
+    /// Published for the C3 consumers still to land (marks, noise, AI);
+    /// no shipping receiver reads it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub inflictor: Inflictor,
+    /// Means of damage as delivered, before summon kinds collapse to means of death.
+    pub kind: DamageKind,
+    /// Requested amount after skill scaling, before the receiver's gates.
+    pub damage: f32,
+    pub knockback: Vec3,
+    /// World contact point and the surface normal facing the attacker, when known.
+    pub point: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    /// BSP surface flags at the contact. Zero for a body contact, and zero
+    /// until a world-contact producer publishes them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub surface_flags: u32,
+}
+impl Contact {
+    /// Alice's weapons credit demon kinds to the summon and every other kind to Alice.
+    pub fn from_alice(hit: Hit, inflictor: Inflictor) -> Self {
+        Self {
+            victim: hit.id,
+            attacker: if hit.kind.is_demon() { Attacker::Summon } else { Attacker::Alice },
+            inflictor,
+            kind: hit.kind,
+            damage: hit.damage,
+            knockback: hit.knockback,
+            point: None,
+            normal: None,
+            surface_flags: 0,
+        }
+    }
+    pub fn at(mut self, point: Vec3, normal: Vec3) -> Self {
+        if point.is_finite() {
+            self.point = Some(point);
+        }
+        if let Some(n) = normal.try_normalize() {
+            self.normal = Some(n);
+        }
+        self
+    }
+    /// The legacy receiver input. Receivers that predate the contract take this.
+    pub fn hit(&self) -> Hit {
+        Hit { id: self.victim, damage: self.damage, kind: self.kind, knockback: self.knockback }
+    }
+}
+
+/// What the receiver did with a contact. Acceptance and sentient pain are
+/// facts of the receiver's state, never inferred from a returned sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HitOutcome {
+    /// Health actually removed.
+    pub accepted: f32,
+    /// A living sentient receiver took positive damage through its pain handler.
+    pub pain: bool,
+    /// A shield, armour or immunity refused the damage.
+    pub blocked: bool,
+    pub sound: Option<&'static str>,
+}
+impl HitOutcome {
+    /// Receivers that report only a sound: before C3 a sound meant accepted pain.
+    /// Kept for controllers that have no silent or audible-but-blocked branch.
+    pub fn from_sound(damage: f32, sound: Option<&'static str>) -> Self {
+        Self {
+            accepted: if sound.is_some() { damage } else { 0. },
+            pain: sound.is_some(),
+            blocked: false,
+            sound,
+        }
+    }
+    /// Health removal with a measured before/after pair.
+    pub fn debit(before: f32, after: f32, sound: Option<&'static str>) -> Self {
+        let accepted = (before - after).max(0.);
+        Self { accepted, pain: accepted > 0., blocked: false, sound }
+    }
+    pub fn blocked(sound: Option<&'static str>) -> Self {
+        Self { accepted: 0., pain: false, blocked: true, sound }
+    }
+    /// fgame `10021f20`: positive Actor pain adds a quarter of the damage to
+    /// the Player attacker's combat score. Summons, blocks and refused hits add nothing.
+    pub fn music_score(&self, contact: &Contact) -> f32 {
+        if self.pain
+            && !self.blocked
+            && contact.attacker == Attacker::Alice
+            && !contact.kind.is_demon()
+            && contact.damage.is_finite()
+            && contact.damage > 0.
+        {
+            contact.damage * 0.25
+        } else {
+            0.
+        }
+    }
+}
+
 /// Velocity imparted by damage, kept independently of AI steering and saved.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Recoil {
@@ -112,6 +255,33 @@ pub fn contact_box(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Opt
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let wall = ctx.world.sweep_except(start, end, half, Some(candidate.0));
     (!wall.start_solid && candidate.1 < wall.fraction).then_some(candidate)
+}
+/// Radius contact is independent of the direct hit. The inner region uses the
+/// native unconditional visibility gate, with a different fraction for Alice.
+pub(crate) fn splash(
+    ctx: &Context<'_>,
+    origin: Vec3,
+    direct: Option<usize>,
+    radius: f32,
+    damage: f32,
+    impulse: f32,
+    kind: DamageKind,
+    out: &mut Feedback,
+) {
+    if radius <= 0. || damage <= 0. { return; }
+    for body in ctx.targets {
+        if Some(body.id) == direct { continue; }
+        let delta = body.center - origin;
+        let distance = delta.length();
+        if distance >= radius { continue; }
+        let inner = if body.id == crate::dice::ALICE { 0.25 } else { 0.5 };
+        if distance >= radius * inner {
+            let wall = ctx.world.sweep_except(origin, body.center, Vec3::ZERO, Some(body.id));
+            if wall.start_solid || wall.fraction < 1. { continue; }
+        }
+        let falloff = 1. - distance / radius;
+        out.strike(body.id, damage * falloff, delta.normalize_or_zero() * impulse * falloff, kind);
+    }
 }
 pub(crate) fn segment_box(start: Vec3, end: Vec3, center: Vec3, half: Vec3) -> Option<f32> {
     let delta = end - start;
@@ -194,10 +364,28 @@ pub struct Feedback {
     pub damage: f32,
     pub impulse: Vec3,
     pub summon_hits: Vec<Hit>,
+    #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), serde(skip_serializing_if = "Vec::is_empty"))]
+    pub(crate) actor_hits: Vec<Hit>,
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
+    /// Typed strikes on Alice whose means can ignite her. Their amounts are
+    /// also in `damage`, so a merge that predates this field debits the same total.
+    #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), serde(skip_serializing_if = "Vec::is_empty"))]
+    pub(crate) player_hits: Vec<Hit>,
 }
 impl Feedback {
+    /// Merge another owner's feedback, keeping every typed field.
+    pub(crate) fn absorb(&mut self, f: Feedback) {
+        self.will_drain += f.will_drain;
+        self.cue_sounds.extend(f.cue_sounds);
+        self.damage += f.damage;
+        self.impulse += f.impulse;
+        self.summon_hits.extend(f.summon_hits);
+        self.actor_hits.extend(f.actor_hits);
+        self.sounds.extend(f.sounds);
+        self.spatial_sounds.extend(f.spatial_sounds);
+        self.player_hits.extend(f.player_hits);
+    }
     pub fn strike(&mut self, id: usize, damage: f32, impulse: Vec3, kind: DamageKind) {
         if id == crate::dice::SUMMON {
             self.summon_hits.push(Hit {
@@ -206,9 +394,14 @@ impl Feedback {
                 kind,
                 knockback: impulse / 2.5,
             });
-        } else {
+        } else if id == crate::dice::ALICE {
             self.damage += damage;
             self.impulse += impulse;
+            if damage.is_finite() && damage > 0. && crate::powerups::reaction::FireMeans::from_hit(kind).is_some() {
+                self.player_hits.push(Hit { id, damage, kind, knockback: impulse });
+            }
+        } else {
+            self.actor_hits.push(Hit { id, damage, kind, knockback: impulse });
         }
     }
 }
@@ -327,6 +520,12 @@ pub struct Guard {
     falling: f32,
     #[serde(default)]
     placed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pain_rng: Option<u32>,
+    #[serde(default)]
+    diamond_melee: bool,
+    #[serde(default)]
+    charging: bool,
 }
 impl Guard {
     pub fn validate_save(&self) -> anyhow::Result<()> {
@@ -359,6 +558,8 @@ impl Guard {
                 && self.accumulator.abs() < 0.01
                 && self.shots.len() <= 256
                 && self.feet.is_finite()
+                && (!self.diamond_melee || self.ranged && self.state == State::Attack)
+                && (!self.charging || !self.ranged && self.state == State::Chase)
                 && self.recoil.valid()
                 && (!self.frozen || self.health == 0.)
                 && self.home.is_finite()
@@ -400,6 +601,9 @@ impl Guard {
             accumulator: 0.,
             falling: 0.,
             placed: false,
+            pain_rng: None,
+            diamond_melee: false,
+            charging: false,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -421,12 +625,16 @@ impl Guard {
         } else if self.cut {
             self.cut_variant.clip()
         } else if self.ranged && self.state == State::Attack {
+            // The currently loaded resident/keep rigs only have this attack clip.
+            // Melee owns its own contact cue and never emits a bolt.
             "stand_attack"
         } else {
             self.state.clip()
         }
     }
     fn set_state(&mut self, state: State) {
+        self.diamond_melee = false;
+        self.charging = false;
         if self.state != state {
             self.state = state;
             self.time = 0.;
@@ -474,14 +682,21 @@ impl Guard {
             } else {
                 "sound/character/cardguard/club/death1.wav"
             })
-        } else {
-            // Repeated pellets do not endlessly restart the pain pose.
+        } else if self.state != State::Pain
+            && pain::roll(
+                self.pain_rng.get_or_insert_with(|| pain::placement_seed(self.home)),
+                damage,
+                if self.ranged { 35. } else { 25. },
+            )
+        {
             self.set_state(State::Pain);
             Some(if self.ranged {
                 "sound/character/cardguard/diamond/pain1.wav"
             } else {
                 "sound/character/cardguard/club/pain1.wav"
             })
+        } else {
+            None
         }
     }
     pub fn advance(&mut self, dt: f32, world: &World, eye: Vec3, timing: Timing) -> Feedback {
@@ -636,9 +851,10 @@ impl Guard {
             State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
             State::Attack => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
-                if !self.hit && self.time >= timing.hit {
+                let contact_time = if self.diamond_melee { 0.7 } else { timing.hit };
+                if !self.hit && self.time + 1e-6 >= contact_time {
                     self.hit = true;
-                    if self.ranged && visible {
+                    if self.ranged && !self.diamond_melee && visible {
                         let position = self.target(0).center;
                         self.shots.push(Bolt {
                             position,
@@ -647,9 +863,9 @@ impl Guard {
                         });
                         self.attacks += 1;
                     }
-                    if !self.ranged
+                    if (!self.ranged || self.diamond_melee)
                         && visible
-                        && distance <= 78. * self.scale + reach.x
+                        && distance <= (if self.diamond_melee { 110. } else { 78. }) * self.scale + reach.x
                         && delta.z.abs() < 55. * self.scale + reach.z
                         && delta
                             .truncate()
@@ -657,10 +873,10 @@ impl Guard {
                             .dot(vec2(self.yaw.cos(), self.yaw.sin()))
                             > 0.5
                     {
-                        out.strike(victim, 12., Vec3::ZERO, DamageKind::Other);
+                        out.strike(victim, if self.diamond_melee { 15. } else { 12. }, Vec3::ZERO, DamageKind::Other);
                     }
                 }
-                if self.time >= timing.attack {
+                if self.time >= timing.attack.max(contact_time) {
                     self.cooldown = 0.65;
                     self.set_state(State::Chase);
                 }
@@ -674,14 +890,23 @@ impl Guard {
                 {
                     if self.cooldown <= 0. {
                         self.set_state(State::Attack);
-                        out.sounds.push(if self.ranged {
-                            "sound/character/cardguard/diamond/stand_attack.wav"
-                        } else {
-                            "sound/character/cardguard/club/attack1.wav"
-                        });
+                        self.diamond_melee = self.ranged
+                            && distance < 100. * self.scale + reach.x
+                            && delta.z.abs() < 55. * self.scale + reach.z;
+                        if !self.diamond_melee {
+                            out.sounds.push(if self.ranged {
+                                "sound/character/cardguard/diamond/stand_attack.wav"
+                            } else {
+                                "sound/character/cardguard/club/attack1.wav"
+                            });
+                        }
                     }
                 } else if self.feet.distance(self.home) < 500. {
-                    let wish = delta.truncate().normalize_or_zero().extend(0.) * 95. * dt;
+                    if !self.ranged && distance > 150. {
+                        self.charging = true;
+                    }
+                    let speed = if self.charging { 224.2 } else { 95. };
+                    let wish = delta.truncate().normalize_or_zero().extend(0.) * speed * dt;
                     self.feet = walk(world, self.feet, wish, self.scale);
                 }
             }
@@ -730,7 +955,7 @@ pub(crate) fn walk_body_liquids(
     walk_body_with_navigation(world, feet, delta, half, allowed, None)
 }
 
-fn walk_body_with_navigation(
+pub(crate) fn walk_body_with_navigation(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Vec3 {
@@ -993,10 +1218,10 @@ mod tests {
     fn death_cancels_attack_and_remains_dead_until_reset() {
         let mut g = Guard::new(Vec3::ZERO, 0., 1.);
         g.set_state(State::Attack);
-        g.hurt(20.);
-        assert_eq!(g.health, 35.);
+        g.hurt(25.);
+        assert_eq!(g.health, 30.);
         assert_eq!(g.state, State::Pain);
-        g.hurt(35.);
+        g.hurt(30.);
         assert_eq!(g.state, State::Dead);
         assert!(g.hurt(20.).is_none());
         for _ in 0..600 {
@@ -1008,6 +1233,47 @@ mod tests {
         }
         assert_eq!(g.time, 1.);
     }
+    #[test]
+    fn light_guard_pain_is_per_hit_and_seed_survives_restore() {
+        for ranged in [false, true] {
+            let mut g = Guard::new(Vec3::ZERO, 0., 1.);
+            g.ranged = ranged;
+            g.pain_rng = Some(0x5041_494e); // First two draws are above 0.5.
+            g.set_state(State::Attack);
+            let threshold = if ranged { 35. } else { 25. };
+            assert!(g.hurt(threshold / 2.).is_none());
+            let mut restored: Guard = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
+            assert!(g.hurt(threshold / 2.).is_none());
+            assert!(restored.hurt(threshold / 2.).is_none());
+            assert_eq!(g.state, State::Attack);
+            assert_eq!(restored.pain_rng, g.pain_rng);
+            restored.health = 55.;
+            assert!(restored.hurt(threshold).is_some());
+            assert_eq!(restored.state, State::Pain);
+        }
+    }
+
+    #[test]
+    fn diamond_melee_has_no_bolt_and_club_charges_from_approach() {
+        let w = floor();
+        let mut diamond = Guard::diamond(Vec3::ZERO, 0., 1.);
+        diamond.set_state(State::Chase);
+        let mut damage = 0.;
+        for _ in 0..100 {
+            damage += diamond.advance(1. / 120., &w, vec3(90., 0., 48.), timing()).damage;
+        }
+        assert_eq!(damage, 15.);
+        assert_eq!(diamond.attacks, 0);
+        assert!(diamond.shots.is_empty());
+
+        let mut club = Guard::new(Vec3::ZERO, 0., 1.);
+        club.set_state(State::Chase);
+        for _ in 0..36 {
+            club.advance(1. / 120., &w, vec3(330., 0., 48.), timing());
+        }
+        assert!(club.charging && club.feet.x > 63.);
+    }
+
     #[test]
     fn diamond_shots_agree_across_frame_rates_and_need_sight() {
         let world = floor();

@@ -37,6 +37,8 @@ pub(crate) mod sky_cube;
 mod sky_stats;
 #[cfg(test)]
 mod visibility_tests;
+#[cfg(test)]
+mod late_lightmap_tests;
 pub use sky_face_check::check_school_floor;
 mod water_check;
 pub use water_check::check as check_water;
@@ -82,7 +84,7 @@ void main(){
  float alpha=diffuse.a*Gain.a*color.a;
  if((Cutout>0.5&&Cutout<1.5&&alpha<=0.0)||(Cutout>1.5&&Cutout<2.5&&alpha<0.5)||(Cutout>2.5&&Cutout<3.5&&alpha>=0.5)||(Cutout>3.5&&Cutout<4.5&&alpha<0.35))discard;
  if((Cutout>4.5&&Cutout<5.5&&alpha<CutoutReference)||(Cutout>5.5&&Cutout<6.5&&alpha<=CutoutReference)||(Cutout>6.5&&Cutout<7.5&&alpha>=CutoutReference)||(Cutout>7.5&&alpha>CutoutReference))discard;
- vec3 lighting=max(color.rgb,vec3(0.18));
+ vec3 lighting=FxModel>0.5?color.rgb:max(color.rgb,vec3(0.18));
  if(lm.z>0.5&&FxModel<0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));vec2 sampleUV=(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid;lighting=min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0);}
  vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;
  if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;
@@ -105,6 +107,35 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// The world programs' 2x-clamped lightmap sample (`legacy_2x`). Retail multiplies the texture by
+/// the authored lightmap bytes, `b x L` with overbright bits 0 (`0x491df0`, DR-01); the G0.1 quiet
+/// wall measured k = 1.0004 against that prediction.
+pub(crate) const LEGACY_LIGHTMAP_SAMPLE: &str = "min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0)";
+pub(crate) const PC_LIGHTMAP_SAMPLE: &str = "texture2D(LightAtlas,sampleUV).rgb";
+/// Whether the world programs keep the legacy 2x lightmap. Only a `vita_renderer` config can ask
+/// for it; every other build draws the retail 1x response.
+pub(crate) fn legacy_lightmap() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { vita_renderer::config().world_lightmap_mode == vita_renderer::WorldLightmapMode::Legacy2x }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+/// `source` with its lightmap sample in the selected response.
+pub(crate) fn host_lightmap_fragment(source: &str, legacy: bool) -> String {
+    assert_eq!(source.matches(LEGACY_LIGHTMAP_SAMPLE).count(), 1);
+    if legacy { source.into() } else { source.replace(LEGACY_LIGHTMAP_SAMPLE, PC_LIGHTMAP_SAMPLE) }
+}
+/// PC BSP upload normalization, before atlas filtering. Legacy and PC b=0 both upload
+/// authored bytes. On overflow, use the same divisor for all channels, truncating once.
+fn normalize_lightmap_rgb(rgb: [u8; 3], overbright: u8) -> [u8; 3] {
+    if overbright == 0 { return rgb; }
+    debug_assert!(overbright <= 2);
+    let shifted = rgb.map(|channel| u32::from(channel) << overbright);
+    let max = shifted.into_iter().max().unwrap();
+    if max <= 255 { shifted.map(|channel| channel as u8) }
+    else { shifted.map(|channel| (channel * 255 / max) as u8) }
+}
+
 /// FRAGMENT for an effect pass that is unlit, unclamped and uncut, with no dissolve, ghost,
 /// power tint or filter fade (`fx_lite`). For such a pass every removed line is a no-op in
 /// FRAGMENT: Lit=0 makes the lighting factor exactly 1, the packed lights are zero so
@@ -131,6 +162,10 @@ struct Layer {
     textures: Vec<Texture2D>,
     material: usize,
     lit: bool,
+    /// The shader draws its first `detail` stage before its `$lightmap` stage (base, detail, then
+    /// lightmap), so a lit base folding that detail computes `clamp(2 b D) L`, not `clamp(2 b L D)`.
+    /// Set on the lit first layer only (R3, DR-03).
+    detail_before_lightmap: bool,
 }
 struct Batch {
     #[cfg(target_os = "vita")]
@@ -180,6 +215,9 @@ pub struct Scene {
     /// and the box keeps those moves one pointer wide.
     #[cfg(feature = "vita_renderer")]
     retained: Option<Box<vita_renderer::Renderer>>,
+    /// The map whose per-map render scale (DR-25) this scene binds while it is current.
+    #[cfg(feature = "vita_renderer")]
+    scale_map: String,
     #[cfg(feature = "vita_renderer")]
     authored_sky: bool,
     #[cfg(feature = "vita_renderer")]
@@ -557,7 +595,20 @@ fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
         texture: mesh.texture.clone(),
     })
 }
+/// The world image sampler. Retail sets `r_textureMode GL_LINEAR_MIPMAP_NEAREST` (`0x46e5ab`,
+/// DR-07): linear in a level, the nearest level. A `nomipmaps` shader keeps one level, sampled
+/// linearly.
+fn world_min_filter(mipmaps: bool) -> macroquad::miniquad::MipmapFilterMode {
+    if mipmaps { macroquad::miniquad::MipmapFilterMode::Nearest } else { macroquad::miniquad::MipmapFilterMode::None }
+}
+/// The texture cache key of a world image: a `nomipmaps` upload is a different texture.
+fn world_image_key(path: &str, mipmaps: bool) -> String {
+    if mipmaps { path.to_owned() } else { format!("{path}\u{1}nomipmaps") }
+}
 fn upload(image: texture::RgbaImage) -> Texture2D {
+    upload_sampled(image, true)
+}
+fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
     let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
     t.set_filter(FilterMode::Linear);
     // World UVs tile. Use the sampler's wrap instead of fract() in the shader:
@@ -569,12 +620,13 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
             macroquad::miniquad::TextureWrap::Repeat,
             macroquad::miniquad::TextureWrap::Repeat,
         );
-        gl.quad_context
-            .texture_generate_mipmaps(t.raw_miniquad_id());
+        if mipmaps {
+            gl.quad_context.texture_generate_mipmaps(t.raw_miniquad_id());
+        }
         gl.quad_context.texture_set_min_filter(
             t.raw_miniquad_id(),
             FilterMode::Linear,
-            macroquad::miniquad::MipmapFilterMode::Linear,
+            world_min_filter(mipmaps),
         );
     }
     t
@@ -665,7 +717,8 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
             if let Some(owner)=&owner { owner.borrow_mut().insert(index,material.clone()); }
             return Ok(material);
         }
-        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
+        let fragment = crate::lighting::fragment(&crate::environment::fragment(
+            &host_lightmap_fragment(FRAGMENT, legacy_lightmap())));
         let mut uniforms = vec![
             UniformDesc::new("AtlasGrid", UniformType::Float2),
             UniformDesc::new("Fullbright", UniformType::Float1),
@@ -720,22 +773,11 @@ fn load_layers(
     missing: &mut Vec<String>,
     prep: Option<&mut texture_prep::Prep>,
 ) -> Result<Vec<Layer>> {
-    let lightmapped = spec.is_some_and(|s| {
-        s.stages
-            .iter()
-            .any(|p| p.images.iter().any(|i| i == "$lightmap"))
-    });
-    let stages = world_layer_stages(name, spec);
+    let mipmaps = !spec.is_some_and(|s| s.nomipmaps);
+    let fog = stage_fog(spec);
     let mut prep = prep;
     let mut layers = Vec::new();
-    for (index, mut stage) in stages.into_iter().enumerate() {
-        if index == 0
-            && lightmapped
-            && !spec.is_some_and(|s| s.transparent)
-            && stage.blend == Blend::Filter
-        {
-            stage.blend = Blend::Opaque;
-        }
+    for (index, (mut stage, lit)) in world_layer_plan(name, spec).into_iter().enumerate() {
         let mut textures = Vec::new();
         for image in &stage.images {
             if image == "$whiteimage" || image == "*white" {
@@ -744,23 +786,23 @@ fn load_layers(
             }
             let path = world_layer_path(assets, image, name, specs);
             let tex = if let Some(path) = path {
-                if let Some(tex) = cache.get(&path) {
+                if let Some(tex) = cache.get(&world_image_key(&path, mipmaps)) {
                     tex.clone()
                 } else {
                     let result = if let Some(prep) = prep.as_deref_mut() {
-                        prep.upload(assets, &path)
+                        prep.upload(assets, &path, mipmaps)
                     } else {
                         texture::decode(assets, &path).map(|img| {
                             #[cfg(not(target_os = "vita"))]
                             if crate::startup::in_phase() {
                                 texture_prep::host_serial_dxt(&path, &img);
                             }
-                            upload(img)
+                            upload_sampled(img, mipmaps)
                         })
                     };
                     match result {
                         Ok(tex) => {
-                            cache.insert(path, tex.clone());
+                            cache.insert(world_image_key(&path, mipmaps), tex.clone());
                             tex
                         }
                         Err(e) => {
@@ -776,8 +818,9 @@ fn load_layers(
             };
             textures.push(tex);
         }
-        let lit = index == 0 && !spec.is_some_and(|s| s.unlit) && (lightmapped || !stage.identity);
+        stage.fog = fog(&stage);
         layers.push(Layer {
+            detail_before_lightmap: lit && detail_before_lightmap(spec),
             material: blend_index(stage.blend)
                 + if stage.depth_equal && index > 0 {
                     BLEND_COUNT
@@ -790,6 +833,84 @@ fn load_layers(
         });
     }
     Ok(layers)
+}
+/// The far-plane fog of a shader's stages (G0.2 3.3). A shader whose first authored stage is
+/// opaque gets the appended fog pass, which the per-blend modes approximate per layer. When the
+/// first stage is blended the pass is dropped: `(ONE, ONE)`, `(SRC_ALPHA, ONE)` and
+/// `(ZERO, ONE_MINUS_SRC_COLOR)` stages are scaled by `1 - f`, and a multiplicative
+/// `(DST_COLOR, ZERO)` stage is not fogged. The remaining blended pairs keep their mode.
+fn stage_fog(spec: Option<&texture::MaterialSpec>) -> impl Fn(&Stage) -> crate::materials::StageFog {
+    use crate::materials::StageFog;
+    let blended_first = spec.and_then(|s| s.stages.first()).is_some_and(|s| {
+        !matches!(s.blend, Blend::Opaque | Blend::Invisible) && !s.images.iter().any(|i| i == "$lightmap")
+    });
+    move |stage: &Stage| match stage.blend {
+        _ if !blended_first => StageFog::Blend,
+        Blend::Filter => StageFog::None,
+        Blend::Add | Blend::AlphaAdd | Blend::Factors(0, 3) => StageFog::Fade,
+        _ => StageFog::Blend,
+    }
+}
+/// The world layers of one shader, as `load_layers` draws them, and whether each multiplies
+/// its colour by the lightmap.
+pub(crate) fn world_layer_plan(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<(Stage, bool)> {
+    let lightmapped = spec.is_some_and(|s| {
+        s.stages
+            .iter()
+            .any(|p| p.images.iter().any(|i| i == "$lightmap"))
+    });
+    let late_lightmap = late_lightmap_layers(spec);
+    world_layer_stages(name, spec).into_iter().enumerate().map(|(index, mut stage)| {
+        if index == 0
+            && lightmapped
+            && !spec.is_some_and(|s| s.transparent)
+            && stage.blend == Blend::Filter
+        {
+            stage.blend = Blend::Opaque;
+        }
+        let lit = world_layer_lit(spec, index, &stage, lightmapped, late_lightmap);
+        (stage, lit)
+    }).collect()
+}
+/// The number of world layers authored before a late `$lightmap` stage: one that is not the first
+/// stage and multiplies the destination (`GL_DST_COLOR GL_ZERO`). Retail draws those layers, then
+/// multiplies everything they wrote by the lightmap (`flehblobber`, `q_hearts2_1`).
+fn late_lightmap_layers(spec: Option<&texture::MaterialSpec>) -> Option<usize> {
+    let spec = spec?;
+    let at = spec.stages.iter().position(|s| s.images.iter().any(|i| i == "$lightmap"))?;
+    (at > 0 && spec.stages[at].blend == Blend::Filter).then(|| {
+        spec.stages[..at].iter().filter(|s| !s.unsupported && !s.images.iter().any(|i| i == "$lightmap")).count()
+    })
+}
+/// Whether world layer `index` multiplies its own colour by the lightmap. The first layer of a
+/// lightmapped shader always does. Before a late lightmap (see `late_lightmap_layers`) every layer
+/// whose blend writes its own colour does too, since the product distributes over them:
+/// `(d (1 - a) + s a) L = d L (1 - a) + s L a` and `(d + s) L = d L + s L`. A `Filter` or
+/// `DoubleFilter` layer scales a destination that already carries `L`, so it stays unlit; that
+/// keeps the base, detail, lightmap order (`detail_before_lightmap`, DR-03) as it was.
+fn world_layer_lit(
+    spec: Option<&texture::MaterialSpec>, index: usize, stage: &Stage, lightmapped: bool, late_lightmap: Option<usize>,
+) -> bool {
+    if spec.is_some_and(|s| s.unlit) {
+        return false;
+    }
+    if index == 0 {
+        return lightmapped || !stage.identity;
+    }
+    late_lightmap.is_some_and(|n| index < n)
+        && matches!(stage.blend, Blend::Opaque | Blend::Alpha | Blend::Add | Blend::AlphaAdd)
+}
+/// Whether the authored stage order puts the first `detail` stage before the `$lightmap` stage.
+/// 231 of the 145,851 stock detail surfaces do (base, detail, lightmap: `rib_cage01`,
+/// `ropebridge01sh`, `bed_headbrd1`, `chess/wall_picture*`); the canonical order is lightmap,
+/// base, detail.
+pub(crate) fn detail_before_lightmap(spec: Option<&texture::MaterialSpec>) -> bool {
+    let Some(spec) = spec else { return false };
+    let position = |test: &dyn Fn(&Stage) -> bool| spec.stages.iter().position(|s| !s.unsupported && test(s));
+    match (position(&|s| s.detail), position(&|s| s.images.iter().any(|i| i == "$lightmap"))) {
+        (Some(detail), Some(lightmap)) => detail < lightmap,
+        _ => false,
+    }
 }
 fn world_layer_stages(name: &str, spec: Option<&texture::MaterialSpec>) -> Vec<Stage> {
     let mut stages = world_stages(spec);
@@ -811,7 +932,7 @@ fn world_layer_path(
 fn portal_layers(white: &Texture2D) -> Vec<Layer> {
     vec![Layer {
         spec: Stage { blend: Blend::Invisible, ..Default::default() },
-        textures: vec![white.clone()], material: 7, lit: false,
+        textures: vec![white.clone()], material: 7, lit: false, detail_before_lightmap: false,
     }]
 }
 
@@ -1349,7 +1470,7 @@ fn draw_batch(
             .as_ref()
             .map(|w| w.sample(time))
             .unwrap_or(1.)
-            .clamp(0., 2.);
+            .clamp(0., 1.);
         let rgb = layer.spec.constant_rgb.unwrap_or(Vec3::ONE) * gain;
         material.set_uniform(
             "Gain",
@@ -1366,8 +1487,10 @@ fn draw_batch(
         );
         material.set_uniform(
             "FogMode",
-            if backdrop || batch.sky {
+            if backdrop || batch.sky || layer.spec.fog == crate::materials::StageFog::None {
                 -1_f32
+            } else if layer.spec.fog == crate::materials::StageFog::Fade {
+                1.
             } else {
                 match layer.spec.blend {
                     Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
@@ -1419,11 +1542,13 @@ fn draw_batch(
 
 impl Scene {
     pub(crate) fn map_mut(&mut self) -> &mut Bsp {
+        crate::lighting::clear_level_if_same(&self.map);
         Arc::get_mut(&mut self.map).expect("map is not shared while the level loads")
     }
 
     /// Final loading work on the GL owner, using this visit's GPU-skin selection.
     pub(crate) fn prepare_level_gpu(&mut self) {
+        crate::lighting::ensure_level(&self.map);
         #[cfg(feature = "vita_renderer")]
         if vita_renderer::config().eager_level_gpu {
             crate::game_thread::assert_current();
@@ -1865,24 +1990,38 @@ impl Scene {
         crate::character::skinning::overlap::reset_publications();
         let mut timing = crate::startup::Phase::new("scene_build");
         crate::lighting::load_art(assets)?;
+        crate::world_marks::load_art(assets)?;
+        // The retail actor samplers read the map's light grid, sphere lights and
+        // leaf lists for this visit (DR-08).
+        crate::lighting::install_level(&map);
         let specs = texture::read_materials(assets)?;
         let atmosphere = Atmosphere::load(assets, name, &map, &specs)?;
         timing.mark("lighting_material_specs_atmosphere");
-        let count = map.lightmaps.len() / 49152;
-        let cols = 8usize;
-        let rows = count.div_ceil(cols).max(1);
-        anyhow::ensure!(rows * 128 <= 8192, "Lightmap atlas too large");
+        #[cfg(feature = "vita_renderer")]
+        let (retained_world, selection_rule) = if allow_retained {
+            vita_renderer::config().selection(name)
+        } else { (false, "construction-fallback") };
+        #[cfg(not(feature = "vita_renderer"))]
+        let (retained_world, overbright) = (false, 0);
+        #[cfg(feature = "vita_renderer")]
+        let overbright = if retained_world { vita_renderer::config().atlas_overbright() } else { 0 };
+        let page = texture::LIGHTMAP_PAGE;
+        let count = map.lightmaps.len() / (page * page * 3);
+        let (width, height) = texture::lightmap_atlas_size(count);
+        let (cols, rows) = (width / page, height / page);
+        anyhow::ensure!(height <= texture::VITA_GPU_MAX_DIM, "Lightmap atlas too large");
         let mut atlas = vec![255u8; cols * 128 * rows * 128 * 4];
         for i in 0..count {
             for y in 0..128 {
                 for x in 0..128 {
                     let src = i * 49152 + (y * 128 + x) * 3;
                     let dst = ((i / cols * 128 + y) * cols * 128 + i % cols * 128 + x) * 4;
-                    atlas[dst..dst + 3].copy_from_slice(&map.lightmaps[src..src + 3]);
+                    let rgb = map.lightmaps[src..src + 3].try_into().unwrap();
+                    atlas[dst..dst + 3].copy_from_slice(&normalize_lightmap_rgb(rgb, overbright));
                 }
             }
         }
-        let atlas = crate::texture::upload_rgba8((cols * 128) as u16, (rows * 128) as u16, &atlas);
+        let atlas = crate::texture::upload_lightmap_atlas((cols * 128) as u16, (rows * 128) as u16, &atlas);
         atlas.set_filter(FilterMode::Linear);
         let fallback = crate::texture::upload_rgba8(
             2,
@@ -1926,16 +2065,17 @@ impl Scene {
         let mut missing = Vec::new();
         let mut batches = Vec::<Batch>::new();
         #[cfg(feature = "vita_renderer")]
-        let (retained_world, selection_rule) = if allow_retained {
-            vita_renderer::config().selection(name)
-        } else { (false, "construction-fallback") };
-        #[cfg(not(feature = "vita_renderer"))]
-        let retained_world = false;
-        #[cfg(feature = "vita_renderer")]
         println!("[lg/vita-renderer] selected map={name} renderer={} reason={}",
             if retained_world { "vita" } else { "legacy" },
             selection_rule);
-        let camera_portals = if retained_world { Vec::new() } else { camera_portal::load(assets, name, &map, &world, &specs)? };
+        // DR-18: the retained world loads its apertures only with `vita_camera_portals`;
+        // otherwise their surfaces stay ordinary world surfaces.
+        #[cfg(feature = "vita_renderer")]
+        let retained_portals = retained_world && vita_renderer::config().vita_camera_portals;
+        #[cfg(not(feature = "vita_renderer"))]
+        let retained_portals = false;
+        let camera_portals = if retained_world && !retained_portals { Vec::new() }
+            else { camera_portal::load(assets, name, &map, &world, &specs, retained_portals)? };
         let mut groups = BTreeMap::<(usize, usize), usize>::new();
         let sky_origin = crate::sky::origin(assets, name, &map)?;
         #[cfg(feature = "vita_renderer")]
@@ -2135,6 +2275,7 @@ impl Scene {
                     textures: vec![image],
                     material: 0,
                     lit: true,
+                    detail_before_lightmap: false,
                 }],
                 center: Vec3::ZERO,
                 model: Some(rope.model),
@@ -2334,6 +2475,8 @@ impl Scene {
             #[cfg(feature = "vita_renderer")]
             retained: None,
             #[cfg(feature = "vita_renderer")]
+            scale_map: name.to_owned(),
+            #[cfg(feature = "vita_renderer")]
             authored_sky: false,
             #[cfg(feature = "vita_renderer")]
             sky_cube: None,
@@ -2362,6 +2505,9 @@ impl Scene {
             sky_backdrop: (name == "fortress1")
                 .then(|| crate::texture::upload_rgba8(1, 1, &[0, 0, 0, 255])),
         };
+        // DR-25: size the 3D target for this map before the renderer prewarms it.
+        #[cfg(feature = "vita_renderer")]
+        scene.bind_render_scale();
         #[cfg(feature = "vita_renderer")]
         if retained_world {
             let c = vita_renderer::config();
@@ -2373,7 +2519,9 @@ impl Scene {
             let release = authored_sky::kept(c.authored_sky || cube, c.sky, has_origin,
                 &scene.batches, &scene.sky_props, |b| (b.sky, b.model.is_none()))
                 .into_iter().map(|kept| !kept).collect::<Vec<_>>();
-            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release));
+            // R4: the retail projected dynamic-light lobe, read from the game data at load.
+            let lobe = (c.world_dlight && c.world_dlight_retail).then(|| vita_renderer::dlight_lobe(assets)).flatten();
+            let retained = assets.fingerprint().and_then(|corpus| vita_renderer::Renderer::new(&mut scene, name, &corpus, &release, lobe));
             match retained {
                 Ok(renderer) => scene.retained = Some(Box::new(renderer)),
                 Err(error) => {
@@ -2619,6 +2767,12 @@ impl Scene {
         }
     }
 
+    /// Bind this scene's map for the per-map render scale (DR-25). Loading binds it; a
+    /// transition that keeps the outgoing scene binds it again when it takes the scene back.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn bind_render_scale(&self) {
+        vita_renderer::bind_render_scale_map(Some(&self.scale_map));
+    }
     pub fn update_ropes(
         &mut self,
         world: &World,
@@ -2700,6 +2854,21 @@ impl Scene {
         }
         crate::render_fx::finish();
     }
+    /// Macroquad submits the aperture quads at the flush, and each of its draws ends the pass it
+    /// drew in. When the retained world left the scaled pass open for its effects, open it again
+    /// with no clear, so the effects find the same target bound as they would without apertures.
+    #[cfg(feature = "vita_renderer")]
+    fn draw_retained_portals(portals: &mut [camera_portal::Portal], camera: Vec3, transforms: &[(usize, Vec3, Quat)]) {
+        let reopen = vita_renderer::world_pass_stays_open();
+        for portal in portals {
+            portal.draw(camera, transforms);
+        }
+        gl_use_default_material();
+        unsafe { get_internal_gl().flush(); }
+        if reopen {
+            vita_renderer::begin_3d_pass(macroquad::miniquad::PassAction::Nothing);
+        }
+    }
     pub fn draw(
         &mut self,
         camera: Vec3,
@@ -2708,6 +2877,7 @@ impl Scene {
         transparent: bool,
         transforms: &[(usize, Vec3, Quat)],
     ) {
+        crate::lighting::ensure_level(&self.map);
         #[cfg(target_os = "vita")]
         if crate::frame_profile::mode().no_world() {
             self.stats = DrawStats::default();
@@ -2731,6 +2901,14 @@ impl Scene {
                 stats
             } else { DrawStats::default() };
             let stats = renderer.draw(self, camera, time, fullbright, transparent, transforms);
+            // DR-18 (D41): the apertures go in after the sky and the opaque world, as on the
+            // legacy path. The sky gradient covers the whole target with depth test Always and
+            // the sky room copies over it or clears depth, so an aperture drawn earlier was lost.
+            // Apertures test and write depth: nearer world still covers them, and they still
+            // cover the alpha world and effects behind them.
+            if !transparent && !self.camera_portals.is_empty() {
+                Self::draw_retained_portals(&mut self.camera_portals, camera, transforms);
+            }
             self.retained = Some(renderer);
             if !transparent { self.stats = DrawStats::default(); }
             self.stats.batches += stats.batches;
@@ -3070,6 +3248,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
                     ..Default::default()
                 },
                 lit: false,
+                detail_before_lightmap: false,
                 material: blend_index(blend_mode),
             }],
         };
@@ -3468,6 +3647,50 @@ mod billboard_tests {
     use super::*;
 
     #[test]
+    fn pc_lightmap_upload_preserves_authored_bytes_and_normalizes_shared_ratios() {
+        for byte in 0..=255 {
+            let rgb = [byte, 255 - byte, byte / 3];
+            assert_eq!(normalize_lightmap_rgb(rgb, 0), rgb);
+        }
+        assert_eq!(normalize_lightmap_rgb([64, 32, 0], 1), [128, 64, 0]);
+        assert_eq!(normalize_lightmap_rgb([0, 0, 0], 2), [0, 0, 0]);
+        assert_eq!(normalize_lightmap_rgb([180, 90, 45], 1), [255, 127, 63]);
+        assert_eq!(normalize_lightmap_rgb([45, 180, 90], 2), [63, 255, 127]);
+        assert_eq!(normalize_lightmap_rgb([255, 254, 253], 2), [255, 254, 253]);
+        assert_eq!(normalize_lightmap_rgb([127, 128, 0], 1), [253, 255, 0]);
+    }
+
+    #[test]
+    fn world_lightmap_is_retail_1x_unless_legacy_is_selected() {
+        let pc = host_lightmap_fragment(FRAGMENT, false);
+        assert!(pc.contains("lighting=texture2D(LightAtlas,sampleUV).rgb;") && !pc.contains("*2.0"));
+        assert_eq!(host_lightmap_fragment(FRAGMENT, true), FRAGMENT);
+        #[cfg(not(feature = "vita_renderer"))]
+        assert!(!legacy_lightmap());
+    }
+    #[test]
+    fn world_images_use_the_retail_mip_filter_and_keep_nomipmaps_single_level() {
+        use macroquad::miniquad::MipmapFilterMode;
+        assert_eq!(world_min_filter(true), MipmapFilterMode::Nearest, "GL_LINEAR_MIPMAP_NEAREST");
+        assert_eq!(world_min_filter(false), MipmapFilterMode::None);
+        assert_ne!(world_image_key("a.tga", true), world_image_key("a.tga", false));
+        assert_eq!(world_image_key("a.tga", true), "a.tga");
+    }
+    #[test]
+    fn blended_first_shaders_take_the_retail_fog_adjust() {
+        use crate::materials::StageFog;
+        let specs = crate::materials::parse("shadow\n{\n{\nmap s\nblendfunc filter\n}\n{\nmap g\nblendfunc add\n}\n{\nmap b\nblendfunc blend\n}\n}\n\
+            glow\n{\n{\nmap g\nblendfunc GL_SRC_ALPHA GL_ONE\n}\n{\nmap n\nblendfunc GL_ZERO GL_ONE_MINUS_SRC_COLOR\n}\n}\n\
+            wall\n{\n{\nmap w\n}\n{\nmap $lightmap\nblendfunc filter\n}\n{\nmap d\nblendfunc filter\n}\n{\nmap g\nblendfunc add\n}\n}\n\
+            lit\n{\n{\nmap $lightmap\n}\n{\nmap w\nblendfunc filter\n}\n}").unwrap();
+        let fog = |name: &str| { let f = stage_fog(specs.get(name)); specs[name].stages.iter().map(|s| f(s)).collect::<Vec<_>>() };
+        assert_eq!(fog("shadow"), [StageFog::None, StageFog::Fade, StageFog::Blend]);
+        assert_eq!(fog("glow"), [StageFog::Fade, StageFog::Fade]);
+        assert!(fog("wall").iter().all(|f| *f == StageFog::Blend), "an opaque first stage takes the appended pass");
+        assert!(fog("lit").iter().all(|f| *f == StageFog::Blend), "a leading lightmap is opaque");
+        assert_eq!(stage_fog(None)(&Stage::default()), StageFog::Blend);
+    }
+    #[test]
     fn leading_lightmap_keeps_opaque_destination_before_clock_detail_and_glow() {
         let specs = crate::materials::parse("clock\n{\nsurfaceparm nolightmap\n{\nmap $lightmap\nrgbGen identity\n}\n{\nmap detail\nblendfunc GL_DST_COLOR GL_SRC_COLOR\n}\n{\nmap face\nblendfunc filter\n}\n{\nmap face\nblendfunc add\n}\n}\nstone\n{\n{\nmap $lightmap\n}\n{\nmap stone\nblendfunc filter\n}\n}").unwrap();
         let clock = world_stages(Some(&specs["clock"]));
@@ -3520,5 +3743,28 @@ mod billboard_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "vita_renderer"))]
+mod retained_portal_order_tests {
+    /// D41: on the retained path the sky and the opaque world are submitted by
+    /// `renderer.draw`. Apertures drawn before it were painted over by the sky gradient or
+    /// lost to the sky room's depth clear, so they must follow it.
+    #[test]
+    fn retained_world_draws_sky_and_opaque_world_before_camera_portals() {
+        let source = include_str!("render.rs");
+        let start = source.find("if let Some(mut renderer) = self.retained.take()").expect("retained world block");
+        let block = &source[start..];
+        let block = &block[..block.find("\n            return;\n").expect("retained block end")];
+        let world = block.find("renderer.draw(self, camera").expect("retained sky and opaque world draw");
+        let portals = block.find("Self::draw_retained_portals(").expect("retained aperture draw");
+        assert!(world < portals, "camera apertures must be drawn after the retained sky and opaque world");
+        assert_eq!(block.matches("portal.draw(").count(), 0, "apertures are drawn only through draw_retained_portals");
+        let helper = &source[source.find("fn draw_retained_portals(").unwrap()..];
+        let helper = &helper[..helper.find("\n    }\n").unwrap()];
+        let flush = helper.find("get_internal_gl().flush()").expect("aperture flush");
+        let reopen = helper.find("begin_3d_pass(macroquad::miniquad::PassAction::Nothing)").expect("pass reopened after the flush");
+        assert!(helper.find("world_pass_stays_open()").unwrap() < flush && flush < reopen);
     }
 }

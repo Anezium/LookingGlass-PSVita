@@ -73,6 +73,7 @@ fn door_motion(name: &str, base: Pose) -> Option<Motion> {
         ],
         time: 0.,
         repeat: true,
+        lift_wait: None,
     })
 }
 pub fn supported_inline(e: &BTreeMap<String, String>) -> bool {
@@ -113,6 +114,21 @@ struct Motion {
     keys: Vec<(f32, Pose)>,
     time: f32,
     repeat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lift_wait: Option<LiftStage>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct LiftStage {
+    end: usize,
+    wait: crate::levels::timeline::MoveWait,
+}
+
+impl LiftStage {
+    fn new(model: usize, keys: &[(f32, Pose)], end: usize) -> Self {
+        Self { end, wait: crate::levels::timeline::MoveWait::new(model as u16,
+            (keys[end].0 * 1000.).round() as u64) }
+    }
 }
 impl Motion {
     fn sample(&self, time: f32) -> Pose {
@@ -135,13 +151,21 @@ struct Object {
     enabled: bool,
     solid: bool,
     motion: Option<Motion>,
+    block_remaining: f32,
 }
 impl Object {
+    fn blocked(&mut self) {
+        // The lift body itself has no configured damage or onblock thread.
+        // Its separately authored elevator_hurt is a trigger owner.
+        crate::interaction::script_slave_block(&mut self.block_remaining, 0., || {});
+    }
+
     fn move_to(&mut self, end: Pose, seconds: f32) {
         self.motion = Some(Motion {
             keys: vec![(0., self.pose), (seconds, end)],
             time: 0.,
             repeat: false,
+            lift_wait: None,
         });
     }
 }
@@ -291,6 +315,7 @@ impl School {
                 enabled: !bridge,
                 solid: true,
                 motion,
+                block_remaining: 0.,
             });
         }
         for name in OBJECTS {
@@ -728,6 +753,7 @@ impl School {
                     ],
                     time: 0.,
                     repeat: true,
+                    lift_wait: None,
                 });
                 Some(Self::tip(
                     "Lift moving / step aboard; it will return if you miss it.",
@@ -854,6 +880,7 @@ impl School {
             keys,
             time: 0.,
             repeat: false,
+            lift_wait: None,
         });
     }
     pub fn objective(&self) -> String {
@@ -958,11 +985,19 @@ impl School {
                 self.scene_start(cinema::Beat::BookWin);
             }
             for i in 0..self.objects.len() {
-                let o = &self.objects[i];
-                let Some(motion) = &o.motion else {
+                let o = &mut self.objects[i];
+                o.block_remaining = crate::interaction::advance_block_gate(o.block_remaining, step);
+                let Some(motion) = &mut o.motion else {
                     continue;
                 };
-                let duration = motion.keys.last().unwrap().0;
+                let lift = matches!(o.name.as_str(), "elevator2" | "library_spiral_lift");
+                if lift && motion.lift_wait.is_none() {
+                    let end = motion.keys.partition_point(|(at, _)| *at <= motion.time)
+                        .clamp(1, motion.keys.len() - 1);
+                    motion.lift_wait = Some(LiftStage::new(o.model, &motion.keys, end));
+                }
+                let duration = motion.lift_wait.as_ref().map_or_else(
+                    || motion.keys.last().unwrap().0, |stage| motion.keys[stage.end].0);
                 // Preserve the remainder on these short ambient cycles, so their
                 // rhythm does not drift with the rendering frame rate.
                 let time = if flapping_door(&o.name) {
@@ -971,6 +1006,7 @@ impl School {
                     (motion.time + step).min(duration)
                 };
                 let next = motion.sample(time);
+                let o = &self.objects[i];
                 let next_world = self.bound_pose(o, next);
                 let old_world = self.bound_pose(o, o.pose);
                 let collider =
@@ -1005,15 +1041,18 @@ impl School {
                         * old_world.rotation().inverse()
                         * (player.feet - old_world.origin);
                 let mut support_normal = ground.normal;
+                let mut push = false;
                 if o.enabled && o.solid {
                     if riding {
                         let Some((feet, normal)) = collider.rider_feet(carried) else {
+                            if lift { self.objects[i].blocked(); }
                             continue;
                         };
                         carried = feet;
                         support_normal = normal;
                         let trace = world.body_trace(player.feet, carried);
                         if trace.start_solid || trace.fraction < 1. || !world.body_clear(carried) {
+                            if lift { self.objects[i].blocked(); }
                             continue;
                         }
                     } else if collider.touches(
@@ -1021,10 +1060,20 @@ impl School {
                         player.feet + PLAYER_CENTER,
                         PLAYER_HALF,
                     ) {
-                        continue; // Stop instead of crushing or passing through Alice.
+                        if !lift { continue; }
+                        // A free nonrider travels with the proposed displacement. A
+                        // trapped body leaves both its feet and the lift clock intact.
+                        let tr = world.body_trace(player.feet, carried);
+                        if tr.start_solid || tr.fraction < 1. || !world.body_clear(carried)
+                            || collider.touches(carried + PLAYER_CENTER, carried + PLAYER_CENTER, PLAYER_HALF) {
+                            self.objects[i].blocked();
+                            continue;
+                        }
+                        push = true;
                     }
                 }
                 let o = &mut self.objects[i];
+                if push { player.feet = carried; }
                 if riding {
                     player.feet = carried;
                     player.grounded = true;
@@ -1034,6 +1083,16 @@ impl School {
                 o.collider = collider;
                 let motion = o.motion.as_mut().unwrap();
                 motion.time = time;
+                if let Some(stage) = &mut motion.lift_wait {
+                    if !stage.wait.advance((time * 1000.).round() as u64, time >= duration) {
+                        continue;
+                    }
+                    if stage.end + 1 < motion.keys.len() {
+                        motion.lift_wait = Some(LiftStage::new(o.model, &motion.keys, stage.end + 1));
+                        continue;
+                    }
+                    motion.lift_wait = None;
+                }
                 if time >= motion.keys.last().unwrap().0 {
                     if motion.repeat {
                         motion.time = 0.;
@@ -1120,7 +1179,12 @@ struct ObjectSave {
     enabled: bool,
     solid: bool,
     motion: Option<Motion>,
+    #[serde(default, skip_serializing_if = "zero_block_time")]
+    block_remaining: f32,
 }
+
+fn zero_block_time(t: &f32) -> bool { *t == 0. }
+
 impl Snapshot {
     pub fn legacy_return(&self) -> bool {
         self.returning && self.return_visit.is_none()
@@ -1139,6 +1203,7 @@ impl School {
                     enabled: o.enabled,
                     solid: o.solid,
                     motion: o.motion.clone(),
+                    block_remaining: o.block_remaining,
                 })
                 .collect(),
             books: self.books,
@@ -1190,7 +1255,17 @@ impl School {
                         && m.keys.windows(2).all(|k| k[1].0 > k[0].0),
                     "Invalid saved school motion"
                 );
+                if let Some(stage) = &m.lift_wait {
+                    anyhow::ensure!(matches!(o.name.as_str(), "library_spiral_lift" | "elevator2")
+                        && stage.end > 0 && stage.end < m.keys.len()
+                        && (m.keys[stage.end - 1].0..=m.keys[stage.end].0).contains(&m.time),
+                        "Invalid saved lift segment");
+                    stage.wait.validate(o.model as u16)?;
+                }
             }
+            anyhow::ensure!((0. ..=crate::interaction::SCRIPT_SLAVE_BLOCK_PERIOD).contains(&v.block_remaining),
+                "Invalid school block deadline");
+            o.block_remaining = v.block_remaining;
             o.pose = v.pose;
             o.enabled = v.enabled;
             o.solid = v.solid;
@@ -1906,6 +1981,54 @@ impl School {
 mod tests {
     use super::*;
     #[test]
+    fn stock_lift_descent_carries_rider_rolls_back_pinned_body_and_resumes_its_waiter() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/skool1.bsp")?)?;
+        let dt = crate::movement::FIXED_DT;
+        for at in [9.5, 11.5] {
+            for rider in [false, true] {
+                let mut school = School::load(&map, false)?;
+                school.event("Skool1_Elevator_Up");
+                let lift = school.object_mut("elevator2");
+                let motion = lift.motion.as_mut().unwrap();
+                motion.time = at;
+                lift.pose = motion.sample(at);
+                let center = lift.pose.origin;
+                lift.collider = Collider::model(&map, lift.model, center, lift.pose.rotation(), true)?;
+                let approach = Vec3::Z * if rider { 200. } else { -200. };
+                let hit = lift.collider.trace(center + approach, center - approach, PLAYER_HALF);
+                assert!(hit.fraction < 1. && !hit.start_solid);
+                let feet = (center + approach).lerp(center - approach, hit.fraction) - PLAYER_CENTER;
+                let mut player = Player::new(feet);
+                let floor = Collider::box_bounds(feet - vec3(100., 100., 20.), feet + vec3(100., 100., -0.02));
+                let fixed = if rider { &[][..] } else { std::slice::from_ref(&floor) };
+                let mut world = World::fixture(&[]);
+                school.advance(dt, &map, &mut world, &mut player, fixed)?;
+                if rider { assert!(player.feet.z < feet.z && player.grounded); }
+                else {
+                    assert_eq!(player.feet, feet);
+                    let lift = school.object("elevator2");
+                    assert_eq!(lift.motion.as_ref().unwrap().time, at);
+                    assert_eq!(lift.block_remaining, crate::interaction::SCRIPT_SLAVE_BLOCK_PERIOD);
+                }
+                let mut copy = School::load(&map, false)?;
+                copy.restore(&serde_json::from_slice(&serde_json::to_vec(&school.snapshot())?)?, &map)?;
+                let mut other = player.clone();
+                let mut second_world = World::fixture(&[]);
+                for _ in 0..15 {
+                    copy.advance(dt, &map, &mut second_world, &mut other, &[])?;
+                    school.advance(dt, &map, &mut world, &mut player, &[])?;
+                    assert_eq!(other.feet, player.feet);
+                }
+                assert!(school.object("elevator2").motion.as_ref().unwrap().time > at);
+                assert_eq!(serde_json::to_value(copy.snapshot())?, serde_json::to_value(school.snapshot())?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn spiral_rotation_does_not_take_the_short_quaternion_arc() {
         let m = Motion {
             keys: vec![
@@ -1926,6 +2049,7 @@ mod tests {
             ],
             time: 0.,
             repeat: false,
+            lift_wait: None,
         };
         let half = m.sample(3.);
         assert_eq!(half.origin.z, 164.);

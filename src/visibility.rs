@@ -11,6 +11,7 @@ struct Node {
 #[derive(Debug)]
 struct Leaf {
     cluster: i32,
+    area: i32,
     min: Vec3,
     max: Vec3,
     faces: Vec<usize>,
@@ -28,6 +29,38 @@ pub struct Visibility {
     clusters: usize,
     face_count: usize,
 }
+/// Compact runtime copy of BSP area lookup. It carries no PVS or surface data.
+#[derive(Debug, Default)]
+pub(crate) struct NoiseLeaves {
+    nodes: Vec<(Plane, [i32; 2])>,
+    areas: Vec<Option<i32>>,
+}
+
+impl NoiseLeaves {
+    pub(crate) fn area(&self, point: Vec3) -> Option<i32> {
+        if self.nodes.is_empty() {
+            return Some(0); // Geometry-only fixtures have one acoustic area.
+        }
+        let mut index = 0;
+        for _ in 0..=self.nodes.len() {
+            if index < 0 {
+                return self.areas[(-1_i64 - i64::from(index)) as usize];
+            }
+            let (p, children) = self.nodes[index as usize];
+            index = children[usize::from(point.dot(p.normal) < p.distance)];
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            nodes: vec![(Plane { normal: Vec3::X, distance: 0. }, [-1, -2])],
+            areas: vec![Some(1), Some(2)],
+        }
+    }
+}
+
 /// Conservative half-width of one f64 box-against-plane support comparison, in world units.
 /// `normal` and `distance` are the plane as stored (f32) and `min`/`max` are the f32 box
 /// corners the test receives. The bound is proportional to the sum of the individual term
@@ -113,6 +146,7 @@ impl Visibility {
                     }))?;
                 Ok(Leaf {
                     cluster,
+                    area: int(b, 4),
                     min,
                     max,
                     faces,
@@ -146,6 +180,12 @@ impl Visibility {
             clusters,
             face_count,
         })
+    }
+    pub(crate) fn noise_leaves(&self, planes: &[Plane]) -> NoiseLeaves {
+        NoiseLeaves {
+            nodes: self.nodes.iter().map(|n| (planes[n.plane], n.children)).collect(),
+            areas: self.leaves.iter().map(|l| (l.cluster >= 0 && l.area >= 0).then_some(l.area)).collect(),
+        }
     }
     pub fn cluster(&self, eye: Vec3, planes: &[Plane]) -> Option<usize> {
         if self.nodes.is_empty() || !eye.is_finite() {
@@ -359,13 +399,13 @@ pub(crate) mod tests {
             }],
             leaves: vec![
                 Leaf {
-                    cluster: 0,
+                    cluster: 0, area: 0,
                     min: vec3(0., -10., -10.),
                     max: Vec3::splat(10.),
                     faces: vec![0],
                 },
                 Leaf {
-                    cluster: 1,
+                    cluster: 1, area: 0,
                     min: Vec3::splat(-10.),
                     max: vec3(0., 10., 10.),
                     faces: vec![1],
@@ -470,8 +510,8 @@ pub(crate) mod tests {
         let v = Visibility {
             nodes: vec![Node { plane: 0, children: [-1, -2] }],
             leaves: vec![
-                Leaf { cluster: 0, min: low, max: high, faces: vec![0] },
-                Leaf { cluster: 1, min: low, max: high, faces: vec![1] },
+                Leaf { cluster: 0, area: 0, min: low, max: high, faces: vec![0] },
+                Leaf { cluster: 1, area: 0, min: low, max: high, faces: vec![1] },
             ],
             world_min: low,
             world_max: high,
@@ -515,8 +555,8 @@ pub(crate) mod tests {
         let world = Visibility {
             nodes: vec![Node { plane: 0, children: [-1, -2] }],
             leaves: vec![
-                Leaf { cluster: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![0] },
-                Leaf { cluster: 1, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![1] },
+                Leaf { cluster: 0, area: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![0] },
+                Leaf { cluster: 1, area: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![1] },
             ],
             world_min: Vec3::splat(-extent),
             world_max: Vec3::splat(extent),
@@ -593,8 +633,8 @@ pub(crate) mod tests {
         let world = Visibility {
             nodes: vec![Node { plane: 0, children: [-1, -2] }],
             leaves: vec![
-                Leaf { cluster: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![0] },
-                Leaf { cluster: 1, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![1] },
+                Leaf { cluster: 0, area: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![0] },
+                Leaf { cluster: 1, area: 0, min: Vec3::splat(-extent), max: Vec3::splat(extent), faces: vec![1] },
             ],
             world_min: Vec3::splat(-extent),
             world_max: Vec3::splat(extent),

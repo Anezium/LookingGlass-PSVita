@@ -8,13 +8,14 @@ use super::super::Group;
 use crate::skeletal::{SkinSurface, Transform};
 use std::{cell::{Cell,RefCell}, rc::{Rc,Weak}, sync::Arc};
 /// Bones per surface: two vec4 each (rotation quaternion; translation and scale).
-/// Vertex uniforms: 2*60 palette + 4 Projection + SkinOrigin + SkinEye = 126 of the
-/// 128 vectors the Vita reports (the fragment uniforms are a separate budget).
+/// Vertex uniforms: 2*60 palette + 4 Projection + SkinOrigin + SkinEye + SkinCubeA/B
+/// = 128 of the 128 vectors the Vita reports (the fragment uniforms are a separate budget).
 const BONES: usize = 60;
-const VERTEX_UNIFORM_VECTORS: usize = BONES*2+4+2;
-const EXTRA: usize = BONES*8+4+4;
+const VERTEX_UNIFORM_VECTORS: usize = BONES*2+4+2+2;
+const EXTRA: usize = BONES*8+4+4+8;
 const ORIGIN: usize = BONES*8;
 const EYE: usize = BONES*8+4;
+const CUBE: usize = BONES*8+8;
 /// One bone of an actor palette: the rotation quaternion with the model rotation folded
 /// in, then the translation with the bone and model scale (`w` is that scale).
 type Bone = [f32; 8];
@@ -34,7 +35,7 @@ pub(crate) struct Input { source: Arc<SkinSurface>, vertices: Vec<Vertex>, bones
 /// The bones of one actor draw, shared by all of its GPU surfaces and layers. A bone is
 /// computed the first time a surface references it; the arithmetic is the per-surface
 /// palette's, so every uploaded value is unchanged.
-pub(crate) struct Palette { bones: RefCell<Vec<Option<Bone>>>, origin: [f32;4], eye: Vec3 }
+pub(crate) struct Palette { bones: RefCell<Vec<Option<Bone>>>, origin: [f32;4], eye: Vec3, cube: [f32;8] }
 /// Per actor draw (one skeleton, one pose): the lazily built shared palette.
 #[derive(Default)]
 pub(crate) struct Share(Option<Rc<Palette>>);
@@ -52,7 +53,7 @@ impl Occurrence {
 pub(crate) fn available()->bool { AVAILABLE.with(|v|v.get()>0) }
 /// Why one skinned surface occurrence keeps CPU skinning (host census names).
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub(crate) enum Reason { Gpu, Program, Corpse, Translucent, Mutable, Phase, Topology, Material, Influences, Bones, Pose }
+pub(crate) enum Reason { Gpu, Program, Corpse, Translucent, Mutable, Phase, Topology, Material, Influences, Bones, Pose, Light }
 /// The immutable stream of one load-time surface, built once; a refusal is remembered.
 pub(crate) fn input(source:Arc<SkinSurface>)->Result<Rc<Input>,Reason> {
     let id=Arc::as_ptr(&source) as usize;
@@ -111,6 +112,7 @@ impl Occurrence {
         let mut out=[0.;EXTRA];self.bones_into(&mut out);
         out[ORIGIN..ORIGIN+4].copy_from_slice(&self.palette.origin);
         out[EYE..EYE+4].copy_from_slice(&self.eye(environment));
+        out[CUBE..CUBE+8].copy_from_slice(&self.palette.cube);
         out
     }
     fn bones(&self)->usize {self.input.bones.len()}
@@ -121,16 +123,22 @@ impl Occurrence {
     fn eye(&self,environment:bool)->[f32;4] {let e=self.palette.eye;[e.x,e.y,e.z,f32::from(environment)]}
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scales:&[f32],transform:Transform,scale:f32,fullbright:bool,alpha:f32,eye:Vec3)->Result<Rc<Occurrence>,Reason> {
+pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scales:&[f32],transform:Transform,scale:f32,fullbright:bool,alpha:f32,eye:Vec3,light:crate::lighting::CubeLight)->Result<Rc<Occurrence>,Reason> {
     let _span=crate::frame_profile::span("gpu_skin_palette");
     let _clock=Clock::new(0);
     // `bones` is sorted: the last one is the largest pose index this surface needs.
     if input.bones.last().is_some_and(|&b|b>=pose.len()) {return Err(Reason::Pose);}
+    // Retail swaps the vertex function when a dynamic light is kept (`0x4a5ac0`): the
+    // cube-only `0x4a5400` here, the per-vertex dlight term `0x4a4fb0` on the CPU skin.
+    // The program keeps its 128 vectors; such a draw stays CPU-skinned for that frame.
+    if light.has_dlights() {return Err(Reason::Light);}
+    let cube=light.packed();
     let palette=share.0.get_or_insert_with(|| Rc::new(Palette {bones:RefCell::new(vec![None;pose.len()]),
-        origin:[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)],eye})).clone();
+        origin:[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)],eye,cube})).clone();
     // One share covers one actor draw: the same pose, model transform, light and eye.
     debug_assert!(palette.bones.borrow().len()==pose.len() && palette.eye==eye
-        && palette.origin==[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)]);
+        && palette.origin==[transform.translation.x,transform.translation.y,transform.translation.z,f32::from(fullbright)]
+        && palette.cube==cube);
     let mut bones=palette.bones.borrow_mut();
     // The model rotation and scale are folded into each bone; the model translation is
     // added once (SkinOrigin), as Transform::point adds it once on the CPU.
@@ -156,7 +164,7 @@ pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scal
     Ok(Rc::new(Occurrence {input,palette,bounds}))
 }
 fn vertex()->String {
-    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
+    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform vec4 SkinCubeA; uniform vec4 SkinCubeB; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvec3 unpack3(float w) {{return vec3(mod(w,256.0),mod(floor(w*0.00390625),256.0),floor(w*0.0000152587890625));}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
     for (i,index) in ["Indices.x","Indices.y","Indices.z","Indices.w","Fifth"].iter().enumerate() {
         // Zero-filled unused lanes do not need dynamic bone access.
         s+=&format!("if(Offset{i}.w>0.0){{int b=int({index})*2;q=Bones[b];ts=Bones[b+1];p+=(turn(q,Offset{i}.xyz*ts.w)+ts.xyz)*Offset{i}.w;n+=turn(q,BindNormal)*Offset{i}.w;}}\n");
@@ -165,12 +173,13 @@ fn vertex()->String {
     // (Stage::view_uv) from the skinned normal and the eye. SkinOrigin.w: fullbright.
     s+="worldPosition=p+SkinOrigin.xyz;gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=vec3(0.0);n/=max(length(n),0.000001);\
 if(SkinEye.w>0.5){vec3 view=SkinEye.xyz-worldPosition;view/=max(length(view),0.000001);vec3 r=n*(2.0*dot(n,view))-view;uv=vec2(0.5+r.y*0.5,0.5-r.z*0.5);}\
-float light=SkinOrigin.w>0.5?1.0:0.65+0.35*max(dot(n,normalize(vec3(0.3,-0.5,1.0))),0.0);light=floor(light*255.0)/255.0;color=vec4(vec3(light),1.0);}";
+vec3 f0=unpack3(SkinCubeA.x);vec3 f1=unpack3(SkinCubeA.y);vec3 f2=unpack3(SkinCubeA.z);vec3 f3=unpack3(SkinCubeA.w);vec3 f4=unpack3(SkinCubeB.x);vec3 f5=unpack3(SkinCubeB.y);\
+vec3 lit3=abs(n.x)*mix(f1,f0,step(0.0,n.x))+abs(n.y)*mix(f3,f2,step(0.0,n.y))+abs(n.z)*mix(f5,f4,step(0.0,n.z));color=SkinOrigin.w>0.5?vec4(1.0):vec4(min(floor(lit3)/255.0,vec3(1.0)),1.0);}";
     s
 }
 fn skin_meta()->ShaderMeta {
     let mut m=meta();
-    m.uniforms.uniforms.extend([UniformDesc::new("Bones",UniformType::Float4).array(BONES*2),UniformDesc::new("SkinOrigin",UniformType::Float4),UniformDesc::new("SkinEye",UniformType::Float4)]);m
+    m.uniforms.uniforms.extend([UniformDesc::new("Bones",UniformType::Float4).array(BONES*2),UniformDesc::new("SkinOrigin",UniformType::Float4),UniformDesc::new("SkinEye",UniformType::Float4),UniformDesc::new("SkinCubeA",UniformType::Float4),UniformDesc::new("SkinCubeB",UniformType::Float4)]);m
 }
 struct Buffers {
     _input: Rc<Input>,
@@ -194,8 +203,9 @@ const VARIANTS: [&str; 6] = [
 struct Uniforms {
     /// The base payload (`meta()`), uploaded per changed field like the CPU programs.
     fields: crate::render::uniform_fields::Cache,
-    /// `Bones`, `SkinOrigin`, `SkinEye` locations, resolved on first use with this program current.
-    locations: Option<[i32;3]>,
+    /// `Bones`, `SkinOrigin`, `SkinEye`, `SkinCubeA`, `SkinCubeB` locations, resolved on
+    /// first use with this program current.
+    locations: Option<[i32;5]>,
     /// The occurrence whose bones and origin this program holds (kept alive, so the
     /// pointer cannot be reused), and the SkinEye bits.
     occurrence: Option<Rc<Occurrence>>,
@@ -390,19 +400,21 @@ impl Gpu {
             return ((UNIFORM_FLOATS+EXTRA)*4) as u64;
         }
         let mut bytes=state.fields.apply(ctx,u,true).bytes;
-        let [bones,origin,eye]=*state.locations.get_or_insert_with(|| {
+        let [bones,origin,eye,cube_a,cube_b]=*state.locations.get_or_insert_with(|| {
             let mut program=0;
             unsafe {gl::glGetIntegerv(0x8B8D,&mut program);}
             assert!(program!=0,"skin uniforms require the skin program");
-            ["Bones","SkinOrigin","SkinEye"].map(|name| {let name=std::ffi::CString::new(name).unwrap();unsafe {gl::glGetUniformLocation(program as u32,name.as_ptr())}})
+            ["Bones","SkinOrigin","SkinEye","SkinCubeA","SkinCubeB"].map(|name| {let name=std::ffi::CString::new(name).unwrap();unsafe {gl::glGetUniformLocation(program as u32,name.as_ptr())}})
         });
         if !state.occurrence.as_ref().is_some_and(|o|Rc::ptr_eq(o,occurrence)) {
             let n=occurrence.bones();let mut words=[0.;BONES*8];occurrence.bones_into(&mut words);
             unsafe {
                 if bones!=-1 && n>0 {gl::glUniform4fv(bones,(n*2) as i32,words.as_ptr());}
                 if origin!=-1 {gl::glUniform4fv(origin,1,occurrence.palette.origin.as_ptr());}
+                if cube_a!=-1 {gl::glUniform4fv(cube_a,1,occurrence.palette.cube.as_ptr());}
+                if cube_b!=-1 {gl::glUniform4fv(cube_b,1,occurrence.palette.cube.as_ptr().add(4));}
             }
-            bytes+=(n*32+16) as u64;
+            bytes+=(n*32+48) as u64;
             state.occurrence=Some(occurrence.clone());
         }
         let e=occurrence.eye(skin.environment);
@@ -523,7 +535,7 @@ mod tests {
         let scales:Vec<f32>=(0..8).map(|i|1.+0.1*i as f32).collect();
         let model=Transform {rotation:Quat::from_rotation_z(1.1),translation:vec3(100.,-50.,20.)};
         let input=input(source).ok().unwrap();
-        let o=occurrence(input.clone(),&mut Share::default(),&pose,&scales,model,1.25,false,1.,Vec3::ZERO).ok().unwrap();
+        let o=occurrence(input.clone(),&mut Share::default(),&pose,&scales,model,1.25,false,1.,Vec3::ZERO,crate::lighting::CubeLight::IDENTITY).ok().unwrap();
         let cpu=model.point(weights().iter().map(|w|pose[w.bone].point(w.offset*scales[w.bone])*w.amount).sum::<Vec3>()*1.25);
         let gpu=emulate(&input.vertices[0],&o.table(false));
         assert!((cpu-gpu).length()<=1e-4*cpu.length().max(1.),"cpu {cpu} gpu {gpu}");
@@ -550,20 +562,70 @@ mod tests {
             }
             palette[ORIGIN..ORIGIN+4].copy_from_slice(&[model.translation.x,model.translation.y,model.translation.z,1.]);
             palette[EYE..EYE+4].copy_from_slice(&[4.,5.,6.,0.]);
+            palette[CUBE..CUBE+6].fill(255.+255.*256.+255.*65536.);
             palette
         };
         let mut share=Share::default();
         for bones in [&[1,2,5][..],&[0,2,3,8],&[5,6,7]] {
             let input=input(surface(bones)).ok().unwrap();
-            let o=occurrence(input.clone(),&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.)).ok().unwrap();
-            let alone=occurrence(input.clone(),&mut Share::default(),&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.)).ok().unwrap();
+            let o=occurrence(input.clone(),&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),crate::lighting::CubeLight::IDENTITY).ok().unwrap();
+            let alone=occurrence(input.clone(),&mut Share::default(),&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),crate::lighting::CubeLight::IDENTITY).ok().unwrap();
             assert_eq!(o.table(false).map(f32::to_bits),old(&input).map(f32::to_bits),"bones {bones:?}");
             assert_eq!(o.bounds().map(|(a,b)|[a.to_array(),b.to_array()]),alone.bounds().map(|(a,b)|[a.to_array(),b.to_array()]));
             assert_eq!(o.table(true)[EYE+3],1.);
         }
         assert_eq!(share.0.as_ref().unwrap().bones.borrow().iter().filter(|b|b.is_some()).count(),8,"each bone computed once, bone 4 never");
         let far=input(surface(&[2,9])).ok().unwrap();
-        assert_eq!(occurrence(far,&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.)).err(),Some(Reason::Pose));
+        assert_eq!(occurrence(far,&mut share,&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),crate::lighting::CubeLight::IDENTITY).err(),Some(Reason::Pose));
+        // A kept dynamic light selects the retail per-vertex function: CPU skin.
+        let lit=crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(4.,5.,6.),64.,Vec3::ONE);
+        assert_eq!(occurrence(input(surface(&[1,2,5])).ok().unwrap(),&mut Share::default(),&pose,&scales,model,1.5,true,1.,vec3(4.,5.,6.),lit).err(),Some(Reason::Light));
+    }
+    /// Battle Royale's guards and Alice build vertex-program streams from the stock data;
+    /// every other grounds2 skeleton either builds one or is refused at load (CPU skin),
+    /// and a draw lit by a bolt's dynamic light stays on the CPU for that frame.
+    #[test]
+    fn stock_grounds2_actors_build_gpu_skin_streams() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).unwrap();
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/grounds2.bsp").unwrap()).unwrap();
+        let mut models: std::collections::BTreeSet<String> = map.entities.iter()
+            .filter_map(|e| e.get("model")).filter(|m| m.ends_with(".tik"))
+            .map(|m| format!("models/{m}")).collect();
+        for required in ["models/cardguard_spade.tik", "models/cardguard_heart.tik", "models/alice.tik", "models/c_magmamen.tik"] {
+            models.insert(required.into());
+        }
+        let mut admitted = BTreeMap::<String, (usize, usize)>::new();
+        for path in &models {
+            let Ok(def) = crate::skeletal::Definition::load(&mut assets, path) else { continue };
+            if def.model.is_empty() { continue; }
+            let skeleton = assets.parsed_skeleton(&format!("{}/{}", def.path, def.model), false).unwrap();
+            for surface in &skeleton.surfaces {
+                let row = admitted.entry(path.clone()).or_default();
+                match input(surface.cpu()) {
+                    Ok(input) => {
+                        row.0 += 1;
+                        assert_eq!(input.vertices.len(), surface.cpu().vertices.len(), "{path} {}", surface.name);
+                        let pose = vec![Transform {translation: Vec3::ZERO, rotation: Quat::IDENTITY}; input.bones.last().map_or(1, |b| b + 1)];
+                        let model = Transform {translation: vec3(10., 20., 30.), rotation: Quat::from_rotation_z(0.5)};
+                        let lit = crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(10., 20., 60.), 144., Vec3::ONE);
+                        assert_eq!(occurrence(input.clone(), &mut Share::default(), &pose, &[], model, 1., false, 1., Vec3::ZERO, lit).err(),
+                            Some(Reason::Light), "{path} {}", surface.name);
+                        assert!(occurrence(input, &mut Share::default(), &pose, &[], model, 1., false, 1., Vec3::ZERO,
+                            crate::lighting::CubeLight::IDENTITY).is_ok(), "{path} {}", surface.name);
+                    }
+                    Err(reason) => {
+                        row.1 += 1;
+                        assert!(matches!(reason, Reason::Influences | Reason::Bones | Reason::Topology), "{path} {reason:?}");
+                    }
+                }
+            }
+        }
+        println!("grounds2 gpu skin streams (built, refused): {admitted:?}");
+        for path in ["models/cardguard_spade.tik", "models/cardguard_heart.tik", "models/alice.tik"] {
+            let (built, refused) = admitted[path];
+            assert!(built > 0 && refused == 0, "{path}: built {built}, refused {refused}");
+        }
     }
     #[test]
     fn declaration_and_uniform_budget_fit_native_contract() {
@@ -572,5 +634,7 @@ mod tests {
         assert!(vertex().contains("SkinEye.w>0.5") && vertex().contains("uniform vec4 Bones[120]"));
         assert!(!vertex().contains("uniform mat4 Model"));
         let shader=vertex();assert!(shader.contains("Offset4"));assert!(shader.contains("Indices.w"));assert!(shader.contains("int(Fifth)"));
+        assert!(shader.find("vec3 unpack3(").unwrap() < shader.find("void main()").unwrap(),
+            "GLSL ES 1.00 / Cg forbid nested functions inside main()");
     }
 }

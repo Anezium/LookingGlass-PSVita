@@ -331,6 +331,15 @@ impl LevelController for PoolTwo {
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.world);
     }
+    fn earthquakes(&self, feed: &mut crate::camera::quake::Feed) {
+        // potears2.scr `flap_duchess_doors`: `$billthelizard.earthquake ( 1, 1.4 )`
+        // as the door flap starts, four seconds into the ending. No distance
+        // argument, so it shakes at full strength.
+        if let Some(e) = &self.saved.scene.ending {
+            let quake = crate::camera::scene::Earthquake::new(1., 1.4, None, false);
+            feed.call(crate::camera::quake::owner("billthelizard"), 0, e.time - 4., quake, 0.);
+        }
+    }
     fn id(&self) -> &'static str {
         "potears2"
     }

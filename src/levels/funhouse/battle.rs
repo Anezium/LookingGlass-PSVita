@@ -51,7 +51,6 @@ pub struct Boss {
     pub velocity: Vec3,
     pub grenades: Vec<Grenade>,
     pub attacks: u8,
-    pub quake: f32,
     pub weapon: Weapon,
     serial: u32,
     random: u32,
@@ -60,6 +59,12 @@ pub struct Boss {
     choice_wait: f32,
 }
 impl Boss {
+    fn flight_done(&self, range: f32, height: f32, movement_done: bool) -> bool {
+        self.time >= if self.family == 1 { 15. } else { 10. }
+            || (range < 150. && height.abs() < 200.)
+            || movement_done
+    }
+
     pub fn new(id: usize, family: usize, mini: bool, p: Transform) -> Self {
         Self {
             id,
@@ -79,7 +84,6 @@ impl Boss {
             velocity: Vec3::ZERO,
             grenades: vec![],
             attacks: 0,
-            quake: 0.,
             weapon: Weapon::None,
             serial: 0,
             random: 0x715a3 + id as u32,
@@ -169,29 +173,29 @@ impl Boss {
         (self.random >> 8) as f32 / 16777216.
     }
     pub fn hit(&mut self, h: Hit) -> Option<&'static str> {
+        self.hit_outcome(h).sound
+    }
+    /// Every accepted Tweedle hit is silent, including the one that enters Pain.
+    pub fn hit_outcome(&mut self, h: Hit) -> combat::HitOutcome {
         if self.health <= 0. || h.damage <= 0. || !h.damage.is_finite() {
-            return None;
+            return combat::HitOutcome::default();
         }
+        let before = self.health;
         self.health = (self.health - h.damage).max(0.);
         if self.health == 0. {
             self.frozen = h.kind.means() == DamageKind::Ice;
             self.set(Action::Dead);
             self.grenades.clear();
-            return None;
+            return combat::HitOutcome::debit(before, 0., None);
         }
-        self.pain += h.damage;
-        if self.pain >= 50.
-            && self.pain_wait == 0.
-            && !matches!(
-                self.action,
-                Action::Takeoff | Action::Fly | Action::FallReady | Action::Fall
-            )
+        if !matches!(
+            self.action,
+            Action::Pain | Action::Takeoff | Action::Fly | Action::FallReady | Action::Fall
+        ) && combat::pain::roll(&mut self.random, h.damage, if self.mini { 20. } else { 50. })
         {
-            self.pain = 0.;
-            self.pain_wait = 1.;
             self.set(Action::Pain);
         }
-        None
+        combat::HitOutcome::debit(before, self.health, None)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -280,7 +284,6 @@ impl Boss {
         let old = self.time;
         self.time += STEP;
         self.pain_wait = (self.pain_wait - STEP).max(0.);
-        self.quake = (self.quake - STEP).max(0.);
         self.projectiles(w, eye, out);
         let rig = &d.rigs[self.model()];
         let clip = self.clip();
@@ -484,7 +487,7 @@ impl Boss {
                 }
             }
             Action::Fly => {
-                let desired = (aim * 180.
+                let desired = (aim * 200.
                     + Vec3::Z * ((eye.z + 160. - self.at.z) * 2.).clamp(-160., 160.))
                     * STEP;
                 let tr = w.sweep(
@@ -492,8 +495,10 @@ impl Boss {
                     self.target().center + desired,
                     self.target().half,
                 );
-                self.at += desired * tr.fraction;
-                if self.time >= 10. || (distance < 150. && delta.z.abs() < 200.) {
+                if !tr.start_solid {
+                    self.at += desired * tr.fraction;
+                }
+                if self.flight_done(distance, delta.z, tr.start_solid || tr.fraction <= 0.001) {
                     self.set(Action::FallReady);
                 }
             }
@@ -506,22 +511,12 @@ impl Boss {
                 let delta = self.velocity * STEP;
                 let body = self.target();
                 let tr = w.sweep(body.center, body.center + delta, body.half);
-                self.at += delta * tr.fraction;
-                if tr.fraction < 1. && tr.normal.z > 0.65 && self.time > 0.2 {
-                    let ground_eye = eye - Vec3::Z * 56.;
-                    let d = ground_eye - self.at;
-                    let ray = w.sweep(
-                        self.at + Vec3::Z * 16.,
-                        ground_eye + Vec3::Z * 16.,
-                        Vec3::ZERO,
-                    );
-                    if d.length() < 300. && !ray.start_solid && ray.fraction >= 1. {
-                        // Native radiusattack -> RadiusDamage: linear distance falloff.
-                        let fraction = 1. - d.length() / 300.;
-                        out.damage += 50. * fraction;
-                        out.impulse += (d.normalize_or_zero() * 180. + Vec3::Z * 200.) * fraction;
-                    }
-                    self.quake = if self.family == 0 { 3. } else { 2.5 };
+                if !tr.start_solid { self.at += delta * tr.fraction; }
+                if tr.fraction < 1. && tr.normal.z > 0.65 && self.time >= 0.2 {
+                    let victim = Target { id: crate::dice::ALICE, center: eye - Vec3::Z * 56.,
+                        half: crate::collision::PLAYER_HALF };
+                    combat::splash(&combat::Context { world: w, targets: &[victim] },
+                        self.at, None, 300., 50., 50., DamageKind::Other, out);
                     self.attacks |= 8;
                     self.set(Action::Impact);
                 }
@@ -601,5 +596,74 @@ impl Funhouse {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod pain_parity {
+    use super::*;
+
+    #[test]
+    fn tweedle_hits_are_silent_but_accepted_pain_for_combat_music() {
+        use crate::combat::{Contact, Hit, Inflictor};
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        let mut b = Boss::new(1, 0, false, pose);
+        b.action = Action::Walk;
+        let hit = Hit { id: 1, damage: 60., kind: DamageKind::Knife, knockback: Vec3::ZERO };
+        let before = b.health;
+        let outcome = b.hit_outcome(hit);
+        // Every Tweedle branch is silent, including the one that enters Pain.
+        assert_eq!(outcome.sound, None);
+        assert!(outcome.pain && !outcome.blocked);
+        assert_eq!(outcome.accepted, before - b.health);
+        let contact = Contact::from_alice(hit, Inflictor::Body);
+        assert_eq!(outcome.music_score(&contact), 15.);
+        // A summon strike moves health but is not the Player's pain.
+        let demon = Hit { kind: DamageKind::DemonMelee, ..hit };
+        let summoned = b.hit_outcome(Hit { kind: DamageKind::Other, ..hit });
+        assert_eq!(summoned.music_score(&Contact::from_alice(demon, Inflictor::Body)), 0.);
+        // A dead Tweedle refuses the hit and scores nothing.
+        b.health = 0.;
+        b.action = Action::Dead;
+        let refused = b.hit_outcome(hit);
+        assert!(!refused.pain && refused.accepted == 0.);
+        assert_eq!(refused.music_score(&contact), 0.);
+    }
+    #[test]
+    fn dee_and_dum_close_and_timeout_gates_are_independent() {
+        let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        for (family, timeout) in [(0, 10.), (1, 15.)] {
+            let mut s = Boss::new(1, family, true, pose);
+            s.time = timeout - 0.01;
+            assert!(!s.flight_done(150., 0., false));
+            assert!(!s.flight_done(149., 200., false));
+            assert!(s.flight_done(149., -199., false));
+            assert!(s.flight_done(300., 300., true));
+            s.time = timeout;
+            assert!(s.flight_done(300., 300., false));
+        }
+    }
+
+    #[test]
+    fn miniature_threshold_differs_from_full_size_while_air_is_ineligible() {
+        for (mini, threshold) in [(true, 20.), (false, 50.)] {
+            let pose = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+            let mut b = Boss::new(1, 0, mini, pose);
+            b.set(Action::Fly);
+            let mut h = Hit { id: b.id, damage: threshold, kind: DamageKind::Other, knockback: Vec3::ZERO };
+            b.hit(h);
+            assert_eq!(b.action, Action::Fly);
+            b.set(Action::Ready);
+            b.random = 57;
+            h.damage = threshold * 0.5;
+            b.hit(h);
+            b.hit(h);
+            assert_eq!(b.action, Action::Ready);
+            // Restore HP to exercise the nonlethal full-pain path in both forms.
+            b.health = if mini { 75. } else { 800. };
+            h.damage = threshold;
+            b.hit(h);
+            assert_eq!(b.action, Action::Pain);
+        }
     }
 }

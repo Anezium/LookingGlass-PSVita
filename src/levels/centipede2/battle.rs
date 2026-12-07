@@ -1,3 +1,4 @@
+use crate::camera::scene::Earthquake;
 use super::*;
 use crate::{
     ant::Timing,
@@ -5,6 +6,7 @@ use crate::{
     combat::{self, DamageKind},
 };
 const STEP: f32 = 1. / 120.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Action {
     Walk,
@@ -30,6 +32,43 @@ pub(super) struct Shot {
     pub start: Vec3,
     pub fragment: bool,
     pub normal: Vec3,
+    #[serde(default)]
+    pub split: bool,
+}
+impl Shot {
+    fn timed_split(&mut self, fragments: &mut Vec<Shot>) {
+        if self.fragment || self.split { return; }
+        self.split = true;
+        fragments.extend(combat::projectile::acid_fragments(self.at, self.velocity, 16.)
+            .into_iter().map(|(at, velocity)| Shot {
+                at, start: at, velocity, age: 0., ended: None,
+                fragment: true, normal: Vec3::ZERO, split: false,
+            }));
+    }
+
+    fn split(&mut self, axis: Vec3, offset: f32, fragments: &mut Vec<Shot>) {
+        if self.fragment || self.split {
+            return;
+        }
+        self.split = true;
+        let side = axis.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let up = axis.cross(side);
+        let start = self.at + axis * offset;
+        for n in 0..6 {
+            let angle = (n as f32 / 6.) * std::f32::consts::TAU;
+            let dir = (axis * 0.65 + side * angle.cos() + up * angle.sin()).normalize_or_zero();
+            fragments.push(Shot {
+                at: start,
+                start,
+                velocity: dir * 450.,
+                age: 0.,
+                ended: None,
+                fragment: true,
+                normal: Vec3::ZERO,
+                split: false,
+            });
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Battle {
@@ -53,7 +92,9 @@ pub(super) struct Battle {
     pub pain_at: Vec3,
     pub blood_age: f32,
     pub decision: f32,
-    pub quake: f32,
+    /// The latest `c_centipede.tik` earthquake call (G0.3 5.2).
+    #[serde(default)]
+    pub quake_shot: crate::camera::quake::Shot,
 }
 impl Battle {
     pub fn new(pose: Transform) -> Self {
@@ -78,7 +119,7 @@ impl Battle {
             pain_at: Vec3::ZERO,
             blood_age: 5.,
             decision: 1.,
-            quake: 0.,
+            quake_shot: Default::default(),
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -124,10 +165,10 @@ impl Battle {
             ("action", self.time, 3600.),
             ("blood", self.blood_age, 5.),
             ("decision", self.decision, 5.),
-            ("quake", self.quake, 1.),
         ] {
             state::clock(name, t, max)?;
         }
+        ensure!(self.quake_shot.valid(), "Invalid boss earthquake");
         ensure!(
             self.grab_camera.is_finite()
                 && self.grab_feet.is_finite()
@@ -261,9 +302,13 @@ impl Battle {
         if h.id != BASE
             || !self.weak(d)
             || !h.damage.is_finite()
-            || h.damage < 1.
+            || h.damage <= 0.
             || matches!(h.kind.means(), DamageKind::Fire | DamageKind::FireSword)
         {
+            return None;
+        }
+        // A qualifying pain event takes one stage-local weak-point hit.
+        if !combat::pain::roll(&mut self.random, h.damage, 1.) {
             return None;
         }
         self.pain_at = self.tag(d, "tag_target").translation;
@@ -303,6 +348,33 @@ impl Battle {
             out.impulse += delta.with_z(0.).normalize_or_zero() * 200.;
         }
     }
+    fn stage_three_attack(&mut self, world: &World, enemy: Vec3, distance: f32) -> Action {
+        if distance >= 700. && self.roll(70) {
+            return Action::Spit;
+        }
+        // CAN_JUMP_TO_ENEMY uses a supported walk to the enemy. Probe with the same
+        // hull and step rules as the live actor, without moving it or drawing RNG.
+        let mut feet = self.pose.translation;
+        let steps = (distance / 32.).ceil().max(1.) as usize;
+        let stride = (enemy - feet).with_z(0.) / steps as f32;
+        for _ in 0..steps {
+            let next = combat::walk_body(world, feet, stride, Vec3::splat(96.));
+            if (next - feet - stride).truncate().length_squared() > 0.01 {
+                return Action::Spit;
+            }
+            feet = next;
+        }
+        if (enemy.z - feet.z).abs() > 18. { return Action::Spit; }
+        if distance >= 400. {
+            return if self.roll(40) { Action::Charge } else { Action::Walk };
+        }
+        match self.cycle {
+            0 => Action::Strike,
+            1 => Action::Ready,
+            _ => Action::Larvae,
+        }
+    }
+
     fn move_toward(&mut self, w: &World, delta: Vec3, speed: f32) {
         let dir = delta.with_z(0.).normalize_or_zero();
         for angle in [0., 0.65, -0.65, 1.1, -1.1] {
@@ -318,36 +390,7 @@ impl Battle {
             }
         }
     }
-    fn step(&mut self, c: &mut Combat<'_>, d: &data::Data, out: &mut Feedback) {
-        let clip = self.clip();
-        let old = self.time;
-        self.time = (self.time + STEP).min(3600.);
-        self.blood_age = (self.blood_age + STEP).min(5.);
-        self.quake = (self.quake - STEP).max(0.);
-        let rig = d.boss();
-        let frame = rig.frame(clip);
-        let duration = rig.duration(clip);
-        let cross = |f: f32| old <= f * frame && self_time_cross(old, STEP, f * frame);
-        for cue in rig.audio.between(
-            clip,
-            crate::audio::events::Span {
-                start: old,
-                end: self.time,
-                duration,
-                frame_time: frame,
-                looping: self.action == Action::Walk,
-                entered: old == 0.,
-            },
-        ) {
-            if let Some(path) = rig.sounds.get(&cue.path) {
-                out.spatial_sounds.push((*path, self.pose.translation));
-            }
-        }
-        for l in &mut self.larvae {
-            l.notarget = c.notarget;
-            l.opponents.summon = None;
-            l.step(c.world, c.player.feet + Vec3::Z * 32., d, out);
-        }
+    fn projectile_step(&mut self, world: &World, target: Vec3, out: &mut Feedback) {
         let mut fragments = Vec::new();
         for s in &mut self.shots {
             s.age += STEP;
@@ -359,11 +402,11 @@ impl Battle {
             }
             let end = s.at + s.velocity * STEP;
             let half = Vec3::splat(if s.fragment { 8. } else { 16. });
-            let wall = c.world.sweep(s.at, end, half);
+            let wall = world.sweep(s.at, end, half);
             let hit = combat::segment_box(
                 s.at,
                 end,
-                c.player.feet + Vec3::Z * 32.,
+                target,
                 vec3(16., 16., 32.) + half,
             );
             let fraction = hit.filter(|f| *f < wall.fraction && !wall.start_solid);
@@ -371,7 +414,8 @@ impl Battle {
                 out.damage += if s.fragment { 10. } else { 15. };
             }
             s.at = s.at.lerp(end, fraction.unwrap_or(wall.fraction));
-            if fraction.is_some() || wall.start_solid || wall.fraction < 1. || s.age >= 8. {
+            let impact = fraction.is_some() || wall.start_solid || wall.fraction < 1.;
+            if impact || s.age >= 8. {
                 s.ended = Some(s.age);
                 let normal = if fraction.is_none() && wall.fraction < 1. {
                     wall.normal
@@ -392,25 +436,11 @@ impl Battle {
                     },
                     s.at,
                 ));
-                if !s.fragment && !wall.start_solid && s.age < 8. {
-                    for n in 0..6 {
-                        let angle = (n as f32 / 6.) * std::f32::consts::TAU;
-                        let axis = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-                        let up = normal.cross(axis);
-                        let dir = (normal * 0.65 + axis * angle.cos() + up * angle.sin())
-                            .normalize_or_zero();
-                        let start = s.at + normal * 18.;
-                        fragments.push(Shot {
-                            at: start,
-                            start,
-                            velocity: dir * 450.,
-                            age: 0.,
-                            ended: None,
-                            fragment: true,
-                            normal: Vec3::ZERO,
-                        });
-                    }
+                if impact && !wall.start_solid && s.age < 8. {
+                    s.split(normal, 18., &mut fragments);
                 }
+            } else if !s.fragment && s.age + 1e-6 >= combat::projectile::ACID_SPLIT_AT {
+                s.timed_split(&mut fragments);
             }
         }
         self.shots
@@ -418,8 +448,47 @@ impl Battle {
         for s in fragments.into_iter().take(128 - self.shots.len()) {
             self.shots.push(s);
         }
+    }
+    fn step(&mut self, c: &mut Combat<'_>, d: &data::Data, out: &mut Feedback) {
+        let clip = self.clip();
+        let old = self.time;
+        self.time = (self.time + STEP).min(3600.);
+        self.blood_age = (self.blood_age + STEP).min(5.);
+        self.quake_shot.advance(STEP);
+        let rig = d.boss();
+        let frame = rig.frame(clip);
+        let duration = rig.duration(clip);
+        let cross = |f: f32| old <= f * frame && self_time_cross(old, STEP, f * frame);
+        for cue in rig.audio.between(
+            clip,
+            crate::audio::events::Span {
+                start: old,
+                end: self.time,
+                duration,
+                frame_time: frame,
+                looping: self.action == Action::Walk,
+                entered: old == 0.,
+            },
+        ) {
+            if let Some(path) = rig.sounds.get(&cue.path) {
+                out.spatial_sounds.push((*path, self.pose.translation));
+            }
+        }
+        for (index, l) in self.larvae.iter_mut().enumerate() {
+            let before = out.damage;
+            l.notarget = c.notarget;
+            l.opponents.summon = None;
+            l.step(c.world, c.player.feet + Vec3::Z * 32., d, out);
+            if out.damage > before {
+                crate::route::trace(|| format!("Centipede larva {index} {:?} at {:?}, Other damage {}, victim at {:?}",
+                    l.phase, l.feet, out.damage - before, c.player.feet));
+            }
+        }
+        self.projectile_step(c.world, c.player.feet + Vec3::Z * 32., out);
         let delta = c.player.feet - self.pose.translation;
         let distance = delta.truncate().length();
+        // `Entity::Earthquake` measures origin to player origin in 3D.
+        let quake_distance = delta.length();
         if matches!(
             self.action,
             Action::Walk | Action::Ready | Action::Spit | Action::Larvae | Action::Strike
@@ -455,21 +524,15 @@ impl Battle {
                         .fraction
                         >= 0.99;
                     if sight {
-                        let action = if distance < 400. {
-                            if self.stage == 3 {
-                                match self.cycle {
-                                    0 => Action::Strike,
-                                    1 => Action::Ready,
-                                    _ => Action::Larvae,
-                                }
-                            } else if self.stage == 2 && distance >= 300. && !self.roll(75) {
+                        let action = if self.stage == 3 {
+                            self.stage_three_attack(c.world, c.player.feet, distance)
+                        } else if distance < 400. {
+                            if self.stage == 2 && distance >= 300. && !self.roll(75) {
                                 Action::Walk
                             } else {
                                 Action::Ready
                             }
-                        } else if self.stage == 3 && distance > 700. && self.roll(70) {
-                            Action::Spit
-                        } else if self.stage == 3 || self.stage == 2 && self.roll(20) {
+                        } else if self.stage == 2 && self.roll(20) {
                             Action::Charge
                         } else if self.stage == 1 && self.roll(20) {
                             Action::Ready
@@ -495,8 +558,9 @@ impl Battle {
                 }
             }
             Action::Crush => {
+                // attack_crush frame 25: `earthquake 1 0.5 2000 1`.
                 if cross(25.) {
-                    self.quake = 0.5;
+                    self.quake_shot.fire(Earthquake::new(1., 0.5, Some(2000.), true), quake_distance);
                 }
                 if cross(30.) {
                     self.melee(c, 25., out);
@@ -545,6 +609,7 @@ impl Battle {
                                 ended: None,
                                 fragment: false,
                                 normal: Vec3::ZERO,
+                                split: false,
                             });
                         }
                     }
@@ -557,8 +622,12 @@ impl Battle {
                 }
             }
             Action::Charge => {
+                // attack_juggernaught frames 0, 2, ... 14 of each loop:
+                // `earthquake 0.25 0.5 2000 1`.
+                if (0..=14).step_by(2).any(|f| looped_cross(old, STEP, f as f32 * frame, duration)) {
+                    self.quake_shot.fire(Earthquake::new(0.25, 0.5, Some(2000.), true), quake_distance);
+                }
                 self.move_toward(c.world, self.pose.rotation * Vec3::X, 400.);
-                self.quake = 0.15;
                 if distance < 240. || self.time > 3. {
                     self.melee(c, if self.stage == 2 { 25. } else { 35. }, out);
                     self.set(Action::Ready);
@@ -632,8 +701,9 @@ impl Battle {
                 }
             }
             Action::Death => {
+                // death_start frame 18: `earthquake 2 0.5 3000 1`.
                 if cross(18.) {
-                    self.quake = 0.5;
+                    self.quake_shot.fire(Earthquake::new(2., 0.5, Some(3000.), true), quake_distance);
                 }
                 if self.time >= duration {
                     self.set(Action::Thrash);
@@ -670,4 +740,77 @@ impl Battle {
 }
 fn self_time_cross(old: f32, dt: f32, t: f32) -> bool {
     old <= t && old + dt > t
+}
+/// `self_time_cross` on a clip that keeps looping past its duration.
+fn looped_cross(old: f32, dt: f32, t: f32, duration: f32) -> bool {
+    if duration <= 0. {
+        return self_time_cross(old, dt, t);
+    }
+    let at = t + ((old - t) / duration).ceil().max(0.) * duration;
+    self_time_cross(old, dt, at)
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn stage_three_rejects_an_unsupported_path_before_drawing_for_charge() {
+        let start = Vec3::Z * 0.03125;
+        let mut battle = Battle::new(Transform { translation: start, rotation: Quat::IDENTITY });
+        let enemy = start + Vec3::X * 500.;
+        let gap = World::fixture(&[(vec3(-200., -200., -20.), vec3(200., 200., 0.))]);
+        let seed = battle.random;
+        assert_eq!(battle.stage_three_attack(&gap, enemy, 500.), Action::Spit);
+        assert_eq!(battle.random, seed);
+        let floor = World::fixture(&[(vec3(-200., -200., -20.), vec3(700., 200., 0.))]);
+        assert!(matches!(battle.stage_three_attack(&floor, enemy, 500.), Action::Charge | Action::Walk));
+        assert_eq!(battle.random, seed.wrapping_mul(1664525).wrapping_add(1013904223));
+    }
+
+    fn spit() -> Battle {
+        let mut b = Battle::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY });
+        b.shots.push(Shot {
+            at: Vec3::ZERO, start: Vec3::ZERO, velocity: Vec3::X * 550., age: 0.,
+            ended: None, fragment: false, normal: Vec3::ZERO, split: false,
+        });
+        b
+    }
+
+    #[test]
+    fn airborne_shot_splits_once_on_fixed_step_78_and_survives_restore() {
+        let mut b = spit();
+        let w = World::fixture(&[]);
+        let target = Vec3::splat(900.);
+        let mut out = Feedback::default();
+        for _ in 0..77 {
+            b.projectile_step(&w, target, &mut out);
+        }
+        assert_eq!(b.shots.len(), 1);
+        b = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        b.projectile_step(&w, target, &mut out);
+        assert_eq!(b.shots.len(), 7);
+        for s in &b.shots[1..] {
+            assert!(s.fragment && (s.velocity.length() - 450.).abs() < 0.001);
+            assert!((s.at.x - 0.65 * 550.).abs() < 0.001);
+            assert!(((s.at - b.shots[0].at).length() - 32.).abs() < 0.001);
+        }
+        let vz = b.shots[1].velocity.z;
+        b.projectile_step(&w, target, &mut out);
+        assert_eq!(b.shots.len(), 7);
+        assert!((b.shots[1].velocity.z - (vz - 80. * STEP)).abs() < 0.001);
+    }
+
+    #[test]
+    fn early_contact_keeps_impact_fan_without_a_second_timed_fan() {
+        let mut b = spit();
+        let w = World::fixture(&[]);
+        let mut out = Feedback::default();
+        for _ in 0..80 {
+            b.projectile_step(&w, Vec3::X * 34., &mut out);
+        }
+        assert_eq!(b.shots.iter().filter(|s| s.fragment).count(), 6);
+        assert!(b.shots[0].ended.is_some());
+        assert!(out.damage >= 15.);
+    }
 }

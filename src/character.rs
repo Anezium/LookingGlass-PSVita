@@ -16,10 +16,12 @@ use macroquad::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 pub(crate) mod skinning;
+#[cfg(test)]
+mod gait_tests;
 pub(crate) fn skinning_bench_begin() {skinning::bench_begin();}
 pub(crate) fn skinning_bench_end() {skinning::bench_end();}
 
-pub(crate) const CLIPS: [&str; 32] = [
+pub(crate) const CLIPS: [&str; 38] = [
     "idle_base_01",
     "walk_nowep",
     "run_nowep",
@@ -52,7 +54,16 @@ pub(crate) const CLIPS: [&str; 32] = [
     "ledge_pullup",
     "rope_climb_up_left",
     "rope_climb_down_right",
+    "walk_back_smallwep",
+    "walk_back_bigwep",
+    "run_back_nowep",
+    "run_back_smallwep",
+    "run_back_bigwep",
+    "slide",
 ];
+
+const LAND_TIME: f32 = 0.6;
+const LAND_BLEND: f32 = 0.15;
 
 fn rope_pair(index: usize) -> Option<usize> {
     match index {
@@ -89,6 +100,11 @@ pub(crate) fn sound_alias(clip: &str) -> &str {
         _ => clip,
     }
 }
+pub(crate) fn retain_motion_sounds(model: &mut crate::audio::events::Model) {
+    let aliases: Vec<_> = CLIPS.into_iter().map(sound_alias)
+        .chain(std::iter::once("run_jump")).collect();
+    model.retain(&aliases);
+}
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 enum Motion {
     Idle,
@@ -106,6 +122,8 @@ enum Motion {
     Airship,
     Hang,
     PullUp,
+    Slide,
+    RunTakeoff,
 }
 impl Motion {
     fn index(self) -> usize {
@@ -124,16 +142,19 @@ impl Motion {
                 | Self::Cart
                 | Self::Airship
                 | Self::Hang
+                | Self::Slide
         )
     }
 }
 
 struct Animator {
+    fall_scale: f32,
     last_feet: Option<Vec3>,
     last_rope_length: Option<f32>,
     scale: f32,
     sound_clip: Option<usize>,
     resume_audio: bool,
+    launch_cue: bool,
     sound_span: Option<(usize, crate::audio::events::Span)>,
     clips: Arc<[Animation]>,
     motion: Motion,
@@ -166,12 +187,13 @@ impl Animator {
         }
     }
     fn restore(&mut self, s: &AnimatorSave) {
-        let Self { last_feet, last_rope_length, scale: _, sound_clip, resume_audio,
-            sound_span, clips: _, motion, time, transition, previous, pose, jumps,
+        let Self { last_feet, last_rope_length, fall_scale: _, scale: _, sound_clip, resume_audio,
+            sound_span, launch_cue, clips: _, motion, time, transition, previous, pose, jumps,
             landings, large, unarmed: _, offset, previous_offset } = self;
         *last_feet = s.last_feet;
         *last_rope_length = s.last_rope_length;
         *sound_span = None;
+        *launch_cue = false;
         *sound_clip = None;
         *resume_audio = true;
         *motion = s.motion;
@@ -188,12 +210,14 @@ impl Animator {
     fn new(clips: Vec<Animation>) -> Self {
         let pose = clips[6].sample(0., true);
         Self {
+            fall_scale: 1.,
             last_feet: None,
             last_rope_length: None,
             scale: 1.,
             sound_clip: None,
             resume_audio: false,
             sound_span: None,
+            launch_cue: false,
             clips: clips.into(),
             motion: Motion::Idle,
             time: 0.,
@@ -209,11 +233,13 @@ impl Animator {
         }
     }
     fn reset(&mut self, player: &Player) {
+        self.fall_scale = player.fatal_fall_scale();
         self.last_feet = Some(player.feet);
         self.last_rope_length = rope_length(player);
         self.sound_clip = None;
         self.resume_audio = false;
         self.sound_span = None;
+        self.launch_cue = false;
         self.motion = Motion::Idle;
         self.time = 0.;
         self.transition = 1.;
@@ -226,6 +252,7 @@ impl Animator {
     }
     fn update(&mut self, dt: f32, player: &Player, running: bool) {
         self.sound_span = None;
+        self.fall_scale = player.fatal_fall_scale();
         if dt <= 0. {
             return;
         }
@@ -242,8 +269,16 @@ impl Animator {
         } else {
             Vec3::ZERO
         };
-        // A lift can carry the body while Alice stands still. Only her own
-        // controller velocity selects a gait; resolved travel still sets its pace.
+        // A lift can carry an idle body. Only a controller-owned root clip
+        // or Alice's own velocity can select a ground gait.
+        let authored = player.gait_pose().and_then(|(clip, phase)| {
+            let motion = match clip {
+                1 | 7 | 9 | 32 | 33 => Motion::Walk,
+                2 | 8 | 10 | 34..=36 => Motion::Run,
+                _ => return None,
+            };
+            Some((motion, clip, phase))
+        });
         let speed = if player.velocity.truncate().length() > 1. {
             displacement.truncate().length() / dt
         } else {
@@ -253,6 +288,7 @@ impl Animator {
         let old_clip = self.sound_clip;
         let old_time = self.time;
         let jump = player.jumps != self.jumps;
+        self.launch_cue |= jump && player.running_launch;
         let land = player.landings != self.landings;
         self.jumps = player.jumps;
         self.landings = player.landings;
@@ -278,14 +314,21 @@ impl Animator {
             } else {
                 Motion::Tread
             }
+        } else if let Some((running, _)) = player.jump_pose() {
+            if running { Motion::RunTakeoff } else { Motion::Takeoff }
+        } else if player.sliding && !jump {
+            Motion::Slide
         } else if !player.grounded {
-            if jump
-                || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
+            let running_takeoff = (jump && player.running_launch) || old_motion == Motion::RunTakeoff;
+            if !running_takeoff && (jump
+                || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05))
             {
                 Motion::Takeoff
             } else {
                 Motion::Air
             }
+        } else if let Some((motion, _, _)) = authored {
+            motion
         } else if speed > 1.
             || (dt < crate::movement::FIXED_DT
                 && player.velocity.truncate().length() > 1.
@@ -296,7 +339,7 @@ impl Animator {
             } else {
                 Motion::Walk
             }
-        } else if land || (self.motion == Motion::Land && self.time < 0.4) {
+        } else if land || (self.motion == Motion::Land && self.time < LAND_TIME) {
             Motion::Land
         } else {
             Motion::Idle
@@ -306,10 +349,17 @@ impl Animator {
             self.previous_offset = self.offset;
             self.transition = 0.;
             self.motion = next;
-            // The controller jumps immediately; skip the original pre-jump anticipation.
-            self.time = if next == Motion::Takeoff { 0.25 } else { 0. };
+            // Keep the anticipation pose continuous when its impulse fires.
+            self.time = if next == Motion::Takeoff && jump {
+                self.time.min(self.clips[3].duration())
+            } else {
+                0.
+            };
         }
         let index = match self.motion {
+            Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().1,
+            Motion::RunTakeoff => 2,
+            Motion::Slide => CLIPS.len() - 1,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
             Motion::Death => {
                 if player.immersion.level == 3 {
@@ -378,7 +428,7 @@ impl Animator {
             _ => self.motion.index(),
         };
         let entered = self.sound_clip != Some(index) && !self.resume_audio;
-        if entered && !matches!(self.motion, Motion::Takeoff) {
+        if entered && !matches!(self.motion, Motion::Takeoff | Motion::RunTakeoff) {
             self.previous.clone_from(&self.pose);
             self.previous_offset = self.offset;
             self.transition = 0.;
@@ -388,7 +438,9 @@ impl Animator {
         self.resume_audio = false;
         let clip = &self.clips[index];
         let duration = self.duration(index);
-        let preserve_stride = matches!(old_motion, Motion::Walk | Motion::Run)
+        // A new root clip starts at frame zero in the controller. Mapping the
+        // outgoing phase onto it would emit a spurious cycle of sound commands.
+        let preserve_stride = authored.is_none() && matches!(old_motion, Motion::Walk | Motion::Run)
             && matches!(self.motion, Motion::Walk | Motion::Run);
         if preserve_stride && old_clip.is_some_and(|old| old != index) {
             self.time = old_time / self.clips[old_clip.unwrap()].duration() * clip.duration();
@@ -398,6 +450,10 @@ impl Animator {
                 self.time -= clip.duration();
             }
             hang.elapsed
+        } else if let Some((_, phase)) = player.jump_pose().filter(|_| matches!(self.motion, Motion::Takeoff | Motion::RunTakeoff)) {
+            phase
+        } else if let Some((_, _, phase)) = authored.filter(|_| matches!(self.motion, Motion::Walk | Motion::Run)) {
+            if phase + 1e-5 < self.time { phase + duration } else { phase }
         } else if matches!(self.motion, Motion::Walk | Motion::Run) {
             clip.advance_distance(
                 self.time,
@@ -439,7 +495,8 @@ impl Animator {
         } else {
             self.time = self.time.min(clip.duration());
         }
-        self.transition = (self.transition + dt / 0.12).min(1.);
+        let blend = if self.motion == Motion::Land { LAND_BLEND } else { 0.12 };
+        self.transition = (self.transition + dt / blend).min(1.);
         let sample = self.sample(index);
         let t = self.transition * self.transition * (3. - 2. * self.transition);
         // The frog stroke is authored ~24 units lower than the upright tread pose.
@@ -521,6 +578,28 @@ impl Animator {
         }
         spans
     }
+
+    fn take_audio(&mut self, model: &crate::audio::events::Model, cues: &mut Vec<crate::audio::events::Cue>) {
+        if std::mem::take(&mut self.launch_cue) {
+            let clip = &self.clips[2];
+            cues.extend(model.between("run_jump", crate::audio::events::Span {
+                start: 0., end: clip.frame_time, duration: clip.duration(),
+                frame_time: clip.frame_time, looping: false, entered: true,
+            }));
+        }
+        let Some((index, span)) = self.sound_span.take() else { return };
+        for (index, span) in self.audio_spans(index, span) {
+            let alias = if self.motion == Motion::RunTakeoff && index == 2 {
+                "run_jump"
+            } else {
+                sound_alias(CLIPS[index])
+            };
+            cues.extend(model.between(alias, span).into_iter().filter(|cue| {
+                // Immediate controller jump/landing contacts already own these cues.
+                !cue.path.ends_with("/jump.wav") && !cue.path.ends_with("/small_land.wav")
+            }));
+        }
+    }
 }
 
 /// Single renderer resource slot, qualified by the Character lifetime/restore generation.
@@ -571,6 +650,7 @@ pub(crate) struct AliceSim {
     body_arena: BodyInput,
     body_scratch: Vec<Transform>,
     weapon_notice: Option<&'static str>,
+    pending_recoil: Vec3,
     foot_rig: crate::footing::Rig,
     foot_state: crate::footing::State,
     acting: crate::acting::Acting,
@@ -632,6 +712,10 @@ const _: fn() = || {
 impl AliceSim {
     pub(crate) fn take_weapon_notice(&mut self) -> Option<&'static str> {
         self.weapon_notice.take()
+    }
+
+    pub(crate) fn take_blunderbuss_recoil(&mut self) -> Vec3 {
+        std::mem::take(&mut self.pending_recoil)
     }
 
     pub(crate) fn recycle_body_input(&mut self, input: BodyInput) {
@@ -769,6 +853,7 @@ impl AliceSim {
         self.actions.reset(&self.animator.pose);
         self.visuals.cancel_staff();
         self.weapon_notice = None;
+        self.pending_recoil = Vec3::ZERO;
     }
 
     pub fn update_funded(
@@ -806,6 +891,12 @@ impl AliceSim {
                 .update(dt, false, false, &mut self.actions.pose, &self.upper);
             self.acting.update(dt, false, false, false, weapon.selected);
             self.actions.reset(&self.animator.pose);
+            // The held body drops the action layer, and pain plays on that layer.
+            // A pain requested on grip or script entry, or restored from a save
+            // taken there, must not outlive the hold as a movement lock.
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.pain.release_for_hold();
+            }
             self.visuals.cancel_staff();
             if player.script_motion > 0 {
                 self.facing = player.script_facing;
@@ -958,6 +1049,12 @@ impl AliceSim {
         }
         self.visuals.set_view(first_person, view_scale);
         self.visuals.owner_velocity = player.velocity;
+        let recoil_local = events.blunderbuss_recoil_local();
+        self.pending_recoil = if recoil_local != Vec3::ZERO {
+            rotation * recoil_local
+        } else {
+            Vec3::ZERO
+        };
         let sounds = self.visuals.update_funded(
             dt,
             &self.actions,
@@ -979,6 +1076,10 @@ impl AliceSim {
         self.visuals.finish_staff(&mut self.actions);
         self.actions.finish_frame();
         sounds
+    }
+
+    pub(crate) fn gait_clips(&self) -> Arc<[Animation]> {
+        self.animator.clips.clone()
     }
 
     pub fn ice_locked(&self) -> bool {
@@ -1011,20 +1112,7 @@ impl AliceSim {
 
     pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
         let mut cues = self.acting.take_audio();
-        let Some((index, span)) = self.animator.sound_span.take() else {
-            return cues;
-        };
-        for (index, span) in self.animator.audio_spans(index, span) {
-            cues.extend(
-                self.sound_events
-                    .between(sound_alias(CLIPS[index]), span)
-                    .into_iter()
-                    .filter(|cue| {
-                        // Immediate controller jump/landing contacts already own these cues.
-                        !cue.path.ends_with("/jump.wav") && !cue.path.ends_with("/small_land.wav")
-                    }),
-            );
-        }
+        self.animator.take_audio(&self.sound_events, &mut cues);
         cues
     }
 
@@ -1042,6 +1130,10 @@ impl AliceSim {
         self.visuals.dice.ally_target()
     }
 
+    pub fn summon_health(&self) -> Option<f32> {
+        self.visuals.dice.summon_health()
+    }
+
     pub fn dismiss_summon(&mut self) {
         self.visuals.dice.dismiss();
     }
@@ -1055,7 +1147,15 @@ impl AliceSim {
     }
 
     pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
+        self.take_contacts().iter().map(crate::combat::Contact::hit).collect()
+    }
+
+    pub fn take_contacts(&mut self) -> Vec<crate::combat::Contact> {
         std::mem::take(&mut self.visuals.hits)
+    }
+
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        self.visuals.drain_marks(into)
     }
 
     pub fn world_time(&mut self, dt: f32, world_dt: f32) {
@@ -1070,7 +1170,7 @@ impl AliceSim {
     }
 
     pub fn power_appearance(&mut self, stats: &crate::inventory::Stats) {
-        self.power_remaining=stats.powers.rage;
+        self.power_remaining=stats.powers.rage_visual_time();
         self.visuals.dice.rage = stats.powers.rage > 0.;
         self.visuals.dice.difficulty = stats.difficulty;
         if !stats.alive() {
@@ -1117,7 +1217,7 @@ impl AliceSim {
             translation: feet + Vec3::Z * self.animator.offset,
             rotation: Quat::from_rotation_z(self.facing),
         };
-        input.scale = self.scale;
+        input.scale = self.scale * self.animator.fall_scale;
         input.face_time = self.face_time;
         input.alive = self.animator.motion != Motion::Death;
         input.water_time = self.animator.time;
@@ -1256,7 +1356,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         if skinning::overlap::gather_only() {
@@ -1277,7 +1377,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         self.material.bind_appearance(Appearance {
@@ -1292,7 +1392,7 @@ impl AliceArt {
                 translation: feet,
                 rotation,
             },
-            sim.scale,
+            sim.scale * sim.animator.fall_scale,
             fullbright,
         );
         if sim.animator.motion != Motion::Death {
@@ -1428,6 +1528,7 @@ impl AliceArt {
 
 impl Character {
     pub(crate) fn art_mut(&mut self) -> &mut AliceArt { &mut self.art }
+    pub(crate) fn alternate_attack(&self) -> bool { self.sim.actions.playing.as_ref().is_some_and(crate::weapons::Playing::alternate) }
 
     pub(crate) fn sim_mut(&mut self) -> &mut AliceSim { &mut self.sim }
 
@@ -1470,7 +1571,7 @@ impl Character {
         let AliceSim {
             foot_rig, mut acting, face, sound_events, mut power_pose, skeleton, mut animator,
             scale, mut actions, visuals, upper, tags,
-            body_arena: _, body_scratch: _, weapon_notice: _, foot_state: _,
+            body_arena: _, body_scratch: _, weapon_notice: _, pending_recoil: _, foot_state: _,
             mouth: _, face_time: _, power_remaining: _, facing: _, anchors: _, viewmodel: _, water: _,
         } = sim;
         actions.time_stopped = false;
@@ -1485,6 +1586,7 @@ impl Character {
             body_arena: Default::default(),
             body_scratch: Vec::new(),
             weapon_notice: None,
+            pending_recoil: Vec3::ZERO,
             foot_rig,
             foot_state: snapshot.feet.clone(),
             acting,
@@ -1640,6 +1742,7 @@ impl Character {
             body_arena: Default::default(),
             body_scratch: Vec::new(),
             weapon_notice: None,
+            pending_recoil: Vec3::ZERO,
             foot_rig,
             foot_state: Default::default(),
             acting,
@@ -1791,6 +1894,10 @@ impl Character {
         self.sim.ally_target()
     }
 
+    pub fn summon_health(&self) -> Option<f32> {
+        self.sim.summon_health()
+    }
+
     pub fn dismiss_summon(&mut self) {
         self.sim.dismiss_summon()
     }
@@ -1805,6 +1912,15 @@ impl Character {
 
     pub fn take_hits(&mut self) -> Vec<crate::combat::Hit> {
         self.sim.take_hits()
+    }
+
+    pub fn take_contacts(&mut self) -> Vec<crate::combat::Contact> {
+        self.sim.take_contacts()
+    }
+
+    /// World marks Alice's projectiles left since the last drain (DR-19).
+    pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
+        self.sim.drain_marks(into)
     }
 
     pub fn atmosphere(&self, atmosphere: &crate::environment::Atmosphere, camera: Vec3) {
@@ -1859,6 +1975,10 @@ impl Character {
         self.sim.take_weapon_notice()
     }
 
+    pub(crate) fn take_blunderbuss_recoil(&mut self) -> Vec3 {
+        self.sim.take_blunderbuss_recoil()
+    }
+
     #[cfg(any(debug_assertions, not(target_os = "vita")))]
     pub(crate) fn require_body_input(&mut self, required: bool) {
         self.art.require_body_input = required;
@@ -1870,6 +1990,13 @@ impl Character {
 
     pub fn draw_ghost(&mut self, feet: Vec3, fullbright: bool, ghost: bool) {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
+        // Retail Alice shadow radius (DR-12): model-derived from the posed frame,
+        // published for the shadow resolution that follows the draw. Skip the
+        // origin fullbright visibility self-check so it cannot clobber gameplay state.
+        if !fullbright || feet != Vec3::ZERO {
+            crate::lighting::set_player_shadow_radius(crate::lighting::frame_radius(
+                &self.sim.skeleton.skin_bounds, &self.sim.actions.pose, self.sim.scale));
+        }
         let material = self.art.material.clone();
         material.draw(Appearance { ghost, ..Default::default() }, || {
             let input = self.art.body_input.take();
@@ -1957,7 +2084,7 @@ pub struct Snapshot {
 pub fn power_form(stats: &crate::inventory::Stats) -> Option<crate::power_pose::Form> {
     if !stats.alive() {
         None
-    } else if stats.powers.rage > 0. {
+    } else if stats.powers.rage_visual_time() > 0. {
         Some(crate::power_pose::Form::Rage)
     } else if stats.powers.tea > 0. {
         Some(crate::power_pose::Form::Tea)
@@ -2703,11 +2830,18 @@ fn draw_skin_deformed(
         println!("[lg/skin-census] identity={:?} bones={} visible={visible} cull={cull} allowed={} preserved_materials={} palette={use_palette} mutable={} surfaces={} triangles={} gathering={}",
             skinning::identity::current(),pose.len(),skinning::culling_allowed(),meshes.iter().flatten().filter(|m|crate::render_fx::skin_requires_preservation(m)).count(),skinning::mutable_reasons(),meshes.iter().flatten().count(),meshes.iter().flatten().map(|m|m.indices.len()/3).sum::<usize>(),skinning::overlap::gather_only());
     }
+    // Retail `betterlighting`: one sphere-light cube sample per actor per frame
+    // (DR-08) at the posed frame-bounds centre (`0x4a3c40`).
+    let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
+        crate::lighting::cube_sample(
+            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
+            crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
+    };
     skinning::with_palette(use_palette, pose, bone_scales, |palette| {
         drop(character_setup_profile);
         drop(setup_profile);
         let params = skinning::Params { pose, scales: bone_scales, palette, transform,
-            scale, flat, fullbright, alpha };
+            scale, flat, fullbright, alpha, light };
         if let Some(visible) = skinning::overlap::handle(skeleton, meshes, params, visible) {
             if !skinning::overlap::gathering() {
                 crate::frame_profile::skinned_draw(!visible);
@@ -2754,7 +2888,7 @@ fn draw_skin_deformed(
             for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
                 let Some(mesh) = mesh else { continue; };
                 #[cfg(feature="vita_renderer")]
-                if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha) { continue; }
+                if crate::render_fx::gpu_skin_ant(surface, mesh, &mut share, pose, bone_scales, transform, scale, fullbright, alpha, light) { continue; }
                 let _skin = crate::frame_profile::span("skinning");
                 let positions = crate::frame_profile::characters_span("characters_skinning_positions");
                 {
@@ -2763,7 +2897,7 @@ fn draw_skin_deformed(
                         vertices: &mut data.vertices, indices: &data.indices }, params);
                 }
                 drop(positions);
-                skinning::shade(mesh, flat, fullbright, alpha);
+                skinning::shade(mesh, flat, fullbright, alpha, light);
                 drop(_skin);
                 crate::render_fx::skin(mesh);
             }
@@ -2774,7 +2908,7 @@ fn draw_skin_deformed(
 
 /// Sweep a small camera box along the view arm to avoid looking through walls.
 pub fn follow_camera(world: &World, feet: Vec3, direction: Vec3) -> (Vec3, Vec3, bool) {
-    follow_camera_at(world, feet, direction, 132.)
+    follow_camera_at(world, feet, direction, crate::camera::DEFAULT_DISTANCE)
 }
 pub fn follow_camera_at(
     world: &World,
@@ -3652,6 +3786,30 @@ mod tests {
         )
     }
     #[test]
+    fn authored_ground_motion_follows_the_controller_clip_between_physics_ticks() {
+        use crate::movement::{Controls, FIXED_DT};
+        let floor = World::fixture(&[(vec3(-512., -512., -32.), vec3(512., 512., 0.))]);
+        let mut a = animator();
+        for (weapon, back, walk, run) in [
+            (None, false, 1, 2), (Some(0), false, 7, 8), (Some(4), false, 9, 10),
+            (None, true, 32, 34), (Some(0), true, 32, 35), (Some(4), true, 33, 36),
+        ] {
+            let mut p = Player::retail(Vec3::Z * crate::collision::SKIN);
+            p.set_gait_context(0., 0., weapon, a.clips.clone());
+            a.reset(&p);
+            for (running, clip, motion) in [(false, walk, Motion::Walk), (true, run, Motion::Run)] {
+                let wish = if back { -Vec2::X } else { Vec2::X };
+                p.tick(&floor, Controls { wish, run: running, ..Default::default() });
+                assert_eq!(p.velocity, Vec3::ZERO);
+                a.update(FIXED_DT, &p, !running);
+                a.update(FIXED_DT * 0.5, &p, !running);
+                assert_eq!((a.motion, a.sound_clip), (motion, Some(clip)));
+                assert_eq!(p.gait_pose(), Some((clip, a.time)));
+            }
+        }
+    }
+
+    #[test]
     fn walking_cadence_tracks_resolved_speed_in_every_equipment_pose() {
         for (unarmed, large, index) in [(true, false, 1), (false, false, 7), (false, true, 9)] {
             for fraction in [0.05, 0.125, 0.25, 0.5, 1., 2.] {
@@ -3864,7 +4022,13 @@ mod tests {
         p.landings += 1;
         a.update(0.1, &p, false);
         assert_eq!(a.motion, Motion::Land);
-        for _ in 0..8 {
+        assert!(a.sound_span.unwrap().1.entered);
+        assert!((a.transition - (0.1 / LAND_BLEND)).abs() < 1e-6);
+        for _ in 0..4 {
+            a.update(0.1, &p, false);
+        }
+        assert_eq!(a.motion, Motion::Land);
+        for _ in 0..4 {
             a.update(0.1, &p, false);
         }
         assert_eq!(a.motion, Motion::Idle);
@@ -3876,8 +4040,8 @@ mod tests {
     fn following_camera_stops_before_walls_and_hides_skin_when_cramped() {
         let wall = World::fixture(&[(vec3(-60., -100., -100.), vec3(-50., 100., 100.))]);
         let (camera, target, visible) = follow_camera(&wall, Vec3::ZERO, Vec3::X);
-        assert!(camera.x > -46. && camera.x < -45. && visible);
-        assert!(!wall.sweep(camera, camera, Vec3::splat(3.9)).start_solid);
+        assert!(camera.x > -45. && camera.x < -44. && visible);
+        assert!(!wall.sweep(camera, camera, Vec3::splat(4.99)).start_solid);
         assert!(target.distance(camera) > 1.);
         let tight = World::fixture(&[(vec3(-60., -100., -100.), vec3(-20., 100., 100.))]);
         let (_, _, visible) = follow_camera(&tight, Vec3::ZERO, Vec3::X);

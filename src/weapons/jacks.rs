@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const TOSS: &str = "sound/weapon/jacks/jacks_toss.wav";
 const STEP: f64 = 1. / 120.;
+
+fn damagebounce_velocity(kind: Kind, age: f64, velocity: Vec3) -> Vec3 {
+    let frame = |time: f64| ((time + 1e-8) / 0.05).floor();
+    if kind == Kind::Child && age > 0. && frame(age) > frame(age - STEP) {
+        velocity * 0.95 - Vec3::Z * 40.
+    } else {
+        velocity
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     Carrier,
@@ -42,6 +51,17 @@ pub(super) struct Jack {
 mod tests {
     use super::*;
     use crate::collision::World;
+    #[test]
+    fn damagebounce_updates_only_children_only_at_the_native_callback() {
+        let v = vec3(200., -60., 250.);
+        for i in 0..6 {
+            assert_eq!(damagebounce_velocity(Kind::Child, i as f64 * STEP, v), v);
+        }
+        assert_eq!(damagebounce_velocity(Kind::Child, 6. * STEP, v), v * 0.95 - Vec3::Z * 40.);
+        for kind in [Kind::Ball, Kind::Burst, Kind::Carrier] {
+            assert_eq!(damagebounce_velocity(kind, 6. * STEP, v), v);
+        }
+    }
     fn owner() -> Target {
         Target {
             id: crate::dice::ALICE,
@@ -455,14 +475,12 @@ impl State {
                     p.bounce_seek = false;
                     p.previous = p.position;
                 }
-                let gravity = if p.kind == Kind::Carrier {
-                    480.
-                } else if p.kind == Kind::Burst {
-                    0.
-                } else {
-                    800.
-                };
-                p.velocity.z -= gravity * STEP as f32;
+                match p.kind {
+                    Kind::Child => p.velocity = damagebounce_velocity(p.kind, p.age, p.velocity),
+                    Kind::Carrier => p.velocity.z -= 480. * STEP as f32,
+                    Kind::Ball => p.velocity.z -= 800. * STEP as f32,
+                    Kind::Burst => {}
+                }
                 let end = p.position + p.velocity * STEP as f32;
                 let wall = ctx.world.sweep(p.position, end, p.half());
                 let actor = if p.kind == Kind::Burst || p.damage() == 0. {
