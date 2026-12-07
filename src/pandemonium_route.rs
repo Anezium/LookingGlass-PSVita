@@ -57,7 +57,7 @@ pub fn drive(r: &mut Route) -> Result<()> {
             .pandemonium
             .as_ref()
             .unwrap()
-            .prompt(&r.world, r.player.eye())
+            .prompt(&r.world, r.player.eye(), r.player.uses_retail_motion())
             .is_some();
         r.use_pressed = can_grab && !r.player.uses_retail_motion();
         r.tick(crate::movement::Controls {

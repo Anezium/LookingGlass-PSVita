@@ -548,7 +548,7 @@ pub(super) fn step_a_in_place(
                     world_rope,
                     talk.is_some(),
                     sim.interactions
-                        .prompt(&sim.world, sim.player.eye(), aim)
+                        .prompt(&sim.world, sim.player.eye(), aim, sim.player.uses_retail_motion())
                         .is_some(),
                 );
                 let use_pressed = pressed!(KeyCode::E);
@@ -701,7 +701,12 @@ pub(super) fn step_a_in_place(
                 let before_fall = sim.player.velocity.z;
                 let flat = vec2(sim.yaw.cos(), sim.yaw.sin());
                 let right = vec2(sim.yaw.sin(), -sim.yaw.cos());
-                let mut wish = flat * sim.input.movement().y + right * sim.input.movement().x;
+                let stick = if sim.player.uses_retail_motion() {
+                    crate::movement::square_stick(sim.input.movement())
+                } else {
+                    sim.input.movement()
+                };
+                let mut wish = flat * stick.y + right * stick.x;
                 if held!(KeyCode::W) {
                     wish += flat;
                 }

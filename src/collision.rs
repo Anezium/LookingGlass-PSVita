@@ -2707,7 +2707,9 @@ impl World {
         for (owner, c) in &self.weapon_obstacles {
             test(c, SupportKey::Weapon(*owner));
         }
-        (winner.fraction == contact.fraction && winner.normal == contact.normal).then_some(key)
+        // `sweep` and this direct re-trace can break a seam tie differently by a few ulps.
+        ((winner.fraction - contact.fraction).abs() <= 1e-4 && winner.normal.dot(contact.normal) >= 0.999)
+            .then_some(key)
     }
 
     pub(crate) fn landing_surface_flags(&self, from: Vec3, to: Vec3, contact: Trace) -> i32 {

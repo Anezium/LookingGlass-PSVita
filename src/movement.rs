@@ -120,6 +120,18 @@ fn signed_command(yaw: f32, wish: Vec2, rise: f32) -> Vec3 {
     cmd.normalize_or_zero() * (cmd.abs().max_element() / 127.)
 }
 
+/// Map a radial analog stick (length <= 1) onto the square that `signed_command`
+/// expects, so a full push at 45 degrees gives full speed like two keys do.
+/// Direction is kept; a gentle tilt keeps its proportional magnitude.
+pub(crate) fn square_stick(stick: Vec2) -> Vec2 {
+    let largest = stick.abs().max_element();
+    if largest > f32::EPSILON && stick.is_finite() {
+        stick * (stick.length().min(1.) / largest)
+    } else {
+        Vec2::ZERO
+    }
+}
+
 fn signed_wish(yaw: f32, wish: Vec2, rise: f32) -> Vec2 {
     let (sin, cos) = yaw.sin_cos();
     let command = signed_command(yaw, wish, rise);
@@ -473,6 +485,22 @@ impl Player {
         player
     }
 
+    #[cfg(test)]
+    pub(crate) fn legacy(feet: Vec3) -> Self {
+        let mut player = Self::new(feet);
+        player.retail_motion = false;
+        player
+    }
+
+    /// Ticks scripted movement whose wish is already in world space. The
+    /// camera yaw would otherwise quantize it as a stick and pick backpedal
+    /// gaits; the presentation yaw is restored afterwards.
+    pub(crate) fn tick_world_relative(&mut self, world: &World, input: Controls) {
+        let yaw = self.gait_yaw.take();
+        self.tick(world, input);
+        self.gait_yaw = yaw;
+    }
+
     fn sample_immersion(&self, world: &World, feet: Vec3) -> Immersion {
         if self.retail_motion { Immersion::sample(world, feet) }
         else { Immersion::sample_legacy(world, feet) }
@@ -500,6 +528,14 @@ impl Player {
             request.running,
             (jump_delay(request.running) - request.remaining) as f32 * FIXED_DT,
         ))
+    }
+
+    /// A grounded body with a floor contact whose support re-trace picks no owner
+    /// (a tie at a seam) keeps its pending support, or stands on the world for a
+    /// new request, so a jump press is not silently dropped.
+    fn unresolved_support(&self, ground: crate::collision::Trace) -> Option<crate::collision::SupportKey> {
+        (self.grounded && !ground.start_solid && ground.fraction < 1.)
+            .then(|| self.jump_request.map_or(crate::collision::SupportKey::World, |r| r.support))
     }
 
     fn schedule_jump(
@@ -623,13 +659,17 @@ impl Player {
 
     pub(crate) fn rope_hand(&self) -> Vec3 { self.swings.hand(self.feet) }
 
+    /// Retail motion mounts a rope from the jump and camera facing; the use key
+    /// does not grab, so the prompt must not name it.
+    pub(crate) const RETAIL_ROPE_PROMPT: &'static str = "Jump toward the rope";
+
     pub fn rope_prompt(&self, world: &World) -> Option<&'static str> {
         if self.ledge.is_some() {
             Some("Forward or Space pull up / A-D move along edge / Back or Ctrl let go")
         } else if self.rope.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else if self.retail_motion {
-            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| "E grab rope")
+            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| Self::RETAIL_ROPE_PROMPT)
         } else {
             crate::rope::nearest_available(world, self.eye(), 76., &self.rope_lockouts)
                 .map(|_| "E grab rope")
@@ -1058,7 +1098,7 @@ impl Player {
             return;
         }
         let support = if self.retail_motion && (self.grounded || self.sliding) && (input.jump || self.jump_request.is_some()) {
-            world.body_support(self.feet, ground_end, ground)
+            world.body_support(self.feet, ground_end, ground).or_else(|| self.unresolved_support(ground))
         } else {
             None
         };
@@ -1503,19 +1543,7 @@ fn downhill_snap(world: &World, feet: Vec3) -> Option<Vec3> {
 }
 
 fn ground_friction(velocity: Vec2, requested_speed: f32) -> Vec2 {
-    let speed = velocity.length();
-    if speed == 0. || (requested_speed == 0. && speed < 1.) {
-        return Vec2::ZERO;
-    }
-    // Let a lightly tilted Vita stick move even when its speed cap is below
-    // the PC keyboard's stop-speed floor. Full input and coasting use 50.
-    let stop = if requested_speed > 0. {
-        STOP_SPEED.min(requested_speed)
-    } else {
-        STOP_SPEED
-    };
-    let drop = speed.max(stop) * GROUND_FRICTION * FIXED_DT;
-    velocity * ((speed - drop).max(0.) / speed)
+    ground_friction_with(velocity, requested_speed, GROUND_FRICTION)
 }
 
 fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) -> Vec2 {
@@ -1523,7 +1551,16 @@ fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) 
     if speed == 0. || (requested_speed == 0. && speed < 1.) {
         return Vec2::ZERO;
     }
-    velocity * ((speed - speed.max(STOP_SPEED) * coefficient * FIXED_DT).max(0.) / speed)
+    // Let a lightly tilted Vita stick move even when its speed cap is below
+    // the PC keyboard's stop-speed floor. Full input and coasting use 50.
+    // A fixed 50 floor would erase any wish slower than 30 every tick.
+    let stop = if requested_speed > 0. {
+        STOP_SPEED.min(requested_speed)
+    } else {
+        STOP_SPEED
+    };
+    let drop = speed.max(stop) * coefficient * FIXED_DT;
+    velocity * ((speed - drop).max(0.) / speed)
 }
 
 fn accelerate(velocity: Vec2, wish: Vec2, cap: f32, rate: f32) -> Vec2 {
@@ -2350,6 +2387,25 @@ mod tests {
     }
 
     #[test]
+    fn retail_rope_prompt_names_the_jump_not_the_use_key() {
+        use crate::{entity::Id, traversal::Rope};
+        let mut world = World::fixture(&[]);
+        world.traversal.ropes.push(Rope {
+            id: Id(1), model: 1, enabled: true, origin: Vec3::ZERO, anchor: Vec3::Z * 200., length: 240.,
+        });
+        world.traversal.rope_bounds.insert(Id(1), (Vec2::splat(-8.), Vec2::splat(8.)));
+        let feet = vec3(-20., 0., 100.);
+        assert_eq!(Player::legacy(feet).rope_prompt(&world), Some("E grab rope"));
+        let mut retail = Player::retail(feet);
+        retail.script_facing = 0.;
+        assert_eq!(retail.rope_prompt(&world), Some(Player::RETAIL_ROPE_PROMPT));
+        assert!(!Player::RETAIL_ROPE_PROMPT.starts_with("E "));
+        // Facing away from the rope: retail would not mount, so no prompt.
+        retail.script_facing = std::f32::consts::PI;
+        assert_eq!(retail.rope_prompt(&world), None);
+    }
+
+    #[test]
     fn rope_lockout_does_not_hide_another_grab_candidate() {
         use crate::entity::Id;
         let (mut world, mut player) = rope_fixture();
@@ -2453,6 +2509,118 @@ mod tests {
             );
         }
         assert!((player.velocity.x - 1.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn retail_gentle_input_moves_while_coasting_keeps_full_stop_speed() {
+        // Coasting still brakes against the full 50-unit stop floor.
+        assert_eq!(ground_friction_with(Vec2::X * 20., 0., GROUND_FRICTION), Vec2::X * 17.5);
+        assert_eq!(ground_friction_with(Vec2::X * 0.5, 0., GROUND_FRICTION), Vec2::ZERO);
+        // A slow request only brakes against its own speed.
+        assert_eq!(ground_friction_with(Vec2::X * 10., 20., GROUND_FRICTION), Vec2::X * 9.);
+        let world = floor();
+        for (wish, run) in [(0.05, false), (0.2, false), (0.45, false), (0.1, true)] {
+            let mut player = Player::retail(Vec3::Z * 0.04);
+            player.tick(&world, Controls::default());
+            assert!(player.grounded);
+            let start = player.feet;
+            let cap = if run { 216. } else { 64. };
+            assert!(wish * cap <= 30.);
+            for _ in 0..120 {
+                player.tick(&world, Controls { wish: Vec2::X * wish, run, ..Default::default() });
+            }
+            assert!((player.velocity.x - wish * cap).abs() < 0.01, "{wish} {run}: {:?}", player.velocity);
+            assert!(player.feet.x - start.x > wish * cap * 0.5, "{wish} {run}: {:?}", player.feet);
+            for _ in 0..120 {
+                player.tick(&world, Controls::default());
+            }
+            assert_eq!(player.velocity.truncate(), Vec2::ZERO);
+        }
+    }
+
+    #[test]
+    fn retail_full_diagonal_stick_reaches_full_gait_speed() {
+        let world = floor();
+        // A radial stick pushed fully at 45 degrees.
+        let diagonal = Vec2::ONE.normalize();
+        assert!(square_stick(diagonal).distance(Vec2::ONE) < 1e-6);
+        for (run, cap) in [(true, 216.), (false, 64.)] {
+            let speed = |stick: Vec2| {
+                let mut player = Player::retail(Vec3::Z * 0.04);
+                // The camera yaw the viewer sets each frame; the wish is camera-relative.
+                player.gait_yaw = Some(0.);
+                player.tick(&world, Controls::default());
+                for _ in 0..240 {
+                    player.tick(&world, Controls { wish: stick, run, ..Default::default() });
+                }
+                assert!(player.grounded);
+                player.velocity.truncate()
+            };
+            let radial = speed(diagonal).length();
+            assert!((radial - cap * 90. / 127.).abs() < 0.5, "{run}: unmapped {radial}");
+            let squared = speed(square_stick(diagonal));
+            assert!((squared.length() - cap).abs() < 0.01, "{run}: {squared:?}");
+            assert!(squared.normalize().distance(diagonal) < 1e-4, "{run}: {squared:?}");
+            // A full push along one axis is unchanged.
+            assert!((speed(square_stick(Vec2::X)).length() - cap).abs() < 0.01);
+        }
+        // Gentle tilts stay proportional in every direction.
+        for tilt in [0.1_f32, 0.3, 0.5, 0.8] {
+            assert_eq!(square_stick(Vec2::X * tilt), Vec2::X * tilt);
+            for angle in [0.3_f32, std::f32::consts::FRAC_PI_4, 1.2] {
+                let stick = Vec2::from_angle(angle) * tilt;
+                let wish = signed_wish(0., square_stick(stick), 0.);
+                assert!((wish.length() - tilt).abs() < 1. / 127., "{tilt} {angle}: {wish:?}");
+                assert!(wish.normalize().dot(stick.normalize()) > 0.9998, "{tilt} {angle}: {wish:?}");
+            }
+        }
+        assert_eq!(square_stick(Vec2::ZERO), Vec2::ZERO);
+        assert_eq!(square_stick(Vec2::splat(1e-9)), Vec2::ZERO);
+        assert_eq!(square_stick(Vec2::NAN), Vec2::ZERO);
+        assert_eq!(square_stick(Vec2::new(f32::INFINITY, 0.)), Vec2::ZERO);
+    }
+
+    #[test]
+    fn retail_jump_survives_an_unresolved_support_retrace() {
+        use crate::collision::SupportKey;
+        let world = floor();
+        let feet = Vec3::Z * 0.04;
+        let end = feet - Vec3::Z * 0.25;
+        let contact = world.body_trace(feet, end);
+        assert!(contact.fraction < 1.);
+        assert_eq!(world.body_support(feet, end, contact), Some(SupportKey::World));
+        // A few ulps of disagreement between the two traces still names the owner.
+        let near = crate::collision::Trace { fraction: contact.fraction + 5e-5, ..contact };
+        assert_eq!(world.body_support(feet, end, near), Some(SupportKey::World));
+        let tilted = crate::collision::Trace {
+            normal: (contact.normal + Vec3::X * 0.01).normalize(), ..contact
+        };
+        assert_eq!(world.body_support(feet, end, tilted), Some(SupportKey::World));
+        let far = crate::collision::Trace { fraction: contact.fraction + 0.01, ..contact };
+        assert_eq!(world.body_support(feet, end, far), None);
+        let steep = crate::collision::Trace { normal: Vec3::X, ..contact };
+        assert_eq!(world.body_support(feet, end, steep), None);
+
+        let mut player = Player::retail(feet);
+        player.tick(&world, Controls::default());
+        assert!(player.grounded);
+        assert_eq!(player.unresolved_support(contact), Some(SupportKey::World));
+        assert_eq!(player.unresolved_support(crate::collision::Trace::default()), None);
+        // A grounded press with no resolved owner still starts the wind-up, and
+        // later unresolved ticks keep it instead of dropping the jump.
+        let press = Controls { jump: true, ..Default::default() };
+        assert!(!player.schedule_jump(press, player.unresolved_support(contact)));
+        assert!(player.jump_pose().is_some());
+        let pending = SupportKey::Dynamic(3);
+        player.jump_request.as_mut().unwrap().support = pending;
+        assert_eq!(player.unresolved_support(contact), Some(pending));
+        for tick in 1..=jump_delay(false) {
+            let fired = player.schedule_jump(Controls::default(), player.unresolved_support(contact));
+            assert_eq!(fired, tick == jump_delay(false), "tick {tick}");
+        }
+        // An airborne body has no fallback.
+        player.grounded = false;
+        assert_eq!(player.unresolved_support(contact), None);
     }
 
     #[test]

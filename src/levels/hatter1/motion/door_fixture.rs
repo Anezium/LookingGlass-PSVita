@@ -46,7 +46,7 @@ fn own(r: &Route) -> &Clockwork {
 fn frame(r: &mut Route, rec: &mut Recorder, aim: Vec3, press: bool, wish: Vec2)
     -> Result<(Option<&'static str>, UseOwner)> {
     let eye = r.player.eye();
-    let prompt = r.interactions.prompt(&r.world, eye, aim);
+    let prompt = r.interactions.prompt(&r.world, eye, aim, r.player.uses_retail_motion());
     let rope = r.player.rope_prompt(&r.world).is_some();
     let owner = use_owner(r.story.busy(), r.interactions.scripted(), rope, false, false, prompt.is_some());
     let updates = r.interactions.update(FIXED_DT, &r.map, &mut r.world, &r.player, aim,

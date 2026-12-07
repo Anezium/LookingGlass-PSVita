@@ -1391,7 +1391,9 @@ impl Interactions {
             .map(|(i, _)| i)
     }
 
-    pub fn prompt(&self, world: &World, eye: Vec3, aim: Vec3) -> Option<&'static str> {
+    /// `retail` selects the same door reach as `update`: the 64-unit hand ray under
+    /// retail motion, `nearest` otherwise, so the prompt never offers an unreachable door.
+    pub fn prompt(&self, world: &World, eye: Vec3, aim: Vec3, retail: bool) -> Option<&'static str> {
         if let Some(p) = self.beyond.as_ref().and_then(|b| b.prompt(world, eye, aim)) {
             return Some(p);
         }
@@ -1403,13 +1405,14 @@ impl Interactions {
                 return Some(prompt);
             }
         }
-        if let Some(p) = self.pandemonium.as_ref().and_then(|p| p.prompt(world, eye)) {
+        if let Some(p) = self.pandemonium.as_ref().and_then(|p| p.prompt(world, eye, retail)) {
             return Some(p);
         }
         if let Some(p) = self.level_prompt(world, eye, aim) {
             return Some(p);
         }
-        self.nearest(world, eye, aim).map(|i| {
+        let door = if retail { self.hand_reach(world, eye, aim) } else { self.nearest(world, eye, aim) };
+        door.map(|i| {
             let d = &self.doors[i];
             if d.locked {
                 "Door locked / requires a level event"
@@ -2946,6 +2949,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retail_door_prompt_and_use_share_the_hand_reach() {
+        let map = fixture();
+        let mut shown_without_reach = 0;
+        let (mut near, mut far) = (false, false);
+        for step in 0..=40 {
+            let feet = vec3(32., 40. - 4. * step as f32, 0.);
+            let mut world = World::from_bsp(&map).unwrap();
+            let mut i = Interactions::load(&map).unwrap();
+            i.sync(&mut world);
+            let player = Player::retail(feet);
+            let prompt = i.prompt(&world, player.eye(), Vec3::Y, true);
+            let legacy = i.prompt(&world, player.eye(), Vec3::Y, false);
+            i.update(0.05, &map, &mut world, &player, Vec3::Y, true).unwrap();
+            let opened = i.doors[0].target != 0.;
+            assert_eq!(prompt.is_some(), opened, "feet {feet:?}: prompt {prompt:?}");
+            shown_without_reach += usize::from(legacy.is_some() && !opened);
+            near |= opened;
+            far |= !opened;
+        }
+        assert!(near && far);
+        // The legacy reach band that used to promise an unreachable door.
+        assert!(shown_without_reach > 0);
+    }
+
+    #[test]
     fn generic_hurt_rearms_after_point_two_seconds_during_occupancy() {
         let mut map = fixture();
         map.entities[0].insert("classname".into(), "trigger_hurt".into());
@@ -2992,9 +3020,9 @@ pub(crate) mod tests {
         let mut i = Interactions::load(&map).unwrap();
         i.sync(&mut world);
         let mut player = Player::new(vec3(32., 40., 0.));
-        assert!(i.prompt(&world, player.eye(), Vec3::Y).is_some());
-        assert!(i.prompt(&world, player.eye(), -Vec3::Y).is_none());
-        assert!(i.prompt(&world, vec3(32., -100., 48.), Vec3::Y).is_none());
+        assert!(i.prompt(&world, player.eye(), Vec3::Y, false).is_some());
+        assert!(i.prompt(&world, player.eye(), -Vec3::Y, false).is_none());
+        assert!(i.prompt(&world, vec3(32., -100., 48.), Vec3::Y, false).is_none());
         i.update(0., &map, &mut world, &player, Vec3::Y, true)
             .unwrap();
         assert_eq!(i.used, 0);
@@ -3016,7 +3044,7 @@ pub(crate) mod tests {
         assert!(i.doors[0].angle > 1.);
         // A solid wall closer than the handle prevents interaction through it.
         let wall = World::fixture(&[(vec3(-100., 55., 0.), vec3(100., 65., 100.))]);
-        assert!(i.prompt(&wall, vec3(32., 40., 48.), Vec3::Y).is_none());
+        assert!(i.prompt(&wall, vec3(32., 40., 48.), Vec3::Y, false).is_none());
     }
     #[test]
     fn triggers_use_swept_volume_contacts_pause_and_reentry() {
