@@ -57,6 +57,7 @@ pub(crate) struct Mark {
 
 /// Bounded queue for impacts produced by the simulation before the renderer drains them.
 pub(crate) fn queue(pending: &mut Vec<Mark>, mark: Mark) {
+    if !crate::config_input::weapon_scorch_marks() { return; }
     if pending.len() >= PENDING { pending.remove(0); }
     pending.push(mark);
 }
@@ -67,6 +68,7 @@ thread_local! {
 
 /// Load the mark images with the scene art. A missing image leaves its marks undrawn.
 pub(crate) fn load_art(assets: &mut crate::assets::Assets) -> anyhow::Result<()> {
+    if !crate::config_input::weapon_scorch_marks() { return Ok(()); }
     if ART.with(|art| !art.borrow().is_empty()) { return Ok(()); }
     let specs = crate::texture::read_materials(assets)?;
     let mut loaded = Vec::with_capacity(IMAGES.len());
@@ -193,6 +195,7 @@ impl WorldMarks {
     /// and, when the world draws, draw the marks. Impacts queued before a map change
     /// belong to the old map and are dropped.
     pub(crate) fn frame(&mut self, map: &Arc<Bsp>, pending: &mut Vec<Mark>, dt: f32, draw: bool) {
+        if !crate::config_input::weapon_scorch_marks() { return; }
         if self.bind(map) { pending.clear(); }
         self.update(dt);
         self.ingest(pending);
@@ -352,6 +355,24 @@ mod tests {
         m
     }
     fn mark(point: Vec3, normal: Vec3) -> Mark { Mark { point, normal, radius: 12., image: IMAGES[0], orientation: 0. } }
+
+    #[test]
+    #[cfg(feature = "vita_renderer")]
+    fn weapon_scorch_marks_off_leaves_no_impact_fragments() {
+        for enabled in [false, true] {
+            crate::render::vita_renderer::with_config(|c| c.weapon_scorch_marks = enabled, || {
+                let mut m = marks(&[cube(vec3(-16., -64., 0.), vec3(0., 64., 128.), 0)]);
+                let mut pending = Vec::new();
+                for image in IMAGES {
+                    queue(&mut pending, Mark { image, ..mark(vec3(8., 0., 64.), Vec3::X) });
+                }
+                assert_eq!(m.ingest(&mut pending), if enabled { IMAGES.len() } else { 0 });
+                for image in IMAGES {
+                    assert_eq!(m.build(image), usize::from(enabled));
+                }
+            });
+        }
+    }
 
     #[test]
     fn a_wall_mark_lies_on_the_hit_face_and_stops_at_its_edge() {

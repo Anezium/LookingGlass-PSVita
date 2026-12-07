@@ -306,7 +306,9 @@ const RESERVED: usize = 4;
 pub(crate) fn queue(pending: &mut Vec<Request>, request: Request) {
     let blood = |r: &Request| matches!(r, Request::Blood { .. });
     if pending.len() >= PENDING
-        || blood(&request) && pending.iter().filter(|r| blood(r)).count() >= PENDING - RESERVED
+        || blood(&request)
+            && (!crate::config_input::hit_blood_spray()
+                || pending.iter().filter(|r| blood(r)).count() >= PENDING - RESERVED)
     {
         return;
     }
@@ -343,7 +345,9 @@ pub(crate) fn load_art(assets: &mut Assets) -> Result<()> {
     }
     let specs = crate::texture::read_materials(assets)?;
     let mut sprays: [Option<Attached>; 5] = Default::default();
+    let hit_blood_spray = crate::config_input::hit_blood_spray();
     for (slot, kind) in sprays.iter_mut().zip(Kind::ALL) {
+        if kind.blood() && !hit_blood_spray { continue; }
         let loaded = match kind {
             Kind::Splash => {
                 let frame = clip_frame(assets, kind.tiki(), "idle");
@@ -500,6 +504,28 @@ mod tests {
         crate::combat::set_blood(true);
         assert!(refused);
         assert!(b.blood(7, Kind::Blood, Vec3::ZERO, DamageKind::Knife));
+    }
+
+    #[test]
+    #[cfg(feature = "vita_renderer")]
+    fn hit_blood_spray_off_leaves_other_bursts_on() {
+        let run = |enabled| {
+            crate::render::vita_renderer::with_config(|c| c.hit_blood_spray = enabled, || {
+                let mut pending = Vec::new();
+                for (victim, spray) in [Kind::Blood, Kind::GreenBlood, Kind::Sparks].into_iter().enumerate() {
+                    queue(&mut pending, Request::Blood { victim: victim as u64, spray, at: Vec3::ZERO, means: DamageKind::Knife });
+                }
+                for kind in [Kind::Splash, Kind::GlassPoof] {
+                    queue(&mut pending, Request::Spawn { kind, at: Vec3::ZERO });
+                }
+                let mut live = Bursts::with_capacity();
+                for request in pending { live.apply(request); }
+                assert_eq!(live.count(true), if enabled { 3 } else { 0 });
+                assert_eq!(live.count(false), 2);
+            });
+        };
+        run(false);
+        run(true);
     }
 
     #[test]

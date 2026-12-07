@@ -40,6 +40,7 @@ fn gate_enter_is_default(v: &f32) -> bool { v.to_bits() == GATE_ENTER_MS.to_bits
 fn gate_exit_is_default(v: &f32) -> bool { v.to_bits() == GATE_EXIT_MS.to_bits() }
 fn gate_hold_is_default(v: &u32) -> bool { *v == GATE_HOLD_FRAMES }
 fn is_zero_u8(v: &u8) -> bool { *v == 0 }
+fn is_on(v: &bool) -> bool { *v }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -293,6 +294,15 @@ pub struct Config {
     /// Reflect the live protagonist and held models in planar mirrors only.
     #[serde(skip_serializing_if = "crate::config_input::mirror_alice_is_default")]
     pub mirror_alice: bool,
+    /// Hit-triggered bloodmodel sprays. Independent of the retail com_blood preference.
+    #[serde(skip_serializing_if = "is_on")]
+    pub hit_blood_spray: bool,
+    /// Clipped weapon impact decals on the world. Does not change damage or impact cues.
+    #[serde(skip_serializing_if = "is_on")]
+    pub weapon_scorch_marks: bool,
+    /// View-angle jitter from weapon, script and map earthquakes.
+    #[serde(skip_serializing_if = "is_on")]
+    pub earthquake: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -1033,6 +1043,9 @@ impl Default for Config {
             vita_camera_portals: false,
             rage_box_light: false,
             mirror_alice: crate::config_input::mirror_alice_default(),
+            hit_blood_spray: true,
+            weapon_scorch_marks: true,
+            earthquake: true,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,
@@ -8318,6 +8331,38 @@ mod tests {
         let c = parse_runtime_config(br#"{"drug_fade":true,"drug_fade_single_pass":true}"#).unwrap().0;
         assert!(c.drug_fade_enabled() && c.drug_fade_single_pass);
         assert!(parse_runtime_config(br#"{"drug_fade":null}"#).is_err());
+    }
+
+    #[test]
+    fn combat_measurement_keys_default_on_and_accept_independent_booleans() {
+        let effects = |c: &Config| [c.hit_blood_spray, c.weapon_scorch_marks, c.earthquake];
+        let keys = ["hit_blood_spray", "weapon_scorch_marks", "earthquake"];
+        for bytes in [
+            &b"{}"[..],
+            &include_bytes!("../../configs/PL-v12-ship.json")[..],
+            &include_bytes!("../../configs/PL-v12-ship-cap30.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+        ] {
+            let (c, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!(effects(&c), [true; 3]);
+            let serialized = serde_json::to_value(c).unwrap();
+            assert!(keys.iter().all(|key| serialized.get(key).is_none()));
+        }
+        for (index, key) in keys.into_iter().enumerate() {
+            let mut expected = [true; 3];
+            expected[index] = false;
+            let text = format!(r#"{{"{key}":false}}"#);
+            let (c, rejected) = parse_runtime_config(text.as_bytes()).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!(effects(&c), expected);
+            assert_eq!(serde_json::to_value(c).unwrap()[key], false);
+            for value in ["null", "0", "\"false\""] {
+                let text = format!(r#"{{"{key}":{value}}}"#);
+                assert!(parse_runtime_config(text.as_bytes()).is_err());
+            }
+        }
     }
 
     #[test]

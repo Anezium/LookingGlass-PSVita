@@ -25,7 +25,7 @@ fn mirror_settings() -> (bool, bool) {
     #[cfg(feature = "vita_renderer")]
     let c = vita_renderer::config();
     #[cfg(not(feature = "vita_renderer"))]
-    let c = crate::config_input::mirror_settings();
+    let c = crate::config_input::runtime_settings();
     (c.mirror_alice, c.render_draw_timing)
 }
 

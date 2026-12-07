@@ -248,6 +248,15 @@ impl Default for Quakes {
     }
 }
 impl Quakes {
+    /// Camera-only switch. Leave the levels' own clocks, quake triggers and
+    /// associated cues alone, but skip gathering and sampling the shake.
+    pub(crate) fn step_camera(&mut self, dt: f32, sources: impl FnOnce(&mut Feed)) -> Vec3 {
+        if !crate::config_input::earthquake() { return Vec3::ZERO; }
+        let mut feed = Feed::default();
+        sources(&mut feed);
+        self.step(dt, &feed)
+    }
+
     /// The jitter held since the last server frame: pitch, yaw, roll in degrees.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn shake(&self) -> Vec3 {
@@ -431,6 +440,21 @@ mod tests {
     }
     fn run(q: &mut Quakes, seconds: f32, feed: &Feed) -> Vec<Vec3> {
         (0..(seconds / FRAME).round() as usize).map(|_| q.step(FRAME, feed)).collect()
+    }
+
+    #[test]
+    #[cfg(feature = "vita_renderer")]
+    fn earthquake_off_leaves_the_camera_unshaken() {
+        let mut shot = Shot::default();
+        shot.fire(call(1., 1.4, None, false), 0.);
+        let mut q = Quakes::default();
+        let view = |shake| shaken(Vec3::ZERO, Vec3::X, Vec3::Z, shake);
+        let shake = q.step_camera(FRAME, |feed| feed.shot(owner("weapon"), &shot));
+        assert_ne!(view(shake), (Vec3::X, Vec3::Z));
+        crate::render::vita_renderer::with_config(|c| c.earthquake = false, || {
+            let shake = q.step_camera(FRAME, |_| panic!("disabled quake collected sources"));
+            assert_eq!(view(shake), (Vec3::X, Vec3::Z));
+        });
     }
 
     #[test]

@@ -1980,15 +1980,15 @@ pub(super) fn step_b_in_place(
     })();
     // Retail earthquakes: the levels report their sources, the global state
     // draws the 20 Hz view-angle jitter. The eye does not move.
-    let mut quake_feed = crate::camera::quake::Feed::default();
-    if let Some(pool) = sim.interactions.pool.as_ref() {
-        pool.earthquakes(&mut quake_feed);
-    }
-    for s in sim.interactions.levels.iter() {
-        s.ctl.earthquakes(&mut quake_feed);
-    }
-    sim.alice.earthquakes(&mut quake_feed, sim.player.feet);
-    let quake = sim.camera_handoff.quakes.step(if active { dt } else { 0. }, &quake_feed);
+    let quake = sim.camera_handoff.quakes.step_camera(if active { dt } else { 0. }, |feed| {
+        if let Some(pool) = sim.interactions.pool.as_ref() {
+            pool.earthquakes(feed);
+        }
+        for s in sim.interactions.levels.iter() {
+            s.ctl.earthquakes(feed);
+        }
+        sim.alice.earthquakes(feed, sim.player.feet);
+    });
     // C4: publish the scene state the renderer will draw from in Phase 2.
     // Nothing below reads it for the picture yet.
     sim.camera_handoff.scene.publish(crate::camera::scene::Step {
