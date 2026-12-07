@@ -763,6 +763,86 @@ mod tests {
         assert!(held < 0.3, "a held stick ran away to {held} rad");
     }
 
+    /// A stock-length rope gripped 500 units below its anchor (stock ropes run 408 to
+    /// 1,064 units). The 128-unit fixture above cannot show the real lean: it scales
+    /// with the span, `asin(0.017 * span / 40)` at rest.
+    fn long_rope(controls: impl Fn(&Swing) -> crate::movement::Controls, grab: Vec3, seconds: f32)
+        -> (f32, Vec<f32>) {
+        let mut world = World::fixture(&[]);
+        let id = crate::entity::Id(1);
+        world.traversal.ropes.push(Rope {
+            id, model: 1, enabled: true, origin: Vec3::Z * 300.,
+            anchor: Vec3::Z * 900., length: 900.,
+        });
+        let r = &world.traversal.ropes[0];
+        let mut feet = Vec3::Z * (900. - GRIP_HEIGHT - 500.);
+        let mut velocity = grab;
+        let mut swings = Swings::default();
+        let mut span = swings.mount(&world, r, &mut feet, velocity).unwrap();
+        assert_eq!(span, 500.);
+        let mut angles = Vec::new();
+        let mut last = feet;
+        for _ in 0..(seconds * 120.) as usize {
+            let c = controls(&swings.ropes[&id]);
+            swings.step(&world, r, &mut feet, &mut span, &mut velocity, c, 1. / 120.);
+            let step = feet.distance(last);
+            // 1.5 rad at the bottom of a 500-unit swing is about 1,400 u/s, 12 u a slice.
+            assert!(step < 16., "grip jumped {step} units");
+            last = feet;
+            angles.push(swings.ropes[&id].angle.x);
+        }
+        (span, angles)
+    }
+    fn peak(angles: &[f32]) -> f32 {
+        angles.iter().fold(0_f32, |m, a| m.max(a.abs()))
+    }
+    fn forward(_: &Swing) -> crate::movement::Controls {
+        crate::movement::Controls { wish: Vec2::X, ..Default::default() }
+    }
+
+    #[test]
+    fn held_stick_on_a_500_unit_span_leans_and_settles() {
+        let (_, angles) = long_rope(forward, Vec3::ZERO, 10.);
+        let first = peak(&angles[..240]);
+        let late = peak(&angles[960..]);
+        println!("span 500 held: first-swing peak {first}, last 2 s peak {late}");
+        // Steady lean 0.214 rad, first swing about twice that (review replay: 0.42).
+        assert!((0.32..0.52).contains(&first), "first swing {first}");
+        assert!(late < first, "a held stick kept growing: {late} >= {first}");
+        let mean = angles[960..].iter().sum::<f32>() / angles[960..].len() as f32;
+        assert!((mean - (0.017_f32 * 500. / 40.).asin()).abs() < 0.08, "lean {mean}");
+    }
+
+    #[test]
+    fn pumping_a_500_unit_span_builds_to_the_limit() {
+        let pump = |s: &Swing| crate::movement::Controls {
+            wish: if s.rate.x < 0. { -Vec2::X } else { Vec2::X },
+            ..Default::default()
+        };
+        let (_, angles) = long_rope(pump, Vec3::ZERO, 6.);
+        let half = angles.iter().position(|a| a.abs() >= 0.5).map(|i| i as f32 / 120.);
+        let top = peak(&angles);
+        println!("span 500 pumped: 0.5 rad after {half:?} s, peak {top}");
+        // Review replay: 0.5 rad in 0.9 s, the 1.5 rad limit inside 6 s.
+        assert!(half.is_some_and(|t| t < 1.5), "{half:?}");
+        assert!(top > 1.2, "pumping only reached {top} rad");
+        assert!(top <= 1.5 + 1e-4, "past the limit: {top}");
+    }
+
+    #[test]
+    fn running_grabs_on_a_500_unit_span_follow_the_stick() {
+        for speed in [216., 320.] {
+            let grab = vec3(speed, 0., 0.);
+            let (_, held) = long_rope(forward, grab, 3.);
+            let (_, neutral) = long_rope(|_| Default::default(), grab, 6.);
+            let (held, first, last) = (peak(&held), peak(&neutral[..240]), peak(&neutral[600..]));
+            println!("span 500 grab {speed}: held peak {held}, neutral peak {first} then {last}");
+            // Review replay: 0.43 to 0.45 rad held; 0.07 to 0.14 rad neutral, then damping.
+            assert!((0.3..0.6).contains(&held), "held {held}");
+            assert!(first < 0.25 && last < first, "neutral {first} -> {last}");
+        }
+    }
+
     #[test]
     fn grab_impulse_is_clamped_on_short_ropes() {
         assert_eq!(grab_rate(vec3(5000., -5000., 0.), 32.), vec2(0.08, -0.08));
