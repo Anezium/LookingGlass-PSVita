@@ -52,9 +52,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/audio.rs:79` | `GAME_ORIGIN` | cache | Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. See line 81. |
 | `src/audio.rs:1104` | `SAH_MIXER` | diagnostic | Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. See line 1182. |
 | `src/audio.rs:1104` | `thread_local!` | diagnostic | TLS block. Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. |
-| `src/bursts.rs:194` | `thread_local!` | state | TLS block. Hit blood, water splash and Looking Glass poof bursts, graphics owner only. |
-| `src/bursts.rs:195` | `LIVE` | state | Live bursts on the graphics owner. The step, on the sim worker under overlap, queues `bursts::Request`s in Alice's weapon visuals; the owner drains them after the join, then ages and draws them. Cleared with the scene on a map change. |
-| `src/bursts.rs:196` | `ART` | cache | Burst particle templates and the splash crown, loaded once with the scene art and read by the draw on the graphics owner. |
+| `src/bursts.rs:325` | `thread_local!` | state | TLS block. Hit blood, water splash and Looking Glass poof bursts, graphics owner only. |
+| `src/bursts.rs:326` | `LIVE` | state | Live bursts on the graphics owner. The step, on the sim worker under overlap, queues `bursts::Request`s in Alice's weapon visuals; the owner drains and ages them after the join and draws them in the particle phase. Cleared with the scene on a map change and on every restore. |
+| `src/bursts.rs:327` | `ART` | cache | Burst particle templates, the splash crown and the emitter instances the draw reuses per live burst, loaded once with the scene art and used only by the draw on the graphics owner. |
 | `src/campaign.rs:216` | `KEYS` | cache | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 217. |
 | `src/campaign_chain/graph.rs:118` | `ROWS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 754. |
 | `src/campaign_route.rs:38` | `LEGS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 172. |
