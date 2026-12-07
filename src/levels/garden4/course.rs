@@ -364,3 +364,68 @@ fn fall(mut p: Transform, f: f32, drop: f32, x: f32, z: f32) -> Option<Transform
         * Quat::from_rotation_x((x * f).to_radians());
     Some(p)
 }
+
+#[cfg(test)]
+mod slick_tests {
+    use super::*;
+    use crate::collision::{World, SURF_SLICK};
+    use crate::movement::retail_ground_coefficients;
+
+    /// The garden4 descent chain (`*26`-`*38`) is ice on unnamed `script_object` movers.
+    /// Standing on one must read its brush side as slick, like the static ice around it.
+    #[test]
+    fn descent_chain_movers_are_slick_like_the_static_ice() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden4.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let objects = objects(&map)?;
+        let chain: Vec<_> = objects.iter().filter(|o| (26..=38).contains(&o.model)).collect();
+        assert_eq!(chain.len(), 13);
+        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let ice = retail_ground_coefficients(SURF_SLICK);
+        assert_eq!(ice, (0.25, 2.));
+        let mut slick_movers = 0;
+        let mut static_ice = 0;
+        for o in &chain {
+            let footings = world.test_mover_footings(&o.collider, 0.25);
+            let slick = footings.iter().filter(|(_, f)| f & SURF_SLICK != 0).count();
+            println!("*{}: {} footings, {slick} slick", o.model, footings.len());
+            if slick > 0 {
+                slick_movers += 1;
+                for (feet, flags) in footings.iter().filter(|(_, f)| f & SURF_SLICK != 0) {
+                    assert_eq!(retail_ground_coefficients(*flags), ice, "*{} at {feet}", o.model);
+                }
+                let at = footings[0].0;
+                static_ice += world.test_static_footings(at, 384.).iter()
+                    .filter(|(_, f)| f & SURF_SLICK != 0)
+                    .inspect(|(_, f)| assert_eq!(retail_ground_coefficients(*f), ice))
+                    .count();
+            }
+        }
+        assert!(slick_movers >= 10, "only {slick_movers} of 13 chain movers read as ice");
+        assert!(static_ice > 0, "no static ice beside the chain");
+        Ok(())
+    }
+
+    /// A mover with no footing flag keeps the normal grip.
+    #[test]
+    fn non_slick_movers_keep_normal_grip() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden4.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let objects = objects(&map)?;
+        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let mut grips = 0;
+        for o in objects.iter().filter(|o| !(26..=38).contains(&o.model)) {
+            for (feet, flags) in world.test_mover_footings(&o.collider, 0.25) {
+                assert_eq!(flags & SURF_SLICK, 0, "*{} at {feet}", o.model);
+                assert_eq!(retail_ground_coefficients(flags), (6., 10.));
+                grips += 1;
+            }
+        }
+        assert!(grips > 0, "no standing spot on a non-slick garden4 mover");
+        Ok(())
+    }
+}

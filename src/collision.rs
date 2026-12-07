@@ -394,7 +394,13 @@ pub struct Collider {
     hulls: std::sync::Arc<Vec<Hull>>,
     bounds: Option<Bounds>,
     lazy: Option<std::sync::Arc<model_shape::Placed>>,
+    /// The inline model these hulls were placed from, so a landing on them can read the
+    /// winning side's surface flags from `World::model_surfaces`.
+    model: Option<ModelTag>,
 }
+/// Which brushes of which inline model a collider holds, in `Collider::model` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelTag { index: u32, solids_only: bool }
 /// A brush-entity or moving liquid volume, published by a level controller each frame.
 /// `contents` carries the liquid bits (`LIQUID_MASK`); the volume may move between frames.
 #[derive(Clone, Debug)]
@@ -543,6 +549,7 @@ impl Collider {
             hulls: std::sync::Arc::new(hulls),
             bounds,
             lazy: None,
+            model: None,
         }
     }
     pub fn triangles(triangles: &[[Vec3; 3]], origin: Vec3, rotation: Quat) -> Self {
@@ -599,7 +606,9 @@ impl Collider {
         }
         #[cfg(target_os = "vita")]
         crate::frame_profile::counts(&[("collider_brushes_rebuilt", brushes_rebuilt)]);
-        Ok(Self::from_hulls(hulls))
+        let mut collider = Self::from_hulls(hulls);
+        collider.model = Some(ModelTag { index: index as u32, solids_only });
+        Ok(collider)
     }
     /// `Collider::model` bit for bit, placed from `shape` (`mover_hull_cache`). An empty slot is
     /// filled with this model's shapes for this mask. A slot built for another model or mask,
@@ -628,7 +637,7 @@ impl Collider {
         }
         let hulls = shape.place(origin, rotation);
         let bounds = hulls.iter().map(|h| h.bounds).reduce(Bounds::union);
-        Ok(Self { hulls, bounds, lazy: None })
+        Ok(Self { hulls, bounds, lazy: None, model: Some(ModelTag { index: index as u32, solids_only }) })
     }
     pub fn trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.trace_query(start, end, half, &SweepBounds::new(start, end, half))
@@ -1197,6 +1206,7 @@ pub struct World {
     flight_probe: std::cell::Cell<FlightProbe>,
     light_certificates: std::cell::RefCell<LightCertificates>,
     pub(crate) npc_profile: crate::npc::profile::CollisionCounts,
+    model_surfaces: ModelSurfaces,
     #[cfg(test)]
     pub(crate) legacy_dynamic_sweeps: bool,
     #[cfg(test)]
@@ -1334,6 +1344,53 @@ impl SolidMaterials {
     }
 }
 const FOOTING_FLAGS: i32 = SURF_NO_DAMAGE | SURF_SLICK | SURF_STRICT_GROUND;
+/// Per-side surface flags of the inline models with a footing flag on any side. Retail traces
+/// against an entity's brush model return that side's flags, so ice on a mover is slick
+/// like ice in the world. Models without a footing side keep no entry.
+#[derive(Debug, Default)]
+struct ModelSurfaces {
+    models: Vec<Option<ModelSides>>,
+    footing: bool,
+}
+#[derive(Debug)]
+struct ModelSides {
+    /// Per brush in model order: first side in `flags`, side count, and whether
+    /// `Collider::model(.., solids_only = true)` keeps the brush.
+    brushes: Vec<(u32, u32, bool)>,
+    flags: Vec<i32>,
+}
+impl ModelSurfaces {
+    fn load(map: &Bsp) -> Self {
+        let models: Vec<_> = map.models.iter().enumerate().map(|(index, model)| {
+            // Model zero is the world, whose sides `SolidMaterials` already holds.
+            if index == 0 { return None; }
+            let mut sides = ModelSides { brushes: Vec::new(), flags: Vec::new() };
+            for i in model.brushes.clone() {
+                let brush = &map.brushes[i];
+                let solid = map.shaders[brush.shader].contents & PLAYER_MASK != 0;
+                sides.brushes.push((sides.flags.len() as u32, brush.sides.len() as u32, solid));
+                sides.flags.extend(brush.sides.clone().map(|side| {
+                    map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags
+                }));
+            }
+            sides.flags.iter().any(|f| f & FOOTING_FLAGS != 0).then_some(sides)
+        }).collect();
+        let footing = models.iter().any(Option::is_some);
+        Self { models, footing }
+    }
+    fn has(&self, tag: ModelTag) -> bool {
+        self.models.get(tag.index as usize).is_some_and(Option::is_some)
+    }
+    /// The flags of `plane` in the collider's `hull`. A support plane added by the
+    /// transform has no side and gives nothing.
+    fn lookup(&self, tag: ModelTag, hull: usize, plane: usize) -> Option<i32> {
+        let sides = self.models.get(tag.index as usize)?.as_ref()?;
+        let (start, count, _) = sides.brushes.iter()
+            .filter(|&&(_, _, solid)| solid || !tag.solids_only)
+            .nth(hull)?;
+        (plane < *count as usize).then(|| sides.flags[*start as usize + plane])
+    }
+}
 type MapHulls = (Vec<Hull>, Vec<(i32, Hull)>, usize, SolidMaterials, Vec<(i32, Hull)>);
 /// Host-only per-class totals for one flight route search. `ns` buckets: grid
 /// certificate, short static traversal, witness recheck, long fallback traversal,
@@ -1826,6 +1883,7 @@ impl World {
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: Default::default(),
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -2126,6 +2184,7 @@ impl World {
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: ModelSurfaces::load(map),
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -2713,13 +2772,52 @@ impl World {
     }
 
     pub(crate) fn landing_surface_flags(&self, from: Vec3, to: Vec3, contact: Trace) -> i32 {
-        if !self.static_geometry.materials.footing_flags {
-            return 0;
+        let (start, end) = (from + PLAYER_CENTER, to + PLAYER_CENTER);
+        if self.static_geometry.materials.footing_flags {
+            if let Some(material) = self.static_surface(start, end, PLAYER_HALF, contact) {
+                return material.flags;
+            }
         }
-        self.static_surface(from + PLAYER_CENTER, to + PLAYER_CENTER, PLAYER_HALF, contact)
-            .map_or(0, |material| material.flags)
+        if self.model_surfaces.footing {
+            return self.mover_surface_flags(start, end, PLAYER_HALF, contact).unwrap_or(0);
+        }
+        0
     }
 
+    /// The winning side's flags when a settled or dynamic inline model supplies `contact`.
+    /// The winner is found in the order `sweep` merges them: settled supports, then dynamic
+    /// colliders, each in list order, the first to reach the contact fraction keeping it.
+    /// A winner that is not a model with a footing side has no flags.
+    fn mover_surface_flags(&self, start: Vec3, end: Vec3, half: Vec3, contact: Trace) -> Option<i32> {
+        if contact.start_solid || contact.fraction >= 1. {
+            return None;
+        }
+        let query = SweepBounds::new(start, end, half);
+        let near = |c: &&Collider| c.bounds.is_some_and(|b| query.overlaps(b));
+        let mut candidates = self.settled_supports.iter().chain(&self.dynamic).filter(near);
+        if !candidates.clone().any(|c| c.model.is_some_and(|tag| self.model_surfaces.has(tag))) {
+            return None;
+        }
+        candidates.find_map(|collider| {
+            let mut trace = Trace::default();
+            let mut winner = None;
+            let mut counts = sah::Counts::default();
+            for (i, hull) in collider.hulls().iter().enumerate() {
+                if !query.overlaps(hull.bounds) {
+                    continue;
+                }
+                if let Some(plane) = clip_hull_impl::<false>(hull, start, end, half, &mut trace, &mut counts) {
+                    winner = Some((i, plane));
+                }
+            }
+            if trace.fraction.to_bits() != contact.fraction.to_bits() || trace.normal != contact.normal {
+                return None;
+            }
+            let found = collider.model.zip(winner)
+                .and_then(|(tag, (hull, plane))| self.model_surfaces.lookup(tag, hull, plane));
+            Some(found.unwrap_or(0))
+        })
+    }
     /// The winning world brush side or patch. A mutable collider, including a
     /// model on top of a world floor, must not inherit that floor's material.
     /// Opt in after a hit so sight and sweep caches stay unchanged.
@@ -2888,6 +2986,7 @@ impl World {
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: Default::default(),
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -3117,6 +3216,58 @@ fn triangle_hull_fast(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
     })
 }
 
+#[cfg(test)]
+impl World {
+    /// Feet at rest on the upward faces of `collider`, published in this world, with the
+    /// landing flags the retail walker reads there (a `probe`-deep body trace down, as in
+    /// `Player::tick`). Only spots where the collider itself supplies the contact, and the
+    /// static world is not as close, are returned.
+    pub(crate) fn test_mover_footings(&self, collider: &Collider, probe: f32) -> Vec<(Vec3, i32)> {
+        let mut out = Vec::new();
+        for hull in collider.hulls() {
+            let (min, max) = (hull.bounds.min, hull.bounds.max);
+            for (u, v) in [(0.5, 0.5), (0.3, 0.3), (0.7, 0.3), (0.3, 0.7), (0.7, 0.7)] {
+                let x = min.x + (max.x - min.x) * u;
+                let y = min.y + (max.y - min.y) * v;
+                let (from, to) = (vec3(x, y, max.z + 4.), vec3(x, y, max.z - 24.));
+                let fall = self.body_trace(from, to);
+                if fall.start_solid || fall.fraction >= 1. || fall.normal.z < 0.7 { continue; }
+                let feet = from.lerp(to, fall.fraction);
+                let end = feet - Vec3::Z * probe;
+                let ground = self.body_trace(feet, end);
+                let (a, b) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
+                let own = collider.trace(a, b, PLAYER_HALF);
+                let world = self.static_geometry.trace(a, b, PLAYER_HALF, &SweepBounds::new(a, b, PLAYER_HALF)).0;
+                if ground.start_solid || ground.fraction >= 1. || own.fraction != ground.fraction
+                    || world.start_solid || world.fraction <= own.fraction
+                {
+                    continue;
+                }
+                out.push((feet, self.landing_surface_flags(feet, end, ground)));
+            }
+        }
+        out
+    }
+    /// Feet at rest on static floor within `radius` of `around`, with their landing flags.
+    pub(crate) fn test_static_footings(&self, around: Vec3, radius: f32) -> Vec<(Vec3, i32)> {
+        let mut out = Vec::new();
+        for i in -8..=8 {
+            for j in -8..=8 {
+                let x = around.x + radius * i as f32 / 8.;
+                let y = around.y + radius * j as f32 / 8.;
+                let (from, to) = (vec3(x, y, around.z + 256.), vec3(x, y, around.z - 512.));
+                let fall = self.body_trace(from, to);
+                if fall.start_solid || fall.fraction >= 1. || fall.normal.z < 0.7 { continue; }
+                let feet = from.lerp(to, fall.fraction);
+                let end = feet - Vec3::Z * 0.25;
+                let ground = self.body_trace(feet, end);
+                if ground.start_solid || ground.fraction >= 1. { continue; }
+                out.push((feet, self.landing_surface_flags(feet, end, ground)));
+            }
+        }
+        out
+    }
+}
 #[cfg(test)]
 mod dynamic_tests;
 #[cfg(test)]

@@ -198,3 +198,59 @@ impl Garden {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod slick_tests {
+    use super::*;
+    use crate::collision::{World, SURF_SLICK};
+    use crate::movement::retail_ground_coefficients;
+
+    /// The garden3 ice floor pieces (`icefloor2nd*`) are controller-owned movers. Standing on
+    /// one before it breaks must read its brush side as slick, like the static ice beside it.
+    #[test]
+    fn ice_floor_movers_are_slick_like_the_static_ice() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden3.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let objects = load(&map)?;
+        let floor: Vec<_> = objects.iter().filter(|o| o.name.starts_with("icefloor2nd")).collect();
+        assert_eq!(floor.len(), 19);
+        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let ice = retail_ground_coefficients(SURF_SLICK);
+        let (mut slick_pieces, mut static_ice, mut grips) = (0, 0, 0);
+        for o in &floor {
+            let footings = world.test_mover_footings(&o.collider, 0.25);
+            let slick: Vec<_> = footings.iter().filter(|(_, f)| f & SURF_SLICK != 0).collect();
+            println!("{} *{}: {} footings, {} slick", o.name, o.model, footings.len(), slick.len());
+            for (feet, flags) in &slick {
+                assert_eq!(retail_ground_coefficients(*flags), ice, "{} at {feet}", o.name);
+            }
+            if let Some((at, _)) = slick.first() {
+                slick_pieces += 1;
+                static_ice += world.test_static_footings(*at, 512.).iter()
+                    .filter(|(_, f)| f & SURF_SLICK != 0).count();
+            }
+        }
+        for o in objects.iter().filter(|o| world_has_no_footing_side(&map, o.model)) {
+            for (_, flags) in world.test_mover_footings(&o.collider, 0.25) {
+                assert_eq!(retail_ground_coefficients(flags), (6., 10.), "{}", o.name);
+                grips += 1;
+            }
+        }
+        assert!(slick_pieces >= 15, "only {slick_pieces} of 19 ice floor pieces read as ice");
+        assert!(static_ice > 0, "no static ice beside the ice floor");
+        assert!(grips > 0, "no standing spot on a non-slick garden3 mover");
+        Ok(())
+    }
+
+    fn world_has_no_footing_side(map: &Bsp, model: usize) -> bool {
+        map.models[model].brushes.clone().all(|i| {
+            let b = &map.brushes[i];
+            b.sides.clone().all(|side| {
+                let shader = map.side_shaders.get(side).copied().unwrap_or(b.shader);
+                map.shaders[shader].flags & 0x0200_0003 == 0
+            })
+        })
+    }
+}
