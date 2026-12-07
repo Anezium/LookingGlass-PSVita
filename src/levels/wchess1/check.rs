@@ -455,7 +455,7 @@ fn use_lever(r: &mut crate::route::Route, n: &str) -> Result<()> {
     let wish = (at - r.player.eye()).truncate().normalize_or_zero();
     ensure!(
         r.interactions
-            .prompt(&r.world, r.player.eye(), wish.extend(0.))
+            .prompt(&r.world, r.player.eye(), wish.extend(0.), r.player.uses_retail_motion())
             == Some("E: use lever"),
         "Lever out of reach {n} at {:?}",
         r.player.feet

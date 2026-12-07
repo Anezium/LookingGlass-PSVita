@@ -4715,10 +4715,10 @@ pub async fn run(
                 let world_rope = interactions
                     .pandemonium
                     .as_ref()
-                    .is_some_and(|p| p.prompt(&world, player.eye()).is_some());
+                    .is_some_and(|p| p.prompt(&world, player.eye(), player.uses_retail_motion()).is_some());
                 let talk =
                     interactions.conversation(&world, player.eye(), direction, &npcs, &story);
-                let world_prompt = interactions.prompt(&world, player.eye(), direction);
+                let world_prompt = interactions.prompt(&world, player.eye(), direction, player.uses_retail_motion());
                 let owner = use_owner(
                     story.busy(),
                     interactions.scripted(),

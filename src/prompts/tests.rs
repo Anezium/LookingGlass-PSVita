@@ -168,6 +168,18 @@ fn use_key_forms_take_the_use_label() {
 }
 
 #[test]
+fn retail_rope_prompt_survives_the_vita_rewrite() {
+    let (input, prefs) = vita_preset();
+    let label = input.label_with(&prefs, "E", true);
+    let text = crate::movement::Player::RETAIL_ROPE_PROMPT;
+    assert_eq!(template(text), None);
+    assert_eq!(use_key(text, &label), text);
+    assert!(desktop_keys(text).is_empty());
+    let view = HudView::capture(&input);
+    assert_eq!(world_prompt(text, &view, &prefs), text);
+}
+
+#[test]
 fn fill_leaves_plain_text_and_an_unclosed_brace_alone() {
     assert_eq!(fill("plain", |_| unreachable!()), "plain");
     assert_eq!(fill("{a} and {b}", |a| a.to_uppercase()), "A and B");

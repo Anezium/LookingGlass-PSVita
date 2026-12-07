@@ -620,21 +620,25 @@ impl Pandemonium {
     pub fn controlled(&self) -> bool {
         self.cinematic() || self.state.grip.is_some()
     }
-    pub fn prompt(&self, world: &World, eye: Vec3) -> Option<&'static str> {
+    /// `retail` names the jump instead of the use key: retail motion mounts a rope
+    /// from the jump and camera facing, and the use key does not grab.
+    pub fn prompt(&self, world: &World, eye: Vec3, retail: bool) -> Option<&'static str> {
         if self.cinematic() {
             None
         } else if self.state.grip.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else {
-            self.near_rope(world, eye, |_| true).map(|_| "E grab rope")
+            self.near_rope(world, eye, |_| true)
+                .map(|_| if retail { Player::RETAIL_ROPE_PROMPT } else { "E grab rope" })
         }
     }
     pub(crate) fn prompt_for(&self, world: &World, player: &Player) -> Option<&'static str> {
         if self.cinematic() || self.state.grip.is_some() {
-            return self.prompt(world, player.eye());
+            return self.prompt(world, player.eye(), player.uses_retail_motion());
         }
         if player.uses_retail_motion() {
-            return player.swings.available(world, player, player.facing_vector(Vec2::ZERO), true).map(|_| "E grab rope");
+            return player.swings.available(world, player, player.facing_vector(Vec2::ZERO), true)
+                .map(|_| Player::RETAIL_ROPE_PROMPT);
         }
         self.near_rope(world, player.eye(), |i| !player.rope_locked(self.rope_ids[i]))
             .map(|_| "E grab rope")
@@ -1879,6 +1883,25 @@ fn check_ship_yaw(assets: &mut crate::assets::Assets, map: &Bsp) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retail_rope_prompt_names_the_jump_not_the_use_key() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let world = World::from_bsp(&map)?;
+        let pan = Pandemonium::load(&mut assets, &map)?;
+        let mut checked = 0;
+        for (_, top, _) in &pan.ropes {
+            let eye = *top - Vec3::Z * 40. + Vec3::X;
+            let Some(legacy) = pan.prompt(&world, eye, false) else { continue };
+            assert_eq!(legacy, "E grab rope");
+            assert_eq!(pan.prompt(&world, eye, true), Some(Player::RETAIL_ROPE_PROMPT));
+            checked += 1;
+        }
+        ensure!(checked > 0, "no Pandemonium rope offered a prompt");
+        Ok(())
+    }
 
     /// Watched ride: off, on at the rail start, off at the landing. Skips add
     /// one trigger. Saves carry the count; Watch and pause cannot change it.
