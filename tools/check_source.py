@@ -276,10 +276,10 @@ PINNED_FILES = {
     "tools/vita_licenses/vitaGL-COPYING.LESSER": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
     "tools/vita_licenses/vitaShaRK-LICENSE": "6557adc4bc1d59232e27567a185dd70cf2ecca3154018b0be61ea29cf9e814e2",
     "tools/vita_release_build.sh": "dd990483eb0e3981ebc09fe295aa66650f106a758118ac5d881161fea39af307",
-    # Vita package metadata and original LiveArea art.
-    "vita/sce_sys/icon0.png": "87fecbae90a292eedd79da63c552151a41b6ef6e76923fed53a24560de103e6a",
-    "vita/sce_sys/livearea/contents/bg.png": "2d2480e5e23fd268a88ed36823837e7ee59afa9b9f193cafa78b24d2f1e13234",
-    "vita/sce_sys/livearea/contents/startup.png": "c22f38eaaefd8d2f4e80061045af9588d1e5aa4675f588ed25fc4adfe6bf306a",
+    # Vita package metadata and LiveArea art.
+    "vita/sce_sys/icon0.png": "d5256f237e6edad52663bb1f368f3aab52e9b362634dace335266a71c3d2d315",
+    "vita/sce_sys/livearea/contents/bg.png": "f74576c9c80183e226bfb0fd7ee69588d7242bd0f62d0c157916762e47b9598d",
+    "vita/sce_sys/livearea/contents/startup.png": "010b3ede9ba73b7f249540dd71e5eb01f97a315dba79218eee4044b56ef695d9",
     "vita/sce_sys/livearea/contents/template.xml": "c4b64ab985b6b782e240dac3ed0d525e13746bc338d1613fa467e3f371b49081",
     "tools/actor_gpu/base/PL-rc15-release-play.json": "580f73ba3e3bd166fe2362e2e2a9ab229ad2080d0de8f1036b24d80975585c70",
     "tools/actor_gpu/base/PROVENANCE.json": "28a1ab56efeeeaaa24aa84024cdb4e6001fb671cc7a274bf69cade4e04841fc3",
