@@ -2402,6 +2402,8 @@ impl Attached {
         }
         if self.reuse_scratch { self.order = order; }
         drop(register_time);
+        // Headless renderer tests register CPU packets without a Macroquad context.
+        #[cfg(not(test))]
         gl_use_default_material();
     }
     #[cfg(test)]
