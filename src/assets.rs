@@ -55,7 +55,8 @@ impl ArtReadCache {
     }
 }
 
-/// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
+/// Read-only PK3 mount. Retail and language packs keep their override order;
+/// optional packs only supply missing names.
 pub struct Assets {
     packs: Vec<ZipArchive<pk3::PackReader>>,
     paths: Vec<PathBuf>,
@@ -217,6 +218,15 @@ pub(crate) enum LegacyTextEncoding {
     Windows1251,
 }
 
+fn is_retail_pack(path: &Path) -> bool {
+    // Accept the standard distribution names and the equivalent short names.
+    matches!(
+        path.file_name().unwrap_or_default().to_ascii_lowercase().to_str(),
+        Some("pak0.pk3" | "pak1.pk3" | "pak1_large.pk3" | "pak2.pk3" | "pak3.pk3"
+            | "pak4.pk3" | "pak4_english.pk3" | "pak5.pk3" | "pak5_mod.pk3")
+    )
+}
+
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
 
 fn corpus_fingerprint(entries: &PackIndex) -> String {
@@ -293,46 +303,80 @@ impl Assets {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")))
             .collect::<Vec<_>>();
-        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        paths.sort_by_key(|p| (
+            p.file_name().unwrap_or_default().to_ascii_lowercase(),
+            p.file_name().unwrap_or_default().to_owned(),
+        ));
         eprintln!("[lg/startup] pk3_directory done packs={} elapsed_ms={:.3}",paths.len(),mount_start.elapsed().as_secs_f64()*1000.);
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
-        let base_count = paths.len();
+        let (mut required, extra): (Vec<_>, Vec<_>) = paths.into_iter()
+            .partition(|p| is_retail_pack(p));
+        let base_count = required.len();
         let legacy_pack = language.as_ref()
             .map(PackLanguage::legacy_encoding)
             .filter(|&encoding| encoding != LegacyTextEncoding::Windows1252)
             .map(|encoding| (base_count, encoding));
         if let Some(language) = language {
-            paths.push(base.join("loc").join(language.filename()));
+            required.push(base.join("loc").join(language.filename()));
         }
+        let required_count = required.len();
         let mut entries = BTreeMap::new();
         let mut packs = Vec::new();
+        let mut paths = Vec::new();
         let mut content_fingerprint = None;
-        for (index, path) in paths.iter().enumerate() {
+        for (index, path) in required.into_iter().chain(extra).enumerate() {
             if index == base_count {
+                // Optional cosmetics must not invalidate saves, nor may they
+                // override entries belonging to the active language overlay.
                 content_fingerprint = Some(corpus_fingerprint(&entries));
             }
+            let optional = index >= required_count;
             let start=std::time::Instant::now();
             eprintln!("[lg/startup] pk3_open begin file={}",path.display());
-            let file=pk3::Handle::open(path)?;
-            eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
-            let (pack, metadata) = pk3::open_mounted_configured(file, path, reopen, buffered)
-                .with_context(|| format!("Invalid PK3: {}", path.display()))?;
+            let opened = (|| {
+                let file = pk3::Handle::open(&path)?;
+                eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
+                pk3::open_mounted_configured(file, &path, reopen, buffered)
+                    .with_context(|| format!("Invalid PK3: {}", path.display()))
+            })();
+            let (pack, metadata) = match opened {
+                Ok(archive) => archive,
+                Err(error) if optional => {
+                    eprintln!("[lg/pk3] optional skipped file={} error={error:#}", path.display());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
             let p = packs.len();
             let total=pack.len();
             let index_start = std::time::Instant::now();
+            let before = entries.len();
             for (i, entry) in metadata.into_iter().enumerate() {
                 if !entry.name.ends_with(['/', '\\']) {
-                    entries.insert(normalize(&entry.name), (p, i, entry.size, entry.crc));
+                    let name = normalize(&entry.name);
+                    let location = (p, i, entry.size, entry.crc);
+                    if optional {
+                        entries.entry(name).or_insert(location);
+                    } else {
+                        entries.insert(name, location);
+                    }
                 }
                 if (i+1)%1024==0 || i+1==total {
                     eprintln!("[lg/startup] pk3_index progress={}/{} elapsed_ms={:.3}",i+1,total,start.elapsed().as_secs_f64()*1000.);
                 }
             }
             eprintln!("[lg/startup] pk3_index done entries={total} elapsed_ms={:.3}", index_start.elapsed().as_secs_f64()*1000.);
+            if optional {
+                eprintln!("[lg/pk3] optional mounted file={} added={}", path.display(), entries.len() - before);
+            }
             packs.push(pack);
+            paths.push(path);
+        }
+        if packs.is_empty() {
+            bail!("No usable PK3 archives found in {}", base.display());
         }
         eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
         Ok(Self {
@@ -625,6 +669,55 @@ mod tests {
     use super::*;
     use std::{fs::File, io::Write};
     #[test]
+    fn optional_packs_add_only_new_names_and_preserve_the_retail_save_identity() -> Result<()> {
+        fn pack(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+            let mut archive = zip::ZipWriter::new(File::create(path)?);
+            for &(name, bytes) in entries {
+                archive.start_file(name, zip::write::FileOptions::default())?;
+                archive.write_all(bytes)?;
+            }
+            archive.finish()?;
+            Ok(())
+        }
+
+        let scratch = crate::config_input::TestDir::new("optional-packs");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[("shared/item", b"first retail pack")])?;
+        pack(&base.join("pak5_mod.pk3"), &[("Shared/Item", b"last retail pack")])?;
+        let identity = Assets::open(base)?.fingerprint()?;
+        let loc = base.join("loc");
+        fs::create_dir(&loc)?;
+        pack(&loc.join("base_f.pk3"), &[("dialog/local.txt", b"language entry")])?;
+        fs::write(base.join("00-corrupt.pk3"), b"invalid archive")?;
+        pack(&base.join("01-first.pk3"), &[
+            ("SHARED\\ITEM", b"must not replace retail"),
+            ("dialog/LOCAL.txt", b"must not replace language"),
+            ("bonus/new", b"first optional pack"),
+        ])?;
+        pack(&base.join("pak6-extra.PK3"), &[
+            ("shared/item", b"must not replace retail either"),
+            ("BONUS/NEW", b"must not replace the first optional pack"),
+            ("bonus/unique", b"last optional pack"),
+        ])?;
+
+        for (language, count) in [(None, 4), (Some(PackLanguage::French), 5)] {
+            let localized = language.is_some();
+            let mut assets = Assets::open_configured(base, false, false, language)?;
+            assert_eq!(assets.pack_count(), count);
+            assert_eq!(assets.fingerprint()?, identity);
+            assert_eq!(assets.read("SHARED/item")?, b"last retail pack");
+            assert_eq!(assets.read("bonus/new")?, b"first optional pack");
+            let mut stream = Vec::new();
+            assets.open_stream("bonus/unique")?.read_to_end(&mut stream)?;
+            assert_eq!(stream, b"last optional pack");
+            if localized {
+                assert_eq!(assets.read("dialog/local.txt")?, b"language entry");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires user-supplied PK3s; set LG_PK3_TEST_DATA"]
     fn real_pk3_metadata_identity_and_phase_timings() -> Result<()> {
         use sha2::{Digest, Sha256};
@@ -632,7 +725,7 @@ mod tests {
         let base = PathBuf::from(std::env::var("LG_PK3_TEST_DATA")?);
         let mut paths = fs::read_dir(&base)?.map(|e| e.map(|e| e.path()))
             .collect::<io::Result<Vec<_>>>()?;
-        paths.retain(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")));
+        paths.retain(|p| is_retail_pack(p));
         paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
         assert!(!paths.is_empty());
         let mut reference_identity = String::new();
@@ -695,7 +788,10 @@ mod tests {
             assert_eq!(old_entries.iter().map(|(n, &(p, i))| (n, p, i)).collect::<Vec<_>>(),
                 new_entries.iter().map(|(n, &(p, i, _, _))| (n, p, i)).collect::<Vec<_>>());
             let mut assets = Assets::open(&base)?;
-            assert_eq!(assets.entries, new_entries);
+            assert_eq!(
+                assets.entries.iter().filter(|(_, location)| location.0 < paths.len()).collect::<Vec<_>>(),
+                new_entries.iter().collect::<Vec<_>>(),
+            );
             let start = Instant::now();
             assert_eq!(assets.fingerprint()?, expected);
             let identity_ms = start.elapsed().as_secs_f64() * 1000.;
