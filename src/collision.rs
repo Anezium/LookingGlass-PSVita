@@ -31,17 +31,37 @@ pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 32.);
 const PLAYER_MASK: i32 = 0x0201_0001;
 // Solid plus monster-clip: what a walking actor collides with in the static world.
 const ACTOR_MASK: i32 = 0x0202_0001;
+// Solid and body, neither clip: an actor's sight and shots. Retail's only verified actor
+// trace mask, the melee sweep `0x0618_0001`, holds neither clip bit (assumed to extend to
+// `MASK_OPAQUE` and `MASK_SHOT`, which were not read in the binary).
+const ACTOR_SHOT_MASK: i32 = 0x0200_0001;
 /// The contents a static query collides with. The map world holds the player's hulls and,
 /// beside them, the monster-only clips; an actor query skips the player-only clips and adds
 /// the monster clips. Every entry point is a player query unless it says otherwise. The
 /// actor ground-walk family (`combat::walk_body_with_navigation`) names `Actor`, and every
 /// unnamed query inside `with_actor_queries` (the NPC cast update, the grounds2 guards) uses it.
+/// `Shot` is an actor's sight and shots: the player-only clips skipped and the monster-only
+/// clips not added, so an actor sees and fires across both kinds of fence. Inside the actor
+/// scope `npc_sight`, `sight_sweep`, `sight_blocked`, `shot_sweep` and `shot_sweep_except`
+/// use it; outside it they are the scope's own mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueryMask { Player, Actor }
+pub(crate) enum QueryMask { Player, Actor, Shot }
 impl QueryMask {
     fn contents(self) -> i32 {
-        match self { Self::Player => PLAYER_MASK, Self::Actor => ACTOR_MASK }
+        match self { Self::Player => PLAYER_MASK, Self::Actor => ACTOR_MASK, Self::Shot => ACTOR_SHOT_MASK }
     }
+}
+/// EC-03 (V12 plan Wave 2b): whether actors query the map world under their own masks. On,
+/// the NPC cast and the level-owned enemies run inside `with_actor_queries` and the ground
+/// walk names the actor mask. Off, only the grounds2 guards take the actor scope, and the
+/// walk uses the scope's mask, as before EC-03. The Vita reads `actor_query_masks` from its
+/// runtime config, default off until the Wave 2b console gate passes. Host builds turn it on
+/// unless `LOOKING_GLASS_ACTOR_QUERY_MASKS=0`.
+pub(crate) fn actor_query_masks_configured() -> bool {
+    #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+    { crate::render::vita_renderer::config().actor_query_masks }
+    #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+    { std::env::var_os("LOOKING_GLASS_ACTOR_QUERY_MASKS").is_none_or(|v| v != "0") }
 }
 /// The ground rule NPC walkers use in a world (V12 master plan, Wave 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1232,6 +1252,14 @@ impl NoiseAreas {
     }
 }
 
+/// Guard of `World::cast_queries`: restores the mask it replaced, if EC-03 is on.
+pub(crate) struct CastQueries<'a>(Option<(&'a World, QueryMask)>);
+impl Drop for CastQueries<'_> {
+    fn drop(&mut self) {
+        if let Some((world, mask)) = self.0 { world.query_mask.set(mask); }
+    }
+}
+
 #[derive(Debug)]
 pub struct World {
     noise_areas: NoiseAreas,
@@ -1249,6 +1277,9 @@ pub struct World {
     dynamic_bounds: Option<Bounds>,
     dynamic_buckets: std::sync::Arc<Vec<DynamicBucket>>,
     flight_hint: std::cell::RefCell<Option<sah::BlockHint>>,
+    /// The witness of actor-mask flight queries. Kept apart so a player-clip witness never
+    /// answers an actor, and rejected when the actor filter skips its hull.
+    actor_flight_hint: std::cell::RefCell<Option<sah::BlockHint>>,
     flight_counts: std::cell::Cell<[u32;4]>,
     /// Host-only class split of the flight clearance work (`LOOKING_GLASS_FLIGHT_SPLIT`).
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1258,6 +1289,8 @@ pub struct World {
     model_surfaces: ModelSurfaces,
     /// The ground rule for NPC walkers in this world (`combat::walk_body`).
     npc_ground: NpcGround,
+    /// EC-03 switch, read once per world (`actor_query_masks_configured`).
+    actor_masks: bool,
     #[cfg(test)]
     pub(crate) legacy_dynamic_sweeps: bool,
     #[cfg(test)]
@@ -1639,7 +1672,7 @@ impl StaticGeometry {
     }
     /// The `hulls` filter for this mask: empty keeps every hull.
     fn skip_for(&self, mask: QueryMask) -> &[u64] {
-        match mask { QueryMask::Player => &[], QueryMask::Actor => &self.actor_skip }
+        match mask { QueryMask::Player => &[], QueryMask::Actor | QueryMask::Shot => &self.actor_skip }
     }
     /// Clip the monster-only clips into `result` for an actor query.
     fn clip_actor_clips(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask, result: &mut Trace) {
@@ -1867,14 +1900,14 @@ impl World {
     pub fn sight_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         let trace = self.sight_sweep_memo(start, end, half);
         #[cfg(test)]
-        sight_log::record(Self::query_key(start, end, half, self.query_mask.get()), trace, || self.sweep(start, end, half));
+        sight_log::record(Self::query_key(start, end, half, self.shot_mask()), trace, || self.shot_sweep(start, end, half));
         trace
     }
     fn sight_sweep_memo(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         if !self.sight_memo.borrow().active {
-            return self.sweep(start, end, half);
+            return self.shot_sweep(start, end, half);
         }
-        let key = Self::query_key(start, end, half, self.query_mask.get());
+        let key = Self::query_key(start, end, half, self.shot_mask());
         {
             #[cfg_attr(not(test), allow(unused_mut))]
             let mut memo = self.sight_memo.borrow_mut();
@@ -1888,7 +1921,7 @@ impl World {
             }
         }
         crate::sim_maps::count("sight_reuse_misses", 1);
-        let trace = self.sweep(start, end, half);
+        let trace = self.shot_sweep(start, end, half);
         let mut memo = self.sight_memo.borrow_mut();
         #[cfg(test)]
         { memo.misses += 1; }
@@ -1950,16 +1983,16 @@ impl World {
     pub(crate) fn npc_sight(&self, start: Vec3, end: Vec3) -> Trace {
         let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
         if !crate::sim_maps::npc_sight_cache() {
-            return self.sweep(start, end, Vec3::splat(0.5));
+            return self.shot_sweep(start, end, Vec3::splat(0.5));
         }
-        let key = Self::query_key(start, end, Vec3::splat(0.5), self.query_mask.get());
+        let key = Self::query_key(start, end, Vec3::splat(0.5), self.shot_mask());
         if let Some(trace) = self.npc_sight_cache.borrow().get(&key).copied() {
             crate::phase_census::query_key(self,start,end,Vec3::splat(0.5),1,None);
             crate::sim_maps::count("npc_sight_cache_hits", 1);
             return trace;
         }
         crate::sim_maps::count("npc_sight_cache_misses", 1);
-        let trace = self.sweep(start, end, Vec3::splat(0.5));
+        let trace = self.shot_sweep(start, end, Vec3::splat(0.5));
         let mut cache = self.npc_sight_cache.borrow_mut();
         if cache.len() < 256 { cache.insert(key, trace); }
         trace
@@ -1997,6 +2030,7 @@ impl World {
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
@@ -2017,6 +2051,7 @@ impl World {
             patch_count: 0,
             static_geometry,
             npc_ground: NpcGround::Legacy,
+            actor_masks: true,
             static_source: None,
             min,
             max,
@@ -2067,6 +2102,43 @@ impl World {
         }
         let _restore = Restore(self, self.query_mask.replace(QueryMask::Actor));
         run()
+    }
+    /// The actor scope of the NPC cast and the level-owned enemies: `with_actor_queries`
+    /// when EC-03 is on, the caller's mask otherwise. The grounds2 guards take
+    /// `with_actor_queries` directly, as they did before EC-03.
+    pub(crate) fn with_cast_queries<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _scope = self.cast_queries();
+        run()
+    }
+    /// `with_cast_queries` as a guard, for an owner loop with early returns. The previous
+    /// mask comes back when it drops.
+    pub(crate) fn cast_queries(&self) -> CastQueries<'_> {
+        CastQueries(self.actor_masks.then(|| (self, self.query_mask.replace(QueryMask::Actor))))
+    }
+    /// The mask of an actor's sight and shots: `Shot` inside the actor scope when EC-03 is
+    /// on, the scope's mask otherwise (the grounds2 guards keep the actor mask with it off).
+    fn shot_mask(&self) -> QueryMask {
+        match self.query_mask.get() {
+            QueryMask::Actor if self.actor_masks => QueryMask::Shot,
+            mask => mask,
+        }
+    }
+    /// The mask the ground walk names: the actor mask with EC-03 on, the scope's mask off.
+    fn walk_mask(&self) -> QueryMask {
+        if self.actor_masks { QueryMask::Actor } else { self.query_mask.get() }
+    }
+    #[cfg(test)]
+    pub(crate) fn actor_query_masks(&self) -> bool { self.actor_masks }
+    #[cfg(test)]
+    pub(crate) fn set_actor_query_masks(&mut self, on: bool) { self.actor_masks = on; }
+    /// `sweep` for an actor's sight line or projectile: the player-only and monster-only
+    /// clips both let it through inside the actor scope. Identical to `sweep` outside it.
+    pub(crate) fn shot_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.sweep_mask_with_navigation(start, end, half, None, self.shot_mask())
+    }
+    /// `sweep_except` for an actor's damage line, under the same mask as `shot_sweep`.
+    pub(crate) fn shot_sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
+        self.sweep_except_with_navigation(start, end, half, ignore, None, self.shot_mask())
     }
     #[cfg(test)]
     pub(crate) fn query_mask(&self) -> QueryMask { self.query_mask.get() }
@@ -2332,6 +2404,7 @@ impl World {
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
@@ -2349,6 +2422,7 @@ impl World {
             dynamic_liquids: Vec::new(),
             static_geometry,
             npc_ground: NpcGround::configured(),
+            actor_masks: actor_query_masks_configured(),
             static_source: Some(StaticSource { mask, accelerate, released: false }),
             brush_count,
             patch_count,
@@ -2394,7 +2468,7 @@ impl World {
     pub(crate) fn actor_sweep_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
     ) -> Trace {
-        self.sweep_mask_with_navigation(start, end, half, nav, QueryMask::Actor)
+        self.sweep_mask_with_navigation(start, end, half, nav, self.walk_mask())
     }
     fn sweep_mask_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
@@ -2424,13 +2498,13 @@ impl World {
     pub(crate) fn actor_sweep_blocked_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
     ) -> bool {
-        self.sweep_blocked_with(start, end, half, false, nav, QueryMask::Actor)
+        self.sweep_blocked_with(start, end, half, false, nav, self.walk_mask())
     }
     /// The same predicate for a call site that reads only this boolean, selectable on
     /// its own switch. Used by the Snark sight arm, so that arm does not widen any
     /// other caller's path.
     pub(crate) fn sight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
-        self.sweep_blocked_with(start, end, half, true, None, self.query_mask.get())
+        self.sweep_blocked_with(start, end, half, true, None, self.shot_mask())
     }
     fn sweep_blocked_with(
         &self, start: Vec3, end: Vec3, half: Vec3, force: bool,
@@ -2483,7 +2557,8 @@ impl World {
         // The flight grid and the witness hint are built over the player's hulls. An actor
         // query sees a subset of those (player-only clips skipped) plus the monster-only
         // clips, so a grid proof still clears the shared hulls and only the monster clips are
-        // left to test. The hint may name a skipped hull, so a miss takes the masked sweep.
+        // left to test. A miss re-tests the actor witness, which is rejected when the actor
+        // filter skips its hull, then traverses with that filter, then adds the monster clips.
         let mask = self.query_mask.get();
         // Host-only class split: each lap reads one clock; the shipped path has no timer.
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -2503,12 +2578,17 @@ impl World {
         if free { FLIGHT_GRID_PROOFS.with(|n| n.set(n.get() + 1)); }
         lap!(0);
         let (blocked,hit)=if mask != QueryMask::Player {
-            let blocked = if free {
-                self.static_geometry.actor_clips_blocked(start, end, half, &q, mask)
+            let g = &self.static_geometry;
+            if free {
+                (g.actor_clips_blocked(start, end, half, &q, mask), false)
             } else {
-                self.static_geometry.blocked_mask(start, end, half, &q, mask)
-            };
-            (blocked, false)
+                let skip = g.skip_for(mask);
+                let (blocked, hit) = g.sah.as_ref().and_then(|sah|
+                    sah.blocked_hinted_skip(g,start,end,half,&q,&mut self.actor_flight_hint.borrow_mut(),skip))
+                    .map(|(blocked, hit)| (blocked || g.actor_clips_blocked(start, end, half, &q, mask), hit))
+                    .unwrap_or_else(|| (g.blocked_mask(start, end, half, &q, mask), false));
+                (blocked, hit)
+            }
         } else if free {(false,false)} else {
             self.static_geometry.sah.as_ref().and_then(|sah|
                 sah.blocked_hinted(&self.static_geometry,start,end,half,&q,&mut self.flight_hint.borrow_mut()))
@@ -3179,6 +3259,7 @@ impl World {
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
@@ -3199,6 +3280,7 @@ impl World {
             patch_count: 0,
             static_geometry: std::sync::Arc::new(StaticGeometry::new(hulls, tree)),
             npc_ground: NpcGround::Legacy,
+            actor_masks: true,
             static_source: None,
             min: Vec3::splat(-10000.),
             max: Vec3::splat(10000.),

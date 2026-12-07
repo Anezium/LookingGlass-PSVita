@@ -967,6 +967,9 @@ impl School2 {
             self.gnome_yaw += turn.clamp(-dt * 2.8, dt * 2.8);
         }
         self.age += dt;
+        // The same actor scope as the NPC cast (EC-03), for the Boojums and guards only:
+        // the pickup line below is Alice's query.
+        let actor_queries = world.cast_queries();
         // Death presentation continues while dialogue suspends live combat.
         // Otherwise the last rescued guard freezes upright across the exchange.
         for g in &mut self.guards {
@@ -1026,6 +1029,7 @@ impl School2 {
                     .extend(f.sounds.into_iter().map(|s| (s, g.target(0).center)));
             }
         }
+        drop(actor_queries);
         let before = self.quest.stage;
         if let Some(event) = self.quest.tick(
             dt,

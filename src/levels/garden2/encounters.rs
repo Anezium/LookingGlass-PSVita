@@ -153,6 +153,8 @@ impl Garden {
         if self.scripted() || c.dt <= 0. {
             return f;
         }
+        // The same actor scope as the NPC cast (EC-03).
+        let _actor_queries = c.world.cast_queries();
         if let Some(t) = &mut self.saved.under_ambush {
             *t = (*t + c.dt).min(8.);
             if let Some(a) = self.saved.ants.iter_mut().find(|a| a.id == 139) {

@@ -393,7 +393,7 @@ impl Snark {
                 end,
                 radius,
             );
-            let wall = world.sweep(s.position, end, Vec3::splat(radius));
+            let wall = world.shot_sweep(s.position, end, Vec3::splat(radius));
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             if let Some((id, _)) = hit {
@@ -469,7 +469,7 @@ impl Snark {
             let trace = {
                 span!("snark_los_ns");
                 tally!("snark_los_sweeps", 1);
-                world.sweep(body.center, aim, Vec3::splat(0.5))
+                world.shot_sweep(body.center, aim, Vec3::splat(0.5))
             };
             !notarget && distance < 1000. && !trace.start_solid && trace.fraction >= 1.
         };
@@ -587,7 +587,7 @@ impl Snark {
                             self.mouth(data, 8. * data.frame(self.kind.model(), self.clip()));
                         let direction = (aim - position).normalize_or_zero();
                         // A long animated jaw must not place its projectile through a wall.
-                        let muzzle = world.sweep(
+                        let muzzle = world.shot_sweep(
                             body.center,
                             position,
                             Vec3::splat(if self.kind == Kind::Fire { 4. } else { 16. }),
@@ -620,7 +620,7 @@ impl Snark {
                     && (0.2..duration.min(0.85)).contains(&self.time)
                 {
                     let mouth = self.mouth(data, self.time);
-                    let trace = world.sweep(mouth, aim, Vec3::splat(2.));
+                    let trace = world.shot_sweep(mouth, aim, Vec3::splat(2.));
                     if !trace.start_solid && trace.fraction >= 1. {
                         self.tongue = Some(aim);
                         out.strike(

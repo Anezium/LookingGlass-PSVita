@@ -253,7 +253,7 @@ pub fn contact_box(ctx: &Context<'_>, start: Vec3, end: Vec3, half: Vec3) -> Opt
         .iter()
         .filter_map(|t| segment_box(start, end, t.center, t.half + half).map(|f| (t.id, f)))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let wall = ctx.world.sweep_except(start, end, half, Some(candidate.0));
+    let wall = ctx.world.shot_sweep_except(start, end, half, Some(candidate.0));
     (!wall.start_solid && candidate.1 < wall.fraction).then_some(candidate)
 }
 /// Radius contact is independent of the direct hit. The inner region uses the
@@ -276,7 +276,7 @@ pub(crate) fn splash(
         if distance >= radius { continue; }
         let inner = if body.id == crate::dice::ALICE { 0.25 } else { 0.5 };
         if distance >= radius * inner {
-            let wall = ctx.world.sweep_except(origin, body.center, Vec3::ZERO, Some(body.id));
+            let wall = ctx.world.shot_sweep_except(origin, body.center, Vec3::ZERO, Some(body.id));
             if wall.start_solid || wall.fraction < 1. { continue; }
         }
         let falloff = 1. - distance / radius;
@@ -835,7 +835,7 @@ impl Guard {
         // Distant actors should not trace across the entire level at 120 Hz.
         let visible = aware && {
             let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
-            let sight = world.sweep(self.target(0).center, eye, Vec3::splat(0.5));
+            let sight = world.shot_sweep(self.target(0).center, eye, Vec3::splat(0.5));
             !sight.start_solid && sight.fraction >= 1.
         };
         let aware = aware && visible;
@@ -949,7 +949,7 @@ impl Bolt {
                 .push("sound/character/cardguard/diamond/prj_hit_flesh1.wav");
             return false;
         }
-        let t = world.sweep(self.position, next, Vec3::splat(8.));
+        let t = world.shot_sweep(self.position, next, Vec3::splat(8.));
         self.position = self.position.lerp(next, t.fraction);
         self.age += dt;
         !t.start_solid && t.fraction >= 1. && self.age < 5.

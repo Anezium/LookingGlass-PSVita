@@ -496,7 +496,7 @@ impl Piece {
                         // Source beam lifetime/range/damage. Clip the visual to the same sweep used for contact.
                         let from = self.feet + Vec3::Z * 72. * self.scale;
                         let end = eye;
-                        let wall = world.sweep(from, end, Vec3::splat(1.));
+                        let wall = world.shot_sweep(from, end, Vec3::splat(1.));
                         if visible && facing && !wall.start_solid {
                             for body in candidates.iter_mut().filter(|t| t.id == crate::dice::ALICE) {
                                 body.center = player_eye - Vec3::Z * 20.;
@@ -529,7 +529,7 @@ impl Piece {
                         && distance < reach + 12.
                         && delta.z.abs() < 72. * self.scale
                         && {
-                            let clear = world.sweep_except(center, eye, Vec3::ZERO, Some(target.id));
+                            let clear = world.shot_sweep_except(center, eye, Vec3::ZERO, Some(target.id));
                             !clear.start_solid && clear.fraction >= 1.
                         }) {
                         out.strike(

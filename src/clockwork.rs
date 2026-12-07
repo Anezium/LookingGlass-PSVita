@@ -280,7 +280,7 @@ impl Automaton {
                 end,
                 8.,
             );
-            let wall = world.sweep(f.position, end, Vec3::splat(8.));
+            let wall = world.shot_sweep(f.position, end, Vec3::splat(8.));
             f.position = f.position.lerp(end, hit.map_or(wall.fraction, |(_, t)| t));
             f.age += STEP;
             if let Some((id, _)) = hit {
@@ -336,7 +336,7 @@ impl Automaton {
                 half + vec3(0., 16., 8.) * self.scale,
             ).is_some()
                 && {
-                    let t = world.sweep_except(origin, victim.center, Vec3::ZERO, Some(victim.id));
+                    let t = world.shot_sweep_except(origin, victim.center, Vec3::ZERO, Some(victim.id));
                     !t.start_solid && t.fraction >= 1.
                 };
             if clear {
@@ -387,7 +387,7 @@ impl Automaton {
         let delta = eye - body.center;
         let distance = delta.truncate().length();
         let visible = !notarget && delta.length() < 1000. && {
-            let t = world.sweep(body.center, eye, Vec3::splat(0.5));
+            let t = world.shot_sweep(body.center, eye, Vec3::splat(0.5));
             !t.start_solid && t.fraction >= 1.
         };
         if visible {
@@ -456,7 +456,7 @@ impl Automaton {
                             .tag(data, tag, frame * data.frame(MODEL, self.clip()))
                             .translation;
                         let direction = (eye - Vec3::Z * 10. - from).normalize_or_zero();
-                        let clear = world.sweep(body.center, from, Vec3::splat(8.));
+                        let clear = world.shot_sweep(body.center, from, Vec3::splat(8.));
                         if visible
                             && facing
                             && self.fists.len() < 8

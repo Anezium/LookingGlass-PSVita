@@ -240,7 +240,7 @@ impl Magma {
                 end,
                 4.,
             );
-            let wall = world.sweep(s.position, end, Vec3::splat(4.));
+            let wall = world.shot_sweep(s.position, end, Vec3::splat(4.));
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += DT;
             if let Some((id, _)) = hit {
@@ -339,7 +339,7 @@ impl Magma {
         );
         let delta = aim - b.center;
         let distance = delta.length();
-        let trace = world.sweep(b.center, aim, Vec3::splat(0.5));
+        let trace = world.shot_sweep(b.center, aim, Vec3::splat(0.5));
         let visible = !notarget && distance < 800. && !trace.start_solid && trace.fraction >= 1.;
         if visible && matches!(self.phase, Phase::Idle | Phase::Walk | Phase::Alert) {
             let angle = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
@@ -444,7 +444,7 @@ impl Magma {
                             .iter()
                             .filter(|t| {
                                 t.center.distance(b.center) < range * self.scale && {
-                                    let tr = world.sweep(b.center, t.center, Vec3::splat(0.5));
+                                    let tr = world.shot_sweep(b.center, t.center, Vec3::splat(0.5));
                                     !tr.start_solid && tr.fraction >= 1.
                                 }
                             })
@@ -504,7 +504,7 @@ impl Magma {
                             * data.tag(self.clip(), frame, "tag_mouth").translation
                             * self.scale;
                     let direction = (aim - position).normalize_or_zero();
-                    let muzzle = world.sweep(b.center, position, Vec3::splat(4.));
+                    let muzzle = world.shot_sweep(b.center, position, Vec3::splat(4.));
                     if !notarget
                         && direction.length_squared() > 0.5
                         && !muzzle.start_solid

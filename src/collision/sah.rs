@@ -326,6 +326,13 @@ impl Hierarchy {
     /// never a cached answer: every spatial ancestor predicate and the clipping run again.
     pub(super) fn blocked_hinted(&self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3,
         q: &SweepBounds, hint: &mut Option<BlockHint>) -> Option<(bool,bool)> {
+        self.blocked_hinted_skip(g, a, b, h, q, hint, &[])
+    }
+    /// `blocked_hinted` over the hulls `skip` keeps. A witness on a skipped hull is not
+    /// re-tested, and the traversal never stores one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blocked_hinted_skip(&self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3,
+        q: &SweepBounds, hint: &mut Option<BlockHint>, skip: &[u64]) -> Option<(bool,bool)> {
         if !self.finite || !a.is_finite() || !b.is_finite() || !h.is_finite() || h.cmplt(Vec3::ZERO).any()
             || !(b-a).is_finite() || !q.inverse.is_finite() || !q.padding.is_finite()
             || !q.bounds.min.is_finite() || !q.bounds.max.is_finite() { return None; }
@@ -337,7 +344,7 @@ impl Hierarchy {
         if let Some(witness)=hint.as_ref() {
             let original=self.order[witness.rank as usize];
             let hull=&g.hulls[original.hull as usize];
-            if q.overlaps(witness.leaf) && q.overlaps(hull.bounds) {
+            if !skipped(skip, original.hull) && q.overlaps(witness.leaf) && q.overlaps(hull.bounds) {
                 let mut t=Trace::default();
                 clip_hull_counted(hull,a,b,h,&mut t,&mut counts);
                 if t.start_solid || t.fraction<1. {
@@ -348,22 +355,23 @@ impl Hierarchy {
         // Short lattice edges are usually clear. The witness above is exact when it hits,
         // so a miss traverses directly.
         if (b-a).length_squared()<=160.*160. {
-            return Some((self.blocked_any(0,g,a,b,h,q,&mut counts,&[]),false));
+            return Some((self.blocked_any(0,g,a,b,h,q,&mut counts,skip),false));
         }
-        let blocked=self.find_blocker(0,g,a,b,h,q,&mut counts,hint);
+        let blocked=self.find_blocker(0,g,a,b,h,q,&mut counts,hint,skip);
         Some((blocked,false))
     }
+    #[allow(clippy::too_many_arguments)]
     fn find_blocker(&self,id:u32,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,
-        counts:&mut Counts, hint:&mut Option<BlockHint>) -> bool {
+        counts:&mut Counts, hint:&mut Option<BlockHint>, skip:&[u64]) -> bool {
         let n=&self.nodes[id as usize];
         if !q.overlaps(n.bounds) { return false; }
         if n.second&LEAF==0 {
-            return self.find_blocker(n.first,g,a,b,h,q,counts,hint)
-                || self.find_blocker(n.second,g,a,b,h,q,counts,hint);
+            return self.find_blocker(n.first,g,a,b,h,q,counts,hint,skip)
+                || self.find_blocker(n.second,g,a,b,h,q,counts,hint,skip);
         }
         for &rank in &self.indices[n.first as usize..n.first as usize+(n.second&!LEAF) as usize] {
             let original=self.order[rank as usize]; let hull=&g.hulls[original.hull as usize];
-            if !q.overlaps(hull.bounds) { continue; }
+            if skipped(skip, original.hull) || !q.overlaps(hull.bounds) { continue; }
             let mut t=Trace::default();clip_hull_counted(hull,a,b,h,&mut t,counts);
             if t.start_solid || t.fraction<1. {
                 let witness=hint.get_or_insert_with(BlockHint::default);

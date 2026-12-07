@@ -545,6 +545,9 @@ impl Funhouse {
         while self.saved.step + 1e-7 >= STEP {
             self.saved.step = (self.saved.step - STEP).max(0.);
             let eye = c.player.eye();
+            // The same actor scope as the NPC cast (EC-03), for the Tweedles only: the
+            // essence pickup below is Alice's query.
+            let actor_queries = c.world.cast_queries();
             for i in 0..2 {
                 let count = self
                     .saved
@@ -565,6 +568,7 @@ impl Funhouse {
             for b in &mut self.saved.minis {
                 b.step(&self.data, c.world, eye, c.notarget, usize::MAX, &mut out);
             }
+            drop(actor_queries);
             self.saved.minis.retain(|b| b.health > 0. || b.time < 10.);
             if self.saved.essence_wait > 0. {
                 self.saved.essence_wait = (self.saved.essence_wait - STEP).max(0.);

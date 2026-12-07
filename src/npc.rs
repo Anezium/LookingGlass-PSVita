@@ -4098,12 +4098,12 @@ impl NpcSim {
         if dt <= 0. { _profile.cancel(); }
         let _detail = profile::frame(dt);
         let _sweep_memo = world.sweep_memo_scope();
-        // The cast's static queries all use the actor mask, on every map: gravity, footing,
-        // walk, sight and shots then agree on one set of clips, so a walk that crosses a
-        // player-only clip never leaves the body inside a brush the rest of its queries treat
-        // as solid (EC-03). grounds2's Battle Royale also places enemies above a player-only
-        // ceiling. Alice, the camera and audio query outside this scope.
-        world.with_actor_queries(|| world.with_npc_queries(|| self.update_cast(dt, world, eye)))
+        // With EC-03 on, the cast's static queries skip the player-only clips on every map:
+        // gravity, footing and walk add the monster-only clips, sight and shots do not
+        // (`World::shot_sweep`). A walk that crosses a player-only clip then never leaves the
+        // body inside a brush the rest of its queries treat as solid. Alice, the camera and
+        // audio query outside this scope.
+        world.with_cast_queries(|| world.with_npc_queries(|| self.update_cast(dt, world, eye)))
     }
     fn dispatch_pain_noise(&mut self, world: &World) {
         if self.pending_noise.is_empty() { return; }

@@ -51,6 +51,8 @@ impl Keep {
         if self.scripted() || c.dt <= 0. {
             return out;
         }
+        // The same actor scope as the NPC cast (EC-03).
+        let _actor_queries = c.world.cast_queries();
         for a in &mut self.saved.spawned {
             a.electric = (a.electric - c.dt).max(0.);
             let mut f = crate::combat::Feedback::default();

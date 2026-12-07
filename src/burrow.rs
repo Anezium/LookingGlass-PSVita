@@ -384,7 +384,7 @@ impl Insect {
                 .aim(world, from, eye, self.notarget, !self.loops());
         let delta = aim - from;
         let distance = delta.truncate().length();
-        let sight = world.sweep(from, aim, Vec3::splat(0.5));
+        let sight = world.shot_sweep(from, aim, Vec3::splat(0.5));
         let visible =
             !notarget && delta.length() < 1000. && !sight.start_solid && sight.fraction >= 1.;
         if visible {
@@ -601,7 +601,7 @@ impl Insect {
                 let body = self.target(0);
                 let desired = target.center + self.offset;
                 let trace = world.sweep(body.center, desired, body.half);
-                let sight = world.sweep(desired, target.center, Vec3::splat(0.5));
+                let sight = world.shot_sweep(desired, target.center, Vec3::splat(0.5));
                 // Losing the host, crossing a wall or a teleport releases instead of dragging either body.
                 if desired.distance(body.center) > 96.
                     || trace.start_solid

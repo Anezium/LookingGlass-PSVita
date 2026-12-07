@@ -822,10 +822,10 @@ impl Creature {
                             * data.tag(self.clip(), self.time, "tag_beam").translation
                             * self.scale;
                     let direction = (aim - from).normalize_or_zero();
-                    let muzzle = world.sweep(b.center, from, Vec3::splat(0.5));
+                    let muzzle = world.shot_sweep(b.center, from, Vec3::splat(0.5));
                     if !muzzle.start_solid && muzzle.fraction >= 1. {
                         let end = from + direction * 1000.;
-                        let ray = world.sweep(from, end, Vec3::splat(0.5));
+                        let ray = world.shot_sweep(from, end, Vec3::splat(0.5));
                         self.beam = Some(from.lerp(end, ray.fraction));
                         if self.cues == 0 {
                             self.cues = 1;

@@ -348,6 +348,63 @@ fn retry_collision_reuses_only_static_data() {
         eprintln!("RETRY_COLLISION_FIELDS map={name} sweep_fields_exact=192");
     }
 }
+/// Wave 2b review M2 / Wave 3 review A4: the 20-retry collision soak on the host. Twenty
+/// consecutive retries of one map hand the same static geometry on each time (so its SAH is
+/// never rebuilt), leave no other owner of it behind, and answer a fixed sweep set under
+/// the player, actor and sight masks with the bits of a cold build. The map world is dirtied
+/// before each handover the way a played attempt dirties it: actor-scope sweeps, sight, flight,
+/// published colliders and caches.
+#[test]
+fn retry_collision_soak_twenty_retries() {
+    let _reset = SwitchReset;
+    let Some(mut assets) = shipped_assets() else { return; };
+    crate::collision::set_sah_enabled_for_test(Some(true));
+    crate::collision::set_geometry_share_for_test(Some(false));
+    let masked = |world: &World| -> Vec<[u32; 6]> {
+        let span = world.max - world.min;
+        let at = |i: u32| world.min + span * Vec3::new(
+            (i * 41 % 101) as f32 / 101., (i * 59 % 103) as f32 / 103., (i * 67 % 107) as f32 / 107.);
+        let mut out = probe(world);
+        world.with_actor_queries(|| for i in 0..64 {
+            let (a, b) = (at(i), at(i + 1));
+            out.push(bits(world.sweep(a, b, vec3(24., 24., 40.))));
+            out.push(bits(world.shot_sweep(a, b, Vec3::splat(0.5))));
+            out.push(bits(world.npc_sight(a, b)));
+            out.push([u32::from(world.flight_blocked(a, b, Vec3::splat(16.))), 0, 0, 0, 0, 0]);
+        });
+        out
+    };
+    for name in ["hedge3", "wchess2", "skool2", "grounds2"] {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp")).unwrap()).unwrap();
+        let fresh = World::from_bsp(&map).unwrap();
+        let expected = masked(&fresh);
+        let mut live = World::from_bsp(&map).unwrap();
+        let geometry = std::sync::Arc::downgrade(&live.static_geometry);
+        for retry in 1..=20 {
+            // A played attempt: the cast's queries, then the publications of a frame.
+            assert_eq!(masked(&live), expected, "{name} retry {retry}: answers before the handover");
+            let obstacle = Collider::box_bounds(Vec3::splat(-8.), Vec3::splat(8.));
+            live.set_dynamic(vec![obstacle.clone()]);
+            live.set_settled_supports(vec![obstacle.clone()]);
+            live.set_weapon_obstacles(vec![crate::combat::Target { id: 7, center: Vec3::ZERO, half: Vec3::ONE }]);
+            live.query_cache_active.set(true);
+            let reuse = live.take_retry_collision().expect("map player collision");
+            drop(live);
+            live = World::from_bsp_retry(&map, Some(reuse)).unwrap();
+            let shared = geometry.upgrade().expect("the first build's geometry survives every retry");
+            assert!(std::sync::Arc::ptr_eq(&shared, &live.static_geometry), "{name} retry {retry}");
+            // The retry world is the only owner (plus the handle just taken).
+            assert_eq!(std::sync::Arc::strong_count(&shared), 2, "{name} retry {retry}");
+            drop(shared);
+            assert_eq!(live.query_mask(), crate::collision::QueryMask::Player);
+            assert!(live.dynamic.is_empty() && live.settled_supports.is_empty() && live.weapon_obstacles.is_empty());
+            assert!(live.query_cache.borrow().is_empty() && !live.query_cache_active.get());
+            assert!(live.actor_flight_hint.borrow().is_none() && live.flight_hint.borrow().is_none());
+        }
+        assert_eq!(masked(&live), expected, "{name}: answers after 20 retries");
+        println!("RETRY_SOAK map={name} retries=20 shared_geometry=20/20 sole_owner=20/20 answers_exact={}", expected.len());
+    }
+}
 #[test]
 fn transition_releases_pool_static_worlds_and_rollback_restores_them_bit_identical() {
     let _reset = SwitchReset;

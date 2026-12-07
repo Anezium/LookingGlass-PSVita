@@ -387,7 +387,7 @@ impl Ant {
                     return false;
                 }
             }
-            let wall = world.sweep(b.at, end, Vec3::splat(if b.grenade { 8. } else { 1. }));
+            let wall = world.shot_sweep(b.at, end, Vec3::splat(if b.grenade { 8. } else { 1. }));
             if b.grenade && (hit.is_some() || b.age >= 2.) {
                 if self.blasts.len() < 32 {
                     self.blasts.push(Blast { at: b.at, time: 0. });

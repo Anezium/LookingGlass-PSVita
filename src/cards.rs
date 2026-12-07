@@ -470,7 +470,7 @@ impl Guard {
                 end,
                 4.,
             );
-            let wall = world.sweep(s.position, end, Vec3::splat(4.));
+            let wall = world.shot_sweep(s.position, end, Vec3::splat(4.));
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             let impact = hit.is_some() || wall.start_solid || wall.fraction < 1. || s.age >= 5.;
@@ -489,7 +489,7 @@ impl Guard {
                     }
                     let delta = t.center - s.position;
                     let falloff = (1. - delta.length() / 110.).max(0.);
-                    let trace = world.sweep(s.position, t.center, Vec3::splat(0.5));
+                    let trace = world.shot_sweep(s.position, t.center, Vec3::splat(0.5));
                     if falloff > 0. && !trace.start_solid && trace.fraction >= 1. {
                         out.strike(
                             t.id,

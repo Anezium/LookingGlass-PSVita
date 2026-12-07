@@ -367,7 +367,7 @@ fn eligible(t: &Target) -> bool {
     crate::weapons::enemy_candidate(t)
 }
 fn visible(world: &World, a: Vec3, b: Vec3) -> bool {
-    let h = world.sweep(a, b, Vec3::splat(0.5));
+    let h = world.shot_sweep(a, b, Vec3::splat(0.5));
     !h.start_solid && h.fraction >= 1.
 }
 pub fn tier(pips: &[u8]) -> usize {
@@ -762,6 +762,8 @@ impl State {
         if !world_active {
             return;
         }
+        // The same actor scope as the NPC cast (EC-03).
+        let _actor_queries = ctx.world.cast_queries();
         if let Some(d) = &mut self.demon {
             use crate::{powerups::reaction::Receiver, water::Liquid};
             if d.health > 0. && d.phase != Phase::Vanish {
@@ -896,7 +898,7 @@ impl State {
                             let muzzle =
                                 data.muzzle(d, if ice { "tag_breath" } else { "tag_righhand" });
                             // Start at the swept tag; a wall between the body and tag cannot be bypassed.
-                            let trace = ctx.world.sweep(center, muzzle, Vec3::splat(4.));
+                            let trace = ctx.world.shot_sweep(center, muzzle, Vec3::splat(4.));
                             if !trace.start_solid && trace.fraction >= 1. {
                                 self.next_id = self.next_id.wrapping_add(1).max(1);
                                 self.bolts.push(Bolt {
@@ -952,7 +954,7 @@ impl State {
                                 end,
                                 0.,
                             );
-                            let wall = ctx.world.sweep(muzzle, end, Vec3::ZERO);
+                            let wall = ctx.world.shot_sweep(muzzle, end, Vec3::ZERO);
                             if let Some((id, _)) = contact {
                                 out.hits.push(Hit {
                                     id,
@@ -1089,12 +1091,12 @@ impl Strike {
         let towards = enemy.center - origin;
         let aim = (forward * towards.truncate().length()).with_z(towards.z)
             .try_normalize().unwrap_or(forward);
-        let trace = ctx.world.sweep(d.center(), origin, Vec3::ZERO);
+        let trace = ctx.world.shot_sweep(d.center(), origin, Vec3::ZERO);
         if trace.start_solid || trace.fraction < 1. {
             return Vec::new();
         }
         let end = origin + aim * reach;
-        let wall = ctx.world.sweep(origin, end, Vec3::ZERO);
+        let wall = ctx.world.shot_sweep(origin, end, Vec3::ZERO);
         if wall.start_solid { return Vec::new(); }
         let end = origin.lerp(end, wall.fraction);
         let half = vec3(self.half_width, self.half_width, self.half_height);
@@ -1102,7 +1104,7 @@ impl Strike {
         ctx.targets.iter().filter_map(|t| {
             let at = combat::segment_box(origin, end, t.center, t.half + half)?;
             let contact = origin.lerp(end, at).clamp(t.center - t.half, t.center + t.half);
-            let line = ctx.world.sweep_except(origin, contact, Vec3::ZERO, Some(t.id));
+            let line = ctx.world.shot_sweep_except(origin, contact, Vec3::ZERO, Some(t.id));
             (!line.start_solid && line.fraction >= 1. && seen.insert(t.id)).then_some(Hit {
                 id: t.id, damage: self.damage, kind: self.kind,
                 knockback: (t.center - origin).normalize_or_zero() * self.kick,

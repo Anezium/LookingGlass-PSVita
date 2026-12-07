@@ -369,7 +369,7 @@ impl Ladybug {
                 targets: &targets,
             };
             let contact = combat::contact(&ctx, p.position, end, 8.);
-            let wall = world.sweep(p.position, end, Vec3::splat(8.));
+            let wall = world.shot_sweep(p.position, end, Vec3::splat(8.));
             p.position = p
                 .position
                 .lerp(end, contact.map_or(wall.fraction, |(_, f)| f));
@@ -550,7 +550,7 @@ impl Ladybug {
         self.carrying = false;
         let center = self.target(0).center;
         let muzzle = self.feet + Quat::from_rotation_z(self.yaw) * offset * self.scale;
-        let trace = world.sweep(center, muzzle, Vec3::splat(8.));
+        let trace = world.shot_sweep(center, muzzle, Vec3::splat(8.));
         if !trace.start_solid {
             self.acorns.push(Acorn {
                 position: center.lerp(muzzle, trace.fraction),
@@ -562,7 +562,7 @@ impl Ladybug {
     }
 }
 fn visible(world: &World, a: Vec3, b: Vec3) -> bool {
-    let t = world.sweep(a, b, Vec3::splat(0.5));
+    let t = world.shot_sweep(a, b, Vec3::splat(0.5));
     !t.start_solid && t.fraction >= 1.
 }
 /// Narrow reviewed bindings, not interpretation of arbitrary script threads.

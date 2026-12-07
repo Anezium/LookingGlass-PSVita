@@ -313,7 +313,7 @@ impl Plant {
                 end,
                 16.,
             );
-            let wall = world.sweep(s.position, end, Vec3::splat(16.));
+            let wall = world.shot_sweep(s.position, end, Vec3::splat(16.));
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             if let Some((id, _)) = hit {
@@ -350,7 +350,7 @@ impl Plant {
         let delta = aim - body.center;
         let distance = delta.truncate().length();
         let visible = !notarget && delta.length_squared() < 1000_f32.powi(2) && {
-            let trace = world.sweep(body.center, aim, Vec3::splat(0.5));
+            let trace = world.shot_sweep(body.center, aim, Vec3::splat(0.5));
             !trace.start_solid && trace.fraction >= 1.
         };
         if visible && self.phase != Phase::Pain {
