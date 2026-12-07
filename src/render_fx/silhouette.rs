@@ -40,8 +40,8 @@ fn projection(point: Vec3, normal: Vec3) -> Mat4 {
 fn receiver(world: &World, feet: Vec3, distance: f32) -> Option<Receiver> {
     let start = feet + Vec3::Z * 5.;
     let end = start - Vec3::Z * TRACE;
-    let trace = world.sweep(start, end, Vec3::ZERO);
-    if trace.fraction >= 1. || trace.normal.z < 0.75 { return None; }
+    let trace = world.sweep_geometry(start, end, Vec3::ZERO);
+    if trace.start_solid || trace.fraction >= 1. || trace.normal.z < 0.75 { return None; }
     let point = start.lerp(end, trace.fraction);
     // Reject obvious ledges/steps. The square is also clipped in the shader. Finite
     // sampling does not certify every interior point of irregular floor geometry.
@@ -49,8 +49,8 @@ fn receiver(world: &World, feet: Vec3, distance: f32) -> Option<Receiver> {
         let mut delta = vec3(x * HALF_WIDTH, y * HALF_WIDTH, 0.);
         delta.z = -trace.normal.dot(delta) / trace.normal.z;
         let sample = point + delta;
-        let hit = world.sweep(sample + Vec3::Z * 2., sample - Vec3::Z * 2., Vec3::ZERO);
-        if !(0.25..0.75).contains(&hit.fraction) || hit.normal.dot(trace.normal) < 0.98 {
+        let hit = world.sweep_geometry(sample + Vec3::Z * 2., sample - Vec3::Z * 2., Vec3::ZERO);
+        if hit.start_solid || !(0.25..0.75).contains(&hit.fraction) || hit.normal.dot(trace.normal) < 0.98 {
             return None;
         }
     }

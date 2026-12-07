@@ -5259,8 +5259,9 @@ interactions
             show_alice && stats.invisible <= 0.
         };
         #[cfg(feature = "vita_renderer")]
-        let silhouette = draw_world && !world_only && crate::render_fx::silhouette::arm(
-            (draw_alice_shadow && draw_alice_body && !alice_ghost).then_some(alice_feet));
+        let silhouette = draw_world && !world_only && !(snapshot_enabled && snapshot_world_free)
+            && crate::render_fx::silhouette::arm(
+                (draw_alice_shadow && draw_alice_body && !alice_ghost).then_some(alice_feet));
         #[cfg(not(feature = "vita_renderer"))]
         let silhouette = false;
         #[cfg(feature = "vita_renderer")]

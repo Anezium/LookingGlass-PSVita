@@ -79,6 +79,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drug_fade_single_pass: bool,
     /// Replace supported actor blobs with depth/stencil-tested planar silhouettes.
+    /// Requires a retained view with stencil and immediate actor packet publication.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub actor_silhouette_shadows: bool,
     /// Build trigger facts once per trigger pass and rebuild after each fire.
