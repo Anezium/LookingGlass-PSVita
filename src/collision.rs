@@ -3268,7 +3268,8 @@ impl World {
         if start == end || half == Vec3::ZERO { return None; }
         let set = self.actor_bodies.borrow();
         let bounds = set.bounds?;
-        let query = SweepBounds::new(start, end, half);
+        let pad = half + Vec3::splat(SKIN);
+        let query = Bounds { min: start.min(end) - pad, max: start.max(end) + pad };
         if !query.overlaps(bounds) { return None; }
         let mut tests = 0;
         let mut clips = 0;

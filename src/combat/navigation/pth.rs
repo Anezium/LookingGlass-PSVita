@@ -453,6 +453,7 @@ mod tests {
                     MoveOutcome::Stuck => 2,
                     MoveOutcome::Liquid => 3,
                     MoveOutcome::Moved => 5,
+                    MoveOutcome::BlockedBody => unreachable!("path edges ignore bodies"),
                 });
             }
             p = w.feet;
