@@ -381,6 +381,9 @@ pub struct Config {
     /// The `bubble` sprite is as wide as its 16-pixel image times the scale, and its scalerate
     /// compounds, as in the original. Changes pixels. Default off.
     pub fx_bubble_true_size: bool,
+    /// Scale `waterdrop1` billboards to the authored sprite width. Changes pixels. Default off.
+    #[serde(skip_serializing_if = "water_drop_size_is_default")]
+    pub fx_water_drop_true_size: bool,
     /// GPU timing through a survey window: off, backlog, poll or wait. See `gpu_timing`.
     pub gpu_timing: String,
     /// Diagnostic only, the picture changes: draw classes whose draw call is skipped, CPU kept.
@@ -1060,7 +1063,7 @@ impl Default for Config {
             world_gxm: "off".into(),
             tls_fast: "off".into(),
             gpu_timing: "off".into(), gpu_mask: Vec::new(), rt_scenes: None, param_buffer_mib: None, display_clear_skip: false,
-            fx_attached_sphere: false, fx_bubble_true_size: false,
+            fx_attached_sphere: false, fx_bubble_true_size: false, fx_water_drop_true_size: false,
             light_gl_observers: false,
             profiler: Some(crate::light_profile::Level::Off), profile_capture: false, skin_worker_bench: false, fx_prepare_cache: true,
             particle_producer_reuse: true, world_puff_batches: true, attached_puff_batches: true, fx_merge_in_place: true, fx_worker_prep: true,
@@ -1455,6 +1458,7 @@ fn sky_gradient(bg: Color, flat: bool) -> [[f32; 4]; 2] {
     [[bg.r, bg.g, bg.b, 1.], [bg.r * top, bg.g * top, bg.b * top, 1.]]
 }
 fn is_default_cap_queue_depth(depth: &u8) -> bool { *depth == 2 }
+fn water_drop_size_is_default(on: &bool) -> bool { !*on }
 /// The effective miniquad report cadence, as printed: `off` or a frame count.
 fn report_cadence(c: &Config) -> String {
     c.log_frame_time_every.filter(|&n| n > 0).map_or_else(|| "off".into(), |n| n.to_string())
@@ -6581,6 +6585,18 @@ mod tests {
         assert!(rejected.is_none() && c.log_frame_time_every == Some(10) && c.sim_trigger_facts_reuse);
         assert!(parse_runtime_config(br#"{"log_frame_time_every":"bad","typo":true}"#).is_err());
         assert!(parse_runtime_config(br#"{"log_frame_time_every":"bad","world_state_cache":"bad"}"#).is_err());
+    }
+    #[test]
+    fn water_drop_size_is_opt_in_for_vita_profiles() {
+        for bytes in [RELEASE_RENDERER_PROFILE, include_bytes!("../../configs/PL-v13-ship.json"),
+                      include_bytes!("../../configs/PL-v13-ship-cap30.json")] {
+            let (config, _) = parse_runtime_config(bytes).unwrap();
+            assert!(!config.fx_water_drop_true_size);
+        }
+        let (config, _) = parse_runtime_config(br#"{"fx_water_drop_true_size":true}"#).unwrap();
+        assert!(config.fx_water_drop_true_size);
+        assert!(parse_runtime_config(br#"{"fx_water_drop_true_size":"on"}"#).is_err());
+        assert!(serde_json::to_value(Config::default()).unwrap().get("fx_water_drop_true_size").is_none());
     }
     #[test]
     fn g2_keys_default_off_validate_and_are_printed() {
