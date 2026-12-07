@@ -2362,6 +2362,66 @@ mod tests {
 
     const SYNTHETIC: &[&Registration] = &[&synthetic::REGISTRATION];
 
+    /// Strip the six new shaft parts without ignoring changes to any other school object.
+    fn strip_elevator_parts(snapshot: &mut serde_json::Value) -> Result<usize> {
+        let objects = snapshot
+            .pointer_mut("/school/objects")
+            .and_then(serde_json::Value::as_array_mut)
+            .context("Missing school object rows")?;
+        let before = objects.len();
+        objects.retain(|row| {
+            !row["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("elevator2_"))
+        });
+        Ok(before - objects.len())
+    }
+
+    /// LOOKING_GLASS_LEGACY_SAVES points at the private/save-check directory
+    /// written by v1.1 at 1dfe77f7. Its school case captures both campaign visits.
+    #[test]
+    fn legacy_skool1_visits_restore_without_the_elevator_parts() -> Result<()> {
+        let Some(root) = std::env::var_os("LOOKING_GLASS_LEGACY_SAVES") else {
+            eprintln!("SKIP legacy skool1 visits: LOOKING_GLASS_LEGACY_SAVES not set");
+            return Ok(());
+        };
+        let base = std::env::var_os("ALICE_BASE_DIR").context("ALICE_BASE_DIR not set")?;
+        let mut assets = Assets::open(Path::new(&base))?;
+        let fingerprint = assets.fingerprint()?;
+        let game = Store::new(Path::new(&root).join("school"), fingerprint)
+            .read(Slot::Quick)?
+            .game;
+        let mut map = crate::bsp::Bsp::parse(&assets.read("maps/skool1.bsp")?)?;
+        map.difficulty = game.stats.difficulty;
+        for (key, entry) in [("skool1$first", None), ("skool1$return", Some("skool1_start2"))] {
+            let level = game
+                .campaign
+                .levels
+                .get(key)
+                .with_context(|| format!("Legacy fixture is missing visit {key}"))?;
+            ensure!(
+                level.map == "skool1" && level.entry.as_deref() == entry,
+                "Unexpected visit at {key}"
+            );
+            let (interactions, _, _) = level
+                .restore_logic(&mut assets, &map)
+                .with_context(|| format!("Legacy visit {key} did not restore"))?;
+            let mut saved = serde_json::to_value(&level.interactions)?;
+            ensure!(
+                strip_elevator_parts(&mut saved)? == 0,
+                "Legacy visit {key} already holds the elevator parts"
+            );
+            let mut restored = serde_json::to_value(interactions.snapshot())?;
+            ensure!(
+                strip_elevator_parts(&mut restored)? == 6,
+                "Legacy visit {key} did not restore all six elevator parts"
+            );
+            ensure!(restored == saved, "Legacy visit {key} changed saved interactions");
+            println!("PASS legacy {key}: restored, preserving interactions and adding six fixed elevator parts");
+        }
+        Ok(())
+    }
+
     #[test]
     fn registered_cases_follow_the_legacy_ones_and_are_selected_by_their_id_prefix() {
         assert_eq!(cases_in(&[]), CASES);
