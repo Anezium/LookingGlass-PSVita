@@ -53,8 +53,8 @@ impl Kind {
         match self {
             // `bloodspurt1` drips live 0.75 s.
             k if k.blood() => k.emits() + 0.75,
-            // The crown's 23 frames, then the 1.0 s drops.
-            Self::Splash => 2.2,
+            // `splashrings` live 2.5 s; the crown and the drops end sooner.
+            Self::Splash => 2.5,
             // `life 1.5 random`: up to 3 s.
             _ => 3.,
         }
@@ -252,9 +252,29 @@ impl Bursts {
     }
 }
 
+/// The `fx_splashsmall` crown: its `idle` clip runs `11 fadeout 0.5 0`, then
+/// `last remove`.
+struct Crown {
+    prop: crate::weapons::Prop,
+    frame_time: f32,
+    frames: usize,
+}
+impl Crown {
+    fn alpha(&self, age: f32) -> Option<f32> {
+        crown_alpha(age, self.frame_time, self.frames)
+    }
+}
+/// Crown opacity at `age`: full until frame 11, then a linear 0.5 s fade (an
+/// assumed curve); `None` from the last frame on, where the TIKI removes it.
+fn crown_alpha(age: f32, frame_time: f32, frames: usize) -> Option<f32> {
+    let last = frame_time * frames.saturating_sub(1) as f32;
+    let alpha = 1. - ((age - 11. * frame_time) / 0.5).clamp(0., 1.);
+    (age < last && alpha > 0.).then_some(alpha)
+}
+
 struct Art {
     sprays: [Option<Attached>; 5],
-    crown: Option<crate::weapons::Prop>,
+    crown: Option<Crown>,
     /// Emitter clocks forked once from `sprays` and reused: a new burst takes a
     /// free instance of its kind and rewinds it, so a fight forks nothing per frame.
     instances: Vec<Instance>,
@@ -333,7 +353,12 @@ pub(crate) fn load_art(assets: &mut Assets) -> Result<()> {
             None
         });
     }
-    let crown = crate::weapons::Prop::load_animation(assets, "fx_splashsmall", "idle", &specs)
+    let crown = crate::weapons::read_model_clip(assets, "fx_splashsmall", Some("idle"))
+        .and_then(|(_, clip)| {
+            let frames = clip.surfaces.iter().map(|s| s.frames.len()).max().unwrap_or(0);
+            let prop = crate::weapons::Prop::load_animation(assets, "fx_splashsmall", "idle", &specs)?;
+            Ok(Crown { prop, frame_time: clip.frame_time, frames })
+        })
         .map_err(|e| eprintln!("[lg/bursts] fx_splashsmall crown did not load: {e:#}"))
         .ok();
     ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown, instances: Vec::with_capacity(SLOTS) }));
@@ -369,7 +394,10 @@ pub(crate) fn draw(camera: Vec3, atmosphere: &Atmosphere) {
                 let pose = crate::skeletal::Transform { translation: b.at, rotation: Quat::IDENTITY };
                 if b.kind == Kind::Splash {
                     if let Some(crown) = crown {
-                        crown.draw_frame(pose, 1., false, b.age, false);
+                        if let Some(alpha) = crown.alpha(b.age) {
+                            let prop = &mut crown.prop;
+                            crate::render_fx::with_skin_opacity(alpha, || prop.draw_frame(pose, 1., false, b.age, false));
+                        }
                     }
                 }
                 let index = Kind::ALL.iter().position(|k| *k == b.kind).unwrap();
@@ -561,6 +589,23 @@ mod tests {
         }
         fire.absorb(f);
         assert!(alice_struck(true, Vec3::Z, &fire).is_some());
+    }
+
+    #[test]
+    fn splash_crown_fades_from_frame_eleven_and_stops_at_its_last_frame() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let (_, clip) = crate::weapons::read_model_clip(&mut assets, "fx_splashsmall", Some("idle")).unwrap();
+        let frames = clip.surfaces.iter().map(|s| s.frames.len()).max().unwrap();
+        let alpha = |age: f32| crown_alpha(age, clip.frame_time, frames);
+        let crown_end = clip.frame_time * (frames - 1) as f32;
+        assert_eq!(frames, 23);
+        assert_eq!(alpha(0.), Some(1.));
+        assert_eq!(alpha(10.5 * clip.frame_time), Some(1.));
+        let mid = alpha(11. * clip.frame_time + 0.25).unwrap();
+        assert!((mid - 0.5).abs() < 1e-4, "{mid}");
+        assert_eq!(alpha(crown_end), None);
+        assert!(crown_end < Kind::Splash.life());
     }
 
     #[test]
