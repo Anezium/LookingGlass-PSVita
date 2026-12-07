@@ -218,13 +218,43 @@ pub(crate) enum LegacyTextEncoding {
     Windows1251,
 }
 
-fn is_retail_pack(path: &Path) -> bool {
-    // Accept the standard distribution names and the equivalent short names.
-    matches!(
-        path.file_name().unwrap_or_default().to_ascii_lowercase().to_str(),
-        Some("pak0.pk3" | "pak1.pk3" | "pak1_large.pk3" | "pak2.pk3" | "pak3.pk3"
-            | "pak4.pk3" | "pak4_english.pk3" | "pak5.pk3" | "pak5_mod.pk3")
-    )
+const RETAIL_PACKS: [&str; 6] = [
+    "pak0.pk3", "pak1_large.pk3", "pak2.pk3", "pak3.pk3", "pak4_english.pk3", "pak5_mod.pk3",
+];
+
+fn split_base_packs(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    paths.sort_by_key(|p| (
+        p.file_name().unwrap_or_default().to_ascii_lowercase(),
+        p.file_name().unwrap_or_default().to_owned(),
+    ));
+    let mut retail = [None; RETAIL_PACKS.len()];
+    for (i, path) in paths.iter().enumerate() {
+        let name = path.file_name().unwrap_or_default().to_ascii_lowercase();
+        let canonical = RETAIL_PACKS.iter().position(|name_on_disk| name == *name_on_disk);
+        let short = match name.to_str() {
+            Some("pak1.pk3") => Some(1),
+            Some("pak4.pk3") => Some(4),
+            Some("pak5.pk3") => Some(5),
+            _ => None,
+        };
+        if let Some(slot) = canonical.or(short) {
+            // A short name is a fallback for a missing retail archive, not a
+            // seventh override pack when the canonical file is present.
+            if retail[slot].is_none_or(|(_, is_canonical)| !is_canonical && canonical.is_some()) {
+                retail[slot] = Some((i, canonical.is_some()));
+            }
+        }
+    }
+    let mut required = Vec::new();
+    let mut extra = Vec::new();
+    for (i, path) in paths.into_iter().enumerate() {
+        if retail.iter().flatten().any(|&(chosen, _)| chosen == i) {
+            required.push(path);
+        } else {
+            extra.push(path);
+        }
+    }
+    (required, extra)
 }
 
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
@@ -293,7 +323,7 @@ impl Assets {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
         let mount_start=std::time::Instant::now();
         eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
-        let mut paths = fs::read_dir(base)
+        let paths = fs::read_dir(base)
             .with_context(|| {
                 format!(
                     "Cannot read game data at {}. Pass --data <base folder>.",
@@ -303,16 +333,11 @@ impl Assets {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")))
             .collect::<Vec<_>>();
-        paths.sort_by_key(|p| (
-            p.file_name().unwrap_or_default().to_ascii_lowercase(),
-            p.file_name().unwrap_or_default().to_owned(),
-        ));
         eprintln!("[lg/startup] pk3_directory done packs={} elapsed_ms={:.3}",paths.len(),mount_start.elapsed().as_secs_f64()*1000.);
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
-        let (mut required, extra): (Vec<_>, Vec<_>) = paths.into_iter()
-            .partition(|p| is_retail_pack(p));
+        let (mut required, extra) = split_base_packs(paths);
         let base_count = required.len();
         let legacy_pack = language.as_ref()
             .map(PackLanguage::legacy_encoding)
@@ -682,7 +707,10 @@ mod tests {
 
         let scratch = crate::config_input::TestDir::new("optional-packs");
         let base = &scratch.0;
-        pack(&base.join("pak0.pk3"), &[("shared/item", b"first retail pack")])?;
+        pack(&base.join("pak0.pk3"), &[
+            ("shared/item", b"first retail pack"),
+            ("retail-only", b"retail original"),
+        ])?;
         pack(&base.join("pak5_mod.pk3"), &[("Shared/Item", b"last retail pack")])?;
         let identity = Assets::open(base)?.fingerprint()?;
         let loc = base.join("loc");
@@ -700,12 +728,19 @@ mod tests {
             ("bonus/unique", b"last optional pack"),
         ])?;
 
-        for (language, count) in [(None, 4), (Some(PackLanguage::French), 5)] {
+        pack(&base.join("pak5.pk3"), &[
+            ("retail-only", b"a second slot-five pack cannot replace retail"),
+            ("bonus/alias", b"non-colliding entry from a short-name extra"),
+        ])?;
+
+        for (language, count) in [(None, 5), (Some(PackLanguage::French), 6)] {
             let localized = language.is_some();
             let mut assets = Assets::open_configured(base, false, false, language)?;
             assert_eq!(assets.pack_count(), count);
             assert_eq!(assets.fingerprint()?, identity);
             assert_eq!(assets.read("SHARED/item")?, b"last retail pack");
+            assert_eq!(assets.read("retail-only")?, b"retail original");
+            assert_eq!(assets.read("bonus/alias")?, b"non-colliding entry from a short-name extra");
             assert_eq!(assets.read("bonus/new")?, b"first optional pack");
             let mut stream = Vec::new();
             assets.open_stream("bonus/unique")?.read_to_end(&mut stream)?;
@@ -723,10 +758,9 @@ mod tests {
         use sha2::{Digest, Sha256};
         use std::time::Instant;
         let base = PathBuf::from(std::env::var("LG_PK3_TEST_DATA")?);
-        let mut paths = fs::read_dir(&base)?.map(|e| e.map(|e| e.path()))
+        let paths = fs::read_dir(&base)?.map(|e| e.map(|e| e.path()))
             .collect::<io::Result<Vec<_>>>()?;
-        paths.retain(|p| is_retail_pack(p));
-        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        let (paths, _) = split_base_packs(paths);
         assert!(!paths.is_empty());
         let mut reference_identity = String::new();
         let mut reference_names = Vec::new();
