@@ -43,21 +43,23 @@ fn receiver(world: &World, feet: Vec3, distance: f32) -> Option<Receiver> {
     let trace = world.sweep_geometry(start, end, Vec3::ZERO);
     if trace.start_solid || trace.fraction >= 1. || trace.normal.z < 0.75 { return None; }
     let point = start.lerp(end, trace.fraction);
-    // Reject obvious ledges/steps. The square is also clipped in the shader. Finite
-    // sampling does not certify every interior point of irregular floor geometry.
-    for (x, y) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
-        let mut delta = vec3(x * HALF_WIDTH, y * HALF_WIDTH, 0.);
-        delta.z = -trace.normal.dot(delta) / trace.normal.z;
-        let sample = point + delta;
-        let hit = world.sweep_geometry(sample + Vec3::Z * 2., sample - Vec3::Z * 2., Vec3::ZERO);
-        if hit.start_solid || !(0.25..0.75).contains(&hit.fraction) || hit.normal.dot(trace.normal) < 0.98 {
-            return None;
-        }
-    }
+    // Reject obvious ledges/steps. A narrow continuous patch can still
+    // receive a clipped contact silhouette without painting the adjoining step.
+    let supported = |width| {
+        [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)].into_iter().all(|(x, y)| {
+            let mut delta = vec3(x * width, y * width, 0.);
+            delta.z = -trace.normal.dot(delta) / trace.normal.z;
+            let sample = point + delta;
+            let hit = world.sweep_geometry(sample + Vec3::Z * 2., sample - Vec3::Z * 2., Vec3::ZERO);
+            !hit.start_solid && (0.25..0.75).contains(&hit.fraction)
+                && hit.normal.dot(trace.normal) >= 0.98
+        })
+    };
+    let width = [HALF_WIDTH, 32.].into_iter().find(|&width| supported(width))?;
     let alpha = (1. - trace.fraction) * 0.48 * ((DISTANCE - distance) / FADE).clamp(0., 1.);
     Some(Receiver {
         flatten: projection(point + trace.normal * BIAS, trace.normal),
-        square: vec4(feet.x, feet.y, HALF_WIDTH, alpha),
+        square: vec4(feet.x, feet.y, width, alpha),
     })
 }
 
@@ -104,10 +106,13 @@ pub(crate) fn set_stencil_available(value: bool) { HAS_STENCIL.set(value); }
 
 pub(crate) fn arm(alice: Option<Vec3>) -> bool {
     let c = crate::render::vita_renderer::config();
-    if !c.actor_silhouette_shadows || c.actor_single_prepare_active() || !super::retained_active()
-        || !HAS_STENCIL.get() || crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals)
+    if !c.actor_silhouette_shadows { return false; }
+    if c.actor_single_prepare_active() || !super::retained_active() || !HAS_STENCIL.get()
+        || crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals)
         || crate::gpu_timing::masked(crate::gpu_timing::MASK_ACTORS)
     {
+        diagnostic(format_args!("view refused retained={} stencil={} single_prepare={}",
+            super::retained_active(), HAS_STENCIL.get(), c.actor_single_prepare_active()));
         return false;
     }
     let ok = PROGRAMS.with_borrow_mut(|programs| {
@@ -161,6 +166,8 @@ pub(crate) fn prepare(world: &World, npcs: &[Caster]) {
         let gpu = PROGRAMS.with_borrow(|p| p.as_ref().is_some_and(|p| p.skin.is_some()));
         let mut count = 0;
         let mut triangles = 0;
+        diagnostic(format_args!("candidates={} eligible_npcs={} alice={}", view.candidates.len(),
+            npcs.len(), view.alive.is_some()));
         for c in &view.candidates {
             if count == MAX_CASTERS { break; }
             let feet = match c.owner {
@@ -168,16 +175,22 @@ pub(crate) fn prepare(world: &World, npcs: &[Caster]) {
                 Owner::Npc(feet) if npcs.iter().any(|n| n.feet == feet) => feet,
                 Owner::Npc(_) => continue,
             };
-            let groups = &f.groups[c.groups.clone()];
-            // A whole body or its historical blob. No silhouettes made from
-            // FX, translucent ghosts, or a subset of a refused GPU rig.
-            if groups.iter().any(|g| !body_pass(g, gpu)) { continue; }
-            let tri = groups.iter().map(|g| g.passes[0].geometry().indices.len() / 3).sum::<usize>();
-            if triangles + tri > MAX_TRIANGLES || view.selected.len() + groups.len() > MAX_DRAWS {
+            // Alpha-only materials (hair, effects and translucent pieces)
+            // are not solid mask geometry. Opaque body packets are authoritative.
+            let groups = c.groups.clone().filter(|&id| body_pass(&f.groups[id], gpu));
+            let (surfaces, tri) = groups.clone().fold((0, 0), |(n, tri), id|
+                (n + 1, tri + f.groups[id].passes[0].geometry().indices.len() / 3));
+            if surfaces == 0 || triangles + tri > MAX_TRIANGLES || view.selected.len() + surfaces > MAX_DRAWS {
+                diagnostic(format_args!("caster at {feet:?} refused surfaces={surfaces} triangles={tri}"));
                 continue;
             }
-            let Some(receiver) = receiver(world, feet, c.distance) else { continue; };
-            view.selected.extend(c.groups.clone().map(|group| (c.owner, Draw { group, receiver })));
+            let Some(receiver) = receiver(world, feet, c.distance) else {
+                diagnostic(format_args!("caster at {feet:?} refused receiver"));
+                continue;
+            };
+            diagnostic(format_args!("caster at {feet:?} accepted surfaces={surfaces} triangles={tri} half_width={}",
+                receiver.square.z));
+            view.selected.extend(groups.map(|group| (c.owner, Draw { group, receiver })));
             triangles += tri;
             count += 1;
         }
@@ -186,6 +199,16 @@ pub(crate) fn prepare(world: &World, npcs: &[Caster]) {
             super::retained::count("silhouette_triangles", triangles as u64);
         }
     });
+}
+
+#[inline]
+fn diagnostic(args: std::fmt::Arguments<'_>) {
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if crate::sim_maps::probe::draw_query::armed() {
+        println!("[lg/silhouette] frame={} {args}", crate::sim_maps::probe::frame());
+    }
+    #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
+    let _ = args;
 }
 
 fn body_pass(g: &Group, gpu: bool) -> bool {
@@ -334,6 +357,7 @@ mod tests {
     fn receiver_rejects_ledge_and_enforces_trace_distance() {
         let floor = World::fixture(&[(vec3(-100., -100., -20.), vec3(100., 100., 0.))]);
         assert!(receiver(&floor, vec3(0., 0., 1.), 300.).is_some());
+        assert_eq!(receiver(&floor, vec3(55., 0., 1.), 300.).unwrap().square.z, 32.);
         assert!(receiver(&floor, vec3(80., 0., 1.), 300.).is_none());
         assert!(receiver(&floor, vec3(0., 0., 140.), 300.).is_none());
         let near = receiver(&floor, vec3(0., 0., 1.), DISTANCE - FADE).unwrap();
