@@ -113,6 +113,8 @@ pub(super) fn aligned_target(scale: f32, width: f32, height: f32) -> (u32, u32) 
 struct Target {
     rt: RenderTarget,
     depth: Option<TextureId>,
+    stencil: Option<u32>,
+    requested_stencil: bool,
     width: u32,
     height: u32,
     upscale: Material,
@@ -139,6 +141,9 @@ impl Drop for Target {
                 .quad_context
                 .delete_texture(depth);
         }
+        if let Some(stencil) = self.stencil {
+            unsafe { macroquad::miniquad::gl::glDeleteRenderbuffers(1, &stencil); }
+        }
     }
 }
 pub(super) fn pass() -> Option<macroquad::miniquad::RenderPass> {
@@ -155,26 +160,63 @@ pub(super) fn prepare(bg: Color) {
     crate::render_tail::configure();
     crate::render_tail::end();
     log_framebuffer();
-    if effective() == 1. {
-        // miniquad clear obeys the previous HUD's depth write mask.
-        begin(PassAction::Clear {
-            color: None,
-            depth: Some(1.),
-            stencil: None,
-        });
-        unsafe {
-            get_internal_gl().quad_context.end_render_pass();
+    let native = effective() == 1.;
+    if !native { prewarm(); }
+    let want_stencil = config().actor_silhouette_shadows && !config().actor_single_prepare_active();
+    let mut have_stencil = false;
+    if want_stencil {
+        // On Vita glGetIntegerv reports a global capability, not the current
+        // FBO's attachments, so a scaled target must explicitly own S8.
+        if native {
+            begin(PassAction::Nothing);
+            let mut bits = 0;
+            unsafe { macroquad::miniquad::gl::glGetIntegerv(0x0D57, &mut bits); }
+            have_stencil = bits > 0;
+        } else {
+            have_stencil = TARGET.with_borrow(|t| t.as_ref().is_some_and(|t| t.stencil.is_some()));
         }
-        return;
     }
-    prewarm();
+    crate::render_fx::silhouette::set_stencil_available(have_stencil);
+    if have_stencil {
+        unsafe { macroquad::miniquad::gl::glStencilMask(0xff); }
+    }
+    // Miniquad's clear obeys the previous HUD's depth write mask.
     begin(PassAction::Clear {
-        color: Some((bg.r, bg.g, bg.b, 1.)),
+        color: (!native).then_some((bg.r, bg.g, bg.b, 1.)),
         depth: Some(1.),
-        stencil: None,
+        stencil: have_stencil.then_some(0),
     });
+    unsafe { get_internal_gl().quad_context.end_render_pass(); }
+}
+
+fn attach_stencil(pass: macroquad::miniquad::RenderPass, width: u32, height: u32) -> Option<u32> {
+    use macroquad::miniquad::gl::*;
+    const RENDERBUFFER: u32 = 0x8D41;
+    const FRAMEBUFFER: u32 = 0x8D40;
+    const DEPTH_STENCIL: u32 = 0x821A;
+    // Desktop GL keeps its 32-bit floating depth. VitaGL maps this request to
+    // a DF32M_S8 GXM surface with separate stencil storage.
+    #[cfg(not(target_os = "vita"))]
+    const DEPTH_STENCIL_FORMAT: u32 = 0x8CAD; // GL_DEPTH32F_STENCIL8
+    #[cfg(target_os = "vita")]
+    const DEPTH_STENCIL_FORMAT: u32 = 0x88F0; // GL_DEPTH24_STENCIL8
     unsafe {
-        get_internal_gl().quad_context.end_render_pass();
+        let ctx = get_internal_gl().quad_context;
+        ctx.begin_pass(Some(pass), PassAction::Nothing);
+        let mut buffer = 0;
+        glGenRenderbuffers(1, &mut buffer);
+        glBindRenderbuffer(RENDERBUFFER, buffer);
+        glRenderbufferStorage(RENDERBUFFER, DEPTH_STENCIL_FORMAT, width as i32, height as i32);
+        glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL, RENDERBUFFER, buffer);
+        let valid = buffer != 0 && glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5 && glGetError() == 0;
+        if !valid {
+            glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL, RENDERBUFFER, 0);
+            glDeleteRenderbuffers(1, &buffer);
+            eprintln!("[lg/silhouette] packed depth/stencil unavailable; keeping contact blobs");
+        }
+        glBindRenderbuffer(RENDERBUFFER, 0);
+        ctx.end_render_pass();
+        valid.then_some(buffer)
     }
 }
 
@@ -185,9 +227,10 @@ pub(super) fn prewarm() {
         return;
     }
     let (w, h) = aligned_target(scale, screen_width(), screen_height());
+    let requested_stencil = config().actor_silhouette_shadows && !config().actor_single_prepare_active();
     TARGET.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_none_or(|t| t.width != w || t.height != h) {
+        if slot.as_ref().is_none_or(|t| t.width != w || t.height != h || t.requested_stencil != requested_stencil) {
             // `resolve` keeps the historical one-sample target and its resolve copy.
             // Sample count 0 builds no resolve target, so ending a pass never blits.
             let direct = config().scaled_target != "resolve";
@@ -201,8 +244,10 @@ pub(super) fn prewarm() {
             );
             rt.texture
                 .set_filter(macroquad::texture::FilterMode::Linear);
+            let stencil = requested_stencil
+                .then(|| attach_stencil(rt.render_pass.raw_miniquad_id(), w, h)).flatten();
             #[cfg(not(target_os = "vita"))]
-            let depth = {
+            let depth = stencil.is_none().then(|| {
                 let ctx = unsafe { get_internal_gl() }.quad_context;
                 let depth = ctx.new_texture(
                     TextureAccess::RenderTarget,
@@ -235,8 +280,8 @@ pub(super) fn prewarm() {
                 }
                 ctx.end_render_pass();
                 rt.render_pass.depth_texture = Some(Texture2D::from_miniquad_texture(depth));
-                Some(depth)
-            };
+                depth
+            });
             #[cfg(target_os = "vita")]
             let depth: Option<TextureId> = None;
             // The Vita copy inverts V; `direct_flip` inverts that choice.
@@ -259,6 +304,8 @@ pub(super) fn prewarm() {
             **slot = Some(Target {
                 rt,
                 depth,
+                stencil,
+                requested_stencil,
                 width: w,
                 height: h,
                 upscale,

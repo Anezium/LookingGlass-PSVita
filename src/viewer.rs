@@ -5253,6 +5253,16 @@ interactions
             use macroquad::camera::Camera;
             crate::render_fx::set_projection(world_camera.matrix());
         }
+        let draw_alice_shadow = draw_world && if snapshot_enabled {
+            dynamic_input.alice_shadow
+        } else {
+            show_alice && stats.invisible <= 0.
+        };
+        #[cfg(feature = "vita_renderer")]
+        let silhouette = draw_world && !world_only && crate::render_fx::silhouette::arm(
+            (draw_alice_shadow && draw_alice_body && !alice_ghost).then_some(alice_feet));
+        #[cfg(not(feature = "vita_renderer"))]
+        let silhouette = false;
         #[cfg(feature = "vita_renderer")]
         if let Some(p) = &load_probe {
             p.camera(&world_camera, tail_snapshot.as_ref().map_or_else(||player.feet,|s|s.feet), paused, skip_id);
@@ -5361,7 +5371,7 @@ interactions
         if !world_only && !crate::character::skinning::overlap::single_frame() {
         {
             let _characters_profile = crate::frame_profile::span("characters_setup");
-            if draw_world && (if snapshot_enabled {dynamic_input.alice_shadow} else {show_alice && stats.invisible<=0.}) {
+            if draw_alice_shadow && !silhouette {
                 if let Some(input)=&shadow_input {crate::lighting::draw_shadow_input(input);}else{crate::lighting::shadow(&world,player.feet,22.);}
             }
             alice.atmosphere(&scene.atmosphere, camera);
@@ -5382,6 +5392,13 @@ interactions
                 snapshot_world_free,
             );
             if draw_world { npcs.draw_shadows(&world, camera); }
+            #[cfg(feature = "vita_renderer")]
+            if silhouette && draw_alice_shadow
+                && !crate::render_fx::silhouette::replaces(crate::render_fx::silhouette::Owner::Alice)
+            {
+                if let Some(input) = &shadow_input { crate::lighting::draw_shadow_input(input); }
+                else { crate::lighting::shadow(&world, player.feet, 22.); }
+            }
             alice.drain_marks(&mut pending_marks);
             world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
             alice.drain_bursts(&mut pending_bursts);

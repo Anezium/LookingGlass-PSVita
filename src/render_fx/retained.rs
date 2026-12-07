@@ -15,7 +15,7 @@ pub(crate) mod gpu_gate;
 pub(crate) mod zero_glow;
 pub(crate) mod gpu_skin;
 use state_cache::{vertices_equal, UploadPlan, UniformCache, SubmitCache};
-use super::{Frame, Pass, FRAME};
+use super::{silhouette, Frame, Pass, FRAME};
 use crate::environment::Atmosphere;
 use anyhow::{ensure, Context, Result};
 use macroquad::{miniquad::*, prelude::*};
@@ -94,12 +94,14 @@ pub(crate) fn begin_scene_view(
         let group_pool = std::mem::take(&mut f.group_pool);
         let mut world_puffs = std::mem::take(&mut f.world_puffs);
         world_puffs.clear();
+        let mut silhouette = std::mem::take(&mut f.silhouette);
+        silhouette.reset();
         *f = Frame {
             active: true,
             direct: true,
             gpu_skin_actors,
             actor_glow_subset,
-            groups, group_pool, world_puffs,
+            groups, group_pool, world_puffs, silhouette,
             camera: camera.position,
             direction: (camera.target - camera.position).normalize_or_zero(),
             time,
@@ -1103,9 +1105,12 @@ impl Gpu {
                 (false, _, Route::ActorLeanOpaqueFogFree) => "actor_lean_opaque_fogfree",
                 (false, ..) => "actor_other",
             };
+            let blob = p.effect && p.blend_index == crate::render::blend_index(crate::lighting::shadow_blend())
+                && crate::lighting::shadow_texture().as_ref().is_some_and(|texture|
+                    p.mesh.texture.as_ref().is_some_and(|used| texture.raw_miniquad_id() == used.raw_miniquad_id()));
             crate::sim_maps::probe::draw_query::mark(
-                if p.effect {"fx"} else {"actors"}, class,
-                p.blend_index, None, 0, name.as_deref());
+                if blob { "shadow" } else if p.effect { "fx" } else { "actors" },
+                if blob { "shadow_blob" } else { class }, p.blend_index, None, 0, name.as_deref());
         }
         #[cfg(all(feature="sim_maps_probe",target_os="macos"))]
         if crate::sim_maps::probe::skin_proof() {
@@ -1414,12 +1419,12 @@ fn merge_cached_mode<'a>(
 ) -> &'a [usize] {
     let (ranges,inline) = crate::render::vita_renderer::fx_cpu_options();
     merge_cached_options(cache, groups, list, material, reuse, pool, in_place,
-        ranges,inline)
+        ranges,inline, &[])
 }
 fn merge_cached_options<'a>(
     cache: &'a mut MergeCache, groups: &mut [super::Group], list: &mut Vec<(f32, Source)>,
     material: bool, reuse: bool, pool: &mut BTreeMap<usize, super::prepared::Geometry>,
-    in_place: bool, ranges: bool, inline: bool,
+    in_place: bool, ranges: bool, inline: bool, protected: &[(silhouette::Owner, silhouette::Draw)],
 ) -> &'a [usize] {
     // Packet topology/state is cached. Changed vertex ranges always stream anew.
     // A world packet or actor is a barrier for particle material regrouping.
@@ -1435,7 +1440,7 @@ fn merge_cached_options<'a>(
             if let Source::Actor(id) = source {
                 let g = &groups[id];
                 let p = g.passes.first();
-                let eligible = g.passes.len() == 1 && p.is_some_and(|p| p.gpu_skin.is_none() && p.geometry.as_ref().map_or_else(|| valid_mesh(p.geometry()), |g| g.valid) && (p.effect || crate::render::vita_renderer::config().actor_batching));
+                let eligible = g.passes.len() == 1 && !protected.iter().any(|(_, d)| d.group == id) && p.is_some_and(|p| p.gpu_skin.is_none() && p.geometry.as_ref().map_or_else(|| valid_mesh(p.geometry()), |g| g.valid) && (p.effect || crate::render::vita_renderer::config().actor_batching));
                 Signature {
                     source,
                     key: eligible.then(|| packet_key(p.unwrap())),
@@ -1807,7 +1812,7 @@ pub(crate) fn finish_world(
     if let Some(l) = &mut gpu.lite { l.fields.interrupt(); l.uniforms.interrupt(); }
     if let Some(l) = &mut gpu.corpse_opaque { l.fields.interrupt(); l.uniforms.interrupt(); }
     for l in gpu.actor_lean.iter_mut().flatten() { l.fields.interrupt(); l.uniforms.interrupt(); }
-    let (mut groups, mut puffs, camera, direction, dropped, actor_glow_subset) = FRAME.with(|f| {
+    let (mut groups, mut puffs, camera, direction, dropped, actor_glow_subset, shadows) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         (
             std::mem::take(&mut f.groups),
@@ -1816,6 +1821,7 @@ pub(crate) fn finish_world(
             f.direction,
             f.dropped,
             f.actor_glow_subset,
+            f.silhouette.take(),
         )
     });
     if flush {
@@ -1923,14 +1929,16 @@ pub(crate) fn finish_world(
         let mut opaque = std::mem::take(&mut gpu.opaque_storage); opaque.clear();
         opaque.extend(groups.iter().enumerate().filter(|(_,g)| !g.transparent && !(cuts.active() && g.passes.is_empty())).map(|(id,_)| (0.,Source::Actor(id))));
         for (which, order) in [&mut list, &mut opaque].into_iter().enumerate() {
-            let destinations = merge_cached(
-                &mut gpu.merge_cache[gpu.ring_phase * 2 + which],
-                &mut groups,
-                order,
-                c.fx_batching == "material",
-                c.fx_merge_cache,
-                &mut gpu.merge_meshes[gpu.ring_phase],
-            );
+            let cache = &mut gpu.merge_cache[gpu.ring_phase * 2 + which];
+            let pool = &mut gpu.merge_meshes[gpu.ring_phase];
+            let material = c.fx_batching == "material";
+            let destinations = if which == 0 || shadows.is_empty() {
+                merge_cached(cache, &mut groups, order, material, c.fx_merge_cache, pool)
+            } else {
+                let (ranges, inline) = crate::render::vita_renderer::fx_cpu_options();
+                merge_cached_options(cache, &mut groups, order, material, c.fx_merge_cache,
+                    pool, c.fx_merge_in_place, ranges, inline, &shadows)
+            };
             recycled.extend_from_slice(destinations);
         }
         opaque.clear(); gpu.opaque_storage = opaque;
@@ -2089,6 +2097,24 @@ pub(crate) fn finish_world(
             let _ = g;
             draw_group(gpu, id);
         }
+    }
+    if !shadows.is_empty() {
+        let _span = crate::frame_profile::span("silhouette_submit");
+        let camera = FRAME.with_borrow(|f| f.projection.expect("retained view projection"));
+        for (_, draw) in &shadows {
+            let Some(&(group, pass, buffer, _, _)) = packets.get(ranges[draw.group].clone()).and_then(|p| p.first()) else { continue; };
+            let p = &groups[group].passes[pass];
+            let data = draw.uniforms(camera);
+            if let Some(skin) = &p.gpu_skin {
+                gpu.skin.as_ref().expect("uploaded skin stream").draw_shadow(&skin.occurrence, &data);
+            } else {
+                let b = &gpu.buffers[buffer].bindings;
+                silhouette::draw_cpu(b.vertex_buffers[0], b.index_buffer, p.geometry().indices.len() as i32, &data);
+            }
+        }
+        // The following actor/world programs own no stencil state.
+        unsafe { gl::glDisable(0x0B90); } // GL_STENCIL_TEST
+        FRAME.with_borrow_mut(|f| f.silhouette.recycle(shadows));
     }
     let pass_leaf=crate::phase_census::span(crate::phase_census::Region::FinishPass);
     count("vita_joint_alpha_groups", list.len() as u64);
@@ -2552,7 +2578,7 @@ mod tests {
                     let bank = if frame < 16 {0} else {frame % 2};
                     host_reset();
                     let recycled = merge_cached_options(&mut caches[bank], &mut actual, &mut b,
-                        false, true, &mut pool, true, ranges, inline).to_vec();
+                        false, true, &mut pool, true, ranges, inline, &[]).to_vec();
                     kept += host_report()["fx_merge_range_vertices_kept"].as_u64().unwrap_or(0);
                     assert_eq!(a.iter().map(|x|x.1).collect::<Vec<_>>(), b.iter().map(|x|x.1).collect::<Vec<_>>());
                     for (a,b) in expected.iter().zip(&actual) {

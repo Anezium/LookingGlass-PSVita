@@ -1463,6 +1463,9 @@ impl AliceArt {
                 hidden.push((i, self.meshes[i].take()));
             }
         }
+        #[cfg(feature = "vita_renderer")]
+        let shadow_body = crate::render_fx::silhouette::Body::begin(
+            crate::render_fx::silhouette::Owner::Alice, alive && !reflected);
         let skin_visible = if let Some(frame) = shared.filter(|frame| reflected || frame.skinned) {
             #[cfg(feature = "vita_renderer")]
             let main_culls = !reflected && skinning::visual_options(
@@ -1477,6 +1480,8 @@ impl AliceArt {
         } else {
             draw_skin(&self.skeleton, &mut self.meshes, pose, root, scale, fullbright)
         };
+        #[cfg(feature = "vita_renderer")]
+        drop(shadow_body);
         if skin_visible && !skinning::overlap::gather_only() {
             self.visual_art.frozen_body_input(&self.meshes, frozen);
             self.power_art.surface_effects(&self.meshes, power);

@@ -1580,6 +1580,9 @@ impl ModelArt {
         let skin_scale = d.def.scale * scale;
         self.remember_skin(pose, scales, transform, skin_scale, fullbright, 1.);
         let d = self.data.as_ref();
+        #[cfg(feature = "vita_renderer")]
+        let shadow_body = crate::render_fx::silhouette::Body::begin(
+            crate::render_fx::silhouette::Owner::Npc(transform.translation), alive);
         let skin_visible = crate::character::draw_skin_scaled(
             &d.skeleton,
             &mut self.meshes,
@@ -1590,6 +1593,8 @@ impl ModelArt {
             &scales,
             self.glow_subset,
         );
+        #[cfg(feature = "vita_renderer")]
+        drop(shadow_body);
         let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
         let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
         crate::phase_census::overlay_call();
@@ -2660,6 +2665,14 @@ impl Npcs {
     /// One merged ground-shadow draw for the living NPCs the last `draw` issued (DR-13).
     pub(crate) fn draw_shadows(&mut self, world: &World, eye: Vec3) {
         let resources = &mut self.art.resources;
+        #[cfg(feature = "vita_renderer")]
+        if crate::render::vita_renderer::config().actor_silhouette_shadows
+            && !crate::character::skinning::overlap::gather_only()
+        {
+            use crate::render_fx::silhouette::{self, Owner};
+            silhouette::prepare(world, &resources.shadow_casters);
+            resources.shadow_casters.retain(|caster| !silhouette::replaces(Owner::Npc(caster.feet)));
+        }
         resources.shadows.draw(world, eye, &resources.shadow_casters);
     }
 

@@ -78,6 +78,9 @@ pub struct Config {
     /// Opt-in fold of the two poison modulation passes. No effect with drug_fade off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drug_fade_single_pass: bool,
+    /// Replace supported actor blobs with depth/stencil-tested planar silhouettes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_silhouette_shadows: bool,
     /// Build trigger facts once per trigger pass and rebuild after each fire.
     /// Default on since r21 (console A/B r16b: wchess2 -8.6/-9.1 ms, hatter1 -2.2/-2.4 ms).
     pub sim_trigger_facts_reuse: bool,
@@ -954,6 +957,7 @@ impl Default for Config {
             log_frame_time_every: Some(10),
             drug_fade: None,
             drug_fade_single_pass: false,
+            actor_silhouette_shadows: false,
             sim_trigger_facts_reuse: true,
             sim_hatter_door_candidates: true,
             sim_sight_query_reuse: true,

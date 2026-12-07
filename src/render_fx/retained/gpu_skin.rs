@@ -163,12 +163,33 @@ pub(crate) fn occurrence(input:Rc<Input>,share:&mut Share,pose:&[Transform],scal
     let _=alpha;
     Ok(Rc::new(Occurrence {input,palette,bounds}))
 }
-fn vertex()->String {
-    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform vec4 SkinCubeA; uniform vec4 SkinCubeB; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvec3 unpack3(float w) {{return vec3(mod(w,256.0),mod(floor(w*0.00390625),256.0),floor(w*0.0000152587890625));}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
+fn position_terms(normal: bool) -> String {
+    let mut s = String::new();
     for (i,index) in ["Indices.x","Indices.y","Indices.z","Indices.w","Fifth"].iter().enumerate() {
         // Zero-filled unused lanes do not need dynamic bone access.
-        s+=&format!("if(Offset{i}.w>0.0){{int b=int({index})*2;q=Bones[b];ts=Bones[b+1];p+=(turn(q,Offset{i}.xyz*ts.w)+ts.xyz)*Offset{i}.w;n+=turn(q,BindNormal)*Offset{i}.w;}}\n");
+        let n = if normal { format!("n+=turn(q,BindNormal)*Offset{i}.w;") } else { String::new() };
+        s += &format!("if(Offset{i}.w>0.0){{int b=int({index})*2;q=Bones[b];ts=Bones[b+1];p+=(turn(q,Offset{i}.xyz*ts.w)+ts.xyz)*Offset{i}.w;{n}}}\n");
     }
+    s
+}
+pub(in crate::render_fx) fn shadow_vertex() -> String {
+    let mut s = format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform mat4 Camera, Flatten;\nvarying highp vec2 ground;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvoid main() {{vec3 p=vec3(0.0);vec4 q,ts;\n", BONES * 2);
+    s += &position_terms(false);
+    s += "vec4 world=Flatten*vec4(p+SkinOrigin.xyz,1.0);ground=world.xy;gl_Position=Camera*world;}";
+    s
+}
+pub(in crate::render_fx) fn shadow_stride() -> i32 { std::mem::size_of::<Vertex>() as i32 }
+pub(in crate::render_fx) fn shadow_layout(uniforms: &mut Vec<UniformDesc>) -> Vec<VertexAttribute> {
+    uniforms.extend([UniformDesc::new("Bones", UniformType::Float4).array(BONES * 2),
+        UniformDesc::new("SkinOrigin", UniformType::Float4)]);
+    let mut a: Vec<_> = ["Offset0", "Offset1", "Offset2", "Offset3", "Offset4", "Indices"]
+        .into_iter().map(|name| VertexAttribute::new(name, VertexFormat::Float4)).collect();
+    a.push(VertexAttribute::new("Fifth", VertexFormat::Float1));
+    a
+}
+fn vertex()->String {
+    let mut s=format!("#version 100\nattribute vec4 Offset0,Offset1,Offset2,Offset3,Offset4;\nattribute vec4 Indices; attribute float Fifth; attribute vec3 BindNormal; attribute vec2 texcoord;\nuniform vec4 Bones[{}]; uniform vec4 SkinOrigin; uniform vec4 SkinEye; uniform vec4 SkinCubeA; uniform vec4 SkinCubeB; uniform mat4 Projection;\nvarying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;\nvec3 turn(vec4 q,vec3 v) {{vec3 t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}}\nvec3 unpack3(float w) {{return vec3(mod(w,256.0),mod(floor(w*0.00390625),256.0),floor(w*0.0000152587890625));}}\nvoid main() {{vec3 p=vec3(0.0),n=vec3(0.0);vec4 q,ts;\n",BONES*2);
+    s += &position_terms(true);
     // SkinEye.w: an environment layer takes the CPU reflection coordinates
     // (Stage::view_uv) from the skinned normal and the eye. SkinOrigin.w: fullbright.
     s+="worldPosition=p+SkinOrigin.xyz;gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=vec3(0.0);n/=max(length(n),0.000001);\
@@ -317,6 +338,20 @@ impl Gpu {
                 subset_vertex: None, needs_local_vertex, bindings: None,
             });
         }
+    }
+    pub(super) fn draw_shadow(&self, occurrence: &Occurrence, base: &[f32; 36]) {
+        let b = &self.buffers[&(Rc::as_ptr(&occurrence.input) as usize)];
+        let mut data = [0.; 36 + BONES * 8 + 4];
+        data[..36].copy_from_slice(base);
+        occurrence.bones_into(&mut data[36..]);
+        data[36 + BONES * 8..].copy_from_slice(&occurrence.palette.origin);
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        ctx.apply_pipeline(&super::super::silhouette::pipeline_for(true));
+        unsafe { gl::glDepthMask(0); }
+        ctx.apply_bindings_from_slice(&[b.vertex], b.index, &[]);
+        ctx.apply_uniforms(UniformsSource::table(&data));
+        super::super::silhouette::mark("silhouette_skin");
+        ctx.draw(b.first, occurrence.input.source.indices.len() as i32, 1);
     }
     /// One GPU-skinned packet. `variant` is the fragment program the CPU twin would use.
     #[allow(clippy::too_many_arguments)]
