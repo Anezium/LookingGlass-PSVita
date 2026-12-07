@@ -173,7 +173,7 @@ impl BeamRig {
 ///   plate (frame 4) and 15 at the barrel (frame 15, the launch) that live 2 to
 ///   3 s.
 ///
-/// Under `vita_renderer`:
+/// In the default retained-renderer budget:
 /// - the trail keeps every retail birth and its 5-to-1 shrink, run over
 ///   `TRAIL_LIFE` (1.25 s) instead of 4 s, so at most 63 spheres are drawn;
 /// - the gun keeps 6 of each 15 smoke puffs (`DR-20` conversion) for half
@@ -187,8 +187,7 @@ impl BeamRig {
 ///   cards 0.8 (retail 1.5), so a flame reaches about 560 units across;
 /// - the wall dust spawns at a thirty-second of its rate and grows at most 0.5
 ///   per second (retail 1.3).
-/// Rates, lives and growth caps are port tuning, not retail constants. Host
-/// builds keep the retail data.
+/// Rates, lives and growth caps are port tuning, not retail constants.
 const BLAST_CARD_SCALE: f32 = 2.;
 const BLAST_FLAME_DETAIL: f32 = 0.4;
 /// Applied after the flame detail: a 30-card spawn keeps 12, then 4.
@@ -199,13 +198,40 @@ const BLAST_DUST_RATE: f32 = 1. / 32.;
 const BLAST_DUST_GROWTH_CAP: f32 = 0.5;
 const GUN_SMOKE_DETAIL: f32 = 0.4;
 const GUN_SMOKE_LIFE: f32 = 0.5;
-const VITA_BLAST_BUDGET: bool = cfg!(feature = "vita_renderer");
 /// Retail `fx_blunderproj` emitter: 50 spheres per second of flight, each
 /// born at scale 5 and shrinking by 1 per second for 4 s.
 const TRAIL_RATE: f32 = 50.;
 const TRAIL_RETAIL_LIFE: f32 = 4.;
 const VITA_TRAIL_LIFE: f32 = 1.25;
-const TRAIL_LIFE: f32 = if VITA_BLAST_BUDGET { VITA_TRAIL_LIFE } else { TRAIL_RETAIL_LIFE };
+#[derive(Clone, Copy)]
+struct BlunderbussFx { full: bool }
+impl BlunderbussFx {
+    fn trail_life(self) -> f32 {
+        if self.full { TRAIL_RETAIL_LIFE } else { VITA_TRAIL_LIFE }
+    }
+
+    fn tune_burst(self, burst: &mut Attached, widths: &[Option<f32>]) -> u32 {
+        if self.full { burst.retail_sprite_size(widths); 0 }
+        else { blast_budget(burst, widths) }
+    }
+
+    fn tune(self, gun: &mut Attached, dust: &mut Attached, bursts: &mut [Attached]) {
+        for burst in bursts {
+            let widths = burst.sprite_widths();
+            self.tune_burst(burst, &widths);
+        }
+        if self.full {
+            for emitter in [gun, dust] {
+                let widths = emitter.sprite_widths();
+                emitter.retail_sprite_size(&widths);
+            }
+        } else {
+            gun_smoke_budget(gun);
+            dust_budget(dust);
+        }
+    }
+}
+
 /// A trail sphere's scale `elapsed` seconds after its birth, or `None` once it
 /// has died. Under the Vita budget the retail 5-to-1 shrink runs over `life`.
 fn trail_scale(elapsed: f32, life: f32) -> Option<f32> {
@@ -240,6 +266,7 @@ fn gun_smoke_budget(gun: &mut Attached) -> u32 {
 }
 
 pub(super) struct Art {
+    blunderbuss: BlunderbussFx,
     props: Vec<Prop>,
     beam: BeamRig,
     templates: Vec<Attached>,
@@ -373,10 +400,14 @@ mod tests {
                     Arm::Vita => VITA_TRAIL_LIFE,
                 };
                 match arm {
-                    Arm::Retail => (),
+                    Arm::Retail => {
+                        assert_eq!((BlunderbussFx { full: true }).tune_burst(&mut burst, &widths), 0);
+                        smoke.retail_sprite_size(&[Some(64.); 2]);
+                        dust.retail_sprite_size(&[Some(64.); 8]);
+                    }
                     Arm::Rc10 => rc10_budget(&mut burst, &mut dust, &widths),
                     Arm::Vita => {
-                        assert_eq!(blast_budget(&mut burst, &widths), 5 * 26 + 18, "{name}");
+                        assert_eq!((BlunderbussFx { full: false }).tune_burst(&mut burst, &widths), 5 * 26 + 18, "{name}");
                         dust_budget(&mut dust);
                         assert_eq!(gun_smoke_budget(&mut smoke), 2 * 9);
                     }
@@ -458,7 +489,8 @@ mod tests {
         }
         // A missed shot flies its whole 5 s life: rc10 drew 200 trail spheres a frame, the Vita budget 63.
         let missed = |life| (0..=150).map(|f| trail_screens(f as f32 / 30., 5., 0., radius, life, 1e6).1).max().unwrap_or(0);
-        assert_eq!((missed(TRAIL_RETAIL_LIFE), missed(VITA_TRAIL_LIFE)), (200, 63));
+        let counts = [true, false].map(|full| missed(BlunderbussFx { full }.trail_life()));
+        assert_eq!(counts, [200, 63]);
         Ok(())
     }
 }
@@ -467,7 +499,7 @@ impl Art {
         self.emitters.clear();
     }
     pub(super) fn reset_for_restore(&mut self) {
-        let Self { props, beam, templates: _, emitters, atmosphere: _ } = self;
+        let Self { props, beam, emitters, .. } = self;
         let BeamRig { skeleton: _, pose: _, root: _, tip: _, core } = beam;
         emitters.clear();
         core.reset_render_cache();
@@ -522,15 +554,11 @@ impl Art {
         templates[0].attenuate(0.45);
         templates[4].orient_velocity("burst0");
         templates[4].orient_velocity("burst1");
-        if VITA_BLAST_BUDGET {
-            for burst in &mut templates[6..=7] {
-                let widths = burst.sprite_widths();
-                blast_budget(burst, &widths);
-            }
-            dust_budget(&mut templates[5]);
-            gun_smoke_budget(&mut templates[4]);
-        }
+        let blunderbuss = BlunderbussFx { full: crate::config_input::blunderbuss_full_density() };
+        let [_, _, _, _, gun, dust, burst @ .., _, _] = templates.as_mut_slice() else { unreachable!() };
+        blunderbuss.tune(gun, dust, burst);
         Ok(Self {
+            blunderbuss,
             beam: BeamRig::load(a, specs)?,
             props,
             templates,
@@ -588,6 +616,8 @@ impl Art {
             }
         }
         if let Some((age, pose)) = s.ignition {
+            #[cfg(feature = "vita_renderer")]
+            let _scope = crate::render_fx::blunderbuss_scope(self.blunderbuss.full);
             let key = (4, 0);
             active.insert(key);
             let prop = &self.props[0];
@@ -626,14 +656,18 @@ impl Art {
                 self.props[index].draw_frame(p.pose(), 1., fullbright, p.age as f32, true);
             }
             if p.kind == Kind::Cannon {
+                #[cfg(feature = "vita_renderer")]
+                let _scope = crate::render_fx::blunderbuss_scope(self.blunderbuss.full);
+                let life = self.blunderbuss.trail_life();
+                let fallback = p.pose();
                 let last = (p.age as f32 * TRAIL_RATE).floor() as u32;
                 for i in 0..=last {
                     let t = (last - i) as f32 / TRAIL_RATE;
                     let elapsed = age - t;
-                    let Some(scale) = trail_scale(elapsed, TRAIL_LIFE) else {
+                    let Some(scale) = trail_scale(elapsed, life) else {
                         break;
                     };
-                    let pose = p.trail.sample(t, p.pose());
+                    let pose = p.trail.sample(t, fallback);
                     for m in self.props[5].meshes_at(pose, scale, true, elapsed, false) {
                         crate::render_fx::skin_effect(m, elapsed, 1.);
                     }
@@ -744,6 +778,8 @@ impl Art {
                     }
                 }
             } else {
+                #[cfg(feature = "vita_renderer")]
+                let _scope = crate::render_fx::blunderbuss_scope(self.blunderbuss.full);
                 for k in [5, if p.actor { 7 } else { 6 }] {
                     let key = (k, p.id);
                     active.insert(key);

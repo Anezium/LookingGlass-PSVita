@@ -22,6 +22,10 @@ pub(crate) fn weapon_scorch_marks() -> bool {
     runtime_settings().weapon_scorch_marks
 }
 
+pub(crate) fn blunderbuss_full_density() -> bool {
+    runtime_settings().blunderbuss_full_density
+}
+
 pub(crate) fn earthquake() -> bool {
     runtime_settings().earthquake
 }
@@ -37,6 +41,7 @@ pub(crate) struct LegacyRendererSettings {
     pub hit_blood_spray: bool,
     pub weapon_scorch_marks: bool,
     pub earthquake: bool,
+    pub blunderbuss_full_density: bool,
 }
 
 #[cfg(not(feature = "vita_renderer"))]
@@ -48,6 +53,7 @@ impl Default for LegacyRendererSettings {
             hit_blood_spray: true,
             weapon_scorch_marks: true,
             earthquake: true,
+            blunderbuss_full_density: !cfg!(target_os = "vita"),
         }
     }
 }
@@ -147,6 +153,16 @@ fn legacy_renderer_accepts_mirror_flag_and_diagnostics() {
     assert!(!off.mirror_alice);
     assert!(off.render_draw_timing);
     assert!(serde_json::from_str::<LegacyRendererSettings>(r#"{"mirror_alice":1}"#).is_err());
+}
+
+#[cfg(all(test, not(feature = "vita_renderer")))]
+#[test]
+fn legacy_renderer_can_choose_either_blunderbuss_density() {
+    let settings = |json| serde_json::from_str::<LegacyRendererSettings>(json);
+    assert_eq!(settings("{}").unwrap().blunderbuss_full_density, !cfg!(target_os = "vita"));
+    assert!(!settings(r#"{"blunderbuss_full_density":false}"#).unwrap().blunderbuss_full_density);
+    assert!(settings(r#"{"blunderbuss_full_density":true}"#).unwrap().blunderbuss_full_density);
+    assert!(settings(r#"{"blunderbuss_full_density":0}"#).is_err());
 }
 
 #[cfg(all(test, not(feature = "vita_renderer")))]

@@ -255,7 +255,7 @@ mod tests {
     fn pass() -> Pass {
         Pass {
             gpu_skin: None,
-            _game_thread: crate::game_thread::GameThread::default(), geometry: None, effect: false,
+            _game_thread: crate::game_thread::GameThread::default(), geometry: None, effect: false, blunderbuss: false,
             blend_index: 0, depth_equal: false,
             #[cfg(target_os = "vita")] world_static: None,
             #[cfg(target_os = "vita")] world_geometry_counted: false,

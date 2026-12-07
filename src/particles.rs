@@ -1764,7 +1764,7 @@ impl<'a> SteamDraw<'a> {
             // the final immutable arrays and unchanged quad indices.
             if direction.is_none() && crate::render_fx::world_puff_batches_active()
                 && crate::render::vita_renderer::config().attached_puff_batches
-                && (crate::sim_maps::fx_attached_persist()
+                && (crate::sim_maps::fx_attached_persist() || crate::render_fx::blunderbuss_active()
                     || self.puffs.iter().all(|p| self.art.emitters[p.emitter].sprite(p.variant).additive))
             {
                 self.art.quads.borrow_mut().prepare_attached(self.puffs, &self.art.emitters, camera);
@@ -1778,7 +1778,8 @@ impl<'a> SteamDraw<'a> {
     #[cfg(feature="vita_renderer")]
     fn register_raw(&self, order: &[(usize, f32)]) -> bool {
         let quads = self.art.quads.borrow();
-        if !crate::sim_maps::fx_attached_persist() || !crate::render_fx::retained_active()
+        if !(crate::sim_maps::fx_attached_persist() || crate::render_fx::blunderbuss_active())
+            || !crate::render_fx::retained_active()
             || !crate::render::vita_renderer::config().particle_producer_reuse
             || order.iter().any(|&(i, _)| quads.raw_ref(i).is_none()) { return false; }
         crate::sim_maps::count("fx_funnel_registered_raw", order.len() as u64);

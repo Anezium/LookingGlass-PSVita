@@ -11,6 +11,7 @@ pub(crate) struct Puff {
     pub upload_identity: Option<u64>,
     pub blend: Blend,
     pub before_group: usize,
+    pub blunderbuss: bool,
 }
 fn normalized(blend: Blend) -> Blend { if blend == Blend::Add { Blend::AlphaAdd } else { blend } }
 fn puff_key(p: &Puff) -> PacketKey {
@@ -19,7 +20,7 @@ fn puff_key(p: &Puff) -> PacketKey {
         crate::render::blend_index(normalized(p.blend)) as u32, 0, 0, u32::from(stage.clamp),
         (stage.alpha_test as f32).to_bits(), stage.alpha_reference.to_bits(),
         1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(),
-        super::super::fog(normalized(p.blend)).to_bits(), 1, 0, 0, 0, 0, 1, 0, 0, 0,
+        super::super::fog(normalized(p.blend)).to_bits(), 1, 0, 0, 0, 0, 1, u32::from(p.blunderbuss), 0, 0,
     ] }
 }
 fn meta(source: Source, groups: &[super::super::Group], puffs: &[Puff]) -> Option<(PacketKey, usize, usize)> {
@@ -78,16 +79,16 @@ impl Bank {
         self.candidates.clear(); self.kept.clear();
         // A cached key must include the original upload identity as well as the binding.
         let reuse_key = crate::sim_maps::fx_attached_persist();
-        let mut last_puff: Option<(Option<MergeTexture>, Blend, Option<u64>, PacketKey)> = None;
+        let mut last_puff: Option<(Option<MergeTexture>, Blend, Option<u64>, bool, PacketKey)> = None;
         for &(depth, source) in list {
             let puff_meta = match source {
                 Source::Puff(id) if reuse_key => {
                     let p = &puffs[id];
                     let texture = p.texture.as_ref().map(merge_texture);
-                    let hit = last_puff.as_ref().filter(|l| l.0 == texture && l.1 == p.blend && l.2 == p.upload_identity).map(|l| l.3.clone());
+                    let hit = last_puff.as_ref().filter(|l| l.0 == texture && l.1 == p.blend && l.2 == p.upload_identity && l.3 == p.blunderbuss).map(|l| l.4.clone());
                     let key = hit.unwrap_or_else(|| {
                         let key = puff_key(p);
-                        last_puff = Some((texture.clone(), p.blend, p.upload_identity, key.clone()));
+                        last_puff = Some((texture.clone(), p.blend, p.upload_identity, p.blunderbuss, key.clone()));
                         key
                     });
                     Some((key, 4, 6))
@@ -175,9 +176,11 @@ impl Bank {
                 Source::Actor(id) => groups[id].passes.pop().unwrap(),
                 Source::Puff(id) => {
                     let puff = &puffs[id];
-                    super::super::pass(Mesh::new(crate::mesh::MeshData { upload_identity: puff.upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: puff.texture.clone() }),
+                    let mut pass = super::super::pass(Mesh::new(crate::mesh::MeshData { upload_identity: puff.upload_identity, surface: None, vertices: Vec::new(), indices: Vec::new(), texture: puff.texture.clone() }),
                         &Stage { blend: normalized(puff.blend), ..Default::default() }, true, false,
-                        super::super::Appearance::default()).expect("direct puff pass")
+                        super::super::Appearance::default()).expect("direct puff pass");
+                    pass.blunderbuss = puff.blunderbuss;
+                    pass
                 }
                 Source::World(_) => unreachable!(),
             };
@@ -209,7 +212,7 @@ mod tests {
     use super::*;
     fn puff(tag: usize, blend: Blend) -> Puff {
         Puff { vertices: std::array::from_fn(|i| Vertex::new(tag as f32, i as f32, 0., i as f32, 0., WHITE)),
-            texture: None, upload_identity: None, blend, before_group: 0 }
+            texture: None, upload_identity: None, blend, before_group: 0, blunderbuss: false }
     }
     struct Restore(super::super::super::Frame);
     impl Drop for Restore {
@@ -261,6 +264,22 @@ mod tests {
         }
         result
     }
+    #[test]
+    fn full_density_tag_survives_raw_batching_and_never_leaks_to_other_effects() {
+        let _frame = frame();
+        let ordinary = puff(1, Blend::Alpha);
+        let cannon = Puff { blunderbuss: true, ..puff(2, Blend::Alpha) };
+        let another = Puff { blunderbuss: true, ..puff(3, Blend::Alpha) };
+        assert!(puff_key(&ordinary) != puff_key(&cannon));
+        let mut groups = Vec::new();
+        let mut order = vec![(3., Source::Puff(0)), (2., Source::Puff(1)), (1., Source::Puff(2))];
+        Bank::default().build(&mut groups, &[ordinary, cannon, another], &mut order, true);
+        assert_eq!(groups.len(), 2);
+        assert!(!groups[0].passes[0].blunderbuss);
+        assert!(groups[1].passes[0].blunderbuss);
+        assert_eq!(groups[1].passes[0].geometry().vertices.len(), 8);
+    }
+
     #[test]
     fn direct_batches_match_legacy_material_order_barriers_equal_layers_and_u16_boundary() {
         let _frame = frame();

@@ -57,4 +57,6 @@ earlier live Skool1 mouse reproduction and saves are retained in the same audit
 folder. The gameplay change passed the 579-test unit suite before the final
 cosmetic core adjustment. Both root and finale launchers use the verified build.
 
+The retained renderer defaults to the measured Blunderbuss particle budget in both ship profiles. `blunderbuss_full_density: true` in `private/vita_renderer.json` restores all burst births, the authored sprite scale and growth, both complete gun-smoke bursts, wall dust rate, and the 50/s, four-second sphere trail. A plain PC build retains its full-density default and accepts `false` for the budget. The option affects particles only. It does not change hit detection, damage, lighting, scorch marks or camera shake, or add unimplemented rock debris.
+
 Fine cosmetic differences remain: beam geometry is fitted to the collision endpoint and its orbital offset tapers at the ends; impact decals, thrown rock debris and the original camera earthquake are not reproduced. First-person positioning and recoil are the remake's presentation of original props, because the archives provide no first-person arm rig. These limits do not change attack modes, resource costs or hit calculations. The existing remade enemy/boss systems retain their own documented fidelity limits.
