@@ -278,6 +278,11 @@ pub struct Config {
     /// apertures drawn as ordinary world surfaces, as before. Default off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub vita_camera_portals: bool,
+    /// AUDIT-04 #4: draw the Rage Box `fx_ragebox_light` flicker, one more dynamic light
+    /// for the whole Rage. Default off until its dlight cost is measured on jlair2 and
+    /// wchess1; builds without this renderer always draw it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rage_box_light: bool,
     pub world_uniform_persist: bool,
     pub world_binding_cache: bool,
     pub world_gl_state_cache: bool,
@@ -989,6 +994,7 @@ impl Default for Config {
             world_detail_single_pass: false,
             per_map_render_scale: false,
             vita_camera_portals: false,
+            rage_box_light: false,
             world_uniform_persist: false,
             world_binding_cache: false,
             world_gl_state_cache: false,

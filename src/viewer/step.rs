@@ -820,6 +820,11 @@ pub(super) fn step_a_in_place(
                     now: sim.player.immersion.level,
                     speed: sim.player.velocity.length(),
                 });
+                // Water entry: the splash sound's moment also spawns the
+                // `fx_splashsmall` crown and drops (player routine 0x100b6ee0).
+                if before_water.level == 0 && sim.player.immersion.level > 0 {
+                    sim.alice.queue_burst(crate::bursts::Request::Spawn { kind: crate::bursts::Kind::Splash, at: sim.player.feet });
+                }
                 if before_water.level < 2 && sim.player.immersion.level >= 2 {
                     hud_ops.push(HudOp::Announce(
                         "Swimming / Space rise / Ctrl dive / look and W to swim".into(),
@@ -1602,6 +1607,13 @@ pub(super) fn step_b_in_place(
                 .find(|t| t.id == hit.id)
                 .map_or(sim.player.eye(), |t| t.center);
             if hit.id == crate::dice::ALICE {
+                // `alice.tik` declares `bloodmodel blood_spray.tik`.
+                if sim.stats.alive() {
+                    let at = contact.point.unwrap_or(sim.player.feet + crate::collision::PLAYER_CENTER);
+                    sim.alice.queue_burst(crate::bursts::Request::Blood {
+                        victim: hit.id as u64, spray: crate::bursts::Kind::Blood, at, means: hit.kind,
+                    });
+                }
                 sim.stats.weapon_damage(hit);
                 sim.stats.kick_player(sim.player, hit);
                 continue;
@@ -1687,7 +1699,16 @@ pub(super) fn step_b_in_place(
                 }
                 continue;
             }
+            // Only a live, traceable actor bleeds: a corpse is not in `targets`.
+            let spray = targets.iter().any(|t| t.id == hit.id)
+                .then(|| sim.npcs.blood_model(hit.id))
+                .flatten();
             if let Some((message, sound)) = sim.npcs.hit(hit) {
+                if let Some(spray) = spray {
+                    sim.alice.queue_burst(crate::bursts::Request::Blood {
+                        victim: hit.id as u64, spray, at: contact.point.unwrap_or(hit_origin), means: hit.kind,
+                    });
+                }
                 let outcome = npc_outcome(&message, sound, hit.damage);
                 hud_ops.push(HudOp::Announce(message.into()));
                 score(audio_step, &outcome);
@@ -1735,6 +1756,10 @@ pub(super) fn step_b_in_place(
                     },
                     None,
                 );
+                // `fx_lookingglass` `splash`: the glass poof round Alice.
+                if kind == crate::powerups::Kind::Glass {
+                    sim.alice.queue_burst(crate::bursts::Request::Spawn { kind: crate::bursts::Kind::GlassPoof, at: sim.player.feet });
+                }
             }
         }
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]

@@ -1991,6 +1991,7 @@ impl Scene {
         let mut timing = crate::startup::Phase::new("scene_build");
         crate::lighting::load_art(assets)?;
         crate::world_marks::load_art(assets)?;
+        crate::bursts::load_art(assets)?;
         // The retail actor samplers read the map's light grid, sphere lights and
         // leaf lists for this visit (DR-08).
         crate::lighting::install_level(&map);

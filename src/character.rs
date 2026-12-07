@@ -1158,6 +1158,14 @@ impl AliceSim {
         self.visuals.drain_marks(into)
     }
 
+    pub(crate) fn queue_burst(&mut self, request: crate::bursts::Request) {
+        self.visuals.queue_burst(request)
+    }
+
+    pub(crate) fn drain_bursts(&mut self, into: &mut Vec<crate::bursts::Request>) {
+        self.visuals.drain_bursts(into)
+    }
+
     pub(crate) fn earthquakes(&self, feed: &mut crate::camera::quake::Feed, player: Vec3) {
         self.visuals.earthquakes(feed, player)
     }
@@ -1925,6 +1933,16 @@ impl Character {
     /// World marks Alice's projectiles left since the last drain (DR-19).
     pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
         self.sim.drain_marks(into)
+    }
+
+    /// Blood, splash or poof for the renderer; the step may run on the sim worker.
+    pub(crate) fn queue_burst(&mut self, request: crate::bursts::Request) {
+        self.sim.queue_burst(request)
+    }
+
+    /// Bursts queued since the last drain.
+    pub(crate) fn drain_bursts(&mut self, into: &mut Vec<crate::bursts::Request>) {
+        self.sim.drain_bursts(into)
     }
 
     /// Weapon explosion and Demon King `earthquake` calls for the global quake state.

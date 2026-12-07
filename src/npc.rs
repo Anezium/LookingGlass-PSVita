@@ -375,6 +375,8 @@ impl std::ops::Deref for ModelClip {
 }
 struct ModelData {
     mana: Option<crate::loot::Grade>,
+    /// The TIKI `bloodmodel` spray drawn on a live hit (AUDIT-04 #1).
+    blood: Option<crate::bursts::Kind>,
     visual_radius: f32,
     mouth_rig: crate::facial::Rig,
     ambient_art_free: bool,
@@ -645,6 +647,7 @@ impl ModelData {
             lights::ActorLight::load(assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events));
         Ok(Self {
             mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
+            blood: crate::bursts::blood_model(&String::from_utf8_lossy(&tiki)),
             visual_radius,
             // CPU-only checks do not animate a face. The paired model loader
             // installs the authored rig before sharing this value.
@@ -4775,6 +4778,11 @@ impl NpcSim {
                 })
             })
             .collect()
+    }
+    /// The TIKI `bloodmodel` of the actor behind an NPC target id.
+    pub(crate) fn blood_model(&self, id: usize) -> Option<crate::bursts::Kind> {
+        let actor = self.actors.get(id)?;
+        self.models.get(actor.model)?.blood
     }
     pub fn hit(&mut self, hit: combat::Hit) -> Option<(String, &'static str)> {
         let actor = self.actors.get_mut(hit.id)?;

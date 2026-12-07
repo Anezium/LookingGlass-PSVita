@@ -1708,6 +1708,8 @@ pub struct Visuals {
     pub hits: Vec<combat::Contact>,
     /// World impacts that leave a retail mark (DR-19), bounded until the renderer drains them.
     marks: Vec<crate::world_marks::Mark>,
+    /// Blood, splash and poof requests from the step, bounded until the renderer drains them.
+    bursts: Vec<crate::bursts::Request>,
     prop_geometry: Vec<Arc<PropGeometry>>,
     view_muzzle: Option<Vec3>,
     selected_target: Option<usize>,
@@ -1735,6 +1737,14 @@ impl Visuals {
     /// Hand the queued world marks to the renderer.
     pub(crate) fn drain_marks(&mut self, into: &mut Vec<crate::world_marks::Mark>) {
         for mark in self.marks.drain(..) { crate::world_marks::queue(into, mark); }
+    }
+    /// Queue a burst for the renderer.
+    pub(crate) fn queue_burst(&mut self, request: crate::bursts::Request) {
+        crate::bursts::queue(&mut self.bursts, request);
+    }
+    /// Hand the queued bursts to the renderer.
+    pub(crate) fn drain_bursts(&mut self, into: &mut Vec<crate::bursts::Request>) {
+        for request in self.bursts.drain(..) { crate::bursts::queue(into, request); }
     }
     /// Queue the world mark of a projectile TIKI from `TIKI_MARKS`.
     fn queue_tiki_marks(&mut self, marks: impl IntoIterator<Item = (&'static str, Vec3, Vec3)>) {
@@ -2028,6 +2038,7 @@ impl Visuals {
             spatial_sounds: Vec::new(),
             hits: Vec::new(),
             marks: Vec::with_capacity(crate::world_marks::PENDING),
+            bursts: Vec::with_capacity(crate::bursts::PENDING),
             prop_geometry,
             view_muzzle: None,
             selected_target: None,
@@ -2041,7 +2052,7 @@ impl Visuals {
             bombs: _, blasts: _, owner_velocity: _, spatial_sounds: _, time_stopped: _,
             world_ratio: _, dice: _, dice_count: _, projectiles: _, sparks: _, trail: _,
             flight_trails: _, eye: _, first_person: _, view_scale: _, combat_anchors: _,
-            combat_aim: _, shots: _, impacts: _, hits: _, marks: _, view_muzzle: _,
+            combat_aim: _, shots: _, impacts: _, hits: _, marks: _, bursts: _, view_muzzle: _,
             selected_target: _, autoaim,
         } = self;
         let mut runtime = Self::with_assets(ice_data, bomb_data, dice_data, prop_geometry);

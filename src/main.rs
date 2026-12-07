@@ -25,6 +25,7 @@ mod ambient_animation;
 mod animation_events;
 mod ant;
 mod assets;
+mod bursts;
 #[cfg(any(target_os = "vita", test))]
 mod data_check;
 #[cfg(target_os = "vita")]

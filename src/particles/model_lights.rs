@@ -178,7 +178,23 @@ impl PickupLights {
                 lights.insert(name, optional(format_args!("pickup {name} lights"), loaded));
             }
         }
+        if a.contains(&format!("models/{RAGE_LIGHT}.tik")) {
+            let loaded = ModelLights::load(a, RAGE_LIGHT, "lightemup", false);
+            lights.insert(RAGE_LIGHT, optional(format_args!("{RAGE_LIGHT} lights"), loaded));
+        }
         Self(lights)
+    }
+
+    /// The Rage Box flicker (AUDIT-04 #4): the rage-start routine (fgame `0x1008bc70`)
+    /// spawns `fx_ragebox_light`, whose `lightemup` clip turns on `flare`, a red radius-150
+    /// dlight with the `ragebox_lightning` style, for the whole Rage. The style runs from
+    /// the Rage start. The `lightdown` fade at the end is not ported.
+    pub(crate) fn append_rage(&self, stats: &crate::inventory::Stats, feet: Vec3, out: &mut Vec<Light>) {
+        let Some(time) = rage_light_time(stats) else { return; };
+        if !rage_box_light() { return; }
+        if let Some(model) = self.0.get(RAGE_LIGHT) {
+            model.append(Transform { translation: feet, rotation: Quat::IDENTITY }, time, out);
+        }
     }
 
     pub(crate) fn append(
@@ -199,6 +215,25 @@ impl PickupLights {
             }
         }
     }
+}
+
+const RAGE_LIGHT: &str = "fx_ragebox_light";
+
+/// Seconds since Rage started, while it lasts.
+fn rage_light_time(stats: &crate::inventory::Stats) -> Option<f32> {
+    let remaining = stats.powers.rage;
+    (remaining > 0. && remaining.is_finite()).then(|| {
+        (stats.difficulty.power_countdown(crate::powerups::Kind::Rage) - remaining).max(0.)
+    })
+}
+
+/// `rage_box_light`: the Vita renderer config enables the light, off by default until a
+/// jlair2/wchess1 dlight cost check; other builds always draw it.
+fn rage_box_light() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    return crate::render::vita_renderer::config().rage_box_light;
+    #[cfg(not(feature = "vita_renderer"))]
+    true
 }
 
 fn pickup_pose(origin: Vec3, time: f32, essence: bool) -> Transform {
@@ -224,6 +259,47 @@ pub(crate) fn fixture_assets(tag: &str, files: &[(&str, &[u8])]) -> Result<(Asse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rage_light_lasts_the_rage_duration_per_difficulty() {
+        use crate::powerups::{Difficulty, Kind};
+        for difficulty in Difficulty::ALL {
+            let mut stats = crate::inventory::Stats::default();
+            stats.difficulty = difficulty;
+            assert_eq!(rage_light_time(&stats), None);
+            assert!(stats.powerup(Kind::Rage));
+            let total = difficulty.power_countdown(Kind::Rage);
+            assert_eq!(stats.powers.rage, total);
+            assert_eq!(rage_light_time(&stats), Some(0.));
+            stats.powers.rage = 0.5;
+            assert_eq!(rage_light_time(&stats), Some(total - 0.5));
+            stats.powers.rage = 0.;
+            assert_eq!(rage_light_time(&stats), None, "{difficulty:?}");
+        }
+        // Off by default under the Vita renderer, and no ship profile turns it on yet.
+        #[cfg(feature = "vita_renderer")]
+        assert!(!crate::render::vita_renderer::Config::default().rage_box_light);
+        for profile in ["PL-v12-ship.json", "PL-v13-ship.json", "PL-v13-ship-cap30.json"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs").join(profile);
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains("rage_box_light"), "{profile}");
+        }
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let lights = PickupLights::load(&mut assets);
+        let mut stats = crate::inventory::Stats::default();
+        assert!(stats.powerup(crate::powerups::Kind::Rage));
+        let mut out = Vec::new();
+        lights.append_rage(&stats, Vec3::Z * 10., &mut out);
+        assert_eq!(out.len(), usize::from(rage_box_light()));
+        for light in &out {
+            assert!(light.radius <= 150. && light.color.y == 0. && light.color.z == 0., "{light:?}");
+        }
+        stats.powers.rage = 0.;
+        out.clear();
+        lights.append_rage(&stats, Vec3::Z * 10., &mut out);
+        assert!(out.is_empty());
+    }
 
     const GLOW: &[u8] = b"originemitter glow\n(\ndlight 1 0.5 0 200\n)\n";
     const BAD_STYLE: &[u8] = b"originemitter glow\n(\ndlight 1 0.5 0 200\nlightstyle gfx/bad.tga\n)\n";

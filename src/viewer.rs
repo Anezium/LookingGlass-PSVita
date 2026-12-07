@@ -1188,6 +1188,7 @@ fn snapshot_inputs(
         level_art.indexed_lights.append(&interactions.event_world, &dynamic_input.transforms, environment_clock, &mut lights);
         let visit = save::visit_key(&maps[current], entry_spawn);
         pickup_lights.append(pickups, stats, &visit, pickup_clock, &mut lights);
+        pickup_lights.append_rage(stats, player.feet, &mut lights);
         let selection = crate::lighting::resolve(lights, camera, world);
         if let Some(timing) = timing {
             let (us, allocations) = timing.finish();
@@ -1769,6 +1770,7 @@ pub async fn run(
     // World impact marks (DR-19): the pool follows `scene.map`, the queue Alice's weapons.
     let mut world_marks = crate::world_marks::WorldMarks::new();
     let mut pending_marks: Vec<crate::world_marks::Mark> = Vec::with_capacity(crate::world_marks::PENDING);
+    let mut pending_bursts: Vec<crate::bursts::Request> = Vec::with_capacity(crate::bursts::PENDING);
     let catalog: Catalog;
     let mut stats: Stats;
     let mut hud: Hud;
@@ -2271,6 +2273,8 @@ pub async fn run(
             crate::render_fx::release_scene();
             // The marks pool drops its brush index and map handle with the scene.
             world_marks.unbind();
+            crate::bursts::clear();
+            pending_bursts.clear();
             let resources = (level_art, npcs, steam, Loaded { scene, world });
             if crate::transition_memory::legacy_overlap() { Some(resources) } else {
                 drop(resources);
@@ -5185,6 +5189,7 @@ interactions
             level_art.indexed_lights.append(&interactions.event_world, transforms, environment_clock, &mut lights);
             let visit = save::visit_key(&maps[current], entry_spawn.as_deref());
             pickup_lights.append(&pickups, &stats, &visit, pickup_clock, &mut lights);
+            pickup_lights.append_rage(&stats, player.feet, &mut lights);
             Some(lights)
         };
         #[cfg(target_os = "vita")]
@@ -5252,6 +5257,8 @@ interactions
             if !crate::character::skinning::overlap::gather_only() {
                 alice.drain_marks(&mut pending_marks);
                 world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
+                alice.drain_bursts(&mut pending_bursts);
+                crate::bursts::frame(dt, &mut pending_bursts, camera, &scene.atmosphere, draw_world);
             }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherLevelArt);
             level_art.draw_dispatch(&interactions, level_dispatch.as_ref(), &hints, &scene.atmosphere, camera, fullbright);
@@ -5340,6 +5347,8 @@ interactions
             if draw_world { npcs.draw_shadows(&world, camera); }
             alice.drain_marks(&mut pending_marks);
             world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
+            alice.drain_bursts(&mut pending_bursts);
+            crate::bursts::frame(dt, &mut pending_bursts, camera, &scene.atmosphere, draw_world);
         }
         {
             let _characters_profile = crate::frame_profile::span("characters_level_art");
