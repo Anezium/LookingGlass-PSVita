@@ -271,6 +271,27 @@ fn search(feet: Vec3, goal: Vec3, edge: &mut impl FnMut(Vec3, Vec3) -> Option<Ve
 mod tests {
     use super::*;
     #[test]
+    fn living_obstructions_preserve_detour_waypoints_and_do_not_arm_retry() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-500., -500., -20.), vec3(500., 500., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        world.set_actor_bodies([BodyObstacle {
+            id: 2, min: vec3(32., -100., 0.), max: vec3(60., 100., 80.),
+        }]);
+        let feet = Vec3::Z * 0.1;
+        let goal = Vec3::X * 100.;
+        let half = vec3(30., 30., 40.);
+        let _scope = world.body_mover_scope(1);
+        let mut nav = Detour { path: vec![goal], goal: Some(goal), retry: 0. };
+        let step = nav.walk_result(&world, feet, goal, half, 10., 1. / 120.);
+        assert_eq!(step.outcome, MoveOutcome::BlockedBody);
+        assert_eq!(nav.path, [goal]);
+        assert_eq!(nav.retry, 0.);
+        world.sync_actor_body(2, None);
+        assert!(nav.walk_result(&world, feet, goal, half, 10., 1. / 120.).moved());
+    }
+
+    #[test]
     fn cached_walks_match_recorded_detour_inputs_bit_for_bit() {
         use crate::collision::{set_sah_enabled_for_test, Collider};
         // a2-04 at step 1334. The first plan node expands in this order.

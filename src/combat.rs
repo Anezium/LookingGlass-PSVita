@@ -826,7 +826,7 @@ impl Guard {
         };
         let distance = delta.truncate().length();
         let retail_club = !self.ranged && world.solid_actor_bodies();
-        let victim_body = retail_club.then(|| {
+        let victim_body = if retail_club {
             bodies.iter().find(|t| t.id == victim).map(|t| {
                 if t.id == crate::dice::ALICE {
                     Target { center: eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT
@@ -835,7 +835,7 @@ impl Guard {
                     *t
                 }
             })
-        }).flatten();
+        } else { None };
         let within_club_range = |target: Target| {
             self.target(0).center.distance_squared(target.center) < (100. * self.scale).powi(2)
         };

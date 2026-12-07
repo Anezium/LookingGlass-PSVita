@@ -592,7 +592,7 @@ impl Ant {
         // unchanged on the tick it plans a route, and a route found then is not a hold.
         self.held = self.feet == before
             && delta.truncate().length_squared() >= 0.001
-            && (step.outcome == combat::MoveOutcome::BlockedBody || !self.detour.has_waypoints())
+            && (step.outcome == crate::combat::MoveOutcome::BlockedBody || !self.detour.has_waypoints())
             && world.npc_ground() == crate::collision::NpcGround::Retail;
     }
     pub fn validate(&self) -> Result<()> {

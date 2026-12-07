@@ -1799,6 +1799,21 @@ pub fn check_map(map: &crate::bsp::Bsp) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn saved_support_tokens_other_than_live_bodies_are_unchanged() {
+        use crate::collision::SupportKey;
+        for (key, json) in [
+            (SupportKey::World, r#""World""#),
+            (SupportKey::Settled(3), r#"{"Settled":3}"#),
+            (SupportKey::Dynamic(3), r#"{"Dynamic":3}"#),
+            (SupportKey::Weapon(7), r#"{"Weapon":7}"#),
+        ] {
+            assert_eq!(serde_json::from_str::<SupportKey>(json).unwrap(), key);
+            let jump = JumpRequest { remaining: 3, running: false, support: key, from_slide: false };
+            assert_eq!(serde_json::to_string(&serde_json::to_value(jump).unwrap()["support"]).unwrap(), json);
+        }
+    }
+
+    #[test]
     fn alice_stands_and_jumps_on_hostile_bodies_only_when_enabled() {
         use crate::collision::{BodyObstacle, BodyRule, SupportKey};
         let body = BodyObstacle { id: 4, min: vec3(-32., -32., 0.), max: vec3(32., 32., 80.) };

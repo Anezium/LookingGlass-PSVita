@@ -3264,7 +3264,7 @@ impl World {
         &self, start: Vec3, end: Vec3, half: Vec3, ignore: usize, result: &mut Trace,
     ) -> Option<usize> {
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-        let _cost = crate::sim_maps::timer("body_clip_ns");
+        let _cost = crate::sim_maps::timer("body_clip");
         if start == end || half == Vec3::ZERO { return None; }
         let set = self.actor_bodies.borrow();
         let bounds = set.bounds?;

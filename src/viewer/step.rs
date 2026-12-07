@@ -88,6 +88,12 @@ fn publish_actor_bodies(sim: &StepState<'_>, include_alice: bool) {
     use crate::collision::BodyObstacle;
     if !sim.world.solid_actor_bodies() { return; }
     let alice = include_alice.then(|| BodyObstacle::alice(sim.player.feet));
+    if sim.story.busy() {
+        // Combat targeting is suspended with dialogue. Do not leave an
+        // obstacle that Alice temporarily cannot damage.
+        sim.world.set_actor_bodies(alice);
+        return;
+    }
     // Reserve Alice's slot even when a crowd exceeds the hostile budget.
     let hostiles = sim.npcs.hostile_body_targets()
         .chain(sim.interactions.encounters.iter().flat_map(|owner| owner.bodies()))
