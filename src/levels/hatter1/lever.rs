@@ -31,6 +31,32 @@ impl Pull {
         Ok(())
     }
 }
+/// Approach budget from the farthest use distance; `Pull::validate` allows 10 s.
+const APPROACH_TIMEOUT: f32 = 3.;
+const ARRIVAL: f32 = 2.;
+
+fn arrived(player: &Player, goal: Vec3) -> bool {
+    player.grounded && player.feet.truncate().distance(goal.truncate()) < ARRIVAL
+}
+
+/// World-relative approach input. Run while far, then walk with a speed that
+/// tapers toward the anchor but keeps a floor, so friction stops Alice there
+/// without crawling. Ground friction alone brakes a run within about 36 units.
+fn approach(feet: Vec3, goal: Vec3) -> crate::movement::Controls {
+    let to = (goal - feet).truncate();
+    let d = to.length();
+    let wish = if d > 1e-3 {
+        to / d * if d > 48. { 1. } else { (d / 16.).clamp(0.3, 1.) }
+    } else {
+        Vec2::ZERO
+    };
+    crate::movement::Controls {
+        wish,
+        run: d > 48.,
+        ..Default::default()
+    }
+}
+
 pub(super) fn duration(a: &mut Assets) -> Result<f32> {
     use crate::skeletal::{Animation, Definition, Skeleton};
     let def = Definition::load(a, "models/alice.tik")?;
@@ -82,17 +108,13 @@ impl Clockwork {
             pull.accumulator += dt;
             while pull.accumulator + 0.000001 >= crate::movement::FIXED_DT {
                 pull.accumulator = (pull.accumulator - crate::movement::FIXED_DT).max(0.);
-                player.tick(
-                    world,
-                    crate::movement::Controls {
-                        wish: ((pull.goal - player.feet).truncate() / 24.).clamp_length_max(1.),
-                        ..Default::default()
-                    },
-                );
+                if !arrived(player, pull.goal) {
+                    player.tick_world_relative(world, approach(player.feet, pull.goal));
+                }
             }
             let next = player.feet;
             pull.pose.translation = next;
-            if next.truncate().distance(pull.goal.truncate()) < 2. && player.grounded {
+            if arrived(player, pull.goal) {
                 player.velocity = Vec3::ZERO;
                 self.press(pull.lever);
                 // The final camera sequence follows the hand action.
@@ -101,7 +123,7 @@ impl Clockwork {
                 }
                 pull.started = true;
                 pull.time = 0.;
-            } else if pull.time >= 1.5 {
+            } else if pull.time >= APPROACH_TIMEOUT {
                 return;
             }
         } else {
@@ -197,7 +219,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             );
             o.update(&mut w, &p, aim, true);
             ensure!(o.controlled() && o.blocks_weapons(), "Lever {k} did not start approach");
-            for _ in 0..hz * 2 {
+            for _ in 0..hz * 3 {
                 if o.saved.pull.as_ref().is_some_and(|p| p.started) {
                     break;
                 }
@@ -323,4 +345,124 @@ pub(super) async fn render(
     }
     println!("PASS native Clockwork lever approach/reach/pull/finish captures");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staged(a: &mut Assets, map: &Bsp, k: usize) -> Result<Clockwork> {
+        let mut o = Clockwork::load(a, map)?;
+        o.saved.initialized = true;
+        o.saved.age = 100.;
+        if k >= 2 {
+            o.saved.levers[0] = Some(1.);
+            o.saved.levers[1] = Some(2.);
+        }
+        if k >= 3 {
+            o.saved.levers[2] = Some(5.);
+            o.saved.hare = Some(10.);
+        }
+        if k == 4 {
+            o.saved.levers[3] = Some(12.);
+            o.saved.port = Some(30.);
+            o.saved.gryphon = Some(40.);
+            o.saved.extendo = Some(60.);
+            o.saved.cubes = [true; 4];
+            o.saved.clock = Some(90.);
+        }
+        o.rebuild(map)?;
+        Ok(o)
+    }
+
+    #[test]
+    fn approach_reaches_the_anchor_from_any_use_distance_and_facing() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else {
+            eprintln!("Skipping hatter1 lever approach without ALICE_BASE_DIR");
+            return Ok(());
+        };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        // The game loads Alice's gait clips, which turn full-input ground
+        // ticks into root motion; cover both that and the velocity path.
+        let def = crate::skeletal::Definition::alice(&mut a)?;
+        let rig =
+            crate::skeletal::Skeleton::parse(&a.read(&format!("{}/{}", def.path, def.model))?)?;
+        let mut rooted = Vec::new();
+        for name in crate::character::CLIPS {
+            let path = format!("{}/{name}.ska", def.path);
+            rooted.push(crate::skeletal::Animation::parse(&a.read(&path)?, rig.bones.len())?);
+        }
+        let rooted: std::sync::Arc<[crate::skeletal::Animation]> = rooted.into();
+        let none: std::sync::Arc<[crate::skeletal::Animation]> = std::sync::Arc::from([]);
+        let mut covered = Vec::new();
+        for (retail, clips) in [(false, &none), (true, &none), (true, &rooted)] {
+            for k in 0..5 {
+                let mut farthest = 0_f32;
+                for dist in [3_f32, 6., 12., 24., 64., 96., 120.] {
+                    // Stand in front of the lever where a real use press could
+                    // start: lever-local offsets fanning from straight ahead.
+                    let mut starts = 0;
+                    for side in [0_f32, 30., -30., 60., -60., 90., -90.] {
+                        let mut o = staged(&mut a, &map, k)?;
+                        let mut w = World::from_bsp(&map)?;
+                        w.set_dynamic(o.colliders());
+                        let at = o.levers[k];
+                        let (sin, cos) = side.to_radians().sin_cos();
+                        let probe = at.point(vec3(-2.65 - dist * cos, dist * sin, 60.));
+                        let Some(feet) = w.actor_footing(probe, PLAYER_CENTER, PLAYER_HALF, 128.)
+                        else {
+                            continue;
+                        };
+                        let mut p = if retail { Player::retail(feet) } else { Player::legacy(feet) };
+                        p.tick(&w, crate::movement::Controls::default());
+                        let target = at.translation + Vec3::Z * 20.;
+                        if !p.grounded || o.use_lever(&w, p.eye(), target - p.eye()) != Some(k) {
+                            continue;
+                        }
+                        let anchor = (at.point(vec3(-2.65, 0., 0.)) - p.feet).truncate();
+                        if (anchor.length() - dist).abs() > 8. {
+                            continue;
+                        }
+                        starts += 1;
+                        for yaw in [0_f32, 45., 90., 180.] {
+                            let mut o = staged(&mut a, &map, k)?;
+                            let mut w = World::from_bsp(&map)?;
+                            w.set_dynamic(o.colliders());
+                            let mut p = p.clone();
+                            let face = anchor.y.atan2(anchor.x) + yaw.to_radians();
+                            p.set_gait_context(face, 0., None, clips.clone());
+                            o.start_pull(k, &w, &p);
+                            ensure!(o.saved.pull.is_some(), "Lever {k} at {dist} did not start");
+                            let goal = o.saved.pull.as_ref().unwrap().goal;
+                            let hz = 30;
+                            for _ in 0..hz * 3 {
+                                if o.saved.pull.as_ref().is_none_or(|p| p.started) {
+                                    break;
+                                }
+                                o.advance(1. / hz as f32, &map, &mut w, &mut p, &[])?;
+                            }
+                            ensure!(
+                                o.saved.pull.as_ref().is_some_and(|p| p.started)
+                                    && o.saved.levers[k].is_some(),
+                                "retail={retail} clips={} lever {k} dist {dist} side {side} yaw {yaw}: \
+                                 stuck at {:?}, goal {goal:?}",
+                                clips.len(),
+                                p.feet
+                            );
+                        }
+                    }
+                    if starts > 0 {
+                        farthest = farthest.max(dist);
+                    } else {
+                        ensure!(dist > 24., "Lever {k} has no use spot at {dist}");
+                    }
+                }
+                ensure!(farthest >= 96., "Lever {k} reaches only {farthest}");
+                covered.push((retail, clips.len(), k, farthest));
+            }
+        }
+        eprintln!("hatter1 lever approach coverage (retail, clips, lever, farthest): {covered:?}");
+        Ok(())
+    }
 }

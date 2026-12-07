@@ -473,6 +473,22 @@ impl Player {
         player
     }
 
+    #[cfg(test)]
+    pub(crate) fn legacy(feet: Vec3) -> Self {
+        let mut player = Self::new(feet);
+        player.retail_motion = false;
+        player
+    }
+
+    /// Ticks scripted movement whose wish is already in world space. The
+    /// camera yaw would otherwise quantize it as a stick and pick backpedal
+    /// gaits; the presentation yaw is restored afterwards.
+    pub(crate) fn tick_world_relative(&mut self, world: &World, input: Controls) {
+        let yaw = self.gait_yaw.take();
+        self.tick(world, input);
+        self.gait_yaw = yaw;
+    }
+
     fn sample_immersion(&self, world: &World, feet: Vec3) -> Immersion {
         if self.retail_motion { Immersion::sample(world, feet) }
         else { Immersion::sample_legacy(world, feet) }
@@ -1503,19 +1519,7 @@ fn downhill_snap(world: &World, feet: Vec3) -> Option<Vec3> {
 }
 
 fn ground_friction(velocity: Vec2, requested_speed: f32) -> Vec2 {
-    let speed = velocity.length();
-    if speed == 0. || (requested_speed == 0. && speed < 1.) {
-        return Vec2::ZERO;
-    }
-    // Let a lightly tilted Vita stick move even when its speed cap is below
-    // the PC keyboard's stop-speed floor. Full input and coasting use 50.
-    let stop = if requested_speed > 0. {
-        STOP_SPEED.min(requested_speed)
-    } else {
-        STOP_SPEED
-    };
-    let drop = speed.max(stop) * GROUND_FRICTION * FIXED_DT;
-    velocity * ((speed - drop).max(0.) / speed)
+    ground_friction_with(velocity, requested_speed, GROUND_FRICTION)
 }
 
 fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) -> Vec2 {
@@ -1523,7 +1527,16 @@ fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) 
     if speed == 0. || (requested_speed == 0. && speed < 1.) {
         return Vec2::ZERO;
     }
-    velocity * ((speed - speed.max(STOP_SPEED) * coefficient * FIXED_DT).max(0.) / speed)
+    // Let a lightly tilted Vita stick move even when its speed cap is below
+    // the PC keyboard's stop-speed floor. Full input and coasting use 50.
+    // A fixed 50 floor would erase any wish slower than 30 every tick.
+    let stop = if requested_speed > 0. {
+        STOP_SPEED.min(requested_speed)
+    } else {
+        STOP_SPEED
+    };
+    let drop = speed.max(stop) * coefficient * FIXED_DT;
+    velocity * ((speed - drop).max(0.) / speed)
 }
 
 fn accelerate(velocity: Vec2, wish: Vec2, cap: f32, rate: f32) -> Vec2 {
@@ -2453,6 +2466,33 @@ mod tests {
             );
         }
         assert!((player.velocity.x - 1.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn retail_gentle_input_moves_while_coasting_keeps_full_stop_speed() {
+        // Coasting still brakes against the full 50-unit stop floor.
+        assert_eq!(ground_friction_with(Vec2::X * 20., 0., GROUND_FRICTION), Vec2::X * 17.5);
+        assert_eq!(ground_friction_with(Vec2::X * 0.5, 0., GROUND_FRICTION), Vec2::ZERO);
+        // A slow request only brakes against its own speed.
+        assert_eq!(ground_friction_with(Vec2::X * 10., 20., GROUND_FRICTION), Vec2::X * 9.);
+        let world = floor();
+        for (wish, run) in [(0.05, false), (0.2, false), (0.45, false), (0.1, true)] {
+            let mut player = Player::retail(Vec3::Z * 0.04);
+            player.tick(&world, Controls::default());
+            assert!(player.grounded);
+            let start = player.feet;
+            let cap = if run { 216. } else { 64. };
+            assert!(wish * cap <= 30.);
+            for _ in 0..120 {
+                player.tick(&world, Controls { wish: Vec2::X * wish, run, ..Default::default() });
+            }
+            assert!((player.velocity.x - wish * cap).abs() < 0.01, "{wish} {run}: {:?}", player.velocity);
+            assert!(player.feet.x - start.x > wish * cap * 0.5, "{wish} {run}: {:?}", player.feet);
+            for _ in 0..120 {
+                player.tick(&world, Controls::default());
+            }
+            assert_eq!(player.velocity.truncate(), Vec2::ZERO);
+        }
     }
 
     #[test]
