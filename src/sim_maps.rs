@@ -322,6 +322,13 @@ pub fn fx_bubble_true_size() -> bool {
     #[cfg(not(feature="vita_renderer"))]
     { false }
 }
+/// Render waterfall drops at their authored image width, not the legacy 64-unit width.
+pub fn fx_water_drop_true_size() -> bool {
+    #[cfg(feature="vita_renderer")]
+    { crate::render::vita_renderer::config().fx_water_drop_true_size }
+    #[cfg(not(feature="vita_renderer"))]
+    { true }
+}
 // Default on since r25, like Config. Tests: a scoped override, else the shipped default;
 // LOOKING_GLASS_TEST_FX_OBSERVE_MOVE=off runs the whole suite with the lever off.
 pub fn fx_observe_move() -> bool {

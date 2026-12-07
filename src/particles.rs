@@ -133,6 +133,19 @@ impl Spec {
         self.emission.size.high *= factor;
         self.visual.growth_compounds = true;
     }
+
+    fn size_water_sprites(&mut self, width: Option<f32>, true_drop_size: bool) {
+        self.true_bubble_size(width);
+        // Waterfall drops use a 16-pixel image. The legacy 64-unit base
+        // diameter makes the authored drops four times as wide as intended.
+        if true_drop_size && self.emission.image == "waterdrop1" {
+            if let Some(width) = width {
+                let factor = width / 64.;
+                self.emission.size.low *= factor;
+                self.emission.size.high *= factor;
+            }
+        }
+    }
 }
 impl EmissionSpec {
     fn sprite_variant(&self, seed: u32) -> u8 {
@@ -1301,7 +1314,7 @@ impl Steam {
                     spec.emission.size.low *= factor;
                     spec.emission.size.high *= factor;
                 }
-                spec.true_bubble_size(textures.first().map(Texture2D::width));
+                spec.size_water_sprites(textures.first().map(Texture2D::width), crate::sim_maps::fx_water_drop_true_size());
                 let enabled = !spec.emission.start_off;
                 let mut visual = EmitterVisual::new(id, &spec, textures, upload_identities, stage, additive, orientation);
                 visual.load_alternates(assets, &spec.emission, &specs)?;
@@ -2308,7 +2321,7 @@ impl Attached {
             if textures.is_empty() || textures.len() != stage.images.len() {
                 continue;
             }
-            spec.true_bubble_size(textures.first().map(Texture2D::width));
+            spec.size_water_sprites(textures.first().map(Texture2D::width), crate::sim_maps::fx_water_drop_true_size());
             let mut visual = EmitterVisual::new(0, &spec, textures, upload_identities, stage, additive, orientation);
             visual.load_alternates(assets, &spec.emission, materials)?;
             visuals.push(visual);
@@ -2664,6 +2677,23 @@ impl Attached {
 pub(crate) mod tests {
     use super::*;
     pub(crate) fn world_test_steam() -> Steam { attached_fixture(2).steam }
+    #[test]
+    fn authored_water_drop_uses_its_texture_width() {
+        let sized = |image: &str, width, enabled| {
+            let mut spec = Spec::default();
+            spec.emission.image = image.into();
+            spec.emission.size = Range { low: 0.5, high: 1. };
+            spec.visual.growth = 0.3;
+            spec.size_water_sprites(width, enabled);
+            assert!(!spec.visual.growth_compounds);
+            assert_eq!(spec.visual.growth, 0.3);
+            [64. * spec.emission.size.low, 64. * spec.emission.size.high]
+        };
+        assert_eq!(sized("waterdrop1", Some(16.), true), [8., 16.]);
+        assert_eq!(sized("waterdrop1", Some(16.), false), [32., 64.]);
+        assert_eq!(sized("waterdrop1", None, true), [32., 64.]);
+        assert_eq!(sized("roguespray", Some(16.), true), [32., 64.]);
+    }
     #[test]
     fn sphere_axis_is_per_axis_and_growth_keeps_its_old_form_unless_compounding() {
         let mut seed = 7;

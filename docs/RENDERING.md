@@ -13,6 +13,13 @@ blend modes and rates, including Hollow's intentionally opaque pond base. Normal
 ripples preserve surface positions, collision, PVS/frustum culling and opaque
 batching; Hollow still uses 197 scene batches and one grouped pond batch.
 
+Waterfall drops use the `waterdrop1` image, not the underwater `bubble` image.
+The desktop renderer sizes those drops from the source image instead of the
+legacy 64-unit sprite diameter. Vita builds can opt in with
+`"fx_water_drop_true_size": true` in `private/vita_renderer.json`. The shipped
+profiles leave this off. The switch does not change mist, breath bubbles, or
+water-surface materials.
+
 `--water-render-check` exercises the real Hollow pond and waterfall from two
 viewpoints, comparing missing/restored ripples and checking animated and exactly
 paused pixels. The update passes 662 unit tests (one unrelated test ignored),
