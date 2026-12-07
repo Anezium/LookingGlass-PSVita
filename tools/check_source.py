@@ -170,6 +170,8 @@ PINNED_FILES = {
     "configs/PL-v11-3-lag.json": "b67d427a07a059e87d75a3f672c5c176f2be95bf0cae6289dac6042cdb3f46a2",
     "configs/PL-v11-4-cand.json": "0639186ef1510c830e4204a60aad75821246bf05fbc257a0b5949c0c1261d42d",
     "configs/PL-v12-4-extra.json": "c6089d3e79b78efbee03640d11b726616d6e840883099cff765dffed326c9461",
+    "configs/PL-v12-w4-control.json": "bf86f731eb53c447e82474bd81a276fd2379d768494ef460ff888e68db0ba041",
+    "configs/PL-v12-w4-bodies.json": "1b1605ff006dc20e07f8eca9bb5065206d529f29f0c55c18370ab7d3610c4881",
     "configs/PL-v12-ship.json": "ddde8d5fa1b0054b3da1349a6f878b3e849a2b3a3d078349f758b3f2d16290de",
     "configs/PL-v12-ship-cap30.json": "3e21efe750fb62de980aa9c07ed4aab6a6df98c268ec2f8f8e6ce6e3c01f4bdb",
     # Tooling, licence texts and test fixtures.

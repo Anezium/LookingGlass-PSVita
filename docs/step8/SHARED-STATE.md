@@ -138,6 +138,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision.rs:729` | `LIVE_GEOMETRY` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 758. |
 | `src/collision.rs:739` | `R13_GEOMETRIES` | counter | Static geometry build/drop updates live allocation counters. Preserve atomic lifetime accounting. See line 794. |
 | `src/collision.rs:740` | `R13_GEOMETRY_BYTES` | counter | Static geometry build/drop updates live allocation counters. Preserve atomic lifetime accounting. See line 793. |
+| `src/collision.rs:1165` | `RULE` | immutable | Host-only actor-body environment switches are read once per process. Each World owns its mutable body list and scopes, never exported to camera, audio or snapshot workers. |
 | `src/collision.rs:2375` | `LOG` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 2377. |
 | `src/collision.rs:2375` | `thread_local!` | cache | TLS block. World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. |
 | `src/combat.rs:65` | `BLOOD` | state | The `com_blood` setting, written only by the preference owner between steps and read by the catch-fire gate (D23) in Stats and the Demon Dice receiver. Relaxed load; one value per process. Tests do not write it. |
