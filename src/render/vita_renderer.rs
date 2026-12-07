@@ -297,6 +297,10 @@ pub struct Config {
     /// Hit-triggered bloodmodel sprays. Independent of the retail com_blood preference.
     #[serde(skip_serializing_if = "is_on")]
     pub hit_blood_spray: bool,
+    /// Restore the authored Blunderbuss particle counts, lifetimes and growth.
+    /// The retained renderer keeps its measured budget unless explicitly opted in.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blunderbuss_full_density: bool,
     /// Clipped weapon impact decals on the world. Does not change damage or impact cues.
     #[serde(skip_serializing_if = "is_on")]
     pub weapon_scorch_marks: bool,
@@ -1047,6 +1051,7 @@ impl Default for Config {
             rage_box_light: false,
             mirror_alice: crate::config_input::mirror_alice_default(),
             hit_blood_spray: true,
+            blunderbuss_full_density: false,
             weapon_scorch_marks: true,
             earthquake: true,
             world_uniform_persist: false,
@@ -8347,6 +8352,28 @@ mod tests {
         let c = parse_runtime_config(br#"{"drug_fade":true,"drug_fade_single_pass":true}"#).unwrap().0;
         assert!(c.drug_fade_enabled() && c.drug_fade_single_pass);
         assert!(parse_runtime_config(br#"{"drug_fade":null}"#).is_err());
+    }
+
+    #[test]
+    fn blunderbuss_full_density_is_an_independent_opt_in_in_all_ship_profiles() {
+        for bytes in [
+            &b"{}"[..],
+            &include_bytes!("../../configs/PL-v12-ship.json")[..],
+            &include_bytes!("../../configs/PL-v12-ship-cap30.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+        ] {
+            let (c, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none() && !c.blunderbuss_full_density);
+            assert!(serde_json::to_value(c).unwrap().get("blunderbuss_full_density").is_none());
+        }
+        for value in [true, false] {
+            let json = format!(r#"{{"blunderbuss_full_density":{value}}}"#);
+            let (c, rejected) = parse_runtime_config(json.as_bytes()).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!(c.blunderbuss_full_density, value);
+        }
+        assert!(parse_runtime_config(br#"{"blunderbuss_full_density":null}"#).is_err());
     }
 
     #[test]

@@ -509,7 +509,8 @@ pub(crate) struct Gpu {
     ring_phase: usize,
     stats: Stats,
     preparation: [Vec<super::prepared::Cache>; 2],
-    packet_storage: Vec<(usize, usize, usize, [f32; UNIFORM_FLOATS], bool)>,
+    packet_storage: Vec<(usize, usize, BufferRange, [f32; UNIFORM_FLOATS], bool)>,
+    blunderbuss_stream: BlunderbussStream,
     range_storage: Vec<std::ops::Range<usize>>,
     shared_storage: std::collections::HashMap<usize, usize>,
     alpha_storage: Vec<(f32, Source)>,
@@ -578,6 +579,50 @@ fn program_choice(c: &crate::render::vita_renderer::Config) -> (Option<Specializ
     (specialized_program(c.fx_lite, c.fx_unlit_exact),
      c.ant_corpse_opaque_shader || c.actor_opaque_shader || c.actor_discard_free_shader || c.actor_cutout_discard_free)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BufferRange { slot: usize, first: i32 }
+
+/// One VBO/IBO pair per view for the full-density weapon, after joint sorting
+/// and material merging. Rebasing indices changes only addressing: no packet
+/// order, draw state, per-vertex data, or cross-material alpha is changed.
+struct BlunderbussStream {
+    mesh: Mesh,
+    ranges: Vec<(usize, usize, i32)>,
+}
+impl Default for BlunderbussStream {
+    fn default() -> Self {
+        Self { mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
+            vertices: Vec::new(), indices: Vec::new(), texture: None }), ranges: Vec::new() }
+    }
+}
+impl BlunderbussStream {
+    fn clear(&mut self) {
+        self.mesh.vertices.clear();
+        self.mesh.indices.clear();
+        self.ranges.clear();
+    }
+
+    fn pack(&mut self, groups: &[super::Group]) {
+        for (g, group) in groups.iter().enumerate() {
+            for (p, pass) in group.passes.iter().enumerate() {
+                if !pass.blunderbuss || !pass.effect || pass.gpu_skin.is_some() { continue; }
+                let mesh = pass.geometry();
+                if mesh.indices.is_empty() || !pass.geometry.as_ref().map_or_else(|| valid_mesh(mesh), |g| g.valid) { continue; }
+                let base = self.mesh.vertices.len();
+                if base + mesh.vertices.len() > 60_000 || self.mesh.indices.len() + mesh.indices.len() > 180_000 {
+                    // A very crowded view still draws every packet using the normal path.
+                    self.clear();
+                    return;
+                }
+                self.ranges.push((g, p, self.mesh.indices.len() as i32));
+                self.mesh.vertices.extend_from_slice(&mesh.vertices);
+                self.mesh.indices.extend(mesh.indices.iter().map(|&i| i + base as u16));
+            }
+        }
+        if self.ranges.len() < 2 { self.clear(); }
+    }
+}
+
 impl Gpu {
     pub(crate) fn new() -> Result<Self> {
         Self::build(FRAME.with(|f| f.borrow().gpu_skin_actors), true)
@@ -623,7 +668,8 @@ impl Gpu {
         // A failed additive program leaves its packets on the route they had before.
         let c = crate::render::vita_renderer::config();
         let sources = add_program::sources();
-        let fx_add = [(c.fx_add_lean, &sources[0]), (c.fx_add_lean && c.fx_add_fog_free, &sources[1])];
+        let fx_add = [(c.fx_add_lean || c.blunderbuss_full_density, &sources[0]),
+            (c.fx_add_lean && c.fx_add_fog_free || c.blunderbuss_full_density, &sources[1])];
         let fx_add = [0, 1].map(|i| fx_add[i].0.then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new(add_program::NAMES[i]);
@@ -677,6 +723,7 @@ impl Gpu {
             ring_phase: 0,
             stats: Stats::default(),
             preparation: Default::default(), packet_storage: Vec::new(),
+            blunderbuss_stream: BlunderbussStream::default(),
             range_storage: Vec::new(), shared_storage: Default::default(),
             alpha_storage: Vec::new(), opaque_storage: Vec::new(), recycle_storage: Vec::new(),
             alpha_sort: Vec::new(),
@@ -726,15 +773,16 @@ impl Gpu {
     fn lean_routes(&self, key: (usize, bool)) -> [bool; 6] {
         self.lean_routes.get(key.0 * 2 + usize::from(key.1)).copied().unwrap_or([false; 6])
     }
-    fn upload(&mut self, slot: usize, p: &Pass, leaves: &mut crate::phase_census::FinishLeaves) -> Result<usize> {
+    fn upload(&mut self, slot: usize, p: &Pass, packed: Option<&Mesh>, leaves: &mut crate::phase_census::FinishLeaves) -> Result<usize> {
         crate::game_thread::assert_current();
         if let Some(skin)=&p.gpu_skin { self.skin.as_mut().context("GPU skin pipeline unavailable")?.upload(&skin.occurrence); return Ok(slot); }
         let _skin_clock = (!p.effect).then(|| crate::character::skinning::timing::leaf("upload"));
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let _actor_leaf = (!p.effect).then(|| crate::character::skinning::census::leaf("upload",p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id)));
-        let mesh=p.geometry();
+        let mesh = packed.unwrap_or_else(|| p.geometry());
         ensure!(
-            if crate::render::vita_renderer::config().fx_prepare_cache {
+            if packed.is_some() { valid_mesh(mesh) }
+            else if crate::render::vita_renderer::config().fx_prepare_cache {
                 p.geometry.as_ref().map_or_else(|| valid_mesh(mesh), |g| g.valid)
             } else { valid_mesh(mesh) },
             "invalid actor range: {} vertices / {} indices",
@@ -775,7 +823,7 @@ impl Gpu {
         // Adapted from NextOs-Ports/Looking-Glass-NextOS d59b16f (felc18-blip).
         // LG owns these buffers; capacity growth replaces them with empty history.
         let c = crate::render::vita_renderer::config();
-        let version = if c.fx_prepare_cache { p.geometry.as_ref().map(|g| g.version) } else { None };
+        let version = if c.fx_prepare_cache && packed.is_none() { p.geometry.as_ref().map(|g| g.version) } else { None };
         let track_vertex = c.fx_upload_cache || c.gpu_state_probe || version.is_some();
         let track_index = track_vertex || c.gpu_index_dedupe;
         let same_vertex = if let Some(v) = version { b.version.is_some_and(|old| old.identity == v.identity && old.vertices == v.vertices) }
@@ -840,7 +888,10 @@ impl Gpu {
             // The additive programs only ever draw the two additive blends, and the alpha
             // blend under `fx_alpha_lean`.
             .chain(self.fx_add.iter_mut().flatten().filter(|_| add_program::additive(key.0)
-                || add_program::alpha(key.0) && crate::render::vita_renderer::config().fx_alpha_lean).map(|l| (l.shader, &mut l.pipelines)))
+                || add_program::alpha(key.0) && {
+                let c = crate::render::vita_renderer::config();
+                c.fx_alpha_lean || c.blunderbuss_full_density
+            }).map(|l| (l.shader, &mut l.pipelines)))
             .chain(self.actor_lean.iter_mut().flatten().filter(|_| key.0 < ACTOR_LEAN_BLENDS).map(|l| (l.shader, &mut l.pipelines)));
         for (shader, pipelines) in shaders {
         pipelines.entry(key).or_insert_with(|| {
@@ -871,11 +922,12 @@ impl Gpu {
     }
     /// Return the actual cutout-preserving lean route for the next layer.
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, p: &Pass, slot: usize, u: &[f32; UNIFORM_FLOATS], depth_write: bool,
+    fn draw(&mut self, p: &Pass, range: BufferRange, u: &[f32; UNIFORM_FLOATS], depth_write: bool,
         ant_dead: Option<bool>, zero_glow: bool, culled_to_zero: bool,
         previous_lean: Option<Route>, subset: Option<&zero_glow::Subset>,
         fog: Option<actor_lean::FogEnvironment>) -> Option<Route> {
         let _owner = crate::render_tail::owner(if p.effect { crate::light_profile::RenderPhase::Fx } else { crate::light_profile::RenderPhase::Actors });
+        let BufferRange { slot, first } = range;
         let started = crate::render::vita_renderer::config().render_draw_timing
             .then(MetricInstant::now);
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -901,7 +953,8 @@ impl Gpu {
                 crate::sim_maps::probe::frame(),ant_dead.unwrap(),opaque,p.geometry().indices.len()/3,p.geometry().vertices.len());
         }
 
-        let program = add_route(p, [self.fx_add[0].is_some(), self.fx_add[1].is_some()], || add_program::fog_free(p, u))
+        let program = add_route(p, [self.fx_add[0].is_some() && (p.blunderbuss || c.fx_add_lean),
+            self.fx_add[1].is_some() && (p.blunderbuss || c.fx_add_fog_free)], || add_program::fog_free(p, u))
             .unwrap_or_else(|| route(p, opaque, self.lite.is_some()
                 .then(|| specialized_program(c.fx_lite, c.fx_unlit_exact)).flatten()));
         let lean = self.lean_routes(key);
@@ -1137,7 +1190,7 @@ impl Gpu {
             } }
             if emit_actor_geometry(zero_glow && subset.is_none() && program == Route::ActorLean) {
                 if let Some(subset) = subset { subset.record(false); }
-                if index_count != 0 { ctx.draw(0, index_count, 1); }
+                if index_count != 0 { ctx.draw(first, index_count, 1); }
             }
             unsafe { if cull { macroquad::miniquad::gl::glDisable(0x0B44); } }
         }
@@ -1326,7 +1379,7 @@ fn packet_key(p: &Pass) -> PacketKey {
             p.appearance.power.to_bits(),
             p.filter_fade.to_bits(),
             u32::from(p.effect),
-            0,
+            u32::from(p.blunderbuss),
             0,
             0,
         ],
@@ -1953,6 +2006,16 @@ pub(crate) fn finish_world(
                 skin.pack_new_streams(&groups);
             }
         }
+        let mut stream = std::mem::take(&mut gpu.blunderbuss_stream);
+        stream.clear();
+        // The GL byte-for-byte actor packet oracle assumes each packet owns its buffer.
+        #[cfg(all(feature="sim_maps_probe",target_os="macos"))]
+        let probe = crate::sim_maps::probe::skin_proof();
+        #[cfg(not(all(feature="sim_maps_probe",target_os="macos")))]
+        let probe = false;
+        if c.blunderbuss_full_density && !probe { stream.pack(&groups); }
+        let mut packed = stream.ranges.iter().copied().peekable();
+        let mut stream_slot = None;
         for (group_id, group) in groups.iter().enumerate() {
             let start = packets.len();
             for (pass_id, p) in group.passes.iter().enumerate() {
@@ -1960,12 +2023,29 @@ pub(crate) fn finish_world(
                     continue;
                 }
                 crate::phase_census::count(0,1);
-                let shared=p.geometry.as_ref().filter(|_|p.gpu_skin.is_none()).map(|m|std::rc::Rc::as_ptr(m) as usize);
-                let previous=shared.and_then(|id|shared_uploads.get(&id).copied());
-                let upload=if let Some(b)=previous {crate::phase_census::count(1,1);count("vita_actor_geometry_uploads_skipped",1);Ok(b)}else{gpu.upload(packets.len(),p,&mut leaves)};
+                let first = packed.next_if(|&(g, i, _)| (g, i) == (group_id, pass_id)).map(|(_, _, start)| start);
+                let shared = p.geometry.as_ref().filter(|_| first.is_none() && p.gpu_skin.is_none())
+                    .map(|m| std::rc::Rc::as_ptr(m) as usize);
+                let previous = shared.and_then(|id| shared_uploads.get(&id).copied());
+                let upload = match (first, stream_slot, previous) {
+                    (Some(_), Some(slot), _) => Ok(slot),
+                    (Some(_), None, _) => gpu.upload(packets.len(), p, Some(&stream.mesh), &mut leaves)
+                        .inspect(|&slot| {
+                            stream_slot = Some(slot);
+                            count("vita_blunderbuss_streams", 1);
+                            count("vita_blunderbuss_stream_draw_ranges", stream.ranges.len() as u64);
+                        }),
+                    (None, _, Some(slot)) => {
+                        crate::phase_census::count(1, 1);
+                        count("vita_actor_geometry_uploads_skipped", 1);
+                        Ok(slot)
+                    }
+                    (None, _, None) => gpu.upload(packets.len(), p, None, &mut leaves),
+                };
                 match upload {
-                    Ok(b) => {
-                        if let Some(id)=shared {shared_uploads.insert(id,b);}
+                    Ok(slot) => {
+                        if let Some(id) = shared { shared_uploads.insert(id, slot); }
+                        let b = BufferRange { slot, first: first.unwrap_or(0) };
                         let uniform_leaf=leaves.start();
                         let skin_clock = (!p.effect).then(|| crate::character::skinning::timing::leaf("uniform_build"));
                         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1996,6 +2076,7 @@ pub(crate) fn finish_world(
         }
         leaves.publish();
         gpu.shared_storage = shared_uploads;
+        gpu.blunderbuss_stream = stream;
         let cpu_us = (upload_started.elapsed().as_micros() as u64).saturating_sub(gpu.stats.upload_gl_us);
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadCpu, cpu_us);
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadGl, gpu.stats.upload_gl_us);
@@ -2687,6 +2768,32 @@ mod tests {
         assert_eq!(unsorted, input);
     }
     #[test]
+    fn blunderbuss_stream_rebases_only_tagged_draws_and_falls_back_when_full() {
+        let cannon = |x| {
+            let mut group = fixture_group();
+            let p = &mut group.passes[0];
+            p.effect = true;
+            p.blunderbuss = true;
+            p.mesh.vertices[0].position.x = x;
+            group
+        };
+        let mut groups = [cannon(1.), fixture_group(), cannon(3.)];
+        let mut stream = BlunderbussStream::default();
+        stream.pack(&groups);
+        assert_eq!(stream.ranges, [(0, 0, 0), (2, 0, 3)]);
+        assert_eq!(stream.mesh.indices, [0, 1, 2, 3, 4, 5]);
+        assert!(vertices_equal(&stream.mesh.vertices[..3], &groups[0].passes[0].mesh.vertices));
+        assert!(vertices_equal(&stream.mesh.vertices[3..], &groups[2].passes[0].mesh.vertices));
+        assert!(packet_key(&groups[0].passes[0]) != packet_key(&groups[1].passes[0]));
+        stream.clear();
+        let pass = &mut groups[2].passes[0];
+        let vertex = pass.mesh.vertices[0];
+        pass.mesh.vertices.resize(60_000, vertex);
+        stream.pack(&groups);
+        assert!(stream.ranges.is_empty() && stream.mesh.vertices.is_empty() && stream.mesh.indices.is_empty());
+    }
+
+    #[test]
     fn actor_ranges_reject_truncated_and_out_of_bounds_indices() {
         let mut m = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3],
@@ -2707,7 +2814,7 @@ mod tests {
             passes: vec![Pass {
                 #[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread: crate::game_thread::GameThread::default(),
                 geometry:None,
-                effect: false,
+                effect: false, blunderbuss: false,
                 blend_index: 1,
                 depth_equal: false,
                 mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,

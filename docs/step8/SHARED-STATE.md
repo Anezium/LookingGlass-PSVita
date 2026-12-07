@@ -459,6 +459,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx.rs:109` | `FRAME` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 126. |
 | `src/render_fx.rs:110` | `SKIN_OPACITY` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 986. |
 | `src/render_fx.rs:113` | `TEST_SURFACE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 118. |
+| `src/render_fx.rs:870` | `thread_local!` | state | Full-density Blunderbuss tagging is local to the render owner and restored after registering each effect. |
+| `src/render_fx.rs:870` | `BLUNDERBUSS` | state | A scoped registration tag. Immutable draw packets and raw puffs retain it through material batching. |
 | `src/render_fx.rs:1191` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx.rs:1192` | `ACTOR_MAX_LAYERS` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 1197. |
 | `src/render_fx.rs:1193` | `SURFACES` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 1202. |

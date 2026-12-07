@@ -42,6 +42,8 @@ pub struct Pass {
     geometry:Option<Rc<prepared::Geometry>>,
     #[cfg(feature="vita_renderer")]
     effect:bool,
+    #[cfg(feature="vita_renderer")]
+    blunderbuss: bool,
     #[cfg(feature = "vita_renderer")]
     blend_index: usize,
     #[cfg(feature = "vita_renderer")]
@@ -650,6 +652,8 @@ pub fn finish() -> (usize, usize) {
                         geometry:None,
                         #[cfg(feature="vita_renderer")]
                         effect:p.effect,
+                        #[cfg(feature="vita_renderer")]
+                        blunderbuss:p.blunderbuss,
                         #[cfg(feature = "vita_renderer")]
                         blend_index: p.blend_index,
                         #[cfg(feature = "vita_renderer")]
@@ -765,6 +769,8 @@ fn pass_at(
         geometry:None,
         #[cfg(feature="vita_renderer")]
         effect:false,
+        #[cfg(feature="vita_renderer")]
+        blunderbuss:blunderbuss_active(),
         #[cfg(feature = "vita_renderer")]
         blend_index: crate::render::blend_index(stage.blend),
         #[cfg(feature = "vita_renderer")]
@@ -858,6 +864,18 @@ pub(crate) fn world_puff_batches_active() -> bool {
     retained_active() && c.world_puff_batches && c.particle_producer_reuse
         && c.merge_fx && c.fx_batching != "none" && c.fx_max_layers > 0
 }
+// Full-density producers opt in only during registration. Stored packets and raw
+// puffs carry the tag through material batching to the retained consumer.
+#[cfg(feature="vita_renderer")]
+thread_local! { static BLUNDERBUSS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(feature="vita_renderer")]
+pub(crate) fn blunderbuss_active() -> bool { BLUNDERBUSS.with(std::cell::Cell::get) }
+#[cfg(feature="vita_renderer")]
+pub(crate) fn blunderbuss_scope(full: bool) -> impl Drop {
+    struct Reset(bool);
+    impl Drop for Reset { fn drop(&mut self) { BLUNDERBUSS.with(|b| b.set(self.0)); } }
+    Reset(BLUNDERBUSS.with(|b| b.replace(full)))
+}
 /// Registration position preserves ties with packets submitted later in the view.
 #[cfg(feature="vita_renderer")]
 pub(crate) fn world_puff_quad(vertices: [Vertex; 4], texture: Option<Texture2D>, blend: Blend) {
@@ -868,12 +886,13 @@ pub(crate) fn world_puff_quad_identified(vertices: [Vertex; 4], texture: Option<
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
     if crate::character::skinning::overlap::gather_only() { return; }
     debug_assert!(world_puff_batches_active());
+    let blunderbuss = blunderbuss_active();
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
         if f.vertices.saturating_add(4) > MAX_VERTICES { f.dropped += 1; return; }
         f.vertices += 4;
         let before_group = f.groups.len();
-        f.world_puffs.push(retained::world_puffs::Puff { vertices, texture, upload_identity, blend, before_group });
+        f.world_puffs.push(retained::world_puffs::Puff { vertices, texture, upload_identity, blend, before_group, blunderbuss });
     });
 }
 /// `world_puff_quad` for a whole set, in order, under one borrow of the frame.
@@ -882,6 +901,7 @@ pub(crate) fn world_puff_quads<'a>(quads: impl ExactSizeIterator<Item = (&'a [Ve
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
     if crate::character::skinning::overlap::gather_only() { return; }
     debug_assert!(world_puff_batches_active());
+    let blunderbuss = blunderbuss_active();
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
         let f = &mut *f;
@@ -890,7 +910,7 @@ pub(crate) fn world_puff_quads<'a>(quads: impl ExactSizeIterator<Item = (&'a [Ve
         for (vertices, texture, upload_identity, blend) in quads {
             if f.vertices.saturating_add(4) > MAX_VERTICES { f.dropped += 1; continue; }
             f.vertices += 4;
-            f.world_puffs.push(retained::world_puffs::Puff { vertices: *vertices, texture, upload_identity, blend, before_group });
+            f.world_puffs.push(retained::world_puffs::Puff { vertices: *vertices, texture, upload_identity, blend, before_group, blunderbuss });
         }
     });
 }
