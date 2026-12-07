@@ -71,7 +71,9 @@ pub struct Config {
     /// disables it. Measurement runs set 0: the report adds 3-5 ms to p95 (r15b).
     pub log_frame_time_every: Option<u32>,
     /// Retail poison blink, camera warp and full-screen modulation.
-    pub drug_fade: bool,
+    /// Omitted keys retain a platform default without changing archived preset serialization.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "optional_bool")]
+    pub drug_fade: Option<bool>,
     /// Opt-in fold of the two poison modulation passes. No effect with drug_fade off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drug_fade_single_pass: bool,
@@ -940,7 +942,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             log_frame_time_every: Some(10),
-            drug_fade: crate::drug_fade::platform_default(),
+            drug_fade: None,
             drug_fade_single_pass: false,
             sim_trigger_facts_reuse: true,
             sim_hatter_door_candidates: true,
@@ -1229,6 +1231,10 @@ pub extern "C" fn __wrap_invoke_splashscreen() {
     }
 }
 impl Config {
+    pub(crate) fn drug_fade_enabled(&self) -> bool {
+        self.drug_fade.unwrap_or_else(crate::drug_fade::platform_default)
+    }
+
     pub(super) fn gpu_skin_actors_for_map(&self, name: &str) -> bool {
         self.gpu_skin_actors
             && self.gpu_skin_actor_maps.as_ref().is_none_or(|maps| maps.iter().any(|map| map == name))
@@ -8296,8 +8302,9 @@ mod tests {
     #[test]
     fn drug_fade_defaults_on_at_host_and_off_in_device_profiles() {
         let c = parse_runtime_config(b"{}").unwrap().0;
-        assert_eq!(c.drug_fade, !cfg!(target_os = "vita"));
+        assert_eq!(c.drug_fade_enabled(), !cfg!(target_os = "vita"));
         assert!(!c.drug_fade_single_pass);
+        assert!(serde_json::to_value(c).unwrap().get("drug_fade").is_none());
         for bytes in [
             &include_bytes!("../../configs/PL-v12-ship.json")[..],
             &include_bytes!("../../configs/PL-v12-ship-cap30.json")[..],
@@ -8305,10 +8312,12 @@ mod tests {
             &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
         ] {
             let c = parse_runtime_config(bytes).unwrap().0;
-            assert!(!c.drug_fade && !c.drug_fade_single_pass);
+            assert!(!c.drug_fade_enabled() && !c.drug_fade_single_pass);
+            assert_eq!(serde_json::to_value(c).unwrap()["drug_fade"], false);
         }
         let c = parse_runtime_config(br#"{"drug_fade":true,"drug_fade_single_pass":true}"#).unwrap().0;
-        assert!(c.drug_fade && c.drug_fade_single_pass);
+        assert!(c.drug_fade_enabled() && c.drug_fade_single_pass);
+        assert!(parse_runtime_config(br#"{"drug_fade":null}"#).is_err());
     }
 
     #[test]

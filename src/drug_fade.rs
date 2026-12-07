@@ -105,7 +105,7 @@ impl Mode {
     #[cfg(feature = "vita_renderer")]
     fn read() -> Self {
         let c = crate::render::vita_renderer::config();
-        Self::new(c.drug_fade, c.drug_fade_single_pass)
+        Self::new(c.drug_fade_enabled(), c.drug_fade_single_pass)
     }
 
     #[cfg(not(feature = "vita_renderer"))]
