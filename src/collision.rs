@@ -1118,8 +1118,10 @@ impl BodyObstacle {
         }
         if starts_out && enter.is_finite() && enter < leave && enter.max(0.) < result.fraction {
             result.fraction = enter.max(0.);
-            result.normal = Vec3::ZERO;
-            result.normal[axis_enter] = sign_enter;
+            let mut normal = Vec3::ZERO;
+            normal[axis_enter] = 1.;
+            // Match box_hulls, including the sign bits of the unused axes.
+            result.normal = if sign_enter < 0. { -normal } else { normal };
             true
         } else {
             false
@@ -3945,7 +3947,8 @@ mod tests {
                         assert!(!got.start_solid && !got.all_solid);
                         if !want.start_solid {
                             assert_eq!(got.fraction.to_bits(), want.fraction.to_bits());
-                            assert_eq!(got.normal, want.normal);
+                            assert_eq!(got.normal.to_array().map(f32::to_bits),
+                                want.normal.to_array().map(f32::to_bits));
                         } else {
                             assert_eq!(got.fraction, 1.);
                         }
