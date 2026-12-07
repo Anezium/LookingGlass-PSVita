@@ -65,6 +65,11 @@ const SHELF_FALL: [f32; 2] = [-45., 45.];
 fn flapping_door(name: &str) -> bool {
     matches!(name, "slamming_door1" | "slamming_door2")
 }
+/// Elevator shaft parts that v1.0 and v1.1 never loaded, so their saves have
+/// no row for them. They never move, so a missing row restores the base pose.
+fn elevator_part(name: &str) -> bool {
+    name.starts_with("elevator2_") && OBJECTS.contains(&name)
+}
 fn door_motion(name: &str, base: Pose) -> Option<Motion> {
     let (angle, outward, inward) = match name {
         "slamming_door1" => (32., 0.4, 0.3),
@@ -1288,13 +1293,15 @@ impl School {
             if seen.contains(&o.name) {
                 continue;
             }
-            // Earlier saves predate the ambient doors. Recreate just those
-            // leaves; preserve every saved puzzle object and scene commitment.
-            if flapping_door(&o.name) {
+            // Earlier saves predate the ambient doors and the fixed elevator
+            // parts. Recreate just those; preserve every saved puzzle object
+            // and scene commitment.
+            if flapping_door(&o.name) || elevator_part(&o.name) {
                 o.pose = o.base;
                 o.enabled = true;
                 o.solid = true;
                 o.motion = door_motion(&o.name, o.base);
+                o.block_remaining = 0.;
                 o.collider = Collider::model(map, o.model, o.base.origin, o.base.rotation(), true)?;
             } else {
                 anyhow::ensure!(
@@ -2062,6 +2069,39 @@ mod tests {
         for (i, name) in ["bookshelf1", "bookshelf2"].into_iter().enumerate() {
             let motion = school.object(name).motion.as_ref().unwrap();
             assert_eq!(motion.keys.last().unwrap().1.angles, vec3(0., SHELF_FALL[i], 0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saves_without_the_elevator_parts_restore_on_both_visits() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/skool1.bsp")?)?;
+        for returning in [false, true] {
+            let mut school = School::load(&map, returning)?;
+            school.event("Skool1_OG_MoveShelf");
+            let mut legacy = school.snapshot();
+            let rows = legacy.objects.len();
+            legacy.objects.retain(|o| !elevator_part(&o.name));
+            assert_eq!(rows - legacy.objects.len(), 6);
+            // Round trip through JSON, as a v1.1 save file would arrive.
+            let legacy: Snapshot = serde_json::from_slice(&serde_json::to_vec(&legacy)?)?;
+            let mut restored = School::load(&map, returning)?;
+            restored.restore(&legacy, &map)?;
+            for o in restored.objects.iter().filter(|o| elevator_part(&o.name)) {
+                assert!(o.enabled && o.solid && o.motion.is_none(), "{}", o.name);
+                assert_eq!(o.pose.origin, o.base.origin);
+                assert_eq!(o.pose.angles, o.base.angles);
+            }
+            assert_eq!(
+                serde_json::to_value(restored.snapshot())?,
+                serde_json::to_value(school.snapshot())?
+            );
+            // The migration stays narrow: a missing puzzle mover still fails.
+            let mut broken = legacy.clone();
+            broken.objects.retain(|o| o.name != "secret_shelf");
+            assert!(School::load(&map, returning)?.restore(&broken, &map).is_err());
         }
         Ok(())
     }
