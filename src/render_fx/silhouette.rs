@@ -291,7 +291,9 @@ fn pipeline(ctx: &mut dyn RenderingBackend, vertex: &str, skin: bool) -> Option<
     Some(ctx.new_pipeline(&[BufferLayout { stride, ..Default::default() }], &attrs, shader,
         PipelineParams {
             depth_test: Comparison::LessOrEqual,
-            depth_write: false,
+            // Miniquad's GL pipeline uses this flag to enable the depth test.
+            // Both submission routes apply a read-only depth mask afterwards.
+            depth_write: true,
             stencil_test: Some(StencilState { front: face, back: face }),
             color_blend: crate::render::blend(1),
             ..Default::default()
