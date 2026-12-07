@@ -7,11 +7,6 @@ use super::*;
 use crate::materials::{Blend, TcMod, Wave};
 use macroquad::miniquad::{PipelineParams, ShaderSource};
 
-/// Shaders whose stage animation stays off until a retail capture checks it. `deleteconfirm`
-/// rotates its "Delete? yes no" art 20 degrees a second, which would move the words off the
-/// DeleteYES and DeleteNO hit boxes the save screen places over them.
-const HELD_STILL: [&str; 1] = ["ui/loadgame/deleteconfirm"];
-
 #[derive(Clone, Debug)]
 pub(super) struct ArtStage {
     /// Texture keys (lowercase image paths); more than one for `animMap`.
@@ -88,15 +83,13 @@ impl ArtStage {
     }
 }
 
-/// The stages of menu art `name`. A shader stage is kept when its image exists; a name with no
-/// usable stage draws `fallback` as one plain alpha-blended stage.
+/// The stages of a menu art's shader `spec`. A shader stage is kept when its image exists; art
+/// with no usable stage draws `fallback` as one plain alpha-blended stage.
 pub(super) fn stages(
-    name: &str,
     spec: Option<&crate::texture::MaterialSpec>,
     exists: impl Fn(&str) -> bool,
     fallback: impl FnOnce() -> Option<String>,
 ) -> Vec<ArtStage> {
-    let still = HELD_STILL.contains(&name);
     let stages = spec
         .into_iter()
         .flat_map(|s| &s.stages)
@@ -114,18 +107,14 @@ pub(super) fn stages(
             out.images = images;
             out.fps = stage.fps;
             out.blend = stage.blend;
-            if !still {
-                out.rgb = stage.rgb.clone();
-                out.alpha = stage.alpha.clone();
-                for m in &stage.mods {
-                    match m {
-                        TcMod::Scroll(v) => out.scroll += *v,
-                        TcMod::Rotate(deg) => out.rotate += *deg,
-                        _ => (),
-                    }
+            out.rgb = stage.rgb.clone();
+            out.alpha = stage.alpha.clone();
+            for m in &stage.mods {
+                match m {
+                    TcMod::Scroll(v) => out.scroll += *v,
+                    TcMod::Rotate(deg) => out.rotate += *deg,
+                    _ => (),
                 }
-            } else {
-                out.fps = 0.;
             }
             Some(out)
         })
@@ -257,7 +246,7 @@ mod tests {
         Some(crate::materials::parse(&String::from_utf8_lossy(&text)).unwrap())
     }
     fn stock(specs: &BTreeMap<String, crate::texture::MaterialSpec>, name: &str) -> Vec<ArtStage> {
-        stages(name, specs.get(name), |_| true, || None)
+        stages(specs.get(name), |_| true, || None)
     }
 
     #[test]
@@ -288,11 +277,11 @@ mod tests {
 
     #[test]
     fn a_name_without_a_usable_stage_falls_back_to_one_still_image() {
-        let none = stages("ui/control/head_2_video", None, |_| true, || Some("ui/control/head_2_video.tga".into()));
+        let none = stages(None, |_| true, || Some("ui/control/head_2_video.tga".into()));
         assert_eq!(none.len(), 1);
         assert_eq!(none[0].blend, Blend::Alpha);
         assert_eq!(none[0].frame(12.3), StageFrame { rgb: 1., alpha: 1., scroll: Vec2::ZERO, angle: 0., image: 0 });
-        assert!(stages("missing", None, |_| true, || None).is_empty());
+        assert!(stages(None, |_| true, || None).is_empty());
     }
 
     #[test]
@@ -379,9 +368,11 @@ mod tests {
             let hand_written = 0.9 + (t * std::f32::consts::PI).sin() * 0.1;
             assert!((lit[0].frame(t).alpha - hand_written.min(1.)).abs() < 5e-3, "{t}");
         }
-        // Held still: the delete confirmation keeps its words on the hit boxes.
+        // The delete confirmation's background turns 20 degrees a second. Its words are on
+        // `ui/load/deletetext`, which has no shader, so a plain still image.
         let confirm = stock(&specs, "ui/loadgame/deleteconfirm");
-        assert_eq!(confirm[0].frame(3.).angle, 0.);
+        assert!((confirm[0].frame(4.5).angle - 90f32.to_radians()).abs() < 1e-5);
+        assert!(!specs.contains_key("ui/load/deletetext"));
     }
 
     #[test]

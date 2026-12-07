@@ -727,7 +727,7 @@ impl Menu {
             if arts.contains_key(&key) {
                 continue;
             }
-            let stages = fx::stages(&key, specs.get(&key), |p| assets.contains(p), || {
+            let stages = fx::stages(specs.get(&key), |p| assets.contains(p), || {
                 // A name without a usable shader stage: the first existing candidate, as before.
                 let candidate = specs
                     .get(&key)
@@ -1248,8 +1248,9 @@ impl Menu {
         next_frame().await;
         Ok(())
     }
-    /// One frame of the Settings mirror thunder: a crack when the mirror flash rises past half
-    /// brightness, at most one every 5 s (thunder.rs). Only the Settings pages show the mirror.
+    /// One frame of the Settings mirror thunder: a crack when the mirror flash is above half
+    /// brightness and the 5 s cooldown is spent (thunder.rs). Only the Settings pages show the
+    /// mirror.
     fn thunder_frame(&mut self, page: Page, audio: &mut audio::Audio) {
         let Some(thunder) = &mut self.thunder else { return };
         if page.layout() != "controls" {
@@ -1397,7 +1398,8 @@ impl Menu {
             {
                 continue;
             }
-            // These original widgets are activated only on their error path.
+            // DiskFull is activated only on its error path; MsgBackground only behind the
+            // delete confirmation (`draw_delete_confirm`).
             if ["DiskFull", "MsgBackground"].contains(&widget.value("name")) {
                 continue;
             }

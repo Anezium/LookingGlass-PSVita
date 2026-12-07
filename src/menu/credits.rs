@@ -3,14 +3,19 @@
 //! (Alice, Bill and 30 `ui/bar` separators). It scrolls on its own; the EA and Rogue logo
 //! buttons swap places and jump to their section (`resetscroll`, `resetscroll 161`).
 //!
-//! Units, assumed until a PC capture confirms them: a row is [`LINE`] canvas pixels, scroll
-//! positions and `resetscroll` count rows (161 puts the Rogue header, row 169, in view),
-//! `scrollspeed` is rows per second, and an `addimage` y offset counts rows from the row it
-//! follows (the bars use -0.2, a nudge up under their heading).
+//! Units, from the retail binary (`alice.exe` 0x4b4c30): a row is [`LINE`] canvas pixels,
+//! scroll positions and `resetscroll` count rows (161 puts the Rogue header, row 169, in view),
+//! `scrollspeed` is rows per second (26.4 px/s at 1.2), and an `addimage` y offset counts rows
+//! from the row it follows (the bars use -0.2, a nudge up under their heading). Retail fades
+//! [`FADE`] pixels at the top and bottom of the viewport.
 use super::*;
 
-/// Row pitch in canvas pixels: 14 rows fill the 280-pixel viewport.
-pub(super) const LINE: f32 = 20.;
+/// Row pitch in canvas pixels: the `asrafel` font height 30 plus its -8 line spacing.
+pub(super) const LINE: f32 = 22.;
+/// The edge fade, in canvas pixels, at the top and at the bottom of the viewport.
+pub(super) const FADE: f32 = 40.;
+/// Pictures are drawn in strips this tall inside the fade bands, each at its own opacity.
+const STRIP: f32 = 4.;
 /// `resetscroll 161` on the Rogue logo.
 pub(super) const ROGUE_ROW: f32 = 161.;
 /// The stock `AutoScroll` rectangle and speed, used when a credits.urc lacks a usable one.
@@ -156,36 +161,62 @@ impl Credits {
         self.position = if self.rogue { ROGUE_ROW } else { 0. };
         self.rogue = !self.rogue;
     }
-    /// Rows inside the viewport: index, row rectangle and opacity. There is no GL scissor: a
-    /// row cut by the viewport edge is drawn whole, faded by the part still inside, so it can
-    /// show up to one row (20 px) above or below the viewport at low opacity. Pictures are
-    /// cropped exactly ([`Credits::pictures`]).
+    /// Opacity of a span from `top` to `bottom` in canvas pixels: 0 at either edge of the
+    /// viewport, 1 from [`FADE`] inside it. Assumed: retail ramps per pixel; the port takes
+    /// the ramp at the span's edge nearest the viewport edge, so a span touching or crossing
+    /// the edge is transparent and nothing shows outside the viewport.
+    pub(super) fn fade(&self, top: f32, bottom: f32) -> f32 {
+        ((top - self.rect.y) / FADE).min((self.rect.bottom() - bottom) / FADE).clamp(0., 1.)
+    }
+    /// Rows that show: index, row rectangle and opacity. There is no GL scissor; the fade
+    /// takes a row to transparent before it reaches the viewport edge.
     pub(super) fn rows(&self) -> impl Iterator<Item = (usize, Rect, f32)> + '_ {
         let first = self.position.floor().max(0.) as usize;
         let last = ((self.position + self.visible()).ceil().max(0.) as usize + 1).min(self.lines.len());
         (first..last).filter_map(move |i| {
             let y = self.rect.y + (i as f32 - self.position) * LINE;
-            let inside = (y + LINE).min(self.rect.bottom()) - y.max(self.rect.y);
-            (inside > 0.).then(|| (i, Rect::new(self.rect.x, y, self.rect.w, LINE), (inside / LINE).min(1.)))
+            let alpha = self.fade(y, y + LINE);
+            (alpha > 0.).then(|| (i, Rect::new(self.rect.x, y, self.rect.w, LINE), alpha))
         })
     }
-    /// Pictures inside the viewport: name, clipped destination, and the drawn part of the
-    /// picture as fractions of its size.
-    pub(super) fn pictures(&self) -> impl Iterator<Item = (&str, Rect, Rect)> + '_ {
-        self.images.iter().filter_map(move |image| {
+    /// Pictures inside the viewport, cropped to it: name, destination, the drawn part of the
+    /// picture as fractions of its size, and opacity. Inside a fade band a picture comes in
+    /// [`STRIP`]-pixel strips, each faded like a row of that height; between the bands it
+    /// is one piece.
+    pub(super) fn pictures(&self) -> impl Iterator<Item = (&str, Rect, Rect, f32)> + '_ {
+        let (inner_top, inner_bottom) = (self.rect.y + FADE, self.rect.bottom() - FADE);
+        self.images.iter().flat_map(move |image| {
             let at = vec2(
                 self.rect.x + image.offset.x,
                 self.rect.y + (image.row as f32 + image.offset.y - self.position) * LINE,
             );
             let full = Rect::new(at.x, at.y, image.size.x, image.size.y);
-            let clip = clip(full, self.rect)?;
-            let part = Rect::new(
-                (clip.x - full.x) / full.w,
-                (clip.y - full.y) / full.h,
-                clip.w / full.w,
-                clip.h / full.h,
-            );
-            Some((image.name.as_str(), clip, part))
+            let clipped = clip(full, self.rect);
+            let end = clipped.map_or(0., |c| c.bottom());
+            let cuts = std::iter::successors(clipped.map(|c| c.y), move |&y| {
+                let next = if y < inner_top {
+                    (y + STRIP).min(inner_top)
+                } else if y < inner_bottom {
+                    inner_bottom
+                } else {
+                    y + STRIP
+                };
+                (y < end).then_some(next.min(end))
+            });
+            cuts.clone().zip(cuts.skip(1)).filter_map(move |(top, bottom)| {
+                let alpha = self.fade(top, bottom);
+                let clip = clipped?;
+                (bottom > top && alpha > 0.).then(|| {
+                    let dest = Rect::new(clip.x, top, clip.w, bottom - top);
+                    let part = Rect::new(
+                        (dest.x - full.x) / full.w,
+                        (dest.y - full.y) / full.h,
+                        dest.w / full.w,
+                        dest.h / full.h,
+                    );
+                    (image.name.as_str(), dest, part, alpha)
+                })
+            })
         })
     }
 }
@@ -205,11 +236,12 @@ impl Menu {
         for (i, r, alpha) in self.credits.rows() {
             self.ui.font.draw(canvas, &self.credits.lines[i], r, 18., Color::new(0., 0., 0., alpha));
         }
-        for (name, dest, part) in self.credits.pictures() {
+        for (name, dest, part, alpha) in self.credits.pictures() {
             let Some(stages) = self.arts.get(name) else { continue };
             let time = get_time() as f32;
             let d = canvas.rect(dest);
-            for stage in stages {
+            // A filter stage cannot fade (`ArtStage::draws_at`): it shows only between the bands.
+            for stage in stages.iter().filter(|stage| stage.draws_at(alpha)) {
                 let frame = stage.frame(time);
                 let Some(texture) = self.textures.get(&stage.images[frame.image]) else { continue };
                 let size = vec2(texture.width(), texture.height());
@@ -218,7 +250,7 @@ impl Menu {
                     texture,
                     d.x,
                     d.y,
-                    stage.color(frame, 1.),
+                    stage.color(frame, alpha),
                     DrawTextureParams {
                         dest_size: Some(d.size()),
                         source: Some(Rect::new(part.x * size.x, part.y * size.y, part.w * size.x, part.h * size.y)),
@@ -316,7 +348,8 @@ mod tests {
         c.step(0.1);
         assert_eq!(c.position, -c.visible());
         assert!(c.rows().next().is_none() && c.pictures().next().is_none(), "empty viewport while entering");
-        c.step(0.75);
+        // 1.2 rows in: row 0 is whole inside the bottom fade band, row 1 still crosses the edge.
+        c.step(1.);
         assert_eq!(c.rows().map(|r| r.0).collect::<Vec<_>>(), vec![0]);
     }
 
@@ -329,27 +362,69 @@ mod tests {
             for (i, r, alpha) in c.rows() {
                 assert!(i < c.lines.len());
                 assert!((0. ..=1.).contains(&alpha) && alpha > 0.);
-                // Only the part inside shows: a row clipped by the edge fades by that much.
-                let inside = clip(r, VIEW).unwrap();
-                assert!((inside.h / LINE - alpha).abs() < 1e-3);
+                // A row that shows is whole inside the viewport, faded by its distance to the
+                // nearer edge over FADE pixels.
+                assert_inside(r);
+                let edge = (r.y - VIEW.y).min(VIEW.bottom() - r.bottom());
+                assert!(((edge / FADE).min(1.) - alpha).abs() < 1e-4);
             }
-            for (_, dest, part) in c.pictures() {
+            let mut drawn = std::collections::HashMap::<usize, f32>::new();
+            for (name, dest, part, alpha) in c.pictures() {
                 assert_inside(dest);
                 assert!(part.x >= 0. && part.y >= 0. && part.right() <= 1. + 1e-4 && part.bottom() <= 1. + 1e-4);
-                assert!(part.w > 0. && part.h > 0.);
+                assert!(part.w > 0. && part.h > 0. && alpha > 0. && alpha <= 1.);
+                assert!((alpha - c.fade(dest.y, dest.bottom())).abs() < 1e-6);
+                // A strip inside a band is at most STRIP tall.
+                if dest.y < VIEW.y + FADE || dest.bottom() > VIEW.bottom() - FADE {
+                    assert!(dest.h <= STRIP + 1e-3, "{name} {dest:?}");
+                }
+                let key = c.images.iter().position(|i| i.name == name && {
+                    let y = VIEW.y + (i.row as f32 + i.offset.y - c.position) * LINE;
+                    dest.y >= y - 1e-3 && dest.bottom() <= y + i.size.y + 1e-3
+                });
+                *drawn.entry(key.unwrap()).or_default() += part.h;
             }
+            // The strips of a picture never overlap: their parts add up to at most the whole.
+            assert!(drawn.values().all(|&h| h <= 1. + 1e-3), "{drawn:?}");
         }
-        // At the top: Alice is whole, five rows down, centred by her x offset.
+        // At the top: Alice is whole, five rows down, centred by her x offset, and clear of
+        // both bands, so one piece at full opacity.
         c.position = 0.;
-        let (name, dest, part) = c.pictures().next().unwrap();
+        let (name, dest, part, alpha) = c.pictures().next().unwrap();
         assert_eq!(name, "ui/credits/alice");
-        assert_eq!(dest, Rect::new(126., 195., 64., 128.));
-        assert_eq!(part, Rect::new(0., 0., 1., 1.));
-        assert_eq!(c.rows().count(), 14);
-        // Half a row scrolled: the top row is half inside and half transparent.
+        assert_eq!(dest, Rect::new(126., 95. + 5. * LINE, 64., 128.));
+        assert_eq!((part, alpha), (Rect::new(0., 0., 1., 1.), 1.));
+        // Row 0 sits on the top edge and is transparent; rows 1 to 11 show; row 12 crosses
+        // the bottom edge.
+        assert_eq!(c.rows().map(|r| r.0).collect::<Vec<_>>(), (1..=11).collect::<Vec<_>>());
+        // Half a row scrolled: row 0 crosses the top edge, row 1 is 11 px in.
         c.position = 0.5;
         let (i, _, alpha) = c.rows().next().unwrap();
-        assert_eq!((i, alpha), (0, 0.5));
+        assert_eq!(i, 1);
+        assert!((alpha - 11. / FADE).abs() < 1e-5, "{alpha}");
+    }
+
+    #[test]
+    fn pictures_fade_in_strips_through_the_bands() {
+        let mut c = Credits::parse("addimage \"tall\" 0 0 64 128\naddline \"a\"", VIEW, 1.2);
+        // The picture's top is 20 px inside the viewport: five strips in the top band, one
+        // piece across the middle, and nothing reaches the bottom band.
+        c.position = -20. / LINE;
+        let pieces = c.pictures().collect::<Vec<_>>();
+        let heights = pieces.iter().map(|p| p.1.h).collect::<Vec<_>>();
+        let alphas = pieces.iter().map(|p| p.3).collect::<Vec<_>>();
+        assert_eq!(heights.len(), 6, "{heights:?}");
+        assert!(heights[..5].iter().all(|&h| (h - STRIP).abs() < 1e-3), "{heights:?}");
+        assert!((heights[5] - 108.).abs() < 1e-3, "{heights:?}");
+        assert!(alphas.windows(2).all(|w| w[0] < w[1]) && alphas[5] == 1., "{alphas:?}");
+        assert!((alphas[0] - 20. / FADE).abs() < 1e-5);
+        // The parts tile the picture top to bottom.
+        let mut y = 0.;
+        for (_, _, part, _) in &pieces {
+            assert!((part.y - y).abs() < 1e-5);
+            y += part.h;
+        }
+        assert!((y - 1.).abs() < 1e-5);
     }
 
     #[test]

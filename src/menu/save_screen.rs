@@ -367,7 +367,10 @@ impl Menu {
 impl Menu {
     /// loadsave.urc `delete_group`: the DeleteConfirm art ("Delete? yes no") fades in over the
     /// big preview in 0.5 s; DeleteYES and DeleteNO are invisible hit boxes over its words. The
-    /// selected word gets a thin pulsing underline so the D-pad choice is visible.
+    /// selected word gets a thin pulsing underline so the D-pad choice is visible. Behind the
+    /// words, `MsgBackground` (`ui/loadgame/deleteconfirm`, `tcMod rotate 20`) turns while the
+    /// words stay still (`alice.exe` 0x482dde). Its urc entry has no `fadein`, so it shows at
+    /// once; a pack without it draws the words alone.
     pub(super) fn draw_delete_confirm(&self, canvas: Canvas, now: f64) {
         // The urc only enables delete_group: the screen's buttons stay in place, unlit, under it.
         for b in self.buttons(Page::LoadSave) {
@@ -378,6 +381,9 @@ impl Menu {
         let fade = self.save_confirm_opened.map_or(1., |start| {
             ((now - start) / CONFIRM_FADE).clamp(0., 1.) as f32
         });
+        if let Some(back) = self.layouts["loadsave"].iter().find(|w| w.value("name") == "MsgBackground") {
+            self.art(canvas, back.art(), back.rect, 1.);
+        }
         let w = self.save_widget("DeleteConfirm");
         self.art(canvas, w.art(), w.rect, fade);
         let choice = self.save_widget(if self.selected == 0 { "DeleteYES" } else { "DeleteNO" }).rect;
