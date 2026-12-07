@@ -248,6 +248,84 @@ fn retail_walkers_wade_shallow_water_and_avoid_lava_unless_immune() {
     }
 }
 
+/// Wave 3 review N3: 19.4 units of headroom under a ceiling at 100, and a lintel hanging 10
+/// lower. The partial lift hits the lintel; retail moves from the unlifted origin and passes
+/// under it. The legacy rule keeps its old gap.
+#[test]
+fn retail_walks_under_a_lintel_from_a_partial_lift() {
+    let h = half(24.);
+    let fixture = |ground| with(World::fixture(&[
+        (vec3(-1000., -500., -50.), vec3(1000., 500., 0.)),
+        (vec3(-1000., -500., 100.), vec3(1000., 500., 150.)),
+        (vec3(40., -500., 90.), vec3(60., 500., 100.)),
+    ]), ground);
+    let start = vec3(-40., 0., 0.5);
+    let world = fixture(NpcGround::Retail);
+    assert_eq!(cross(&world, start, Vec2::X, h, 20), (20, None));
+    let mut feet = start;
+    for _ in 0..20 {
+        feet = step(&world, feet, Vec3::X * STRIDE, h, 0).feet;
+    }
+    assert!(feet.x > 110. && (feet.z - 0.1).abs() < 0.5, "{feet}");
+    // A lintel low enough to stop the unlifted box still blocks.
+    let low = with(World::fixture(&[
+        (vec3(-1000., -500., -50.), vec3(1000., 500., 0.)),
+        (vec3(-1000., -500., 100.), vec3(1000., 500., 150.)),
+        (vec3(40., -500., 70.), vec3(60., 500., 100.)),
+    ]), NpcGround::Retail);
+    assert_eq!(cross(&low, start, Vec2::X, h, 20).1, Some(MoveOutcome::Blocked));
+    assert_eq!(cross(&fixture(NpcGround::Legacy), start, Vec2::X, h, 20).1, Some(MoveOutcome::Blocked));
+}
+
+/// Wave 3 review N1: one `NavSweepCache` through a retail walk on a 20 degree ramp (fast path
+/// failing, 93-unit probes on every step), a staircase of 24-unit steps and a walk to a ledge.
+/// Each window gathers at most once per step, far less often over the walk, and every answer
+/// equals the uncached step.
+#[test]
+fn retail_walks_gather_each_nav_window_at_most_once_per_step() {
+    struct Reset;
+    impl Drop for Reset { fn drop(&mut self) { crate::collision::set_sah_enabled_for_test(None); } }
+    let _reset = Reset;
+    crate::collision::set_sah_enabled_for_test(Some(true));
+    let ramp = Ramp::new(20., 0.);
+    let stairs: Vec<(Vec3, Vec3)> = (0..12)
+        .map(|i| (vec3(-1000. + 64. * i as f32, -500., -50.), vec3(1000., 500., 24. * i as f32)))
+        .collect();
+    let ledge = [(vec3(-1000., -500., -50.), vec3(0., 500., 0.)), (vec3(-1000., -500., -300.), vec3(1000., 500., -200.))];
+    let h = half(24.);
+    let mut report = Vec::new();
+    for (name, world, start, dir, steps) in [
+        ("ramp up", ramp.world(NpcGround::Retail), ramp.rest(Vec2::ZERO, h), Vec2::X, 60),
+        ("ramp down", ramp.world(NpcGround::Retail), ramp.rest(vec2(480., 0.), h), -Vec2::X, 60),
+        ("stairs up", with(World::fixture(&stairs), NpcGround::Retail), vec3(-970.3, 0., 0.5), Vec2::X, 100),
+        ("stairs down", with(World::fixture(&stairs), NpcGround::Retail), vec3(-280.3, 0., 264.5), -Vec2::X, 100),
+        ("ledge", with(World::fixture(&ledge), NpcGround::Retail), vec3(-300.3, 0., 0.5), Vec2::X, 60),
+    ] {
+        assert!(world.static_geometry_has_sah(), "{name}: the windows need the SAH");
+        let mut nav = crate::collision::NavSweepCache::default();
+        let mut feet = start;
+        let mut moved = 0;
+        for i in 0..steps {
+            let before = nav.window_gathers();
+            let delta = (dir * STRIDE).extend(0.);
+            let cached = walk_body_result(&world, feet, delta, h, 0, Some(&mut nav), world.npc_ground());
+            let fresh = step(&world, feet, delta, h, 0);
+            assert_eq!(cached, fresh, "{name} step {i}");
+            let after = nav.window_gathers();
+            assert!(after.0 - before.0 <= 1 && after.1 - before.1 <= 1,
+                "{name} step {i}: point {} body {} gathers in one step", after.0 - before.0, after.1 - before.1);
+            if !fresh.moved() { break; }
+            moved += 1;
+            feet = fresh.feet;
+        }
+        let (point, body) = nav.window_gathers();
+        assert!(moved >= 30, "{name}: {moved} steps");
+        assert!(point <= moved / 4 + 2 && body <= moved / 4 + 2, "{name}: point {point} body {body} over {moved} steps");
+        report.push(format!("{name}: {moved} steps, point {point}, body {body}"));
+    }
+    println!("N1 nav window gathers: {}", report.join("; "));
+}
+
 #[test]
 fn starting_inside_solid_is_stuck() {
     let world = with(World::fixture(&[(vec3(-100., -100., -50.), vec3(100., 100., 100.))]), NpcGround::Retail);

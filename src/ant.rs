@@ -587,7 +587,12 @@ impl Ant {
         let before = self.feet;
         self.feet = self.detour.walk(world, self.feet, self.feet + delta.with_z(0.),
             HALF * self.scale, step * self.scale, 1. / 120.);
-        self.held = self.feet == before && world.npc_ground() == crate::collision::NpcGround::Retail;
+        // NAV-05 holds on `NO_PATH`, not on one failed step: `Detour::walk` returns the feet
+        // unchanged on the tick it plans a route, and a route found then is not a hold.
+        self.held = self.feet == before
+            && delta.truncate().length_squared() >= 0.001
+            && !self.detour.has_waypoints()
+            && world.npc_ground() == crate::collision::NpcGround::Retail;
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -1101,6 +1106,46 @@ mod tests {
                 assert!((pair[0].1 - pair[1].1).abs() < 0.1);
             }
         }
+    }
+    /// Wave 3 review N2: a failed step on the tick `Detour::walk` finds a route is not a hold,
+    /// so the Ant neither flashes `idle` nor skips its fire roll at every replan. A wall with
+    /// no way round is.
+    #[test]
+    fn ants_hold_only_without_a_route() {
+        let floor = (vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.));
+        for (name, wall, routed) in [
+            ("short wall", (vec3(60., -50., 0.), vec3(70., 50., 300.)), true),
+            ("sealed wall", (vec3(60., -2000., 0.), vec3(70., 2000., 300.)), false),
+        ] {
+            let mut world = World::fixture(&[floor, wall]);
+            world.set_npc_ground(crate::collision::NpcGround::Retail);
+            let mut a = Ant::new(1, false, vec3(60. - HALF.x - 1., 0., 0.1), 0.);
+            a.phase = Phase::Chase;
+            let mut held = 0;
+            let mut replans = 0;
+            for _ in 0..120 {
+                let before = a.feet;
+                a.walk(&world, vec3(400., 0., 0.), 2.);
+                if a.feet == before && a.detour.has_waypoints() {
+                    replans += 1;
+                }
+                held += usize::from(a.held);
+                assert_eq!(a.held, a.clip() == "idle", "{name}");
+            }
+            if routed {
+                assert!(replans > 0, "{name}: the Ant planned round the wall");
+                assert_eq!(held, 0, "{name}: a found route never holds");
+                assert!(a.feet.x > 70. || a.feet.y.abs() > 50., "{name}: walks round: {}", a.feet);
+            } else {
+                assert_eq!(held, 120, "{name}: no route holds every tick");
+            }
+        }
+        // Standing on the goal is not a hold either.
+        let mut world = World::fixture(&[floor]);
+        world.set_npc_ground(crate::collision::NpcGround::Retail);
+        let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
+        a.walk(&world, Vec3::ZERO, 2.);
+        assert!(!a.held);
     }
     #[test]
     fn walls_notarget_and_ledge_support_prevent_unfair_attacks_or_falls() {

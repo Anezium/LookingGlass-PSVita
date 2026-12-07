@@ -3000,6 +3000,18 @@ impl World {
     pub(crate) fn set_npc_ground(&mut self, ground: NpcGround) {
         self.npc_ground = ground;
     }
+    /// Cut fixture hull `index` with the plane through `through` facing `normal`: a box
+    /// whose top is that plane where it lies below the box top.
+    #[cfg(test)]
+    pub(crate) fn tilt_fixture_hull(&mut self, index: usize, normal: Vec3, through: Vec3) {
+        let normal = normal.normalize();
+        let geometry = std::sync::Arc::get_mut(&mut self.static_geometry).expect("an unshared fixture");
+        geometry.hulls[index].planes.push(Plane { normal, distance: normal.dot(through) });
+    }
+    #[cfg(test)]
+    pub(crate) fn static_geometry_has_sah(&self) -> bool {
+        self.static_geometry.sah.is_some()
+    }
     pub fn liquid_count(&self) -> usize {
         self.liquids.len()
     }

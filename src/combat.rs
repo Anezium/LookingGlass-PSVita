@@ -1034,6 +1034,8 @@ pub(crate) mod retail_walk {
     /// It stays well under the 0.01 x half-width margin of the ledge gate (0.16 on a 16 hull).
     pub const PROBE_HALF: f32 = 0.125;
     /// Water at this fraction of the hull height submerges a walker (retail water level 3).
+    /// Assumed: AUDIT-02 gives "water level above 2", and the sample height behind level 3
+    /// was not recovered from the binary.
     pub const SUBMERGED: f32 = 0.75;
     pub const LAVA: i32 = 0x08;
     pub const SLIME: i32 = 0x10;
@@ -1111,9 +1113,17 @@ fn walk_retail(
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
-    let raised = center.lerp(center + lift, up.fraction);
+    let mut raised = center.lerp(center + lift, up.fraction);
     if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
-        return Walk::stay(feet, MoveOutcome::Blocked);
+        // Retail moves from the unlifted origin when the lifted start is solid (AUDIT-02 §1.2
+        // step 1). A partial lift under a low ceiling is that case: something hanging lower
+        // ahead (a lintel, an arch) stops the raised box where the unlifted one passes.
+        if up.fraction >= 1.
+            || world.actor_sweep_blocked_with_navigation(center, center + delta, half, nav.as_deref_mut())
+        {
+            return Walk::stay(feet, MoveOutcome::Blocked);
+        }
+        raised = center;
     }
     // Down by the lift taken plus one step, from the box bottom 0.1 above the feet, with a
     // quarter unit for the trace skin both floors carry: the feet may end up STEP below the

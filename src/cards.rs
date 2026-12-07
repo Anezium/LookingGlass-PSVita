@@ -727,7 +727,11 @@ impl Guard {
                     // NAV-05 (`NO_PATH` → `HOLD_POSITION` in `cardguard_*.st`): under the retail
                     // ground rule a guard with no step holds position instead of running in
                     // place, and a Spade that sees Alice falls back to its shot.
-                    self.held = !moved && world.npc_ground() == crate::collision::NpcGround::Retail;
+                    // A failed step while an authored route still has waypoints (its stagger
+                    // wait, or the tick it found the route) is not `NO_PATH`.
+                    self.held = !moved
+                        && !self.detour.has_waypoints()
+                        && world.npc_ground() == crate::collision::NpcGround::Retail;
                     if self.held
                         && self.kind == Kind::Spade
                         && visible

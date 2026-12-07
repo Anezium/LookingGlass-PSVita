@@ -44,6 +44,31 @@ struct Scratch {
 /// Rise per unit run of the steepest floor the retail walk mover accepts (normal z 0.7).
 const RETAIL_RISE: f32 = 1.0202;
 
+#[cfg(test)]
+impl Graph {
+    /// Raise every node by `lift(node)`: the same graph draped over a fixture floor.
+    pub(crate) fn drape(&mut self, lift: impl Fn(Vec3) -> f32) {
+        for n in &mut self.nodes { n.at.z += lift(n.at); }
+    }
+    /// The most walk steps one search can take on this graph: 128 pops, each checking the
+    /// walkable out-edges of the node it settles (the nodes with the longest edges first),
+    /// one goal check of at most 12 steps per pop, and attachments to every node. A walk
+    /// step is one 12-unit `edge` sub-step, one `walk_body` call.
+    pub(crate) fn max_walk_steps(&self) -> (usize, usize) {
+        let steps = |a: Vec3, b: Vec3| ((b - a).with_z(0.).length() / 12.).ceil().max(1.) as usize;
+        let mut per_node: Vec<(usize, usize)> = self.nodes.iter().map(|n| {
+            let walkable = n.edges.iter().filter(|e| (n.at.z - self.nodes[e.to].at.z).abs() <= 64.);
+            walkable.fold((0, 0), |(checks, walk), e| (checks + 1, walk + steps(n.at, self.nodes[e.to].at)))
+        }).collect();
+        per_node.sort_by(|a, b| b.1.cmp(&a.1));
+        let pops = per_node.len().min(128);
+        let walk = per_node[..pops].iter().map(|n| n.1).sum::<usize>() + pops * 12 + self.nodes.len() * 12;
+        per_node.sort_by(|a, b| b.0.cmp(&a.0));
+        let checks = per_node[..pops].iter().map(|n| n.0).sum();
+        (checks, walk)
+    }
+}
+
 /// Whether `half` walks from `at` to `dst` and ends within 8 units of its height: the live
 /// recheck of one directed edge, under the world's ground rule (NAV-06).
 pub(crate) fn edge_supported(world: &World, at: Vec3, dst: Vec3, half: Vec3) -> bool {
@@ -358,14 +383,21 @@ mod tests {
                             n.edges.iter().map(|e| (n.at, graph.nodes[e.to].at))
                         }).filter(|(a, b)| (a.z - b.z).abs() <= 64.).collect();
                         let mut counts = [[0usize; 2]; HULLS.len()];
+                        let mut causes = [[0usize; CAUSES.len()]; HULLS.len()];
                         for (h, hull) in HULLS.iter().enumerate() {
                             let half = vec3(*hull, *hull, 40.);
                             for (g, ground) in [NpcGround::Legacy, NpcGround::Retail].into_iter().enumerate() {
                                 world.set_npc_ground(ground);
-                                counts[h][g] = edges.iter().filter(|(a, b)| !edge_supported(&world, *a, *b, half)).count();
+                                for (a, b) in &edges {
+                                    let cause = edge_failure(&world, *a, *b, half);
+                                    assert_eq!(cause.is_some(), !edge_supported(&world, *a, *b, half), "{name} {a} {b}");
+                                    let Some(cause) = cause else { continue };
+                                    counts[h][g] += 1;
+                                    if ground == NpcGround::Retail { causes[h][cause] += 1; }
+                                }
                             }
                         }
-                        rows.lock().unwrap().push((name.clone(), edges.len(), Some(counts)));
+                        rows.lock().unwrap().push((name.clone(), edges.len(), Some((counts, causes))));
                     }
                 });
             }
@@ -373,10 +405,11 @@ mod tests {
         let mut rows = rows.into_inner().unwrap();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut total = [[0usize; 2]; HULLS.len()];
+        let mut total_causes = [[0usize; CAUSES.len()]; HULLS.len()];
         let mut edges = 0;
         println!("[pth-census] archive edges | rejected legacy/retail at half {HULLS:?}");
         for (name, count, counts) in &rows {
-            let Some(counts) = counts else {
+            let Some((counts, causes)) = counts else {
                 println!("[pth-census] {name} no bsp");
                 continue;
             };
@@ -387,10 +420,43 @@ mod tests {
                 t[0] += c[0];
                 t[1] += c[1];
             }
+            for (t, c) in total_causes.iter_mut().zip(causes) {
+                for (t, c) in t.iter_mut().zip(c) { *t += c; }
+            }
+            let cells: Vec<String> = causes.iter().map(|c| c.map(|n| n.to_string()).join("/")).collect();
+            println!("[pth-cause] {name} | {}", cells.join(" "));
         }
         let cells: Vec<String> = total.iter().map(|[l, r]| format!("{l}/{r}")).collect();
         println!("[pth-census] TOTAL archives={} edges={edges} | {}", rows.len(), cells.join(" "));
+        println!("[pth-cause] retail first failing outcome per rejected edge, {} at half {HULLS:?}", CAUSES.join("/"));
+        let cells: Vec<String> = total_causes.iter().map(|c| c.map(|n| n.to_string()).join("/")).collect();
+        println!("[pth-cause] TOTAL | {}", cells.join(" "));
         Ok(())
+    }
+
+    /// Why `edge_supported` refuses an edge: the outcome of the first 12-unit sub-step that
+    /// does not reach its target, or `EndHeight` when the walk ends more than 8 off the node.
+    const CAUSES: [&str; 6] = ["Blocked", "BlockedFall", "Stuck", "Liquid", "EndHeight", "Moved"];
+    fn edge_failure(world: &World, at: Vec3, dst: Vec3, half: Vec3) -> Option<usize> {
+        use crate::combat::MoveOutcome;
+        let delta = (dst - at).with_z(0.);
+        let steps = (delta.length() / 12.).ceil().max(1.) as usize;
+        let step = delta / steps as f32;
+        let mut p = at;
+        for _ in 0..steps {
+            let w = crate::combat::walk_body_result(world, p, step, half, 0, None, world.npc_ground());
+            if w.feet.truncate().distance_squared((p + step).truncate()) > 0.1 {
+                return Some(match w.outcome {
+                    MoveOutcome::Blocked => 0,
+                    MoveOutcome::BlockedFall => 1,
+                    MoveOutcome::Stuck => 2,
+                    MoveOutcome::Liquid => 3,
+                    MoveOutcome::Moved => 5,
+                });
+            }
+            p = w.feet;
+        }
+        ((p.z - dst.z).abs() > 8.).then_some(4)
     }
 
     /// The most work one search can do on each shipped graph: 128 pops, each
@@ -403,18 +469,9 @@ mod tests {
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
         let names: Vec<String> = assets.names().filter(|n| n.ends_with(".pth")).map(str::to_owned).collect();
         assert!(!names.is_empty());
-        let steps = |a: Vec3, b: Vec3| ((b - a).with_z(0.).length() / 12.).ceil().max(1.) as usize;
         for name in names {
             let graph = Graph::parse(&assets.read(&name)?)?;
-            let mut per_node: Vec<(usize, usize)> = graph.nodes.iter().map(|n| {
-                let walkable = n.edges.iter().filter(|e| (n.at.z - graph.nodes[e.to].at.z).abs() <= 64.);
-                walkable.fold((0, 0), |(checks, walk), e| (checks + 1, walk + steps(n.at, graph.nodes[e.to].at)))
-            }).collect();
-            per_node.sort_by(|a, b| b.1.cmp(&a.1));
-            let pops = per_node.len().min(128);
-            let walk: usize = per_node[..pops].iter().map(|n| n.1).sum::<usize>() + pops * 12 + graph.nodes.len() * 12;
-            per_node.sort_by(|a, b| b.0.cmp(&a.0));
-            let checks: usize = per_node[..pops].iter().map(|n| n.0).sum();
+            let (checks, walk) = graph.max_walk_steps();
             println!("PTH bound {name} nodes={} edges={} max_edge_checks={checks} max_walk_steps={walk}",
                 graph.nodes.len(), graph.edge_count);
         }
