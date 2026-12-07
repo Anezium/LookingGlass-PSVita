@@ -391,15 +391,15 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
 
 #[derive(Clone, Copy)]
 enum GameRow {
-    Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit,
+    Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit, PromptDisplay,
 }
 use GameRow::*;
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        &[(Look, 64.), (InvertLook, 90.), (Camera, 116.), (AlwaysRun, 142.),
-          (Subtitles, 168.), (SubtitleStyle, 194.), (Touch, 220.), (InvertTouch, 246.),
-          (Deadzone, 272.), (Language, 298.), (FrameLimit, 324.)]
+        &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
+          (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
+          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
           (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
@@ -421,6 +421,7 @@ impl GameRow {
             InvertTouch => "Invert Touch",
             Deadzone => "Stick Deadzone",
             Language => return format!("Language: {}", language.label()),
+            PromptDisplay => return format!("Button Prompts: {}", draft.prompt_icons.label()),
             FrameLimit => if cap_30 { "Frame Limit: 30 FPS" } else { "Frame Limit: Off" },
         }.into()
     }
@@ -467,6 +468,7 @@ impl GameRow {
             Subtitles => draft.subtitles = !draft.subtitles,
             SubtitleStyle => draft.subtitle_font = draft.subtitle_font.next(),
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
+            PromptDisplay => draft.prompt_icons = draft.prompt_icons.next(),
             FrameLimit => draft.vita_cap_30 = Some(!draft.vita_cap_30.unwrap_or(false)),
         }
     }
@@ -483,7 +485,7 @@ fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
     let language = displayed_language(&draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
-        rect: Rect::new(65., y, 226., if vita { 25. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
+        rect: Rect::new(65., y, 226., if vita { 24. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
         text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
         art: String::new(),
         hover: String::new(),
@@ -1496,6 +1498,7 @@ impl Menu {
                 crate::ui::INK,
             );
         }
+        let hint = self.ui.prompt(self.draft.show_prompt_icons(self.vita));
         for (i, b) in buttons.iter().enumerate() {
             let selected = i == self.selected;
             self.art(
@@ -1524,7 +1527,7 @@ impl Menu {
                     }
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 48., 26.)
                 } else if matches!(b.click, Click::Row(_)) {
-                    Rect::new(b.rect.x, b.rect.y, b.rect.w, 26.)
+                    Rect::new(b.rect.x, b.rect.y, b.rect.w, if page == Page::Game && self.vita { b.rect.h } else { 26. })
                 } else if b.art == "ui/buttons/apply" {
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 30., b.rect.h)
                 } else {
@@ -1539,7 +1542,7 @@ impl Menu {
                             20.,
                             dark,
                         );
-                        self.ui.font.draw(
+                        hint.draw(
                             canvas,
                             if self.controls_pad {
                                 &self.draft.pad_bindings[row]
@@ -1604,7 +1607,7 @@ impl Menu {
                 }
             }
         }
-        if page == Page::Settings {
+        if page == Page::Settings && !self.vita {
             self.ui.font.draw(
                 canvas,
                 "1 Video   2 Audio   3 Controls   4 Game",
@@ -1613,10 +1616,10 @@ impl Menu {
                 WHITE,
             );
         }
-        if page.settings() {
-            self.ui.font.draw(
+        if page.settings() || (page == Page::Settings && self.vita) {
+            hint.draw(
                 canvas,
-                if Preferences::vita_emulation() {
+                if self.vita {
                     if self.binding.is_some() { "Press a Vita button   Start cancels" }
                     else { "D-pad: browse / adjust   Cross: select   Circle: back" }
                 } else if self.binding.is_some() {
@@ -1648,10 +1651,23 @@ impl Menu {
                 );
             }
         }
-        if page == Page::Main && !buttons.is_empty() {
-            self.ui.font.draw(
+        if self.vita && page.layout() == "loadsave" {
+            hint.draw(
                 canvas,
-                if Preferences::vita_emulation() {
+                if page == Page::LoadSave {
+                    "D-pad: browse   Cross: select   Circle: back"
+                } else {
+                    "D-pad: choose   Cross: confirm   Circle: back"
+                },
+                Rect::new(100., 453., 515., 24.),
+                18.,
+                WHITE,
+            );
+        }
+        if page == Page::Main && !buttons.is_empty() {
+            hint.draw(
+                canvas,
+                if self.vita {
                     if self.frontend || self.post_game { "Select: chapters" }
                     else { "Select: chapters   Start / Circle: back to game" }
                 } else if self.frontend || self.post_game {
@@ -2058,6 +2074,7 @@ mod tests {
         assert_eq!(game[8].text, "Stick Deadzone");
         assert_eq!(game[9].text, "Language: Auto");
         assert_eq!(game[10].text, "Frame Limit: Off");
+        assert_eq!(game[11].text, "Button Prompts: Icons");
         assert!(!game_buttons(false, &draft, &[], false).iter().any(|b| b.text.starts_with("Frame Limit")));
         let check_layout = |buttons: &[Button]| {
             for (i, button) in buttons.iter().enumerate() {
@@ -2086,6 +2103,18 @@ mod tests {
             assert!(rect.contains(vec2(bar.x, bar.y)) && rect.contains(vec2(bar.right() + 8., bar.y + 15.)));
             assert_eq!(slider_pointer(true, rect, vec2(bar.right(), bar.center().y)), Some(1.));
             assert_eq!(slider_pointer(true, rect, rect.center()), None);
+        }
+    }
+
+    #[test]
+    fn button_prompt_style_is_vita_only_and_updates_the_settings_draft() {
+        let mut draft = Preferences::default();
+        assert!(!game_buttons(false, &draft, &[], false).iter().any(|b| b.text.starts_with("Button Prompts")));
+        let index = game_rows(true).iter().position(|(row, _)| matches!(row, PromptDisplay)).unwrap();
+        let row = game_rows(true)[index].0;
+        for (direction, expected) in [(1., "Text"), (-1., "Icons")] {
+            row.adjust(&mut draft, true, direction, &[]);
+            assert_eq!(game_buttons(true, &draft, &[], false)[index].text, format!("Button Prompts: {expected}"));
         }
     }
 

@@ -10,6 +10,8 @@
 use crate::{hud_view::HudView, preferences::Preferences};
 use std::borrow::Cow;
 
+pub(crate) mod icons;
+
 /// Exact desktop text, then its handheld template.
 pub const HANDHELD: &[(&str, &str)] = &[
     // HUD banners.

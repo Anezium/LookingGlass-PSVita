@@ -143,8 +143,11 @@ impl Chapters {
         difficulty: Difficulty,
         interactive: bool,
         pad: bool,
+        prefs: &crate::preferences::Preferences,
     ) {
         let canvas = ui::Canvas::new(screen_width(), screen_height());
+        let handheld = crate::preferences::Preferences::vita_emulation();
+        let hint = ui.prompt(prefs.show_prompt_icons(handheld));
         let hover = interactive
             .then(|| self.hit(canvas.pointer(Vec2::from(mouse_position())), choices.len()))
             .flatten();
@@ -156,13 +159,13 @@ impl Chapters {
             30.,
             ui::INK,
         );
-        ui.font.draw(
+        hint.draw(
             canvas,
             &format!(
                 "{} - {} visits   ({} to change)",
                 difficulty.name(),
                 choices.len(),
-                if crate::preferences::Preferences::vita_emulation() { "Square / touch" } else if pad { "Y" } else { "D / click" }
+                if handheld { "Square / touch" } else if pad { "Y" } else { "D / click" }
             ),
             DIFFICULTY,
             20.,
@@ -197,9 +200,9 @@ impl Chapters {
                 ui::INK,
             );
         }
-        ui.font.draw(
+        hint.draw(
             canvas,
-            if crate::preferences::Preferences::vita_emulation() {
+            if handheld {
                 "D-pad: browse   Cross: begin   Circle: return"
             } else if pad {
                 "D-pad / left stick: browse   A: begin   B: return"
@@ -214,12 +217,12 @@ impl Chapters {
             (
                 BEGIN,
                 Hit::Begin,
-                if crate::preferences::Preferences::vita_emulation() { "Begin / Cross" } else if pad { "Begin / A" } else { "Begin / Enter" },
+                if handheld { "Begin / Cross" } else if pad { "Begin / A" } else { "Begin / Enter" },
             ),
             (
                 BACK,
                 Hit::Back,
-                if crate::preferences::Preferences::vita_emulation() {
+                if handheld {
                     "Return / Circle"
                 } else if pad {
                     "Return / B"
@@ -228,7 +231,7 @@ impl Chapters {
                 },
             ),
         ] {
-            ui.font.draw(
+            hint.draw(
                 canvas,
                 title,
                 rect,
@@ -240,7 +243,7 @@ impl Chapters {
                 },
             );
             if hover == Some(hit) {
-                let text_left = rect.x + (rect.w - ui.font.width(title, 22.).min(rect.w)) * 0.5;
+                let text_left = rect.x + (rect.w - hint.width(title, 22.).min(rect.w)) * 0.5;
                 ui.marker(canvas.rect(Rect::new(text_left - 20., rect.y + 6., 16., 16.)));
             }
         }

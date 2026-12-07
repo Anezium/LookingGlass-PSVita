@@ -527,13 +527,13 @@ pub async fn play(
                 ..Default::default()
             },
         );
-        skip.draw(ui, &input.film_skip_label(preferences));
+        skip.draw(ui, &input.film_skip_label(preferences), preferences.show_prompt_icons(crate::preferences::Preferences::vita_emulation()));
         if !active {
             ui.paused(if input.desktop_pad() || crate::preferences::Preferences::vita_emulation() {
                 "Start to resume film"
             } else {
                 "P to resume film"
-            });
+            }, false);
         }
         next_frame().await;
     }

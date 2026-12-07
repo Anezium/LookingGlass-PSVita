@@ -257,7 +257,7 @@ impl FrameTail {
         );
         if let Some(prompt) = &input.prompt {
             let prompt = crate::prompts::world_prompt(prompt, view, preferences);
-            ui.toast(&prompt, screen_height() - 112.);
+            ui.toast_prompt(&prompt, screen_height() - 112., view.prompt_icons(preferences));
         }
         if input.immersion == 3 && input.stats.alive() {
             crate::hud::air(&input.breath, ui);
@@ -274,7 +274,7 @@ impl FrameTail {
             }
             if preferences.subtitles {
                 if let Some(subtitle) = &input.subtitle {
-                    subtitle.draw(&view.label(preferences, "E"), preferences.subtitle_font, ui);
+                    subtitle.draw(&view.label(preferences, "E"), view.prompt_icons(preferences), preferences.subtitle_font, ui);
                 }
             }
             for command in &input.level {

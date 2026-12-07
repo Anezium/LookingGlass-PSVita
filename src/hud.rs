@@ -441,7 +441,8 @@ impl Hud {
         if self.notice.remaining > 0. && !self.notice.message.is_empty() {
             let text = crate::prompts::shown(&self.notice.message, view, prefs);
             // Leave the top-center encounter meter unobstructed.
-            self.ui.toast(&text, 80. * crate::ui::overlay_scale());
+            self.ui.toast_prompt(&text, 80. * crate::ui::overlay_scale(),
+                view.prompt_icons(prefs) && crate::prompts::template(&self.notice.message).is_some());
         }
     }
     fn weapon_icon(&self, index: usize, copies: u8) -> &Texture2D {
@@ -615,7 +616,7 @@ impl Hud {
                 30. * text_scale,
                 crate::ui::INK,
             );
-            self.ui.center(
+            self.ui.prompt(view.prompt_icons(prefs)).center(
                 &format!(
                     "{} - retry",
                     if view.desktop_pad() {
@@ -670,7 +671,8 @@ impl Hud {
             20.,
             ink,
         );
-        self.ui.center(
+        let hint = self.ui.prompt(view.prompt_icons(prefs));
+        hint.center(
             &if view.handheld {
                 "D-pad: select    Cross: equip    Circle: return".into()
             } else if view.desktop_pad() {
@@ -756,7 +758,7 @@ impl Hud {
             22.,
             ink,
         );
-        self.ui.center(
+        hint.center(
             &if stats.equipped().is_some() {
                 format!(
                     "{} / {}: primary / alternate attack",
@@ -771,8 +773,9 @@ impl Hud {
             ink,
         );
         if self.notice.remaining > 0. {
-            self.ui.center(
-                &self.notice.message,
+            let text = crate::prompts::shown(&self.notice.message, view, prefs);
+            self.ui.prompt(view.prompt_icons(prefs) && matches!(&text, std::borrow::Cow::Owned(_))).center(
+                &text,
                 Rect::new(first.x, last.bottom() + 65., width, 22.),
                 19.,
                 ink,
@@ -828,13 +831,13 @@ pub(crate) async fn check_presentation(assets: &mut Assets) -> Result<()> {
                 clear_background(Color::from_hex(0x242228));
                 hud.draw(&stats, &catalog, false, &view, &prefs);
                 if page == "pause" {
-                    hud.ui.paused("P or click to resume");
+                    hud.ui.paused("P or click to resume", false);
                 } else if page == "play" {
                     hud.draw_notice(&view, &prefs);
                     boss_meter(&hud.ui, "Encounter", 0.6);
                     crate::story::draw_subtitle(
                         "The path winds through the room. Look around carefully, then choose where to go next.",
-                        "Alice", "E", 1., 8., prefs.subtitle_font, &hud.ui);
+                        "Alice", "E", false, 1., 8., prefs.subtitle_font, &hud.ui);
                 }
                 if frame == 2 {
                     crate::viewer::save_capture(&output.join(format!("{width}x{height}-{page}.png")))?;

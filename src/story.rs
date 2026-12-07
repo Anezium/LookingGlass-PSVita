@@ -920,11 +920,11 @@ impl Story {
             elapsed: self.current.as_ref().unwrap().elapsed, duration: line.duration,
         })
     }
-    pub fn draw(&self, use_key: &str, subtitle_font: SubtitleFont, ui: &crate::ui::Ui) {
+    pub fn draw(&self, use_key: &str, icons: bool, subtitle_font: SubtitleFont, ui: &crate::ui::Ui) {
         let Some(line) = self.line() else {
             return;
         };
-        draw_subtitle(&line.text, speaker(&line.path), use_key,
+        draw_subtitle(&line.text, speaker(&line.path), use_key, icons,
             self.current.as_ref().unwrap().elapsed, line.duration, subtitle_font, ui);
     }
 }
@@ -969,7 +969,7 @@ impl SubtitleLayout {
     }
 }
 
-pub(crate) fn draw_subtitle(text: &str, speaker_name: &str, use_key: &str, elapsed: f32, duration: f32, font: SubtitleFont, ui: &crate::ui::Ui) {
+pub(crate) fn draw_subtitle(text: &str, speaker_name: &str, use_key: &str, icons: bool, elapsed: f32, duration: f32, font: SubtitleFont, ui: &crate::ui::Ui) {
     let layout = SubtitleLayout::new(screen_width(), screen_height(), font);
     let s = layout.scale;
     let wrap_width = layout.wrap_width();
@@ -990,9 +990,10 @@ pub(crate) fn draw_subtitle(text: &str, speaker_name: &str, use_key: &str, elaps
         Color::from_hex(0xf3d6a0),
     );
     let hint = format!("{use_key}  next line");
-    ui.body.left(
+    let prompt = ui.prompt_body(icons);
+    prompt.left(
         &hint,
-        panel.x + panel.w - ui.body.width(&hint, 16. * s) - 18. * s,
+        panel.x + panel.w - prompt.width(&hint, 16. * s) - 18. * s,
         panel.y + 24. * s,
         16. * s,
         WHITE,
