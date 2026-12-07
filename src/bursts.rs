@@ -103,18 +103,23 @@ struct Burst {
     at: Vec3,
     age: f32,
     victim: Option<u64>,
+    /// Names this burst to the draw, which keeps one emitter instance per serial.
+    serial: u32,
 }
 
 /// The live bursts, oldest first, in fixed storage.
 #[derive(Debug, Default)]
 pub(crate) struct Bursts {
     live: Vec<Burst>,
+    serial: u32,
 }
 impl Bursts {
     fn with_capacity() -> Self {
-        Self { live: Vec::with_capacity(SLOTS) }
+        Self { live: Vec::with_capacity(SLOTS), serial: 0 }
     }
-    fn push(&mut self, burst: Burst) {
+    fn push(&mut self, mut burst: Burst) {
+        self.serial = self.serial.wrapping_add(1);
+        burst.serial = self.serial;
         let cap = burst.kind.cap();
         let same = |b: &&Burst| b.kind.blood() == burst.kind.blood() && (burst.kind.blood() || b.kind == burst.kind);
         if self.live.iter().filter(same).count() >= cap {
@@ -134,12 +139,12 @@ impl Bursts {
         if self.live.iter().any(|b| b.victim == Some(victim) && b.age < VICTIM_GAP) {
             return false;
         }
-        self.push(Burst { kind: spray, at, age: 0., victim: Some(victim) });
+        self.push(Burst { kind: spray, at, age: 0., victim: Some(victim), serial: 0 });
         true
     }
     pub(crate) fn spawn(&mut self, kind: Kind, at: Vec3) {
         if at.is_finite() && !kind.blood() {
-            self.push(Burst { kind, at, age: 0., victim: None });
+            self.push(Burst { kind, at, age: 0., victim: None, serial: 0 });
         }
     }
     pub(crate) fn advance(&mut self, dt: f32) {
@@ -160,6 +165,15 @@ impl Bursts {
 struct Art {
     sprays: [Option<Attached>; 5],
     crown: Option<crate::weapons::Prop>,
+    /// Emitter clocks forked once from `sprays` and reused: a new burst takes a
+    /// free instance of its kind and rewinds it, so a fight forks nothing per frame.
+    instances: Vec<Instance>,
+}
+struct Instance {
+    kind: Kind,
+    /// The burst drawing with this instance; `None` when it is free.
+    serial: Option<u32>,
+    effect: Attached,
 }
 
 /// A burst the simulation asks for. The step may run on the sim worker, so it queues
@@ -232,37 +246,56 @@ pub(crate) fn load_art(assets: &mut Assets) -> Result<()> {
     let crown = crate::weapons::Prop::load_animation(assets, "fx_splashsmall", "idle", &specs)
         .map_err(|e| eprintln!("[lg/bursts] fx_splashsmall crown did not load: {e:#}"))
         .ok();
-    ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown }));
+    ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown, instances: Vec::with_capacity(SLOTS) }));
     Ok(())
 }
 
-/// One viewer frame on the graphics owner: age the bursts by `dt`, start the drained
-/// requests and, when the world draws, draw them.
-pub(crate) fn frame(dt: f32, pending: &mut Vec<Request>, camera: Vec3, atmosphere: &Atmosphere, draw: bool) {
+/// Age the bursts by `dt` and start the drained requests. Runs once per viewer
+/// frame on the graphics owner, wherever the frame drains Alice's visuals.
+pub(crate) fn update(dt: f32, pending: &mut Vec<Request>) {
     LIVE.with(|live| {
         let mut live = live.borrow_mut();
         live.advance(dt);
         for request in pending.drain(..) {
             live.apply(request);
         }
-        if !draw || live.live.is_empty() {
-            return;
-        }
+    });
+}
+
+/// Draw the live bursts. Call it in the particle phase, beside Alice's attached
+/// effects: during the actor gather `Attached::draw` returns before it emits.
+pub(crate) fn draw(camera: Vec3, atmosphere: &Atmosphere) {
+    LIVE.with(|live| {
+        let live = live.borrow();
         ART.with(|art| {
             let mut art = art.borrow_mut();
-            let Some(art) = art.as_mut() else { return };
+            let Some(Art { sprays, crown, instances }) = art.as_mut() else { return };
+            for i in instances.iter_mut() {
+                if i.serial.is_some_and(|s| !live.live.iter().any(|b| b.serial == s)) {
+                    i.serial = None;
+                }
+            }
             for b in &live.live {
                 let pose = crate::skeletal::Transform { translation: b.at, rotation: Quat::IDENTITY };
                 if b.kind == Kind::Splash {
-                    if let Some(crown) = &mut art.crown {
+                    if let Some(crown) = crown {
                         crown.draw_frame(pose, 1., false, b.age, false);
                     }
                 }
                 let index = Kind::ALL.iter().position(|k| *k == b.kind).unwrap();
-                let Some(template) = &art.sprays[index] else { continue };
+                let Some(template) = &sprays[index] else { continue };
+                let slot = instances.iter().position(|i| i.serial == Some(b.serial)).unwrap_or_else(|| {
+                    if let Some(free) = instances.iter().position(|i| i.serial.is_none() && i.kind == b.kind) {
+                        instances[free].effect.restart();
+                        instances[free].serial = Some(b.serial);
+                        free
+                    } else {
+                        instances.push(Instance { kind: b.kind, serial: Some(b.serial), effect: template.fork_cached() });
+                        instances.len() - 1
+                    }
+                });
                 let emits = b.kind.emits();
-                let mut p = template.fork();
-                p.draw(
+                instances[slot].effect.draw(
                     b.age,
                     1.,
                     |_, _| pose,
@@ -273,6 +306,13 @@ pub(crate) fn frame(dt: f32, pending: &mut Vec<Request>, camera: Vec3, atmospher
             }
         });
     });
+}
+
+/// Install test art: `template` for every spray kind, no crown.
+#[cfg(test)]
+fn test_art(template: &Attached) {
+    let sprays = std::array::from_fn(|_| Some(template.fork()));
+    ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown: None, instances: Vec::with_capacity(SLOTS) }));
 }
 
 #[cfg(test)]
@@ -351,6 +391,70 @@ mod tests {
             b.apply(request);
         }
         assert_eq!((b.count(true), b.count(false)), (2, 1));
+    }
+
+    /// H1: under the ship profile the actor gather swallows effect draws, so the
+    /// bursts must draw after it, and the instances must be reused, not forked.
+    #[cfg(feature = "vita_renderer")]
+    #[test]
+    fn ship_profile_registers_burst_quads_in_the_particle_phase() {
+        use crate::character::skinning::overlap;
+        use crate::render_fx::test_support as ts;
+        let registered = |snapshot: ts::FrameSnapshot| {
+            snapshot.puffs.len() + snapshot.groups.iter().map(|(_, passes)| passes.len()).sum::<usize>()
+        };
+        crate::render::vita_renderer::with_ship_profile(|| {
+            overlap::startup(2, false);
+            overlap::reset_publications();
+            ts::clear();
+            test_art(&crate::particles::tests::burst_fixture(2));
+            clear();
+            let mut pending = Vec::new();
+            queue(&mut pending, Request::Blood { victim: 1, spray: Kind::Blood, at: Vec3::Z * 10., means: DamageKind::Knife });
+            queue(&mut pending, Request::Spawn { kind: Kind::GlassPoof, at: Vec3::X * 40. });
+            let camera = vec3(0., -60., 15.);
+            let atmosphere = Atmosphere::default();
+            for frame_index in 0..4 {
+                ts::begin_direct(camera, Vec3::Y, 4.5, crate::render_fx::Appearance::default());
+                crate::render_fx::retained::host_reset();
+                let mut frame = overlap::Frame::begin();
+                assert!(overlap::single_preparing(), "the ship profile publishes actors");
+                update(1. / 60., &mut pending);
+                draw(camera, &atmosphere);
+                assert_eq!(registered(ts::snapshot()), 0, "a gather draw registers nothing");
+                frame.dispatch();
+                frame.collect();
+                drop(frame);
+                draw(camera, &atmosphere);
+                assert!(registered(ts::snapshot()) > 0, "frame {frame_index}: no burst quad registered");
+                ART.with(|art| {
+                    let art = art.borrow();
+                    let instances = &art.as_ref().unwrap().instances;
+                    assert_eq!(instances.len(), 2, "one instance per live burst");
+                    assert!(instances.iter().all(|i| crate::particles::tests::sampled_puffs(&i.effect) > 0));
+                });
+            }
+            // A later burst of the same kind takes the freed instance and starts over.
+            for _ in 0..120 {
+                update(1. / 30., &mut pending);
+            }
+            queue(&mut pending, Request::Blood { victim: 2, spray: Kind::Blood, at: Vec3::Y * 20., means: DamageKind::Knife });
+            update(1. / 60., &mut pending);
+            ts::begin_direct(camera, Vec3::Y, 4.5, crate::render_fx::Appearance::default());
+            draw(camera, &atmosphere);
+            assert!(registered(ts::snapshot()) > 0);
+            ART.with(|art| {
+                let art = art.borrow();
+                let instances = &art.as_ref().unwrap().instances;
+                assert_eq!(instances.len(), 2, "the freed blood instance was reused");
+                let blood = instances.iter().find(|i| i.kind == Kind::Blood).unwrap();
+                assert!(blood.serial.is_some());
+                let poof = instances.iter().find(|i| i.kind == Kind::GlassPoof).unwrap();
+                assert!(poof.serial.is_none());
+            });
+            clear();
+            ART.with(|art| *art.borrow_mut() = None);
+        });
     }
 
     #[test]

@@ -1545,6 +1545,12 @@ pub(crate) fn with_config<T>(change: impl FnOnce(&mut Config), run: impl FnOnce(
     let _reset = Reset(TEST_CONFIG.with(|c| c.borrow_mut().replace(config)));
     run()
 }
+/// Run one body under the shipped `PL-v13-ship.json` profile.
+#[cfg(test)]
+pub(crate) fn with_ship_profile<T>(run: impl FnOnce() -> T) -> T {
+    let ship = parse_runtime_config(include_bytes!("../../configs/PL-v13-ship.json")).unwrap().0;
+    with_config(|c| *c = ship, run)
+}
 /// R4: the projected dynamic-light lobe from the game data, for `world_dlight_retail`.
 pub(crate) fn dlight_lobe(assets: &mut crate::assets::Assets) -> Option<Texture2D> {
     world_light::lobe(assets)

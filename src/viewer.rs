@@ -5258,7 +5258,7 @@ interactions
                 alice.drain_marks(&mut pending_marks);
                 world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
                 alice.drain_bursts(&mut pending_bursts);
-                crate::bursts::frame(dt, &mut pending_bursts, camera, &scene.atmosphere, draw_world);
+                crate::bursts::update(dt, &mut pending_bursts);
             }
             drop(census_leaf); let census_leaf = crate::phase_census::span(crate::phase_census::Region::GatherLevelArt);
             level_art.draw_dispatch(&interactions, level_dispatch.as_ref(), &hints, &scene.atmosphere, camera, fullbright);
@@ -5348,7 +5348,7 @@ interactions
             alice.drain_marks(&mut pending_marks);
             world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
             alice.drain_bursts(&mut pending_bursts);
-            crate::bursts::frame(dt, &mut pending_bursts, camera, &scene.atmosphere, draw_world);
+            crate::bursts::update(dt, &mut pending_bursts);
         }
         {
             let _characters_profile = crate::frame_profile::span("characters_level_art");
@@ -5459,6 +5459,9 @@ interactions
                 level_art.effects_dispatch(&interactions, level_dispatch.as_ref(), camera, &scene.atmosphere);
                 }
                 alice.draw_effects(camera, fullbright, if snapshot_enabled {dynamic_input.alice_effects}else{show_alice});
+                // Bursts age in the actor pass but draw here: under single prepare the
+                // gather swallows every attached-effect draw.
+                if draw_world { crate::bursts::draw(camera, &scene.atmosphere); }
                 if let Some(input)=aim_input.as_ref().filter(|i|aim_pointer.valid_input(i,level_art.snapshot_visit.id())) {aim_pointer.draw_input(input,level_art.snapshot_visit.id(),if active{dt}else{0.},camera,&scene.atmosphere);}
                 else {
                 let can_aim = !interactions.level_blocks_weapons() && !flying

@@ -2256,6 +2256,11 @@ impl Attached {
         instance.reuse_scratch = true;
         instance
     }
+    /// Reuse this instance for a new effect that starts at age zero: the next
+    /// sample sees time go back and drops every earlier birth.
+    pub(crate) fn restart(&mut self) {
+        self.age = f32::INFINITY;
+    }
     pub fn load(
         assets: &mut Assets,
         name: &str,
@@ -3084,6 +3089,18 @@ pub(crate) mod tests {
         a.steam.collected(&[p], &s);
         assert!(!a.steam.sim.emitters[0].enabled);
         assert!(a.steam.sim.emitters[1].enabled);
+    }
+    /// `attached_fixture` with its emitters on from the start, as a spray TIKI.
+    pub(crate) fn burst_fixture(count: usize) -> Attached {
+        let mut a = attached_fixture(count);
+        for e in &mut a.steam.sim.emitters {
+            e.spec.start_off = false;
+        }
+        a
+    }
+    /// Live particles of the last sample.
+    pub(crate) fn sampled_puffs(a: &Attached) -> usize {
+        a.steam.sim.puffs.len()
     }
     pub(crate) fn attached_fixture(count: usize) -> Attached {
         Attached {
