@@ -397,9 +397,9 @@ use GameRow::*;
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        &[(Look, 56.), (InvertLook, 82.), (Camera, 108.), (AlwaysRun, 134.),
-          (Subtitles, 160.), (SubtitleStyle, 186.), (Touch, 212.), (InvertTouch, 238.),
-          (Deadzone, 264.), (Language, 290.), (FrameLimit, 316.)]
+        &[(Look, 64.), (InvertLook, 90.), (Camera, 116.), (AlwaysRun, 142.),
+          (Subtitles, 168.), (SubtitleStyle, 194.), (Touch, 220.), (InvertTouch, 246.),
+          (Deadzone, 272.), (Language, 298.), (FrameLimit, 324.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
           (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
@@ -1436,7 +1436,7 @@ impl Menu {
             self.art(
                 canvas,
                 &format!("ui/control/head_2_{name}"),
-                Rect::new(48., 319., 256., 64.),
+                Rect::new(48., if page == Page::Game && self.vita { 331. } else { 319. }, 256., 64.),
                 1.,
             );
         }
