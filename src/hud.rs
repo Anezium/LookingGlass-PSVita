@@ -206,6 +206,8 @@ pub struct Hud {
     pub ui: std::rc::Rc<crate::ui::Ui>,
     meters: [Texture2D; 2],
     icons: Vec<Texture2D>,
+    /// Demon Dice foldout images for owning two and three dice.
+    dice_icons: [Texture2D; 2],
     power_icons: [Texture2D; 3],
     pickup_models: std::cell::RefCell<Vec<crate::weapons::Prop>>,
     foldout: crate::tan::Model,
@@ -330,6 +332,16 @@ fn fluid_layers(
     Ok(layers)
 }
 
+/// Retail `hud_foldout_dice1/2/3` show `models/ui/dice1..3.ftx` by how many
+/// dice Alice owns. Index into `Hud::dice_icons`, or `None` for the base icon.
+fn dice_icon_tier(weapon: &str, copies: u8) -> Option<usize> {
+    match (weapon, copies) {
+        ("demondice", 2) => Some(0),
+        ("demondice", 3..) => Some(1),
+        _ => None,
+    }
+}
+
 fn load(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let image = texture::decode(assets, path)?;
     let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
@@ -365,6 +377,10 @@ impl Hud {
             ui: crate::ui::Ui::load(assets)?,
             meters,
             icons,
+            dice_icons: [
+                load(assets, "models/ui/dice2.ftx")?,
+                load(assets, "models/ui/dice3.ftx")?,
+            ],
             power_icons: [
                 load(assets, "models/ui/ragebox.ftx")?,
                 load(assets, "models/ui/tea.ftx")?,
@@ -428,8 +444,11 @@ impl Hud {
             self.ui.toast(&text, 80. * crate::ui::overlay_scale());
         }
     }
-    fn icon(&self, index: usize, r: Rect, color: Color) {
-        self.foldout_icon(&self.icons[index], r, false, 0., color);
+    fn weapon_icon(&self, index: usize, copies: u8) -> &Texture2D {
+        dice_icon_tier(WEAPONS[index].0, copies).map_or(&self.icons[index], |t| &self.dice_icons[t])
+    }
+    fn icon(&self, index: usize, copies: u8, r: Rect, color: Color) {
+        self.foldout_icon(self.weapon_icon(index, copies), r, false, 0., color);
     }
     fn fold_model(&self, mirror: bool) -> &crate::tan::Model {
         if mirror { &self.item_foldout } else { &self.foldout }
@@ -568,7 +587,7 @@ impl Hud {
         }
         if let Some(selected) = states[0].displayed {
             self.foldout_icon(
-                &self.icons[selected], weapon_rect, false,
+                self.weapon_icon(selected, stats.copies(selected)), weapon_rect, false,
                 states[0].frame(self.foldout.surfaces[0].frames.len()), WHITE,
             );
             self.ui.fit_label(
@@ -677,6 +696,7 @@ impl Hud {
             let size = (r.h - 52.).min(r.w - 20.);
             self.icon(
                 i,
+                stats.copies(i),
                 Rect::new(r.x + (r.w - size) * 0.5, r.y + 5., size, size),
                 if owned {
                     WHITE
@@ -1107,6 +1127,26 @@ mod notice_tests {
         assert_eq!(riser_frame(75., 101), 25.);
         assert_eq!(riser_frame(0., 21), 20.);
         assert_eq!(riser_frame(250., 21), 0.);
+    }
+
+    #[test]
+    fn demon_dice_icon_follows_the_owned_dice_count() {
+        let dice = WEAPONS.iter().position(|(id, _)| *id == "demondice").unwrap();
+        assert_eq!(dice, 6);
+        assert_eq!(dice_icon_tier("demondice", 0), None);
+        assert_eq!(dice_icon_tier("demondice", 1), None);
+        assert_eq!(dice_icon_tier("demondice", 2), Some(0));
+        assert_eq!(dice_icon_tier("demondice", 3), Some(1));
+        assert_eq!(dice_icon_tier("demondice", 9), Some(1));
+        for (id, _) in WEAPONS.iter().filter(|(id, _)| *id != "demondice") {
+            assert_eq!(dice_icon_tier(id, 3), None, "{id}");
+        }
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        for n in 1..=3 {
+            let image = texture::decode(&mut assets, &format!("models/ui/dice{n}.ftx")).unwrap();
+            assert!(image.width > 0 && image.height > 0, "dice{n}");
+        }
     }
 
     #[test]

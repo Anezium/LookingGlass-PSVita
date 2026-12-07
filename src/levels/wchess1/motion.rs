@@ -71,6 +71,22 @@ impl Lift {
         }
     }
 }
+/// `wchess1.scr` turns the wheel with `$waterwheel.rotateX(...)`. Script
+/// rotateX is pitch, a turn about the local Y axle, as rchess1 already has it.
+fn waterwheel_rotation(degrees: f32) -> Quat {
+    Quat::from_rotation_y(degrees.to_radians())
+}
+
+#[cfg(test)]
+#[test]
+fn waterwheel_turns_about_its_y_axle_like_rchess1() {
+    let q = waterwheel_rotation(-90.);
+    // The axle stays put; the rim, in the XZ plane, turns.
+    assert!(q.mul_vec3(Vec3::Y).distance(Vec3::Y) < 1e-6);
+    assert!(q.mul_vec3(Vec3::Z).distance(-Vec3::X) < 1e-6);
+    assert!(q.mul_vec3(Vec3::X).distance(Vec3::Z) < 1e-6);
+}
+
 fn travel(t: f32) -> f32 {
     let mut elapsed = 0.;
     let mut pos = 0.;
@@ -241,7 +257,7 @@ impl Realm {
                         angle -= 6. * (i + 1) as f32 * (t - i as f32 * 0.3).clamp(0., 0.3);
                     }
                     angle -= 60. * (t - 3.).max(0.);
-                    o.pose.rotation = Quat::from_rotation_x(angle.to_radians());
+                    o.pose.rotation = waterwheel_rotation(angle);
                 }
                 "elevator" => o.pose.translation.z += self.saved.elevator.height,
                 "elevator_weight_mounts" => o.pose.translation.z -= self.saved.elevator.height,

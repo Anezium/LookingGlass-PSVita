@@ -39,6 +39,14 @@ const OBJECTS: &[&str] = &[
     "bookshelf2",
     "library_spiral_lift",
     "elevator2",
+    // Fixed arms and braces around the elevator shaft. The script never moves
+    // them, so they only need loading to be drawn and solid.
+    "elevator2_arm2_left",
+    "elevator2_arm2_right",
+    "elevator2_brace_left",
+    "elevator2_brace_right",
+    "elevator2_arm_left",
+    "elevator2_arm_right",
     "observatory_clip",
     "removeme",
     "flyingsupport1",
@@ -50,6 +58,10 @@ const OBJECTS: &[&str] = &[
     "t184",
     "t185",
 ];
+/// Final pitch of the fallen bookshelves. `skool1.scr` runs
+/// `$bookshelf1.rotateXdownto(-45)` and `$bookshelf2.rotateXupto(45)`; script
+/// rotateX is pitch, which `Pose::rotation` applies about Y.
+const SHELF_FALL: [f32; 2] = [-45., 45.];
 fn flapping_door(name: &str) -> bool {
     matches!(name, "slamming_door1" | "slamming_door2")
 }
@@ -401,8 +413,8 @@ impl School {
             for name in ["secret_shelf", "shelf_book"] {
                 s.object_mut(name).pose.origin.y += 648.;
             }
-            s.object_mut("bookshelf1").pose.angles.y = 45.;
-            s.object_mut("bookshelf2").pose.angles.y = -45.;
+            s.object_mut("bookshelf1").pose.angles.y = SHELF_FALL[0];
+            s.object_mut("bookshelf2").pose.angles.y = SHELF_FALL[1];
             for o in &mut s.objects {
                 o.collider = Collider::model(map, o.model, o.pose.origin, o.pose.rotation(), true)?;
             }
@@ -712,7 +724,7 @@ impl School {
                         let o = self.object_mut(&format!("bookshelf{}", i + 1));
                         o.move_to(
                             Pose {
-                                angles: vec3(0., if i == 0 { 45. } else { -45. }, 0.),
+                                angles: vec3(0., SHELF_FALL[i], 0.),
                                 ..o.base
                             },
                             2.,
@@ -2024,6 +2036,32 @@ mod tests {
                 assert!(school.object("elevator2").motion.as_ref().unwrap().time > at);
                 assert_eq!(serde_json::to_value(copy.snapshot())?, serde_json::to_value(school.snapshot())?);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shelves_fall_with_the_script_pitch_and_elevator_arms_are_loaded() -> Result<()> {
+        // rotateXdownto(-45) tips the top of bookshelf1 toward -X, rotateXupto(45)
+        // tips bookshelf2 toward +X.
+        let top = |pitch: f32| Pose { origin: Vec3::ZERO, angles: vec3(0., pitch, 0.) }
+            .rotation()
+            .mul_vec3(Vec3::Z);
+        assert!(top(SHELF_FALL[0]).x < -0.7 && top(SHELF_FALL[1]).x > 0.7);
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/skool1.bsp")?)?;
+        let mut school = School::load(&map, false)?;
+        for side in ["left", "right"] {
+            for part in ["arm", "arm2", "brace"] {
+                let o = school.object(&format!("elevator2_{part}_{side}"));
+                assert!(o.enabled && o.solid && o.motion.is_none(), "{}", o.name);
+            }
+        }
+        school.event("shelf_cinematic");
+        for (i, name) in ["bookshelf1", "bookshelf2"].into_iter().enumerate() {
+            let motion = school.object(name).motion.as_ref().unwrap();
+            assert_eq!(motion.keys.last().unwrap().1.angles, vec3(0., SHELF_FALL[i], 0.));
         }
         Ok(())
     }
