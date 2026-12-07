@@ -287,7 +287,7 @@ impl Imp {
                 for part in parts {
                     part.velocity.z -= 650. * STEP;
                     let end = part.position + part.velocity * STEP;
-                    let trace = world.sweep(part.position, end, Vec3::splat(2. * self.scale));
+                    let trace = world.shot_sweep(part.position, end, Vec3::splat(2. * self.scale));
                     if trace.start_solid {
                         part.velocity = Vec3::ZERO;
                         continue;
@@ -320,7 +320,7 @@ impl Imp {
         );
         let delta = eye - body.center;
         let distance = delta.truncate().length();
-        let sight = world.sweep(body.center, eye, Vec3::splat(0.5));
+        let sight = world.shot_sweep(body.center, eye, Vec3::splat(0.5));
         let visible =
             !notarget && delta.length() < 800. && !sight.start_solid && sight.fraction >= 1.;
         if visible {

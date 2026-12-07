@@ -14,6 +14,9 @@ use macroquad::prelude::*;
 use std::collections::BTreeMap;
 mod save_screen;
 mod chapters;
+mod credits;
+mod fx;
+mod thunder;
 pub use chapters::ChapterChoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +101,14 @@ enum Click {
     DeleteSelection,
     /// DeleteYES in the confirmation.
     DeleteConfirmed,
+    /// The shown credits logo (EA_Glow or Rogue_Glow): swap logos and jump to that section.
+    CreditLogo,
+}
+/// A button's `hoversound` and `clicksound` from its urc, lowercase paths, empty when absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ButtonSound {
+    hover: String,
+    click: String,
 }
 struct Button {
     rect: Rect,
@@ -105,6 +116,7 @@ struct Button {
     art: String,
     hover: String,
     click: Click,
+    sound: ButtonSound,
 }
 // Cross produces Enter and a pointer event in the Vita backend. Suppress both
 // edges of that pointer event so it cannot steal the D-pad's selection.
@@ -122,6 +134,7 @@ impl Button {
             art: "ui/buttons/apply".into(),
             hover: "ui/buttons/apply_hover".into(),
             click,
+            sound: ButtonSound::default(),
         }
     }
 }
@@ -152,6 +165,10 @@ impl Widget {
             art: self.art().into(),
             hover: self.value("hovershader").into(),
             click,
+            sound: ButtonSound {
+                hover: self.value("hoversound").to_ascii_lowercase(),
+                click: self.value("clicksound").to_ascii_lowercase(),
+            },
         }
     }
 }
@@ -213,23 +230,49 @@ fn layout(source: &str) -> Result<Vec<Widget>> {
     Ok(widgets)
 }
 
-fn load_texture(assets: &mut Assets, path: &str, additive: bool) -> Result<Texture2D> {
-    let mut im = texture::decode(assets, path)?;
-    // Black-backed additive menu highlights can use the stock alpha pipeline.
-    if additive {
-        for p in im.pixels.chunks_exact_mut(4) {
-            let a = p[0].max(p[1]).max(p[2]);
-            p[3] = ((p[3] as u16 * a as u16) / 255) as u8;
-            if a > 0 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u16 * 255) / a as u16) as u8;
-                }
-            }
-        }
-    }
+/// Every distinct `hoversound` and `clicksound` path a button of `widgets` declares.
+fn button_sounds<'a>(widgets: impl Iterator<Item = &'a Widget>) -> std::collections::BTreeSet<String> {
+    widgets
+        .filter(|w| w.kind == "Button")
+        .flat_map(|w| [w.value("hoversound"), w.value("clicksound")])
+        .filter(|path| !path.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The `hoversound` to play when the selection moved from `previous` to `selected` this frame.
+/// A page that just opened keeps its default selection, so it plays nothing.
+fn hover_sound(buttons: &[Button], previous: usize, selected: usize) -> Option<&str> {
+    (selected != previous)
+        .then(|| buttons.get(selected))
+        .flatten()
+        .map(|b| b.sound.hover.as_str())
+        .filter(|path| !path.is_empty())
+}
+
+/// Whether the front-end soundtrack belongs on screen. Retail plays `intro.mus` whenever the
+/// client is out of an active game: the front end, and the menus after the ending (`qlair.scr`
+/// `forcemenu main; forcemenu credits`). The pause menu inside a level never plays it.
+pub fn frontend_music_wanted(frontend: bool, post_game: bool) -> bool {
+    frontend || post_game && crate::audio::post_game_music_enabled()
+}
+
+/// Menu art keeps its authored colours; additive stages draw with their own blend (fx.rs).
+fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
+    let im = texture::decode(assets, path)?;
     let tex = crate::texture::upload_rgba8(im.width, im.height, &im.pixels);
     tex.set_filter(FilterMode::Linear);
     Ok(tex)
+}
+
+/// Thunder on the Settings mirror (thunder.rs). Its three WAVs stay resident with the menu
+/// (about 350 KB), so the Vita needs `menu_thunder` until a console session measures the menu
+/// heap with them. Host builds play it.
+fn menu_thunder_enabled() -> bool {
+    #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+    { crate::render::vita_renderer::config().menu_thunder }
+    #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+    { true }
 }
 
 // Extra touch rows fit above the stock Game footer on the Vita screen.
@@ -305,6 +348,7 @@ fn video_buttons(policy: VideoPolicy, draft: &Preferences, brightness: &str) -> 
             art: String::new(),
             hover: String::new(),
             click: Click::Row(id),
+            sound: ButtonSound::default(),
         })
         .collect::<Vec<_>>();
     if buttons.is_empty() {
@@ -442,6 +486,7 @@ fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], sta
         art: String::new(),
         hover: String::new(),
         click: Click::Row(i),
+        sound: ButtonSound::default(),
     }).collect();
     buttons.push(settings_button(50., "Apply", Click::Apply));
     buttons.push(settings_button(200., "Cancel", Click::Cancel));
@@ -457,6 +502,7 @@ fn controls_buttons(vita: bool, controller: bool, page: usize) -> Vec<Button> {
             art: String::new(),
             hover: String::new(),
             click: Click::Device,
+            sound: ButtonSound::default(),
         });
     }
     let start = page * 8;
@@ -467,6 +513,7 @@ fn controls_buttons(vita: bool, controller: bool, page: usize) -> Vec<Button> {
             art: String::new(),
             hover: String::new(),
             click: Click::Row(row),
+            sound: ButtonSound::default(),
         });
     }
     if !vita && controller && page == BINDINGS.len().div_ceil(8) {
@@ -477,6 +524,7 @@ fn controls_buttons(vita: bool, controller: bool, page: usize) -> Vec<Button> {
                 art: String::new(),
                 hover: String::new(),
                 click: Click::Row(BINDINGS.len() + i),
+                sound: ButtonSound::default(),
             });
         }
     }
@@ -526,7 +574,13 @@ pub struct Menu {
     pub post_game: bool,
     pub frontend: bool,
     layouts: BTreeMap<String, Vec<Widget>>,
+    /// Menu art by lowercase shader name: its `scripts/ui.shader` stages.
+    arts: BTreeMap<String, Vec<fx::ArtStage>>,
+    /// Stage images by lowercase path.
     textures: BTreeMap<String, Texture2D>,
+    blends: fx::BlendMaterials,
+    /// Button `hoversound`/`clicksound` files by lowercase path, read once.
+    sounds: BTreeMap<String, std::sync::Arc<[u8]>>,
     ui: std::rc::Rc<Ui>,
     selected: usize,
     previous_pointer: Vec2,
@@ -553,8 +607,9 @@ pub struct Menu {
     controls_pad: bool,
     controls_page: usize,
     using_pad: bool,
-    credits: Vec<String>,
-    credit_offset: usize,
+    credits: credits::Credits,
+    /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
+    thunder: Option<thunder::Thunder>,
     mirror: crate::npc::Puppet,
     mirror_target: RenderTarget,
     material: crate::character::SkinMaterial,
@@ -568,27 +623,36 @@ impl Menu {
         let specs = texture::read_materials(assets)?;
         timing.mark("materials");
         let mut layouts = BTreeMap::new();
-        let mut credits = Vec::new();
+        let mut credits = credits::Credits::default();
         for name in ["main", "controls", "loadsave", "newgame", "quit", "credits"] {
             let path = format!("ui/{name}.urc");
+            if name == "credits" {
+                // Credits never stop the menu from loading: a missing, localized or damaged
+                // credits.urc gives a degraded scroller (empty at worst) and no logo button.
+                let (source, widgets): (String, Vec<Widget>) = match assets.read(&path).map(|data| {
+                    crate::story::decode_localized_text(&data, assets.text_encoding(&path)).into_owned()
+                }) {
+                    Ok(source) => match layout(&source) {
+                        Ok(widgets) => (source, widgets),
+                        Err(e) => {
+                            eprintln!("[lg/menu] credits.urc layout unusable, credits left empty: {e:#}");
+                            (String::new(), Vec::new())
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[lg/menu] credits.urc unreadable, credits left empty: {e:#}");
+                        (String::new(), Vec::new())
+                    }
+                };
+                credits = credits::Credits::from_layout(&source, &widgets);
+                layouts.insert(name.into(), widgets);
+                continue;
+            }
             let data = assets.read(&path)?;
             let source = crate::story::decode_localized_text(&data, assets.text_encoding(&path));
-            if name == "credits" {
-                for line in source.lines() {
-                    let t = bsp::tokens(line)?;
-                    if t.first().is_some_and(|s| s == "addline") {
-                        credits.push(t.get(1).cloned().unwrap_or_default());
-                    }
-                }
-            }
-            layouts.insert(name.into(), layout(&source)?);
+            let widgets = layout(&source)?;
+            layouts.insert(name.into(), widgets);
         }
-        // The original scroller starts off-page; paging should begin at its text.
-        let first = credits
-            .iter()
-            .position(|line| !line.trim().is_empty())
-            .unwrap_or(credits.len());
-        credits.drain(..first);
         for name in ["newgame", "loadgame", "settings", "quit", "backtogame"] {
             ensure!(
                 layouts["main"]
@@ -656,37 +720,58 @@ impl Menu {
                     .map(str::to_owned),
             );
         }
-        let mut textures = BTreeMap::new();
+        names.extend(credits.images.iter().map(|i| i.name.clone()));
+        let mut arts = BTreeMap::new();
         for name in names {
             let key = name.to_ascii_lowercase();
-            if textures.contains_key(&key) {
+            if arts.contains_key(&key) {
                 continue;
             }
-            let spec = specs.get(&key);
-            let candidate = spec
-                .and_then(|s| s.candidates.iter().find(|p| assets.contains(p)))
-                .cloned()
-                .unwrap_or_else(|| {
-                    if assets.contains(&key) {
-                        key.clone()
-                    } else {
-                        format!("{key}.tga")
-                    }
-                });
-            if assets.contains(&candidate) {
-                textures.insert(
-                    key,
-                    load_texture(
-                        assets,
-                        &candidate,
-                        name.ends_with("_glow") && name.contains("/button_")
-                            || name.ends_with("game_glow")
-                            || name.ends_with("settings_glow")
-                            || name.ends_with("quit_glow"),
-                    )?,
-                );
+            let stages = fx::stages(specs.get(&key), |p| assets.contains(p), || {
+                // A name without a usable shader stage: the first existing candidate, as before.
+                let candidate = specs
+                    .get(&key)
+                    .and_then(|s| s.candidates.iter().find(|p| assets.contains(p)))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if assets.contains(&key) { key.clone() } else { format!("{key}.tga") }
+                    });
+                assets.contains(&candidate).then_some(candidate)
+            });
+            if !stages.is_empty() {
+                arts.insert(key, stages);
             }
         }
+        let mut textures = BTreeMap::new();
+        for image in arts.values().flatten().flat_map(|stage| &stage.images) {
+            if !textures.contains_key(image) {
+                textures.insert(image.clone(), load_texture(assets, image)?);
+            }
+        }
+        let blends = fx::BlendMaterials::load(arts.values().flatten())?;
+        // Button sounds named by the loaded layouts: Main, New Game and Quit use loadsave_h and
+        // loadsave_c, the save screen hover_3, click_4 and projector_long. Nothing else is wired.
+        let mut sounds = BTreeMap::new();
+        for path in button_sounds(layouts.values().flatten()) {
+            if assets.contains(&path) {
+                let bytes: std::sync::Arc<[u8]> = assets.read(&path)?.into();
+                sounds.insert(path, bytes);
+            }
+        }
+        // The mirror thunder needs the flickering mirror art, the label that draws it, and
+        // all three cracks.
+        let thunder = (menu_thunder_enabled()
+            && layouts["controls"].iter().any(|w| w.kind == "Label" && w.art().eq_ignore_ascii_case(thunder::MIRROR))
+            && arts.get(thunder::MIRROR).is_some_and(|stages| thunder::flicker(stages, 0.).is_some())
+            && thunder::SOUNDS.iter().all(|path| assets.contains(path)))
+        .then(thunder::Thunder::default);
+        if thunder.is_some() {
+            for path in thunder::SOUNDS {
+                let bytes: std::sync::Arc<[u8]> = assets.read(path)?.into();
+                sounds.insert(path.into(), bytes);
+            }
+        }
+        let save_film = save_screen::Film::load(assets, &sounds)?;
         timing.mark("textures");
         let mut mirror =
             crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], &specs)?;
@@ -698,7 +783,10 @@ impl Menu {
             post_game: false,
             frontend: false,
             layouts,
+            arts,
             textures,
+            blends,
+            sounds,
             ui: Ui::load(assets)?,
             selected: 0,
             previous_pointer: Vec2::splat(-10000.),
@@ -710,7 +798,7 @@ impl Menu {
             save_usable: [false; 6],
             save_previews: Default::default(),
             save_selected: 0,
-            save_film: save_screen::Film::load(assets)?,
+            save_film,
             save_keys,
             delete_enabled: false,
             save_page: 0,
@@ -725,7 +813,7 @@ impl Menu {
             controls_page: 0,
             using_pad: false,
             credits,
-            credit_offset: 0,
+            thunder,
             mirror,
             mirror_target: render_target_ex(
                 384,
@@ -766,26 +854,14 @@ impl Menu {
             // No is the safe default for a destructive choice.
             self.selected = 1;
         }
+        if page == Page::Credits {
+            self.credits.open();
+        }
     }
     pub fn close(&mut self) {
         self.page = None;
         self.save_page = 0;
         self.save_film.stop();
-    }
-    fn art(&self, canvas: Canvas, name: &str, rect: Rect, alpha: f32) {
-        if let Some(t) = self.textures.get(&name.to_ascii_lowercase()) {
-            let r = canvas.rect(rect);
-            draw_texture_ex(
-                t,
-                r.x,
-                r.y,
-                Color::new(1., 1., 1., alpha),
-                DrawTextureParams {
-                    dest_size: Some(r.size()),
-                    ..Default::default()
-                },
-            );
-        }
     }
     fn button_named(&self, layout: &str, name: &str, click: Click) -> Button {
         self.layouts[layout]
@@ -801,6 +877,7 @@ impl Menu {
             art: "ui/back_button".into(),
             hover: "ui/back_button_hover".into(),
             click: Click::Back,
+            sound: ButtonSound::default(),
         };
         match page {
             Page::Main => {
@@ -888,6 +965,7 @@ impl Menu {
                         art: String::new(),
                         hover: String::new(),
                         click: Click::Slot(i),
+                        sound: ButtonSound::default(),
                     })
                     .collect::<Vec<_>>();
                 buttons.push(self.button_named("loadsave", "LoadingButton", Click::LoadSelection));
@@ -906,19 +984,21 @@ impl Menu {
             }
             Page::Controls => controls_buttons(self.vita, self.controls_pad, self.controls_page),
             Page::Game => game_buttons(self.vita, &self.draft, &self.available_languages, self.startup_cap_30),
-            Page::Credits => vec![
-                back(),
-                Button::text(
-                    Rect::new(320., 410., 100., 35.),
-                    "Previous",
-                    Click::CreditScroll(-1),
-                ),
-                Button::text(
-                    Rect::new(430., 410., 100., 35.),
-                    "Next",
-                    Click::CreditScroll(1),
-                ),
-            ],
+            Page::Credits => [
+                Some(back()),
+                // credits.urc shows Rogue_Glow and hides EA_Glow on open; each swaps for the other.
+                // A credits.urc without both logo buttons gets no logo button at all.
+                credits::logos_present(&self.layouts["credits"]).then(|| self.button_named(
+                    "credits",
+                    if self.credits.rogue { "Rogue_Glow" } else { "EA_Glow" },
+                    Click::CreditLogo,
+                )),
+                Some(Button::text(Rect::new(320., 410., 100., 35.), "Previous", Click::CreditScroll(-1))),
+                Some(Button::text(Rect::new(430., 410., 100., 35.), "Next", Click::CreditScroll(1))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             Page::Video => {
                 let label = self.layouts["controls"]
                     .iter()
@@ -955,6 +1035,7 @@ impl Menu {
                         art: String::new(),
                         hover: String::new(),
                         click: Click::Row(i),
+                        sound: ButtonSound::default(),
                     })
                     .collect::<Vec<_>>();
                 buttons.push(Button::text(
@@ -1167,6 +1248,31 @@ impl Menu {
         next_frame().await;
         Ok(())
     }
+    /// One frame of the Settings mirror thunder: a crack when the mirror flash is above half
+    /// brightness and the 5 s cooldown is spent (thunder.rs). Only the Settings pages show the
+    /// mirror.
+    fn thunder_frame(&mut self, page: Page, audio: &mut audio::Audio) {
+        let Some(thunder) = &mut self.thunder else { return };
+        if page.layout() != "controls" {
+            thunder.leave();
+            return;
+        }
+        let now = get_time();
+        let crack = self
+            .arts
+            .get(thunder::MIRROR)
+            .and_then(|stages| thunder::flicker(stages, now as f32))
+            .and_then(|level| thunder.tick(now, level));
+        if let Some(path) = crack {
+            self.play_sound(audio, path);
+        }
+    }
+    /// A urc button sound, if the button names one and the file was read.
+    fn play_sound(&self, audio: &mut audio::Audio, path: &str) {
+        if let Some(bytes) = self.sounds.get(path) {
+            audio.menu_cue(bytes.clone());
+        }
+    }
     fn controls_page(&mut self, delta: i32) {
         let count = BINDINGS.len().div_ceil(8) + usize::from(self.controls_pad);
         self.controls_page = (self.controls_page as i32 + delta).rem_euclid(count as i32) as usize;
@@ -1272,6 +1378,10 @@ impl Menu {
                     },
                 );
             }
+            if widget.kind == "AutoScroll" && page == Page::Credits {
+                // In widget order, so the mouse art drawn after it overlaps the text as in retail.
+                self.draw_credits(canvas);
+            }
             if widget.kind != "Label" {
                 continue;
             }
@@ -1288,7 +1398,8 @@ impl Menu {
             {
                 continue;
             }
-            // These original widgets are activated only on their error path.
+            // DiskFull is activated only on its error path; MsgBackground only behind the
+            // delete confirmation (`draw_delete_confirm`).
             if ["DiskFull", "MsgBackground"].contains(&widget.value("name")) {
                 continue;
             }
@@ -1296,13 +1407,10 @@ impl Menu {
             if !(group.is_empty() || page == Page::Settings && group == "group_main") {
                 continue;
             }
-            let art = widget.art();
-            let alpha = if art.contains("/glow") || art.contains("wick") {
-                0.15 + (get_time() as f32 * 3.).sin().abs() * 0.15
-            } else {
-                1.
-            };
-            self.art(canvas, art, widget.rect, alpha);
+            // Flicker, pulse and scroll come from the art's ui.shader stages (fx.rs). The Settings
+            // mirror's reflect_lightning flickers here; its thunder follows the same flicker
+            // (`thunder_frame`, thunder.rs).
+            self.art(canvas, widget.art(), widget.rect, 1.);
         }
         if page == Page::Video {
             let ink = Color::from_hex(0x330b0b);
@@ -1385,23 +1493,6 @@ impl Menu {
                 18.,
                 crate::ui::INK,
             );
-        }
-        if page == Page::Credits {
-            for (i, line) in self
-                .credits
-                .iter()
-                .skip(self.credit_offset)
-                .take(15)
-                .enumerate()
-            {
-                self.ui.font.draw(
-                    canvas,
-                    line,
-                    Rect::new(32., 83. + i as f32 * 20., 260., 22.),
-                    20.,
-                    BLACK,
-                );
-            }
         }
         for (i, b) in buttons.iter().enumerate() {
             let selected = i == self.selected;
@@ -1606,10 +1697,18 @@ impl Menu {
             input.update(prefs, focused);
             self.using_pad = input.desktop_pad();
             self.save_film.update_audio(audio.settings, focused);
-            let previous_selected = self.selected;
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
+            let previous_selected = self.selected;
+            if !frontend_music_wanted(self.frontend, self.post_game) {
+                // The pause menu inside a level never carries the front-end track.
+                audio.stop_frontend_music();
+            }
             audio.update(0., listener, yaw, true, true);
+            if page == Page::Credits {
+                self.credits.tick(get_time());
+            }
+            self.thunder_frame(page, audio);
             let canvas = Canvas::new(screen_width(), screen_height());
             let mouse = Vec2::from(mouse_position());
             // Vita Cross emits both Enter and a left click. Keep Cross as an
@@ -1675,6 +1774,9 @@ impl Menu {
                             self.selected = 1;
                         }
                     }
+                    let activated = activation_index(pointer_input,
+                        is_mouse_button_pressed(MouseButton::Left), hit,
+                        input.ui(KeyCode::Enter), self.selected);
                     let click = if page == Page::Main && input.ui(KeyCode::Tab) {
                         Some(Click::Action(Action::Chapters))
                     } else if input.ui(KeyCode::Escape) {
@@ -1691,9 +1793,7 @@ impl Menu {
                         Some(Click::Page(Page::Controls))
                     } else if page == Page::Settings && is_key_pressed(KeyCode::Key4) {
                         Some(Click::Page(Page::Game))
-                    } else if let Some(i) = activation_index(pointer_input,
-                        is_mouse_button_pressed(MouseButton::Left), hit,
-                        input.ui(KeyCode::Enter), self.selected) {
+                    } else if let Some(i) = activated {
                         Some(buttons[i].click)
                     } else if page == Page::Controls
                         && (input.pad_pressed("LB")
@@ -1716,16 +1816,18 @@ impl Menu {
                             self.adjust(page, row, if left { -1. } else { 1. });
                         }
                     }
-                    if page == Page::LoadSave && self.selected != previous_selected {
-                        self.save_film.sound(audio, 1);
+                    // urc `hoversound`: only when the selection moves onto a button that has one,
+                    // never for the default selection of a page that just opened.
+                    if let Some(path) = hover_sound(&buttons, previous_selected, self.selected) {
+                        self.play_sound(audio, path);
                     }
                     if let Some(click) = click.filter(|&click| {
                         save_screen::confirmation_accepts(self.save_confirm_opened, click, get_time())
                     }) {
-                        if page.layout() == "loadsave"
-                            && !matches!(click, Click::Slot(_) | Click::SavePage(_))
-                        {
-                            self.save_film.sound(audio, 2);
+                        // urc `clicksound` of the activated button. Back, the confirmation
+                        // pages and keyboard shortcuts have none, as in retail.
+                        if let Some(b) = activated.and_then(|i| buttons.get(i)).filter(|b| b.click == click) {
+                            self.play_sound(audio, &b.sound.click);
                         }
                         match click {
                             Click::Back | Click::Cancel => {
@@ -1774,7 +1876,7 @@ impl Menu {
                             Click::Slot(i) => {
                                 self.save_selected = i;
                                 self.save_film.select(i, get_time());
-                                self.save_film.sound(audio, 0);
+                                self.save_film.sound(audio);
                                 self.message.clear();
                             }
                             Click::LoadSelection => {
@@ -1814,8 +1916,8 @@ impl Menu {
                                     self.save_keys.pages,
                                 );
                                 if next != self.save_page {
-                                    // loadsave.urc: the projector sound, shutters close, page turns.
-                                    self.save_film.sound(audio, 0);
+                                    // loadsave.urc: shutters close and the page turns. The
+                                    // projector is Prev/Next's `clicksound`, played above.
                                     self.save_page = next;
                                     self.refresh_saves(store);
                                     self.save_film.open(self.save_selected, get_time());
@@ -1846,10 +1948,11 @@ impl Menu {
                                 }
                             }
                             Click::DeleteSelection | Click::DeleteConfirmed => (),
-                            Click::CreditScroll(delta) => {
-                                self.credit_offset = (self.credit_offset as i32 + delta * 14)
-                                    .clamp(0, self.credits.len().saturating_sub(15) as i32)
-                                    as usize
+                            Click::CreditScroll(delta) => self.credits.page(delta),
+                            Click::CreditLogo => {
+                                self.credits.logo();
+                                // The other logo takes the button's place in the list.
+                                self.selected = 1;
                             }
                             Click::Apply => {
                                 let display_changed = display_changed(prefs, &self.draft);
@@ -1882,6 +1985,12 @@ impl Menu {
             }
             // Consume the activating click/key before handing control back to gameplay.
             if let Some(action) = action {
+                // Leaving the menus for a level, a film or the desktop: the front-end track and
+                // its buffer go now, before the caller starts any load. The chapter chooser is
+                // still the front end and keeps it.
+                if action != Action::Chapters {
+                    audio.stop_frontend_music();
+                }
                 input.suppress();
                 show_mouse(true);
                 next_frame().await;
@@ -2216,6 +2325,94 @@ mod tests {
         assert_eq!(activation_index(true, true, None, false, 0), None);
         // Desktop keeps its existing pointer-first behavior, even with Enter held.
         assert_eq!(activation_index(pointer_input_allowed(false, true, false), true, Some(2), true, 0), Some(2));
+    }
+    fn stock_layout(name: &str) -> Option<Vec<Widget>> {
+        let base = std::env::var_os("ALICE_BASE_DIR")?;
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base)).ok()?;
+        Some(layout(&String::from_utf8_lossy(&assets.read(&format!("ui/{name}.urc")).ok()?)).unwrap())
+    }
+    fn sound_of(widgets: &[Widget], pick: impl Fn(&Widget) -> bool) -> Vec<(String, String)> {
+        widgets
+            .iter()
+            .filter(|w| w.kind == "Button" && pick(w))
+            .map(|w| w.button(Click::Back).sound)
+            .map(|s| (s.hover, s.click))
+            .collect()
+    }
+    const H: &str = "sound/ui/loadsave_h.wav";
+    const C: &str = "sound/ui/loadsave_c.wav";
+    #[test]
+    fn stock_urc_button_sounds_match_retail() {
+        let Some(main) = stock_layout("main") else { return };
+        let pair = |h: &str, c: &str| (h.to_owned(), c.to_owned());
+        let named = |w: &[Widget], n: &str| sound_of(w, |b| b.value("name") == n);
+        for name in ["newgame", "loadgame", "settings", "quit"] {
+            assert_eq!(named(&main, name), vec![pair(H, C)], "{name}");
+        }
+        assert_eq!(named(&main, "backtogame"), vec![pair("", "")]);
+        let newgame = stock_layout("newgame").unwrap();
+        for name in ["easy", "medium", "hard", "nightmare"] {
+            assert_eq!(named(&newgame, name), vec![pair(H, C)], "{name}");
+        }
+        // Yes, No and Credits on Quit; the back buttons everywhere stay silent.
+        let quit = stock_layout("quit").unwrap();
+        assert_eq!(sound_of(&quit, |_| true), vec![pair(H, C), pair(H, C), pair(H, C), pair("", "")]);
+        for widgets in [&newgame, &quit] {
+            assert_eq!(sound_of(widgets, |b| b.value("shader") == "ui/back_button"), vec![pair("", "")]);
+        }
+        // Save screen (1g): hover_3 only on Load, Save, Delete, Prev and Next; click_4 only on Load,
+        // Save and Delete; Prev and Next turn the page with the projector; the confirmation is silent.
+        let save = stock_layout("loadsave").unwrap();
+        for name in ["LoadingButton", "SaveButton", "DeleteButton"] {
+            assert_eq!(named(&save, name), vec![pair("sound/ui/hover_3.wav", "sound/ui/click_4.wav")], "{name}");
+        }
+        for name in ["PrevButton", "NextButton"] {
+            assert_eq!(named(&save, name), vec![pair("sound/ui/hover_3.wav", "sound/ui/projector_long.wav")]);
+        }
+        for name in ["DeleteYES", "DeleteNO"] {
+            assert_eq!(named(&save, name), vec![pair("", "")], "{name}");
+        }
+        for i in 1..=6 {
+            assert_eq!(named(&save, &format!("LoadButton{i}")), vec![pair("", "sound/ui/projector_long.wav")]);
+        }
+        for silent in ["controls", "credits"] {
+            let widgets = stock_layout(silent).unwrap();
+            assert!(button_sounds(widgets.iter()).is_empty(), "{silent}");
+        }
+        // Exactly the five files retail plays in these menus. The unused ones stay unwired.
+        let all = ["main", "controls", "loadsave", "newgame", "quit", "credits"]
+            .map(|n| stock_layout(n).unwrap());
+        let wired = button_sounds(all.iter().flatten());
+        assert_eq!(
+            wired.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["sound/ui/click_4.wav", "sound/ui/hover_3.wav", "sound/ui/loadsave_c.wav",
+             "sound/ui/loadsave_h.wav", "sound/ui/projector_long.wav"]
+        );
+        for unused in ["hover_1", "hover_2", "hover_4", "hover_5", "click_1", "click_2", "click_3",
+                       "whoosh_", "projector_on", "projector_off", "projector_loop"] {
+            assert!(!wired.iter().any(|p| p.contains(unused)), "{unused}");
+        }
+    }
+    #[test]
+    fn hover_sounds_play_on_moves_onto_a_sounding_button_only() {
+        let mut sounding = Button::text(Rect::new(0., 0., 1., 1.), "New Game", Click::Back);
+        sounding.sound.hover = H.into();
+        let silent = Button::text(Rect::new(0., 0., 1., 1.), "Back", Click::Back);
+        let buttons = [sounding, silent];
+        assert_eq!(hover_sound(&buttons, 0, 0), None, "a page that just opened plays nothing");
+        assert_eq!(hover_sound(&buttons, 1, 0), Some(H));
+        assert_eq!(hover_sound(&buttons, 0, 1), None, "the back button has no hover sound");
+        assert_eq!(hover_sound(&buttons, 0, 7), None);
+    }
+    #[test]
+    fn front_end_music_follows_the_front_end_never_the_pause_menu() {
+        // Main, New Game, Load/Save, Settings and its tabs, Quit and Credits all share one rule,
+        // which never looks at the page: moving between them keeps the track.
+        assert!(frontend_music_wanted(true, false));
+        assert!(!frontend_music_wanted(false, false), "the pause menu inside a level");
+        assert_eq!(frontend_music_wanted(false, true), crate::audio::post_game_music_enabled());
+        #[cfg(not(target_os = "vita"))]
+        assert!(frontend_music_wanted(false, true), "host builds play it under the post-game credits");
     }
     #[test]
     fn layouts_are_data_and_bounds_are_checked() {

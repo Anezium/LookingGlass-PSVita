@@ -137,6 +137,10 @@ pub struct Ant {
     idle_look: crate::combat::perception::Perception,
     #[serde(default)]
     detour: crate::combat::navigation::Detour,
+    /// The last chase step failed under the retail ground rule: hold position (idle clip)
+    /// and shoot when Alice is in sight instead of running in place (NAV-05).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
     #[serde(skip)]
     pub notarget: bool,
     #[serde(default)]
@@ -171,6 +175,7 @@ impl Ant {
             perception: crate::combat::perception::Perception::seeded(id),
             idle_look: crate::combat::perception::Perception::seeded(id),
             detour: Default::default(),
+            held: false,
             notarget: false,
             id,
             corporal,
@@ -233,6 +238,7 @@ impl Ant {
     pub fn clip(&self) -> &'static str {
         match self.phase {
             Phase::Idle => "idle",
+            Phase::Chase if self.held => "idle",
             Phase::Chase => "walk_medium",
             Phase::Retreat => "retreat_1",
             Phase::Melee => "attack_1",
@@ -252,6 +258,7 @@ impl Ant {
         self.phase = phase;
         self.time = 0.;
         self.fired = false;
+        self.held = false;
     }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
         if !self.enabled || self.health <= 0. || !hit.damage.is_finite() || hit.damage <= 0. {
@@ -380,7 +387,7 @@ impl Ant {
                     return false;
                 }
             }
-            let wall = world.sweep(b.at, end, Vec3::splat(if b.grenade { 8. } else { 1. }));
+            let wall = world.shot_sweep(b.at, end, Vec3::splat(if b.grenade { 8. } else { 1. }));
             if b.grenade && (hit.is_some() || b.age >= 2.) {
                 if self.blasts.len() < 32 {
                     self.blasts.push(Blast { at: b.at, time: 0. });
@@ -552,8 +559,8 @@ impl Ant {
                     self.set(attack);
                 } else if visible
                     && facing
-                    && (self.phase == Phase::Idle || self.time >= duration)
-                    && self.chance()
+                    // NAV-05: `NO_PATH` with `CAN_SHOOT_ENEMY` holds and shoots at once.
+                    && (self.held || (self.phase == Phase::Idle || self.time >= duration) && self.chance())
                 {
                     self.set(if self.corporal {
                         Phase::Fire
@@ -577,8 +584,15 @@ impl Ant {
     }
     fn walk(&mut self, world: &World, delta: Vec3, step: f32) {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
+        let before = self.feet;
         self.feet = self.detour.walk(world, self.feet, self.feet + delta.with_z(0.),
             HALF * self.scale, step * self.scale, 1. / 120.);
+        // NAV-05 holds on `NO_PATH`, not on one failed step: `Detour::walk` returns the feet
+        // unchanged on the tick it plans a route, and a route found then is not a hold.
+        self.held = self.feet == before
+            && delta.truncate().length_squared() >= 0.001
+            && !self.detour.has_waypoints()
+            && world.npc_ground() == crate::collision::NpcGround::Retail;
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -823,6 +837,38 @@ mod tests {
         let mut old=serde_json::to_value(a).unwrap();old.as_object_mut().unwrap().remove("detour");
         serde_json::from_value::<Ant>(old).unwrap().validate().unwrap();
     }
+    /// NAV-05: a ledge over a 60-unit drop stops the chase. Under the retail ground rule the
+    /// ant holds (idle clip) and shoots; the legacy rule leaves it running in place.
+    #[test]
+    fn retail_ants_hold_and_shoot_instead_of_running_in_place_at_a_ledge() {
+        use crate::collision::NpcGround;
+        for ground in [NpcGround::Legacy, NpcGround::Retail] {
+            let mut world = World::fixture(&[
+                (vec3(-500., -500., -50.), vec3(100., 500., 0.)),
+                (vec3(-500., -500., -300.), vec3(2000., 500., -60.)),
+            ]);
+            world.set_npc_ground(ground);
+            let eye = vec3(420., 0., -12.);
+            let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
+            let mut out = Feedback::default();
+            let (mut ran, mut shots) = (0, 0);
+            for _ in 0..120 * 8 {
+                let (before, chasing) = (a.feet, a.phase == Phase::Chase);
+                a.update(1. / 120., &world, eye, &Clips, &mut out);
+                if chasing && a.phase == Phase::Chase && a.feet == before && a.clip() == "walk_medium" {
+                    ran += 1;
+                }
+                shots += usize::from(a.phase == Phase::Fire && !a.fired);
+            }
+            assert!(a.feet.x > 20. && a.feet.x < 100., "{ground:?}: {}", a.feet);
+            if ground == NpcGround::Retail {
+                assert_eq!(ran, 0);
+                assert!(shots > 0);
+            } else {
+                assert!(ran > 0, "the legacy rule runs in place");
+            }
+        }
+    }
     #[test]
     fn corporal_retreats_below_25_and_musket_ant_below_45() {
         for (corporal, boundary) in [(true, 25.), (false, 45.)] {
@@ -1060,6 +1106,46 @@ mod tests {
                 assert!((pair[0].1 - pair[1].1).abs() < 0.1);
             }
         }
+    }
+    /// Wave 3 review N2: a failed step on the tick `Detour::walk` finds a route is not a hold,
+    /// so the Ant neither flashes `idle` nor skips its fire roll at every replan. A wall with
+    /// no way round is.
+    #[test]
+    fn ants_hold_only_without_a_route() {
+        let floor = (vec3(-2000., -2000., -20.), vec3(2000., 2000., 0.));
+        for (name, wall, routed) in [
+            ("short wall", (vec3(60., -50., 0.), vec3(70., 50., 300.)), true),
+            ("sealed wall", (vec3(60., -2000., 0.), vec3(70., 2000., 300.)), false),
+        ] {
+            let mut world = World::fixture(&[floor, wall]);
+            world.set_npc_ground(crate::collision::NpcGround::Retail);
+            let mut a = Ant::new(1, false, vec3(60. - HALF.x - 1., 0., 0.1), 0.);
+            a.phase = Phase::Chase;
+            let mut held = 0;
+            let mut replans = 0;
+            for _ in 0..120 {
+                let before = a.feet;
+                a.walk(&world, vec3(400., 0., 0.), 2.);
+                if a.feet == before && a.detour.has_waypoints() {
+                    replans += 1;
+                }
+                held += usize::from(a.held);
+                assert_eq!(a.held, a.clip() == "idle", "{name}");
+            }
+            if routed {
+                assert!(replans > 0, "{name}: the Ant planned round the wall");
+                assert_eq!(held, 0, "{name}: a found route never holds");
+                assert!(a.feet.x > 70. || a.feet.y.abs() > 50., "{name}: walks round: {}", a.feet);
+            } else {
+                assert_eq!(held, 120, "{name}: no route holds every tick");
+            }
+        }
+        // Standing on the goal is not a hold either.
+        let mut world = World::fixture(&[floor]);
+        world.set_npc_ground(crate::collision::NpcGround::Retail);
+        let mut a = Ant::new(1, false, Vec3::Z * 0.1, 0.);
+        a.walk(&world, Vec3::ZERO, 2.);
+        assert!(!a.held);
     }
     #[test]
     fn walls_notarget_and_ledge_support_prevent_unfair_attacks_or_falls() {

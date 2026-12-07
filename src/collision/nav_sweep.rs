@@ -2,22 +2,60 @@
 use super::*;
 
 /// Separate windows keep the small corner probes from scanning the body's wider corridor.
-#[derive(Default)]
+/// A window holds the spatial candidates of a padded region over `hulls`, gathered without
+/// any mask, and stores no answer. The mask filter runs per hull when a query clips the
+/// candidates (`trace_ordered`), and the monster-only clips are added after it, so player
+/// and actor sweeps share the windows without sharing a result. A Card Guard's gravity
+/// sweep and its walk can alternate masks every step without gathering twice.
 pub(crate) struct NavSweepCache {
     point: Window,
     body: Window,
 }
+impl Default for NavSweepCache {
+    fn default() -> Self {
+        Self { point: Window::with_pad(POINT_PAD), body: Window::with_pad(BODY_PAD) }
+    }
+}
 
 pub(super) struct Window {
+    /// Padding below and above a query's bounds when the window gathers a region.
+    pad: (Vec3, Vec3),
     region: Option<Bounds>,
     ranks: [u32; sah::CANDIDATES],
     len: usize,
     dense: bool,
+    /// Regions gathered so far.
+    #[cfg(test)]
+    gathers: u32,
 }
+
+/// Probes a window reserves for points: the legacy corner points and the retail bottom-check
+/// box (`combat::retail_walk::PROBE_HALF`, 0.125). Anything wider is a body.
+const POINT_HALF: f32 = 0.5;
+/// The point window's pad: a retail bottom check reaches 93 below the feet and the next step
+/// may start 31 lower or higher, so a region gathered for one step's probes holds the next.
+const POINT_PAD: (Vec3, Vec3) = (Vec3::new(64., 64., 128.), Vec3::new(64., 64., 32.));
+/// The body window's pad: the retail step lifts 31 and drops the feet up to 31 below the
+/// start (62.35 below the lifted box), so the lift, horizontal and down sweeps of a step and
+/// the next one's stay inside one region whichever of them gathered it.
+const BODY_PAD: (Vec3, Vec3) = (Vec3::new(64., 64., 64.), Vec3::new(64., 64., 32.));
 
 impl Default for Window {
     fn default() -> Self {
-        Self { region: None, ranks: [0; sah::CANDIDATES], len: 0, dense: false }
+        Self::with_pad(BODY_PAD)
+    }
+}
+impl Window {
+    fn with_pad(pad: (Vec3, Vec3)) -> Self {
+        Self {
+            pad,
+            region: None,
+            ranks: [0; sah::CANDIDATES],
+            len: 0,
+            dense: false,
+            #[cfg(test)]
+            gathers: 0,
+        }
     }
 }
 
@@ -26,6 +64,16 @@ impl NavSweepCache {
     pub(crate) fn clear(&mut self) {
         self.point.region = None;
         self.body.region = None;
+    }
+    /// Regions gathered by both windows so far.
+    #[cfg(test)]
+    pub(crate) fn gathers(&self) -> u32 {
+        self.point.gathers + self.body.gathers
+    }
+    /// Regions gathered so far by the point window and by the body window.
+    #[cfg(test)]
+    pub(crate) fn window_gathers(&self) -> (u32, u32) {
+        (self.point.gathers, self.body.gathers)
     }
     #[cfg(test)]
     pub(crate) fn has_candidates(&self) -> bool {
@@ -39,17 +87,24 @@ impl NavSweepCache {
         end: Vec3,
         half: Vec3,
         query: &SweepBounds,
+        mask: QueryMask,
     ) -> Option<(Trace, u32, u32)> {
         let hierarchy = geometry.sah.as_ref()?;
-        let window = if half == Vec3::ZERO {
+        // By size, not by exact zero: the retail bottom-check box is a point probe too, and
+        // routing it through the body window made every sloped step regather that window.
+        let window = if half.max_element() <= POINT_HALF {
             &mut self.point
         } else {
             &mut self.body
         };
         let mut counts = sah::Counts::default();
         let timer = crate::phase_census::static_traversal();
-        let result =
-            hierarchy.trace_in_window(geometry, start, end, half, query, window, &mut counts);
+        let result = hierarchy
+            .trace_in_window(geometry, start, end, half, query, window, &mut counts, geometry.skip_for(mask))
+            .map(|mut trace| {
+                geometry.clip_actor_clips(start, end, half, query, mask, &mut trace);
+                trace
+            });
         timer.finish(
             counts.nodes,
             counts.tested,
@@ -64,8 +119,10 @@ impl NavSweepCache {
             static VERIFY: OnceLock<bool> = OnceLock::new();
             if *VERIFY.get_or_init(|| std::env::var_os("LOOKING_GLASS_NAV_SWEEP_VERIFY").is_some())
             {
-                let expected =
-                    geometry.trace_inner(start, end, half, query, &mut sah::Counts::default());
+                let mut expected = geometry.trace_inner_mask(
+                    start, end, half, query, &mut sah::Counts::default(), mask,
+                );
+                geometry.clip_actor_clips(start, end, half, query, mask, &mut expected);
                 crate::sim_maps::count("nav_window_verified", 1);
                 assert_eq!(
                     bits(trace),
@@ -88,13 +145,17 @@ impl Window {
         if !self.region.is_some_and(|region| {
             bounds.min.cmpge(region.min).all() && bounds.max.cmple(region.max).all()
         }) {
-            let pad = Vec3::new(64., 64., 24.);
+            let (below, above) = self.pad;
             let region = Bounds {
-                min: bounds.min - pad,
-                max: bounds.max + pad,
+                min: bounds.min - below,
+                max: bounds.max + above,
             };
             self.region = Some(region);
             self.len = 0;
+            #[cfg(test)]
+            {
+                self.gathers += 1;
+            }
             // With all axes parallel the existing overlap predicate is just the AABB test.
             let enclosing = SweepBounds {
                 bounds: region,
@@ -125,7 +186,7 @@ mod tests {
         let query = SweepBounds::new(a, b, half);
         let hierarchy = geometry.sah.as_ref().expect("SAH fixture");
         let mut counts = sah::Counts::default();
-        let cached = hierarchy.trace_in_window(geometry, a, b, half, &query, window, &mut counts);
+        let cached = hierarchy.trace_in_window(geometry, a, b, half, &query, window, &mut counts, &[]);
         let reference = geometry.trace_inner(a, b, half, &query, &mut sah::Counts::default());
         if let Some(hit) = cached {
             assert_eq!(bits(hit), bits(reference), "{a} {b} {half}");

@@ -123,6 +123,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/collision/sah_probe.rs:7` | `QUERIES` | diagnostic | Player/NPC/camera sweeps record the SAH corpus. Carry query owner, stamp and ordered rows back from sim. See line 11. |
 | `src/collision.rs:22` | `thread_local!` | diagnostic | Test thread owns the navigation sweep count. |
 | `src/collision.rs:22` | `TEST_SWEEPS` | counter | The path burst fixture takes a difference around each route search. |
+| `src/collision.rs:72` | `thread_local!` | diagnostic | Test-only TLS block. The test thread owns the flight grid proof count. |
+| `src/collision.rs:74` | `FLIGHT_GRID_PROOFS` | counter | Test-only. An actor-mask flight test takes a difference around each query to show the grid answered. |
 | `src/collision.rs:685` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 686. |
 | `src/collision.rs:691` | `ON` | cache | World construction during transition builds or reuses geometry. Keep build/cache accounting with the fenced loader. See line 692. |
 | `src/collision.rs:695` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |

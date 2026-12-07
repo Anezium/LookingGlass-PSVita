@@ -7,6 +7,12 @@ const LEAF: u32 = 1 << 31;
 const NONE: u32 = u32::MAX;
 pub(super) const CANDIDATES: usize = 256;
 const CERT_CACHE: usize = 128;
+/// Whether a query's hull filter (`StaticGeometry::skip_for`) drops this hull. An empty
+/// filter keeps every hull, so the player's queries pay one length test.
+#[inline]
+pub(super) fn skipped(skip: &[u64], hull: u32) -> bool {
+    !skip.is_empty() && skip[hull as usize / 64] >> (hull % 64) & 1 != 0
+}
 #[derive(Default,Clone,Copy,Debug,serde::Serialize)]
 pub(super) struct Counts {
     pub nodes:u64, pub tested:u64, pub clipped:u64, pub planes:u64,
@@ -244,16 +250,17 @@ impl Hierarchy {
             && (b-a).is_finite() && q.inverse.is_finite() && q.padding.is_finite()
             && q.bounds.min.is_finite() && q.bounds.max.is_finite()
     }
-    pub fn trace(&self,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,c:&mut Counts)->Option<Trace> {
+    /// The ordered trace over the hulls `skip` keeps, with the legacy admission tests.
+    pub(super) fn trace_skip(&self,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,c:&mut Counts,skip:&[u64])->Option<Trace> {
         if !self.supports_trace(a, b, h, q) { return None; }
         let mut candidates=[0u32;CANDIDATES];let mut len=0;
         if !self.gather(0,g,q,&mut candidates,&mut len,c){return None;}
         candidates[..len].sort_unstable();
-        Some(self.trace_ordered(g, a, b, h, q, c, candidates[..len].iter().copied()))
+        Some(self.trace_ordered(g, a, b, h, q, c, candidates[..len].iter().copied(), skip))
     }
     pub(super) fn trace_in_window(
         &self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3, q: &SweepBounds,
-        window: &mut super::nav_sweep::Window, c: &mut Counts,
+        window: &mut super::nav_sweep::Window, c: &mut Counts, skip: &[u64],
     ) -> Option<Trace> {
         if !self.supports_trace(a, b, h, q) { return None; }
         let ranks = window.ranks(q, |region, ranks, len| self.gather(0, g, region, ranks, len, c))?;
@@ -263,15 +270,17 @@ impl Hierarchy {
             q.overlaps(g.hulls[self.order[rank as usize].hull as usize].bounds)
         });
         c.tested += ranks.len() as u64;
-        Some(self.trace_ordered(g, a, b, h, q, c, candidates))
+        Some(self.trace_ordered(g, a, b, h, q, c, candidates, skip))
     }
     fn trace_ordered(
         &self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3, q: &SweepBounds,
-        c: &mut Counts, ranks: impl Iterator<Item = u32>,
+        c: &mut Counts, ranks: impl Iterator<Item = u32>, skip: &[u64],
     ) -> Trace {
         let mut cache=[NONE;CERT_CACHE];let mut result=Trace::default();
         for rank in ranks {
-            let original=self.order[rank as usize];let hull=&g.hulls[original.hull as usize];
+            let original=self.order[rank as usize];
+            if skipped(skip, original.hull) { continue; }
+            let hull=&g.hulls[original.hull as usize];
             c.clipped+=1;let mut proposed=result;
             clip_hull_counted(hull,a,b,h,&mut proposed,c);
             if bits(proposed)!=bits(result)&&self.admitted(original.leaf,q,&mut cache,c){result=proposed;}
@@ -288,18 +297,20 @@ impl Hierarchy {
     /// root-to-leaf chain is the union of the hull bounds below it, and `q.overlaps` is
     /// monotone under box containment, so a hull whose own bounds overlap the query proves
     /// that all of its ancestors overlap it too. Callers check the hull bounds first.
+    #[allow(clippy::too_many_arguments)]
     fn blocked_any(&self, id: u32, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3,
-                   q: &SweepBounds, c: &mut Counts) -> bool {
+                   q: &SweepBounds, c: &mut Counts, skip: &[u64]) -> bool {
         c.nodes += 1;
         let n = &self.nodes[id as usize];
         if !q.overlaps(n.bounds) { return false; }
         if n.second & LEAF == 0 {
-            return self.blocked_any(n.first, g, a, b, h, q, c)
-                || self.blocked_any(n.second, g, a, b, h, q, c);
+            return self.blocked_any(n.first, g, a, b, h, q, c, skip)
+                || self.blocked_any(n.second, g, a, b, h, q, c, skip);
         }
         for &rank in &self.indices[n.first as usize..n.first as usize + (n.second & !LEAF) as usize] {
             c.tested += 1;
             let original = self.order[rank as usize];
+            if skipped(skip, original.hull) { continue; }
             let hull = &g.hulls[original.hull as usize];
             if !q.overlaps(hull.bounds) { continue; }
             c.clipped += 1;
@@ -315,6 +326,13 @@ impl Hierarchy {
     /// never a cached answer: every spatial ancestor predicate and the clipping run again.
     pub(super) fn blocked_hinted(&self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3,
         q: &SweepBounds, hint: &mut Option<BlockHint>) -> Option<(bool,bool)> {
+        self.blocked_hinted_skip(g, a, b, h, q, hint, &[])
+    }
+    /// `blocked_hinted` over the hulls `skip` keeps. A witness on a skipped hull is not
+    /// re-tested, and the traversal never stores one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blocked_hinted_skip(&self, g: &StaticGeometry, a: Vec3, b: Vec3, h: Vec3,
+        q: &SweepBounds, hint: &mut Option<BlockHint>, skip: &[u64]) -> Option<(bool,bool)> {
         if !self.finite || !a.is_finite() || !b.is_finite() || !h.is_finite() || h.cmplt(Vec3::ZERO).any()
             || !(b-a).is_finite() || !q.inverse.is_finite() || !q.padding.is_finite()
             || !q.bounds.min.is_finite() || !q.bounds.max.is_finite() { return None; }
@@ -326,7 +344,7 @@ impl Hierarchy {
         if let Some(witness)=hint.as_ref() {
             let original=self.order[witness.rank as usize];
             let hull=&g.hulls[original.hull as usize];
-            if q.overlaps(witness.leaf) && q.overlaps(hull.bounds) {
+            if !skipped(skip, original.hull) && q.overlaps(witness.leaf) && q.overlaps(hull.bounds) {
                 let mut t=Trace::default();
                 clip_hull_counted(hull,a,b,h,&mut t,&mut counts);
                 if t.start_solid || t.fraction<1. {
@@ -337,22 +355,23 @@ impl Hierarchy {
         // Short lattice edges are usually clear. The witness above is exact when it hits,
         // so a miss traverses directly.
         if (b-a).length_squared()<=160.*160. {
-            return Some((self.blocked_any(0,g,a,b,h,q,&mut counts),false));
+            return Some((self.blocked_any(0,g,a,b,h,q,&mut counts,skip),false));
         }
-        let blocked=self.find_blocker(0,g,a,b,h,q,&mut counts,hint);
+        let blocked=self.find_blocker(0,g,a,b,h,q,&mut counts,hint,skip);
         Some((blocked,false))
     }
+    #[allow(clippy::too_many_arguments)]
     fn find_blocker(&self,id:u32,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,
-        counts:&mut Counts, hint:&mut Option<BlockHint>) -> bool {
+        counts:&mut Counts, hint:&mut Option<BlockHint>, skip:&[u64]) -> bool {
         let n=&self.nodes[id as usize];
         if !q.overlaps(n.bounds) { return false; }
         if n.second&LEAF==0 {
-            return self.find_blocker(n.first,g,a,b,h,q,counts,hint)
-                || self.find_blocker(n.second,g,a,b,h,q,counts,hint);
+            return self.find_blocker(n.first,g,a,b,h,q,counts,hint,skip)
+                || self.find_blocker(n.second,g,a,b,h,q,counts,hint,skip);
         }
         for &rank in &self.indices[n.first as usize..n.first as usize+(n.second&!LEAF) as usize] {
             let original=self.order[rank as usize]; let hull=&g.hulls[original.hull as usize];
-            if !q.overlaps(hull.bounds) { continue; }
+            if skipped(skip, original.hull) || !q.overlaps(hull.bounds) { continue; }
             let mut t=Trace::default();clip_hull_counted(hull,a,b,h,&mut t,counts);
             if t.start_solid || t.fraction<1. {
                 let witness=hint.get_or_insert_with(BlockHint::default);
@@ -364,18 +383,26 @@ impl Hierarchy {
     }
     /// `trace` that returns at the first admitted candidate changing the result. Every change
     /// `clip_hull` makes is a start in solid or a fraction below 1, so this is `trace`'s yes/no answer.
+    #[cfg(test)]
     pub fn blocked(&self,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,c:&mut Counts)->Option<bool> {
+        self.blocked_skip(g,a,b,h,q,c,&[])
+    }
+    /// `blocked` over the hulls `skip` keeps.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blocked_skip(&self,g:&StaticGeometry,a:Vec3,b:Vec3,h:Vec3,q:&SweepBounds,c:&mut Counts,skip:&[u64])->Option<bool> {
         if !self.finite||!a.is_finite()||!b.is_finite()||!h.is_finite()||h.cmplt(Vec3::ZERO).any()||!(b-a).is_finite()||
             !q.inverse.is_finite()||!q.padding.is_finite()||!q.bounds.min.is_finite()||!q.bounds.max.is_finite(){return None;}
         if crate::sim_maps::sweep_any() {
-            return Some(self.blocked_any(0, g, a, b, h, q, c));
+            return Some(self.blocked_any(0, g, a, b, h, q, c, skip));
         }
         let mut candidates=[0u32;CANDIDATES];let mut len=0;
         if !self.gather(0,g,q,&mut candidates,&mut len,c){return None;}
         candidates[..len].sort_unstable();
         let mut cache=[NONE;CERT_CACHE];let none=bits(Trace::default());
         for &rank in &candidates[..len] {
-            let original=self.order[rank as usize];let hull=&g.hulls[original.hull as usize];
+            let original=self.order[rank as usize];
+            if skipped(skip, original.hull) { continue; }
+            let hull=&g.hulls[original.hull as usize];
             c.clipped+=1;let mut proposed=Trace::default();
             clip_hull_counted(hull,a,b,h,&mut proposed,c);
             if bits(proposed)!=none&&self.admitted(original.leaf,q,&mut cache,c){return Some(true);}

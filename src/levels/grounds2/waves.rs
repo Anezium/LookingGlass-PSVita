@@ -124,14 +124,26 @@ impl Royale {
         if self.scripted() || c.dt <= 0. {
             return out;
         }
-        self.data.arena.copy_dynamic_from(c.world);
-        // One broad-phase window per guard for this call's substeps. The arena's static
+        // One broad-phase window per guard for this call's substeps. The map's static
         // geometry cannot change inside the call; emptying the windows first keeps them from
         // outliving a static rebuild between frames.
         if crate::combat::navigation::sweep_cache_enabled() {
             self.nav.resize_with(self.saved.actors.len(), Default::default);
             self.nav.iter_mut().for_each(crate::collision::NavSweepCache::clear);
         }
+        // The guards query the map world under the actor mask, as the cast does: monster clips
+        // and solid, never the player-only ceiling the arena sits under. This replaces a second
+        // actor-mask World and its per-frame copy of the dynamic colliders (EC-03).
+        let world = c.world;
+        world.with_actor_queries(|| self.step_guards(c, world, &mut out));
+        out
+    }
+    fn step_guards(
+        &mut self,
+        c: &mut crate::level::Combat<'_>,
+        world: &crate::collision::World,
+        out: &mut crate::combat::Feedback,
+    ) {
         let eye = c.player.eye();
         for _ in 0..catch_up(&mut self.saved.accumulator, c.dt) {
             let dt = crate::cards::STEP;
@@ -147,7 +159,7 @@ impl Royale {
                             .count();
                         if live < 2 {
                             self.saved.actors[offset + g.count]
-                                .launch(self.data.launches[k], &self.data.arena);
+                                .launch(self.data.launches[k], world);
                             g.count += 1;
                             g.wait = 1.1;
                             // Retail `SpawnerNN` sends `$spawnbadNN.attackplayer()` once per
@@ -175,8 +187,8 @@ impl Royale {
                 a.body.notarget = c.notarget;
                 a.body.opponents.summon = c.summon;
                 if a.flight.is_some() {
-                    a.fly(&self.data.arena);
-                    a.hazards(&self.data.arena);
+                    a.fly(world);
+                    a.hazards(world);
                     continue;
                 }
                 // A settled corpse's step and hazards change nothing.
@@ -185,15 +197,14 @@ impl Royale {
                 }
                 self.rig.step_with_navigation(
                     &mut a.body,
-                    &self.data.arena,
+                    world,
                     eye,
-                    &mut out,
+                    out,
                     self.nav.get_mut(i),
                 );
-                a.hazards(&self.data.arena);
+                a.hazards(world);
             }
         }
-        out
     }
 }
 #[cfg(test)]

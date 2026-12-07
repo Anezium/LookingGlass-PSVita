@@ -273,6 +273,47 @@ fn local_chase_stays_before_walls_and_ledge() {
     }
 }
 
+/// NAV-05: a ledge over a 60-unit drop stops the chase. Under the retail ground rule a guard
+/// holds (idle clip) instead of running in place, and the Spade shoots. (Under the legacy
+/// rule the fan of side steps slides the guard along the edge instead.)
+#[test]
+fn retail_guards_hold_or_shoot_instead_of_running_in_place_at_a_ledge() {
+    use crate::collision::NpcGround;
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = World::fixture(&[
+            (vec3(-500., -500., -50.), vec3(100., 500., 0.)),
+            (vec3(-500., -500., -300.), vec3(2000., 500., -60.)),
+        ]);
+        world.set_npc_ground(ground);
+        let eye = vec3(420., 0., -12.);
+        for kind in [Kind::Heart, Kind::Spade] {
+            let mut g = guard(kind);
+            g.set(Phase::Chase);
+            g.memory = 6.;
+            g.last_seen = eye;
+            let mut f = Feedback::default();
+            let (mut ran, mut fired) = (0, false);
+            for _ in 0..600 {
+                let (before, phase) = (g.feet, g.phase);
+                g.step(&world, eye, &Clips, &mut f);
+                if matches!(phase, Phase::Chase | Phase::Run)
+                    && g.phase == phase
+                    && g.feet == before
+                    && matches!(g.clip(), "walk" | "run")
+                {
+                    ran += 1;
+                }
+                fired |= g.phase == Phase::Fire;
+            }
+            assert!(g.feet.x < 100., "{ground:?} {kind:?}: {}", g.feet);
+            if ground == NpcGround::Retail {
+                assert_eq!(ran, 0, "{kind:?}");
+                assert!(fired || kind == Kind::Heart, "the Spade falls back to its shot");
+            }
+        }
+    }
+}
+
 #[test]
 fn think_switches_preserve_every_substep_across_sight_and_geometry_changes() {
     for kind in [Kind::Heart, Kind::Spade] {

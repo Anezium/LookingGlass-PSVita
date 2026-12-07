@@ -6,13 +6,13 @@ use macroquad::miniquad::{
     BlendFactor, BlendState, BlendValue, Equation, PipelineParams, ShaderSource,
 };
 
-const VERTEX: &str = r#"#version 100
+pub(super) const VERTEX: &str = r#"#version 100
 attribute vec3 position; attribute vec2 texcoord; attribute vec4 color0;
 uniform mat4 Model; uniform mat4 Projection;
 varying lowp vec4 color; varying mediump vec2 uv;
 void main(){gl_Position=Projection*Model*vec4(position,1.0);uv=texcoord;color=color0/255.0;}
 "#;
-const FRAGMENT: &str = r#"#version 100
+pub(super) const FRAGMENT: &str = r#"#version 100
 precision mediump float;
 varying lowp vec4 color; varying mediump vec2 uv;
 uniform sampler2D Texture;
@@ -66,11 +66,15 @@ pub(super) struct Film {
     material: Material,
     grain: Vec<Texture2D>,
     shutter: Shutter,
-    sounds: [std::sync::Arc<[u8]>; 3],
+    /// `projector_long.wav`, the slot buttons' `clicksound`.
+    projector: std::sync::Arc<[u8]>,
     playing: Vec<crate::audio::sink::Sink>,
 }
 impl Film {
-    pub fn load(assets: &mut Assets) -> Result<Self> {
+    /// `sounds` holds the button sounds the menu read from its layouts; the projector comes from
+    /// there so its 410 KB are held once.
+    pub fn load(assets: &mut Assets, sounds: &BTreeMap<String, std::sync::Arc<[u8]>>) -> Result<Self> {
+        const PROJECTOR: &str = "sound/ui/projector_long.wav";
         let material = crate::frame_profile::load_material(
             ShaderSource::Glsl {
                 vertex: VERTEX,
@@ -92,18 +96,17 @@ impl Film {
         )
         .map_err(|e| anyhow::anyhow!("Save camera material: {e:?}"))?;
         let grain = (2..=6)
-            .map(|i| load_texture(assets, &format!("ui/load/sepia1_{i}.tga"), false))
+            .map(|i| load_texture(assets, &format!("ui/load/sepia1_{i}.tga")))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             material,
             grain,
             shutter: Shutter::default(),
             playing: Vec::new(),
-            sounds: [
-                assets.read("sound/ui/projector_long.wav")?.into(),
-                assets.read("sound/ui/hover_3.wav")?.into(),
-                assets.read("sound/ui/click_4.wav")?.into(),
-            ],
+            projector: match sounds.get(PROJECTOR) {
+                Some(bytes) => bytes.clone(),
+                None => assets.read(PROJECTOR)?.into(),
+            },
         })
     }
     pub fn open(&mut self, index: usize, now: f64) {
@@ -122,8 +125,9 @@ impl Film {
     ) -> Option<f64> {
         self.shutter.open_confirmation(page, save_page, keys, now)
     }
-    pub fn sound(&mut self, audio: &audio::Audio, index: usize) {
-        match audio.menu_sound(self.sounds[index].clone()) {
+    /// The projector, on a slot click.
+    pub fn sound(&mut self, audio: &audio::Audio) {
+        match audio.menu_sound(self.projector.clone()) {
             Ok(Some(sink)) => self.playing.push(sink),
             Ok(None) => (),
             Err(e) => eprintln!("Menu sound unavailable: {e:#}"),
@@ -246,7 +250,7 @@ impl Menu {
         if width <= 0. || height <= 0. {
             return;
         }
-        if let Some(t) = self.textures.get(&w.art().to_ascii_lowercase()) {
+        if let Some(t) = self.first_texture(w.art()) {
             let dest = canvas.rect(Rect::new(x, y, width, height));
             draw_texture_ex(
                 t,
@@ -286,11 +290,8 @@ impl Menu {
                 canvas,
                 if lit { b.value("hovershader") } else { b.art() },
                 b.rect,
-                if lit {
-                    0.9 + (get_time() as f32 * std::f32::consts::PI).sin() * 0.1
-                } else {
-                    1.
-                },
+                // The lit art pulses by its own shader (`pushbtn_med_lit`, alphaGen sin .9 .1 0 .5).
+                1.,
             );
             let x = if index % 2 == 0 {
                 b.rect.right() + 3.
@@ -366,7 +367,10 @@ impl Menu {
 impl Menu {
     /// loadsave.urc `delete_group`: the DeleteConfirm art ("Delete? yes no") fades in over the
     /// big preview in 0.5 s; DeleteYES and DeleteNO are invisible hit boxes over its words. The
-    /// selected word gets a thin pulsing underline so the D-pad choice is visible.
+    /// selected word gets a thin pulsing underline so the D-pad choice is visible. Behind the
+    /// words, `MsgBackground` (`ui/loadgame/deleteconfirm`, `tcMod rotate 20`) turns while the
+    /// words stay still (`alice.exe` 0x482dde). Its urc entry has no `fadein`, so it shows at
+    /// once; a pack without it draws the words alone.
     pub(super) fn draw_delete_confirm(&self, canvas: Canvas, now: f64) {
         // The urc only enables delete_group: the screen's buttons stay in place, unlit, under it.
         for b in self.buttons(Page::LoadSave) {
@@ -377,6 +381,9 @@ impl Menu {
         let fade = self.save_confirm_opened.map_or(1., |start| {
             ((now - start) / CONFIRM_FADE).clamp(0., 1.) as f32
         });
+        if let Some(back) = self.layouts["loadsave"].iter().find(|w| w.value("name") == "MsgBackground") {
+            self.art(canvas, back.art(), back.rect, 1.);
+        }
         let w = self.save_widget("DeleteConfirm");
         self.art(canvas, w.art(), w.rect, fade);
         let choice = self.save_widget(if self.selected == 0 { "DeleteYES" } else { "DeleteNO" }).rect;

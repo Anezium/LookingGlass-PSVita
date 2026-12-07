@@ -239,7 +239,7 @@ impl Boojum {
                 );
                 return false;
             }
-            let hit = world.sweep(w.position, next, Vec3::splat(5.));
+            let hit = world.shot_sweep(w.position, next, Vec3::splat(5.));
             w.position = w.position.lerp(next, hit.fraction);
             w.age += dt;
             !hit.start_solid && hit.fraction >= 1. && w.age < 1.

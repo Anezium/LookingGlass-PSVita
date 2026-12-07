@@ -86,7 +86,7 @@ fn dynamic_broad_phase_is_bitwise_exact_after_publish_move_reorder_copy_and_clea
                             let start = center + delta;
                             let end = center - delta;
                             assert_eq!(
-                                bits(world.sweep_geometry_legacy(start, end, half)),
+                                bits(world.sweep_geometry_legacy(start, end, half, QueryMask::Player)),
                                 bits(world.sweep_geometry(start, end, half)),
                                 "state={state}, start={start:?}, end={end:?}, half={half:?}"
                             );
@@ -147,7 +147,7 @@ fn dynamic_aabb_rejection_preserves_skin_faces_corners_and_solid_flags() {
                     start[axis] = min[axis] - padding[axis] + distance;
                     for end in [start, origin, max + padding, min - padding] {
                         assert_eq!(
-                            bits(world.sweep_geometry_legacy(start, end, half)),
+                            bits(world.sweep_geometry_legacy(start, end, half, QueryMask::Player)),
                             bits(world.sweep_geometry(start, end, half))
                         );
                     }
@@ -160,7 +160,7 @@ fn dynamic_aabb_rejection_preserves_skin_faces_corners_and_solid_flags() {
                 (max + padding, max + padding),
             ] {
                 assert_eq!(
-                    bits(world.sweep_geometry_legacy(start, end, half)),
+                    bits(world.sweep_geometry_legacy(start, end, half, QueryMask::Player)),
                     bits(world.sweep_geometry(start, end, half))
                 );
             }
@@ -168,7 +168,7 @@ fn dynamic_aabb_rejection_preserves_skin_faces_corners_and_solid_flags() {
         world.set_dynamic(vec![Collider::from_hulls(Vec::new())]);
         assert!(world.dynamic_bounds.is_none());
         assert_eq!(
-            bits(world.sweep_geometry_legacy(origin, origin, PLAYER_HALF)),
+            bits(world.sweep_geometry_legacy(origin, origin, PLAYER_HALF, QueryMask::Player)),
             bits(world.sweep_geometry(origin, origin, PLAYER_HALF))
         );
     }

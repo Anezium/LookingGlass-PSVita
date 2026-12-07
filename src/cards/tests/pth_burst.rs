@@ -9,18 +9,28 @@ use crate::{
 /// sealed wall with a reachable ground layer behind them. A controlled floor
 /// isolates route work from map load and art.
 fn blocked_guards() -> Result<(Graph, World, Vec3, [Guard; 8])> {
-    let base = std::env::var_os("ALICE_BASE_DIR")
-        .ok_or_else(|| anyhow::anyhow!("ALICE_BASE_DIR is required"))?;
-    let mut assets = Assets::open(std::path::Path::new(&base))?;
-    let graph = Graph::parse(&assets.read("maps/funhouse.pth")?)?;
     let world = World::fixture(&[
         (vec3(-8192., -8192., -32.), vec3(8192., 8192., 0.)),
         (vec3(1624., -8192., 0.), vec3(1640., 8192., 256.)),
     ]);
+    blocked_guards_on(world, |_| 0.)
+}
+
+/// The same guards on `world`, whose floor height at a point is `floor`. Guards and path
+/// nodes are raised to where the widest guard box (half 38) rests: on its highest corner.
+fn blocked_guards_on(world: World, floor: impl Fn(Vec2) -> f32) -> Result<(Graph, World, Vec3, [Guard; 8])> {
+    let rest = |p: Vec2| [vec2(-38., -38.), vec2(38., -38.), vec2(-38., 38.), vec2(38., 38.)]
+        .iter().map(|c| floor(p + *c)).fold(f32::MIN, f32::max);
+    let base = std::env::var_os("ALICE_BASE_DIR")
+        .ok_or_else(|| anyhow::anyhow!("ALICE_BASE_DIR is required"))?;
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let mut graph = Graph::parse(&assets.read("maps/funhouse.pth")?)?;
+    graph.drape(|p| rest(p.truncate()));
     let eye = vec3(2400., 2424., 64.);
     let guards: [Guard; 8] = std::array::from_fn(|i| {
         let kind = if i % 2 == 0 { Kind::Heart } else { Kind::Spade };
-        let mut g = Guard::new(kind, vec3(0., 2184. + i as f32 * 80., 0.125), 0., 1., i);
+        let y = 2184. + i as f32 * 80.;
+        let mut g = Guard::new(kind, vec3(0., y, rest(vec2(1600., y)) + 0.125), 0., 1., i);
         g.feet.x = 1624. - g.target(i).half.x - 0.125;
         g.place(&world);
         g.set(Phase::Run);
@@ -147,5 +157,66 @@ fn blocked_guard_burst_staggers_over_server_frames() -> Result<()> {
             slowest.as_micros(), elapsed.as_micros()
         );
     }
+    Ok(())
+}
+
+/// Wave 3 review N5: the synchronized burst under the retail ground rule, on the flat floor
+/// and on a 6 degree slope with the graph draped over it (above the bottom check's fast
+/// path, so every walk step runs the 93-unit probes). Every search stays inside the PTH bound: 128 pops per guard, and at most
+/// 13 sweeps per walk step (lift, horizontal, the unlifted retry, down, four fast-path
+/// probes, five bottom probes; legacy: 7) times the graph's most walk steps per search.
+#[test]
+#[ignore = "requires ALICE_BASE_DIR retail path archive"]
+fn blocked_guard_burst_is_bounded_under_the_retail_rule() -> Result<()> {
+    use crate::collision::NpcGround;
+    let rise = 6f32.to_radians().tan();
+    let flat = || World::fixture(&[
+        (vec3(-8192., -8192., -32.), vec3(8192., 8192., 0.)),
+        (vec3(1624., -8192., 0.), vec3(1640., 8192., 256.)),
+    ]);
+    let sloped = || {
+        let mut world = World::fixture(&[
+            (vec3(-8192., -8192., -4000.), vec3(8192., 8192., 4000.)),
+            (vec3(1624., -8192., -4000.), vec3(1640., 8192., 4000.)),
+        ]);
+        world.tilt_fixture_hull(0, vec3(0., -rise, 1.), vec3(0., 2400., 0.));
+        world
+    };
+    let mut report = Vec::new();
+    for (name, ground, slope) in [("legacy flat", NpcGround::Legacy, false), ("retail flat", NpcGround::Retail, false),
+                                  ("retail 6deg", NpcGround::Retail, true)] {
+        let mut world = if slope { sloped() } else { flat() };
+        world.set_npc_ground(ground);
+        let floor = |p: Vec2| if slope { rise * (p.y - 2400.) } else { 0. };
+        let (graph, world, _, guards) = blocked_guards_on(world, floor)?;
+        // Alice beyond the wall, on the floor.
+        let eye = vec3(2400., 2424., floor(vec2(2400., 2424.)) + 64.);
+        assert!(slope || eye.z == 64.);
+        let (_, walk_steps) = graph.max_walk_steps();
+        let per_step = if ground == NpcGround::Retail { 13 } else { 7 };
+        // The first search on a graph sizes its storage; measure the second frame.
+        let mut work = burst::Work::default();
+        let mut batch = guards.clone();
+        for _ in 0..2 {
+            batch = guards.clone();
+            let mut feedback = Feedback::default();
+            burst::take();
+            {
+                let _frame = graph.route_scope(&world);
+                for g in &mut batch {
+                    g.step_with_paths(&world, eye, &Clips, &mut feedback, Some(Paths { graph: &graph, slot: 0 }));
+                }
+            }
+            work = burst::take();
+        }
+        assert_eq!(work.routes, batch.len(), "{name}");
+        assert!(work.pops <= 128 * batch.len(), "{name}: {work:?}");
+        assert_eq!(work.route_allocations, 0, "{name}");
+        let bound = (per_step * walk_steps * batch.len()) as u64;
+        assert!(work.sweeps <= bound, "{name}: {} sweeps over the bound {bound}", work.sweeps);
+        println!("PTH funhouse burst {name}: guards=8 {work:?} sweep_bound={bound}");
+        report.push((name, work.sweeps, work.pops));
+    }
+    println!("N5 burst sweeps/pops: {report:?}");
     Ok(())
 }

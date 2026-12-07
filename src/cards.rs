@@ -166,6 +166,10 @@ pub struct Guard {
     serial: u32,
     #[serde(default, skip_serializing_if = "combat::navigation::Detour::inactive")]
     detour: combat::navigation::Detour,
+    /// The last move failed under the retail ground rule: hold position (idle clip) instead
+    /// of running in place (NAV-05).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -199,6 +203,7 @@ impl Guard {
             random: seed as u32,
             serial: 0,
             detour: Default::default(),
+            held: false,
         }
     }
     pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
@@ -244,6 +249,7 @@ impl Guard {
         self.phase = phase;
         self.time = 0.;
         self.contacts = 0;
+        self.held = false;
     }
     fn random(&mut self) -> usize {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -263,6 +269,8 @@ impl Guard {
             return "death_gib";
         }
         match (self.kind, self.phase) {
+            (Kind::Heart, Phase::Chase | Phase::Run | Phase::Flee) if self.held => "idle1",
+            (Kind::Spade, Phase::Chase | Phase::Run | Phase::Flee) if self.held => "idle",
             (_, Phase::Chase) => "walk",
             (_, Phase::Run | Phase::Flee) => "run",
             (Kind::Heart, Phase::Alert) => "alert1",
@@ -462,7 +470,7 @@ impl Guard {
                 end,
                 4.,
             );
-            let wall = world.sweep(s.position, end, Vec3::splat(4.));
+            let wall = world.shot_sweep(s.position, end, Vec3::splat(4.));
             s.position = s.position.lerp(end, hit.map_or(wall.fraction, |(_, f)| f));
             s.age += STEP;
             let impact = hit.is_some() || wall.start_solid || wall.fraction < 1. || s.age >= 5.;
@@ -481,7 +489,7 @@ impl Guard {
                     }
                     let delta = t.center - s.position;
                     let falloff = (1. - delta.length() / 110.).max(0.);
-                    let trace = world.sweep(s.position, t.center, Vec3::splat(0.5));
+                    let trace = world.shot_sweep(s.position, t.center, Vec3::splat(0.5));
                     if falloff > 0. && !trace.start_solid && trace.fraction >= 1. {
                         out.strike(
                             t.id,
@@ -690,18 +698,21 @@ impl Guard {
                                     );
                                     if next != self.feet {
                                         self.feet = next;
+                                        self.held = false;
                                         return;
                                     }
                                 }
                             }
                             if direct != self.feet {
                                 self.feet = direct;
+                                self.held = false;
                                 return;
                             }
                         }
                     } else {
                         self.detour.clear();
                     }
+                    let mut moved = false;
                     for angle in [0., 0.65, -0.65, 1.1, -1.1] {
                         let next = combat::walk_body_with_navigation(
                             world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half, 0,
@@ -709,8 +720,25 @@ impl Guard {
                         );
                         if (next - self.feet).truncate().length_squared() > 0.0001 {
                             self.feet = next;
+                            moved = true;
                             break;
                         }
+                    }
+                    // NAV-05 (`NO_PATH` → `HOLD_POSITION` in `cardguard_*.st`): under the retail
+                    // ground rule a guard with no step holds position instead of running in
+                    // place, and a Spade that sees Alice falls back to its shot.
+                    // A failed step while an authored route still has waypoints (its stagger
+                    // wait, or the tick it found the route) is not `NO_PATH`.
+                    self.held = !moved
+                        && !self.detour.has_waypoints()
+                        && world.npc_ground() == crate::collision::NpcGround::Retail;
+                    if self.held
+                        && self.kind == Kind::Spade
+                        && visible
+                        && self.cooldown == 0.
+                        && distance < self.vision
+                    {
+                        self.enter(Phase::Fire, out);
                     }
                 }
             }

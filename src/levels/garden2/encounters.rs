@@ -153,6 +153,8 @@ impl Garden {
         if self.scripted() || c.dt <= 0. {
             return f;
         }
+        // The same actor scope as the NPC cast (EC-03).
+        let _actor_queries = c.world.cast_queries();
         if let Some(t) = &mut self.saved.under_ambush {
             *t = (*t + c.dt).min(8.);
             if let Some(a) = self.saved.ants.iter_mut().find(|a| a.id == 139) {
@@ -164,7 +166,7 @@ impl Garden {
                 } else if *t >= 1. && a.phase != crate::ant::Phase::Pain {
                     a.phase = crate::ant::Phase::Chase;
                     a.yaw = delta.y.atan2(delta.x);
-                    a.feet = crate::combat::walk_body(
+                    a.feet = crate::combat::walk_body_boss(
                         c.world,
                         a.feet,
                         delta.truncate().extend(0.).normalize_or_zero()

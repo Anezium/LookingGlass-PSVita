@@ -385,6 +385,10 @@ pub async fn play(
     name: &str,
 ) -> Result<bool> {
     let _r13=crate::allocation_census::Scope::new(8);
+    // A film owns the audio: the front-end track and any menu click tail stop first, and the
+    // track's buffer is freed before the film's own buffers are read.
+    audio.stop_menu_cues();
+    audio.stop_frontend_music();
     let mut skip = crate::cinematic::Skip::film(name, input.film_skip_label(preferences));
     ensure!(
         matches!(name, "opening" | "ending" | "ealogo" | "roguelogo"),

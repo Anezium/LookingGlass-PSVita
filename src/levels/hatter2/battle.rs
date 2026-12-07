@@ -375,7 +375,7 @@ impl Boss {
         }
         if mobile && clear && matches!(self.action, Action::Walk | Action::WalkCane | Action::Run) && distance > 135. {
             use crate::ant::Timing;
-            self.at = combat::walk_body(
+            self.at = combat::walk_body_boss(
                 &d.arena,
                 self.at,
                 to.truncate().normalize_or_zero().extend(0.)

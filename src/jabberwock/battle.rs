@@ -587,7 +587,7 @@ impl Boss {
             Action::Descend => self.descend(&d.arena),
             Action::Ready | Action::Walk => {
                 if self.action == Action::Walk && clear && distance > 175. {
-                    self.at = combat::walk_body(
+                    self.at = combat::walk_body_boss(
                         &d.arena,
                         self.at,
                         to.truncate().normalize_or_zero().extend(0.)

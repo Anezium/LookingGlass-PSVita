@@ -358,7 +358,7 @@ impl Battle {
         let steps = (distance / 32.).ceil().max(1.) as usize;
         let stride = (enemy - feet).with_z(0.) / steps as f32;
         for _ in 0..steps {
-            let next = combat::walk_body(world, feet, stride, Vec3::splat(96.));
+            let next = combat::walk_body_boss(world, feet, stride, Vec3::splat(96.));
             if (next - feet - stride).truncate().length_squared() > 0.01 {
                 return Action::Spit;
             }
@@ -378,7 +378,7 @@ impl Battle {
     fn move_toward(&mut self, w: &World, delta: Vec3, speed: f32) {
         let dir = delta.with_z(0.).normalize_or_zero();
         for angle in [0., 0.65, -0.65, 1.1, -1.1] {
-            let at = combat::walk_body(
+            let at = combat::walk_body_boss(
                 w,
                 self.pose.translation,
                 Quat::from_rotation_z(angle) * dir * speed.clamp(0., 600.) * STEP,

@@ -365,6 +365,8 @@ impl Encounters {
         let _census = crate::phase_census::span(crate::phase_census::Region::Npc);
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Npc);
         let _sweep_memo = world.sweep_memo_scope();
+        // The same actor scope as the NPC cast (EC-03).
+        let _actor_queries = world.cast_queries();
         let mut out = combat::Feedback::default();
         for a in self.actors.iter_mut().filter(|a| a.active && a.enabled) {
             let f = match &mut a.enemy {

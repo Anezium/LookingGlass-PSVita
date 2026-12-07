@@ -1609,6 +1609,7 @@ pub async fn run(
         let saves_writable = saves_enabled;
         match start::choose(
             &mut options,
+            &mut assets,
             &mut escape_menu,
             std::sync::Arc::make_mut(&mut preferences),
             &mut input,
@@ -4379,6 +4380,12 @@ pub async fn run(
             timing.with(|r| r.discontinuity(crate::native_timing::Milestone::EndingExit, crate::native_timing::CINEMA));
             escape_menu.post_game = true;
             escape_menu.open(crate::menu::Page::Credits, &preferences, audio.settings);
+            // Retail returns to the menus after the ending, so intro.mus plays under the credits.
+            // qlair stays loaded here; on the Vita this needs its own opt-in (audio.rs,
+            // `post_game_music_enabled`) until the headroom is measured.
+            if crate::menu::frontend_music_wanted(escape_menu.frontend, escape_menu.post_game) {
+                audio.start_frontend_music(&mut assets);
+            }
             escape_menu.message = "Campaign complete / Continue replays the final encounter".into();
             clock.pause();
             flush_audio!("ending-continue");

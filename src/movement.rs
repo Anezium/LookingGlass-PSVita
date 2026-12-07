@@ -1150,10 +1150,9 @@ impl Player {
                         root = self.gait_delta(clip, root_forward);
                     }
                     if root.is_none() {
-                        horizontal = ground_friction_with(horizontal, wish.length() * cap,
-                            if slick { 0.25 } else { GROUND_FRICTION });
-                        horizontal = accelerate(horizontal, wish, cap,
-                            if slick { AIR_ACCEL } else { GROUND_ACCEL });
+                        let (friction, rate) = retail_ground_coefficients(ground_flags);
+                        horizontal = ground_friction_with(horizontal, wish.length() * cap, friction);
+                        horizontal = accelerate(horizontal, wish, cap, rate);
                         if slick {
                             horizontal += (self.ground_normal * (GRAVITY * FIXED_DT * self.ground_normal.z)).truncate();
                         }
@@ -1544,6 +1543,12 @@ fn downhill_snap(world: &World, feet: Vec3) -> Option<Vec3> {
 
 fn ground_friction(velocity: Vec2, requested_speed: f32) -> Vec2 {
     ground_friction_with(velocity, requested_speed, GROUND_FRICTION)
+}
+
+/// Retail ground friction and acceleration on a floor with these surface flags:
+/// slick ice gives 0.25 and the air rate, every other floor the normal grip.
+pub(crate) fn retail_ground_coefficients(flags: i32) -> (f32, f32) {
+    if flags & crate::collision::SURF_SLICK != 0 { (0.25, AIR_ACCEL) } else { (GROUND_FRICTION, GROUND_ACCEL) }
 }
 
 fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) -> Vec2 {

@@ -2557,8 +2557,6 @@ pub struct Npcs {
     sim: NpcSim,
 }
 pub(crate) struct NpcSim {
-    /// Battle Royale places enemies above a player-only ceiling.
-    actor_world: Option<World>,
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
@@ -3169,7 +3167,6 @@ impl Npcs {
         };
         let spores = BTreeMap::new();
         let resident_ambushes = resident_spawns::ambushes(map, name)?;
-        let actor_world = (name == "grounds2").then(|| World::actor_world(map)).transpose()?;
         let resident_initial = actors.iter().map(|a| a.resident.clone()).collect();
         let acorn = if actors.iter().any(|a| {
             a.resident
@@ -3274,7 +3271,6 @@ impl Npcs {
                 pending_noise: Vec::new(),
                 resident_ambushes,
                 paths,
-                actor_world,
                 resident_initial,
                 chess_ambushes,
                 imp_ambushes,
@@ -4104,21 +4100,13 @@ impl NpcSim {
         let mut _profile = crate::frame_profile::span("npcs");
         if dt <= 0. { _profile.cancel(); }
         let _detail = profile::frame(dt);
-        if let Some(mut actors) = self.actor_world.take() {
-            {
-                let _prepare = profile::controller(profile::Kind::Prepare, &world.npc_profile, false);
-                actors.copy_dynamic_from(world);
-            }
-            let result = {
-                let _sweep_memo = actors.sweep_memo_scope();
-                actors.with_npc_queries(|| self.update_cast(dt, &actors, eye))
-            };
-            self.actor_world = Some(actors);
-            result
-        } else {
-            let _sweep_memo = world.sweep_memo_scope();
-            world.with_npc_queries(|| self.update_cast(dt, world, eye))
-        }
+        let _sweep_memo = world.sweep_memo_scope();
+        // With EC-03 on, the cast's static queries skip the player-only clips on every map:
+        // gravity, footing and walk add the monster-only clips, sight and shots do not
+        // (`World::shot_sweep`). A walk that crosses a player-only clip then never leaves the
+        // body inside a brush the rest of its queries treat as solid. Alice, the camera and
+        // audio query outside this scope.
+        world.with_cast_queries(|| world.with_npc_queries(|| self.update_cast(dt, world, eye)))
     }
     fn dispatch_pain_noise(&mut self, world: &World) {
         if self.pending_noise.is_empty() { return; }

@@ -29,6 +29,73 @@ pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 32.);
 pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 32.);
 // Solid plus player-clip. Water, triggers, and monster-only clips are not solid.
 const PLAYER_MASK: i32 = 0x0201_0001;
+// Solid plus monster-clip: what a walking actor collides with in the static world.
+const ACTOR_MASK: i32 = 0x0202_0001;
+// Solid and body, neither clip: an actor's sight and shots. Retail's only verified actor
+// trace mask, the melee sweep `0x0618_0001`, holds neither clip bit (assumed to extend to
+// `MASK_OPAQUE` and `MASK_SHOT`, which were not read in the binary).
+const ACTOR_SHOT_MASK: i32 = 0x0200_0001;
+/// The contents a static query collides with. The map world holds the player's hulls and,
+/// beside them, the monster-only clips; an actor query skips the player-only clips and adds
+/// the monster clips. Every entry point is a player query unless it says otherwise. The
+/// actor ground-walk family (`combat::walk_body_with_navigation`) names `Actor`, and every
+/// unnamed query inside `with_actor_queries` (the NPC cast update, the grounds2 guards) uses it.
+/// `Shot` is an actor's sight and shots: the player-only clips skipped and the monster-only
+/// clips not added, so an actor sees and fires across both kinds of fence. Inside the actor
+/// scope `npc_sight`, `sight_sweep`, `sight_blocked`, `shot_sweep` and `shot_sweep_except`
+/// use it; outside it they are the scope's own mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryMask { Player, Actor, Shot }
+impl QueryMask {
+    fn contents(self) -> i32 {
+        match self { Self::Player => PLAYER_MASK, Self::Actor => ACTOR_MASK, Self::Shot => ACTOR_SHOT_MASK }
+    }
+}
+/// EC-03 (V12 plan Wave 2b): whether actors query the map world under their own masks. On,
+/// the NPC cast and the level-owned enemies run inside `with_actor_queries` and the ground
+/// walk names the actor mask. Off, only the grounds2 guards take the actor scope, and the
+/// walk uses the scope's mask, as before EC-03. The Vita reads `actor_query_masks` from its
+/// runtime config, default off until the Wave 2b console gate passes. Host builds turn it on
+/// unless `LOOKING_GLASS_ACTOR_QUERY_MASKS=0`.
+pub(crate) fn actor_query_masks_configured() -> bool {
+    #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+    { crate::render::vita_renderer::config().actor_query_masks }
+    #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+    { std::env::var_os("LOOKING_GLASS_ACTOR_QUERY_MASKS").is_none_or(|v| v != "0") }
+}
+/// The ground rule NPC walkers use in a world (V12 master plan, Wave 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NpcGround {
+    /// The rule before Wave 3: lift 16, drop 18, support within 16 under all four outer
+    /// corners, floor normal 0.65, no liquid. Fixtures and boss owners use it.
+    #[default]
+    Legacy,
+    /// The retail `fgamex86.dll` walk mover: step 31 up and down, floor normal z above 0.7,
+    /// the bottom check at half the hull extent, shallow water walkable (AUDIT-02 §1.2-§1.3).
+    Retail,
+}
+impl NpcGround {
+    /// The rule a map world starts with. The Vita reads `retail_npc_nav` from its runtime
+    /// config, default off until the Wave 3 console gate passes. Host builds use the retail
+    /// rule unless `LOOKING_GLASS_RETAIL_NPC_NAV=0`: the whole host suite, route and replay
+    /// tests included, passes with it (checked when Wave 3 landed), so no fixed-input
+    /// recording depends on the legacy timing (plan risk R6).
+    pub(crate) fn configured() -> Self {
+        #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+        let on = crate::render::vita_renderer::config().retail_npc_nav;
+        #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+        let on = std::env::var_os("LOOKING_GLASS_RETAIL_NPC_NAV").is_none_or(|v| v != "0");
+        if on { Self::Retail } else { Self::Legacy }
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Flight queries the flight grid proved clear, on this thread.
+    static FLIGHT_GRID_PROOFS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Endpoint, extent and mask bits of one query. Caches key on all of them, so a player
+/// and an actor query along the same segment never share an answer.
+type QueryKey = [u32; 10];
 const LEDGE_PULL_MASK: i32 = 0x0001_0001;
 const CAMERA_CLIP: i32 = 0x0004_0000;
 const CAMERA_WET_MASK: i32 = 0x0204_0009;
@@ -394,7 +461,13 @@ pub struct Collider {
     hulls: std::sync::Arc<Vec<Hull>>,
     bounds: Option<Bounds>,
     lazy: Option<std::sync::Arc<model_shape::Placed>>,
+    /// The inline model these hulls were placed from, so a landing on them can read the
+    /// winning side's surface flags from `World::model_surfaces`.
+    model: Option<ModelTag>,
 }
+/// Which brushes of which inline model a collider holds, in `Collider::model` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelTag { index: u32, solids_only: bool }
 /// A brush-entity or moving liquid volume, published by a level controller each frame.
 /// `contents` carries the liquid bits (`LIQUID_MASK`); the volume may move between frames.
 #[derive(Clone, Debug)]
@@ -543,6 +616,7 @@ impl Collider {
             hulls: std::sync::Arc::new(hulls),
             bounds,
             lazy: None,
+            model: None,
         }
     }
     pub fn triangles(triangles: &[[Vec3; 3]], origin: Vec3, rotation: Quat) -> Self {
@@ -599,7 +673,9 @@ impl Collider {
         }
         #[cfg(target_os = "vita")]
         crate::frame_profile::counts(&[("collider_brushes_rebuilt", brushes_rebuilt)]);
-        Ok(Self::from_hulls(hulls))
+        let mut collider = Self::from_hulls(hulls);
+        collider.model = Some(ModelTag { index: index as u32, solids_only });
+        Ok(collider)
     }
     /// `Collider::model` bit for bit, placed from `shape` (`mover_hull_cache`). An empty slot is
     /// filled with this model's shapes for this mask. A slot built for another model or mask,
@@ -628,7 +704,7 @@ impl Collider {
         }
         let hulls = shape.place(origin, rotation);
         let bounds = hulls.iter().map(|h| h.bounds).reduce(Bounds::union);
-        Ok(Self { hulls, bounds, lazy: None })
+        Ok(Self { hulls, bounds, lazy: None, model: Some(ModelTag { index: index as u32, solids_only }) })
     }
     pub fn trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.trace_query(start, end, half, &SweepBounds::new(start, end, half))
@@ -1117,7 +1193,7 @@ fn complete_audio(
 }
 
 #[derive(Debug, Default)]
-struct LightCertificates { entries: Vec<([u32; 9], bool)>, next: usize }
+struct LightCertificates { entries: Vec<(QueryKey, bool)>, next: usize }
 
 #[derive(Debug)]
 struct NoisePortal {
@@ -1176,14 +1252,24 @@ impl NoiseAreas {
     }
 }
 
+/// Guard of `World::cast_queries`: restores the mask it replaced, if EC-03 is on.
+pub(crate) struct CastQueries<'a>(Option<(&'a World, QueryMask)>);
+impl Drop for CastQueries<'_> {
+    fn drop(&mut self) {
+        if let Some((world, mask)) = self.0 { world.query_mask.set(mask); }
+    }
+}
+
 #[derive(Debug)]
 pub struct World {
     noise_areas: NoiseAreas,
     // All mutable solid geometry is private and invalidates this bounded cache
     // on publication. Static hulls/tree are immutable for this World's lifetime.
-    npc_sight_cache: std::cell::RefCell<std::collections::HashMap<[u32; 9], Trace>>,
-    query_cache: std::cell::RefCell<std::collections::HashMap<[u32; 9], Trace>>,
+    npc_sight_cache: std::cell::RefCell<std::collections::HashMap<QueryKey, Trace>>,
+    query_cache: std::cell::RefCell<std::collections::HashMap<QueryKey, Trace>>,
     query_cache_active: std::cell::Cell<bool>,
+    /// The mask of every query that does not name one; `Player` outside `with_actor_queries`.
+    query_mask: std::cell::Cell<QueryMask>,
     sight_memo: std::cell::RefCell<SightMemo>,
     sweep_memo: std::cell::RefCell<SweepMemo>,
     pub traversal: crate::traversal::Traversal,
@@ -1191,12 +1277,20 @@ pub struct World {
     dynamic_bounds: Option<Bounds>,
     dynamic_buckets: std::sync::Arc<Vec<DynamicBucket>>,
     flight_hint: std::cell::RefCell<Option<sah::BlockHint>>,
+    /// The witness of actor-mask flight queries. Kept apart so a player-clip witness never
+    /// answers an actor, and rejected when the actor filter skips its hull.
+    actor_flight_hint: std::cell::RefCell<Option<sah::BlockHint>>,
     flight_counts: std::cell::Cell<[u32;4]>,
     /// Host-only class split of the flight clearance work (`LOOKING_GLASS_FLIGHT_SPLIT`).
     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
     flight_probe: std::cell::Cell<FlightProbe>,
     light_certificates: std::cell::RefCell<LightCertificates>,
     pub(crate) npc_profile: crate::npc::profile::CollisionCounts,
+    model_surfaces: ModelSurfaces,
+    /// The ground rule for NPC walkers in this world (`combat::walk_body`).
+    npc_ground: NpcGround,
+    /// EC-03 switch, read once per world (`actor_query_masks_configured`).
+    actor_masks: bool,
     #[cfg(test)]
     pub(crate) legacy_dynamic_sweeps: bool,
     #[cfg(test)]
@@ -1233,12 +1327,12 @@ pub(crate) struct RetryCollision {
 /// A power of two. Direct mapped: a collision replaces the older entry and only costs a miss.
 const SWEEP_MEMO_SLOTS: usize = 128;
 #[derive(Clone, Copy, Debug)]
-struct SweepMemoEntry { generation: u32, key: [u32; 9], trace: Trace }
+struct SweepMemoEntry { generation: u32, key: QueryKey, trace: Trace }
 /// `sweep` answers inside one scope. Starting a scope bumps `generation`, which forgets every entry
 /// without touching the table, so a scope with few queries pays for few entries.
 #[derive(Debug, Default)]
 struct SweepMemo { active: bool, generation: u32, slots: Vec<SweepMemoEntry>, #[cfg(test)] hits: u64, #[cfg(test)] misses: u64 }
-fn sweep_memo_slot(key: &[u32; 9]) -> usize {
+fn sweep_memo_slot(key: &QueryKey) -> usize {
     let mut hash = 0u32;
     for &word in key { hash = (hash ^ word).wrapping_mul(0x9E37_79B1).rotate_left(5); }
     hash.wrapping_mul(0x9E37_79B1) as usize >> (32 - SWEEP_MEMO_SLOTS.trailing_zeros())
@@ -1252,7 +1346,7 @@ const SIGHT_MEMO_ENTRIES: usize = 32;
 #[derive(Debug, Default)]
 struct SightMemo {
     active: bool,
-    entries: Vec<([u32; 9], Trace)>,
+    entries: Vec<(QueryKey, Trace)>,
     #[cfg(test)]
     hits: u64,
     #[cfg(test)]
@@ -1269,6 +1363,13 @@ pub(crate) struct StaticGeometry {
     flight_grid: Option<flight_grid::FlightGrid>,
     materials: SolidMaterials,
     camera_only: Vec<(i32, Hull)>,
+    /// One bit per hull in `hulls` that an actor query skips (a player-only clip). Empty
+    /// when the actor sees every hull.
+    actor_skip: Vec<u64>,
+    /// Static monster-only clips, outside `hulls` so the player's tree, SAH and flight grid
+    /// are built from exactly the hulls they were before. Only actor queries visit them.
+    actor_clips: Vec<Hull>,
+    actor_tree: Option<Node>,
 }
 
 /// Map-local shader index can be resolved through the BSP's shader table.
@@ -1334,7 +1435,54 @@ impl SolidMaterials {
     }
 }
 const FOOTING_FLAGS: i32 = SURF_NO_DAMAGE | SURF_SLICK | SURF_STRICT_GROUND;
-type MapHulls = (Vec<Hull>, Vec<(i32, Hull)>, usize, SolidMaterials, Vec<(i32, Hull)>);
+/// Per-side surface flags of the inline models with a footing flag on any side. Retail traces
+/// against an entity's brush model return that side's flags, so ice on a mover is slick
+/// like ice in the world. Models without a footing side keep no entry.
+#[derive(Debug, Default)]
+struct ModelSurfaces {
+    models: Vec<Option<ModelSides>>,
+    footing: bool,
+}
+#[derive(Debug)]
+struct ModelSides {
+    /// Per brush in model order: first side in `flags`, side count, and whether
+    /// `Collider::model(.., solids_only = true)` keeps the brush.
+    brushes: Vec<(u32, u32, bool)>,
+    flags: Vec<i32>,
+}
+impl ModelSurfaces {
+    fn load(map: &Bsp) -> Self {
+        let models: Vec<_> = map.models.iter().enumerate().map(|(index, model)| {
+            // Model zero is the world, whose sides `SolidMaterials` already holds.
+            if index == 0 { return None; }
+            let mut sides = ModelSides { brushes: Vec::new(), flags: Vec::new() };
+            for i in model.brushes.clone() {
+                let brush = &map.brushes[i];
+                let solid = map.shaders[brush.shader].contents & PLAYER_MASK != 0;
+                sides.brushes.push((sides.flags.len() as u32, brush.sides.len() as u32, solid));
+                sides.flags.extend(brush.sides.clone().map(|side| {
+                    map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags
+                }));
+            }
+            sides.flags.iter().any(|f| f & FOOTING_FLAGS != 0).then_some(sides)
+        }).collect();
+        let footing = models.iter().any(Option::is_some);
+        Self { models, footing }
+    }
+    fn has(&self, tag: ModelTag) -> bool {
+        self.models.get(tag.index as usize).is_some_and(Option::is_some)
+    }
+    /// The flags of `plane` in the collider's `hull`. A support plane added by the
+    /// transform has no side and gives nothing.
+    fn lookup(&self, tag: ModelTag, hull: usize, plane: usize) -> Option<i32> {
+        let sides = self.models.get(tag.index as usize)?.as_ref()?;
+        let (start, count, _) = sides.brushes.iter()
+            .filter(|&&(_, _, solid)| solid || !tag.solids_only)
+            .nth(hull)?;
+        (plane < *count as usize).then(|| sides.flags[*start as usize + plane])
+    }
+}
+type MapHulls = (Vec<Hull>, Vec<(i32, Hull)>, usize, SolidMaterials, Vec<(i32, Hull)>, Vec<Hull>);
 /// Host-only per-class totals for one flight route search. `ns` buckets: grid
 /// certificate, short static traversal, witness recheck, long fallback traversal,
 /// mutable geometry, liquid probes, whole clear call. `count` buckets: calls, blocked answers, grid,
@@ -1425,6 +1573,10 @@ impl StaticGeometry {
             +self.materials.capacity_bytes()
             +self.camera_only.capacity()*std::mem::size_of::<(i32, Hull)>()
             +self.camera_only.iter().map(|(_,h)|h.planes.capacity()*std::mem::size_of::<Plane>()).sum::<usize>()
+            +self.actor_skip.capacity()*std::mem::size_of::<u64>()
+            +self.actor_clips.capacity()*std::mem::size_of::<Hull>()
+            +self.actor_clips.iter().map(|h|h.planes.capacity()*std::mem::size_of::<Plane>()).sum::<usize>()
+            +self.actor_tree.as_ref().map_or(0,tree)
             +self.hulls.iter().map(|h|h.planes.capacity()*std::mem::size_of::<crate::bsp::Plane>()).sum::<usize>(),
             self.tree.as_ref().map_or(0,tree),self.sah.as_ref().map_or(0,|h|h.storage_bytes())]
     }
@@ -1433,11 +1585,12 @@ impl StaticGeometry {
     /// the same acceleration is the geometry this build would produce.
     #[cfg(test)]
     fn shared_or_built(hulls: Vec<Hull>, accelerate: bool) -> std::sync::Arc<Self> {
-        Self::shared_map_geometry(hulls, accelerate, SolidMaterials::default(), Vec::new())
+        Self::shared_map_geometry(hulls, accelerate, SolidMaterials::default(), Vec::new(), Vec::new())
     }
 
     fn shared_map_geometry(
         hulls: Vec<Hull>, accelerate: bool, materials: SolidMaterials, camera_only: Vec<(i32, Hull)>,
+        actor_clips: Vec<Hull>,
     ) -> std::sync::Arc<Self> {
         let share = share_switch();
         if share {
@@ -1449,7 +1602,8 @@ impl StaticGeometry {
                     .find(|g| g.sah.is_some() == accelerated && g.materials == materials
                         && same_bits(&g.hulls, &hulls) && g.camera_only.len() == camera_only.len()
                         && g.camera_only.iter().zip(&camera_only).all(|((a, h), (b, j))|
-                            a == b && same_bits(std::slice::from_ref(h), std::slice::from_ref(j))))
+                            a == b && same_bits(std::slice::from_ref(h), std::slice::from_ref(j)))
+                        && same_bits(&g.actor_clips, &actor_clips))
             });
             if let Some(found) = found {
                 eprintln!("[lg/collision] geometry_share hit hulls={} sah={accelerated}", hulls.len());
@@ -1469,7 +1623,7 @@ impl StaticGeometry {
             })
         };
         let built = std::sync::Arc::new(Self::with_materials(
-            hulls, tree, accelerate, materials, camera_only,
+            hulls, tree, accelerate, materials, camera_only, actor_clips,
         ));
         if share { LIVE_GEOMETRY.with(|live| live.borrow_mut().push(std::sync::Arc::downgrade(&built))); }
         built
@@ -1478,12 +1632,12 @@ impl StaticGeometry {
         Self::with_acceleration(hulls, tree, true)
     }
     fn with_acceleration(hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool) -> Self {
-        Self::with_materials(hulls, tree, accelerate, SolidMaterials::default(), Vec::new())
+        Self::with_materials(hulls, tree, accelerate, SolidMaterials::default(), Vec::new(), Vec::new())
     }
 
     fn with_materials(
         hulls: Vec<Hull>, tree: Option<Node>, accelerate: bool, materials: SolidMaterials,
-        camera_only: Vec<(i32, Hull)>,
+        camera_only: Vec<(i32, Hull)>, actor_clips: Vec<Hull>,
     ) -> Self {
         let sah = if accelerate && sah_switch() {
             tree.as_ref().map(|tree| sah::Hierarchy::build_with(&hulls, tree, collision_build_fast()))
@@ -1494,7 +1648,10 @@ impl StaticGeometry {
         let flight_grid=crate::render::vita_renderer::config().sim_flight_memo.then(||flight_grid::FlightGrid::build(&hulls)).flatten();
         #[cfg(not(feature="vita_renderer"))]
         let flight_grid=None;
-        let out=Self {hulls,tree,sah,flight_grid,materials,camera_only};
+        let actor_skip = Self::actor_skip(&materials, hulls.len());
+        let actor_tree = (!actor_clips.is_empty())
+            .then(|| Node::build(&actor_clips, &mut (0..actor_clips.len()).collect::<Vec<_>>()));
+        let out=Self {hulls,tree,sah,flight_grid,materials,camera_only,actor_skip,actor_clips,actor_tree};
         if crate::allocation_census::enabled(){
             use std::sync::atomic::Ordering::Relaxed;
             for (counter,n) in R13_GEOMETRY_BYTES.iter().zip(out.census_capacities()){counter.fetch_add(n,Relaxed);}
@@ -1502,36 +1659,87 @@ impl StaticGeometry {
         }
         out
     }
+    /// Bits over `hulls` for the hulls whose contents miss the actor mask.
+    fn actor_skip(materials: &SolidMaterials, hulls: usize) -> Vec<u64> {
+        let mut skip = Vec::new();
+        for i in 0..hulls {
+            if materials.contents(i) & ACTOR_MASK == 0 {
+                if skip.is_empty() { skip = vec![0; hulls.div_ceil(64)]; }
+                skip[i / 64] |= 1 << (i % 64);
+            }
+        }
+        skip
+    }
+    /// The `hulls` filter for this mask: empty keeps every hull.
+    fn skip_for(&self, mask: QueryMask) -> &[u64] {
+        match mask { QueryMask::Player => &[], QueryMask::Actor | QueryMask::Shot => &self.actor_skip }
+    }
+    /// Clip the monster-only clips into `result` for an actor query.
+    fn clip_actor_clips(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask, result: &mut Trace) {
+        if mask != QueryMask::Actor { return; }
+        if let Some(tree) = &self.actor_tree {
+            tree.visit(query, &mut |i| {
+                let hull = &self.actor_clips[i];
+                if query.overlaps(hull.bounds) { clip_hull(hull, start, end, half, result); }
+            });
+        }
+    }
+    fn actor_clips_blocked(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask) -> bool {
+        let mut result = Trace::default();
+        self.clip_actor_clips(start, end, half, query, mask, &mut result);
+        result.start_solid || result.fraction < 1.
+    }
     fn trace(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> (Trace,u32,u32) {
+        self.trace_mask(start, end, half, query, QueryMask::Player)
+    }
+    fn trace_mask(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask) -> (Trace,u32,u32) {
         let mut counts = sah::Counts::default();
         let timer = crate::phase_census::static_traversal();
-        let result = self.trace_inner(start,end,half,query,&mut counts);
+        let mut result = self.trace_inner_mask(start,end,half,query,&mut counts,mask);
+        self.clip_actor_clips(start, end, half, query, mask, &mut result);
         timer.finish(counts.nodes,counts.tested,counts.clipped,counts.planes,counts.certificates,counts.fallbacks);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-        sah_probe::record(self,start,end,half,result,counts);
+        if mask == QueryMask::Player { sah_probe::record(self,start,end,half,result,counts); }
         (result,counts.tested as u32,counts.clipped as u32)
     }
     /// `trace` reduced to start-in-solid or fraction below 1, stopping at the first hull that changes it.
     fn blocked(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> bool {
-        let mut counts = sah::Counts::default();
-        if let Some(sah) = &self.sah {
-            if let Some(blocked) = sah.blocked(self,start,end,half,query,&mut counts) { return blocked; }
-        }
-        let t = self.legacy_trace(start,end,half,query,&mut counts);
-        t.start_solid || t.fraction < 1.
+        self.blocked_mask(start, end, half, query, QueryMask::Player)
     }
+    fn blocked_mask(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask) -> bool {
+        let mut counts = sah::Counts::default();
+        let skip = self.skip_for(mask);
+        let blocked = self.sah.as_ref()
+            .and_then(|sah| sah.blocked_skip(self,start,end,half,query,&mut counts,skip))
+            .unwrap_or_else(|| {
+                let t = self.legacy_trace_mask(start,end,half,query,&mut counts,mask);
+                t.start_solid || t.fraction < 1.
+            });
+        blocked || self.actor_clips_blocked(start, end, half, query, mask)
+    }
+    #[cfg(test)]
     fn trace_inner(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, counts: &mut sah::Counts) -> Trace {
+        self.trace_inner_mask(start, end, half, query, counts, QueryMask::Player)
+    }
+    /// The `hulls` part of a query under `mask`; the monster-only clips are added by the caller.
+    fn trace_inner_mask(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, counts: &mut sah::Counts, mask: QueryMask) -> Trace {
         if let Some(sah) = &self.sah {
-            if let Some(result) = sah.trace(self,start,end,half,query,counts) {return result;}
+            if let Some(result) = sah.trace_skip(self,start,end,half,query,counts,self.skip_for(mask)) {return result;}
             counts.fallbacks += 1;
         }
-        self.legacy_trace(start,end,half,query,counts)
+        self.legacy_trace_mask(start,end,half,query,counts,mask)
     }
+    #[cfg(test)]
     fn legacy_trace(&self,start:Vec3,end:Vec3,half:Vec3,query:&SweepBounds,counts:&mut sah::Counts)->Trace {
+        self.legacy_trace_mask(start,end,half,query,counts,QueryMask::Player)
+    }
+    fn legacy_trace_mask(&self,start:Vec3,end:Vec3,half:Vec3,query:&SweepBounds,counts:&mut sah::Counts,mask:QueryMask)->Trace {
         let mut result=Trace::default();
+        let skip=self.skip_for(mask);
         if let Some(tree)=&self.tree {
             tree.visit_counted(query,counts,&mut |i,counts| {
                 counts.tested+=1;
+                if sah::skipped(skip, i as u32) { return; }
                 let hull=&self.hulls[i];
                 if query.overlaps(hull.bounds) {counts.clipped+=1;clip_hull_counted(hull,start,end,half,&mut result,counts);}
             });
@@ -1619,10 +1827,10 @@ impl World {
         SweepMemoScope(Some(self))
     }
     fn sweep_memoized(
-        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
         #[cfg_attr(not(all(feature="sim_maps_probe",not(target_os="vita"))), allow(unused_mut))]
-        let mut key = Self::query_key(start, end, half);
+        let mut key = Self::query_key(start, end, half, mask);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if crate::sim_maps::probe::negative_control() == Some("sweep-memo-start-only") { key[3..].fill(0); }
         let slot = sweep_memo_slot(&key);
@@ -1638,9 +1846,9 @@ impl World {
                     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                     if std::env::var_os("LOOKING_GLASS_SWEEP_MEMO_VERIFY").is_some() {
                         drop(memo);
-                        let fresh = self.sweep_except(start, end, half, None);
+                        let fresh = self.sweep_except_with_navigation(start, end, half, None, None, mask);
                         let bits = |t: Trace| (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid);
-                        assert_eq!(bits(entry.trace), bits(fresh), "a memo hit differs from a fresh sweep: {start} {end} {half}");
+                        assert_eq!(bits(entry.trace), bits(fresh), "a memo hit differs from a fresh sweep: {start} {end} {half} {mask:?}");
                         crate::sim_maps::count("sweep_memo_verified", 1);
                     }
                     return entry.trace;
@@ -1648,12 +1856,12 @@ impl World {
             }
         }
         crate::sim_maps::count("sweep_memo_misses", 1);
-        let trace = self.sweep_except_with_navigation(start, end, half, None, nav);
+        let trace = self.sweep_except_with_navigation(start, end, half, None, nav, mask);
         let mut memo = self.sweep_memo.borrow_mut();
         #[cfg(test)]
         { memo.misses += 1; }
         if memo.slots.is_empty() {
-            memo.slots.resize(SWEEP_MEMO_SLOTS, SweepMemoEntry { generation: 0, key: [0; 9], trace: Trace::default() });
+            memo.slots.resize(SWEEP_MEMO_SLOTS, SweepMemoEntry { generation: 0, key: [0; 10], trace: Trace::default() });
         }
         let generation = memo.generation;
         memo.slots[slot] = SweepMemoEntry { generation, key, trace };
@@ -1692,14 +1900,14 @@ impl World {
     pub fn sight_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         let trace = self.sight_sweep_memo(start, end, half);
         #[cfg(test)]
-        sight_log::record(Self::query_key(start, end, half), trace, || self.sweep(start, end, half));
+        sight_log::record(Self::query_key(start, end, half, self.shot_mask()), trace, || self.shot_sweep(start, end, half));
         trace
     }
     fn sight_sweep_memo(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         if !self.sight_memo.borrow().active {
-            return self.sweep(start, end, half);
+            return self.shot_sweep(start, end, half);
         }
-        let key = Self::query_key(start, end, half);
+        let key = Self::query_key(start, end, half, self.shot_mask());
         {
             #[cfg_attr(not(test), allow(unused_mut))]
             let mut memo = self.sight_memo.borrow_mut();
@@ -1713,7 +1921,7 @@ impl World {
             }
         }
         crate::sim_maps::count("sight_reuse_misses", 1);
-        let trace = self.sweep(start, end, half);
+        let trace = self.shot_sweep(start, end, half);
         let mut memo = self.sight_memo.borrow_mut();
         #[cfg(test)]
         { memo.misses += 1; }
@@ -1775,16 +1983,16 @@ impl World {
     pub(crate) fn npc_sight(&self, start: Vec3, end: Vec3) -> Trace {
         let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Sight);
         if !crate::sim_maps::npc_sight_cache() {
-            return self.sweep(start, end, Vec3::splat(0.5));
+            return self.shot_sweep(start, end, Vec3::splat(0.5));
         }
-        let key = Self::query_key(start, end, Vec3::splat(0.5));
+        let key = Self::query_key(start, end, Vec3::splat(0.5), self.shot_mask());
         if let Some(trace) = self.npc_sight_cache.borrow().get(&key).copied() {
             crate::phase_census::query_key(self,start,end,Vec3::splat(0.5),1,None);
             crate::sim_maps::count("npc_sight_cache_hits", 1);
             return trace;
         }
         crate::sim_maps::count("npc_sight_cache_misses", 1);
-        let trace = self.sweep(start, end, Vec3::splat(0.5));
+        let trace = self.shot_sweep(start, end, Vec3::splat(0.5));
         let mut cache = self.npc_sight_cache.borrow_mut();
         if cache.len() < 256 { cache.insert(key, trace); }
         trace
@@ -1815,17 +2023,20 @@ impl World {
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
+            query_mask: std::cell::Cell::new(QueryMask::Player),
             sight_memo: std::cell::RefCell::default(),
             sweep_memo: std::cell::RefCell::default(),
             dynamic: Vec::new(),
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: Default::default(),
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -1839,6 +2050,8 @@ impl World {
             brush_count,
             patch_count: 0,
             static_geometry,
+            npc_ground: NpcGround::Legacy,
+            actor_masks: true,
             static_source: None,
             min,
             max,
@@ -1878,6 +2091,57 @@ impl World {
             |result| self.sweep_dynamic(result, start, end, Vec3::ZERO))
     }
 
+    /// Inside `run`, every query that does not name a mask uses the actor mask, as a world
+    /// built for actors would. The NPC cast update runs inside it on every map, so an actor's
+    /// gravity, footing, walk, sight and shots agree on one set of clips. Nested scopes keep
+    /// the outer mask; the previous mask comes back on exit.
+    pub(crate) fn with_actor_queries<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a World, QueryMask);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.query_mask.set(self.1); }
+        }
+        let _restore = Restore(self, self.query_mask.replace(QueryMask::Actor));
+        run()
+    }
+    /// The actor scope of the NPC cast and the level-owned enemies: `with_actor_queries`
+    /// when EC-03 is on, the caller's mask otherwise. The grounds2 guards take
+    /// `with_actor_queries` directly, as they did before EC-03.
+    pub(crate) fn with_cast_queries<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _scope = self.cast_queries();
+        run()
+    }
+    /// `with_cast_queries` as a guard, for an owner loop with early returns. The previous
+    /// mask comes back when it drops.
+    pub(crate) fn cast_queries(&self) -> CastQueries<'_> {
+        CastQueries(self.actor_masks.then(|| (self, self.query_mask.replace(QueryMask::Actor))))
+    }
+    /// The mask of an actor's sight and shots: `Shot` inside the actor scope when EC-03 is
+    /// on, the scope's mask otherwise (the grounds2 guards keep the actor mask with it off).
+    fn shot_mask(&self) -> QueryMask {
+        match self.query_mask.get() {
+            QueryMask::Actor if self.actor_masks => QueryMask::Shot,
+            mask => mask,
+        }
+    }
+    /// The mask the ground walk names: the actor mask with EC-03 on, the scope's mask off.
+    fn walk_mask(&self) -> QueryMask {
+        if self.actor_masks { QueryMask::Actor } else { self.query_mask.get() }
+    }
+    #[cfg(test)]
+    pub(crate) fn actor_query_masks(&self) -> bool { self.actor_masks }
+    #[cfg(test)]
+    pub(crate) fn set_actor_query_masks(&mut self, on: bool) { self.actor_masks = on; }
+    /// `sweep` for an actor's sight line or projectile: the player-only and monster-only
+    /// clips both let it through inside the actor scope. Identical to `sweep` outside it.
+    pub(crate) fn shot_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.sweep_mask_with_navigation(start, end, half, None, self.shot_mask())
+    }
+    /// `sweep_except` for an actor's damage line, under the same mask as `shot_sweep`.
+    pub(crate) fn shot_sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
+        self.sweep_except_with_navigation(start, end, half, ignore, None, self.shot_mask())
+    }
+    #[cfg(test)]
+    pub(crate) fn query_mask(&self) -> QueryMask { self.query_mask.get() }
     /// Scope exact static/settled query reuse to one immutable NPC update. Dynamic
     /// colliders are still swept on every request. Entries never survive a publication; scratch capacity is reused.
     pub fn with_npc_queries<T>(&self, run: impl FnOnce() -> T) -> T {
@@ -1900,11 +2164,12 @@ impl World {
         let _reset = Reset(self);
         run()
     }
-    fn query_key(start: Vec3, end: Vec3, half: Vec3) -> [u32; 9] {
-        let mut key = [0; 9];
+    fn query_key(start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> QueryKey {
+        let mut key = [0; 10];
         key[..3].copy_from_slice(&start.to_array().map(f32::to_bits));
         key[3..6].copy_from_slice(&end.to_array().map(f32::to_bits));
-        key[6..].copy_from_slice(&half.to_array().map(f32::to_bits));
+        key[6..9].copy_from_slice(&half.to_array().map(f32::to_bits));
+        key[9] = mask.contents() as u32;
         key
     }
     pub fn from_bsp(map: &Bsp) -> Result<Self> {
@@ -1925,7 +2190,7 @@ impl World {
             {
                 crate::phase_census::solid_publication();
                 let _memory = crate::allocation_census::Scope::new(3);
-                let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                let world = Self::with_static(map, PLAYER_MASK, true, false, RetryCollision {
                     geometry: player.static_geometry.clone(),
                     liquids: player.liquids.clone(),
                     brush_count: player.brush_count,
@@ -1935,7 +2200,7 @@ impl World {
                 return Ok(world);
             }
         }
-        Self::from_bsp(map)
+        Self::from_bsp_surfaces(map, PLAYER_MASK, true, false)
     }
 
     /// Taking the static liquids invalidates the outgoing world. The caller must
@@ -1955,18 +2220,22 @@ impl World {
     pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
         let Some(collision) = collision else { return Self::from_bsp(map); };
         crate::phase_census::solid_publication();
-        Self::with_static(map, PLAYER_MASK, true, collision)
+        Self::with_static(map, PLAYER_MASK, true, true, collision)
     }
 
-    /// Scripted actors use solid and monster-clip, not Alice's player-only clips.
+    /// Scripted actors use solid and monster-clip, not Alice's player-only clips: the same
+    /// `ACTOR_MASK` an actor query on the map world uses.
     pub fn actor_world(map: &Bsp) -> Result<Self> {
-        Self::from_bsp_mask(map, 1 | 0x20000, true)
+        Self::from_bsp_mask(map, ACTOR_MASK, true)
     }
-    /// Static hulls under `mask`, liquids, the brush count and landing materials.
+    /// Static hulls under `mask`, liquids, the brush count, landing materials, camera-only
+    /// hulls and, for the player mask, the monster-only clips that actor queries add.
     fn map_hulls(map: &Bsp, mask: i32) -> Result<MapHulls> {
         let mut hulls = Vec::new();
         let mut liquids = Vec::new();
         let mut camera_only = Vec::new();
+        let mut actor_clips = Vec::new();
+        let player = mask == PLAYER_MASK;
         let mut materials = SolidMaterials {
             flags: map.shaders.iter().map(|shader| shader.flags).collect(),
             ..Default::default()
@@ -1975,7 +2244,7 @@ impl World {
             let brush = &map.brushes[index];
             let shader = &map.shaders[brush.shader];
             let contents = shader.contents;
-            if contents & (mask | LIQUID_MASK | if mask == PLAYER_MASK { CAMERA_CLIP } else { 0 }) == 0 {
+            if contents & (mask | LIQUID_MASK | if player { CAMERA_CLIP | ACTOR_MASK } else { 0 }) == 0 {
                 continue;
             }
             let planes = map.side_planes[brush.sides.clone()]
@@ -2017,9 +2286,15 @@ impl World {
                     map.side_shaders.get(side).copied().unwrap_or(brush.shader)
                 }));
                 hulls.push(hull);
-            } else if mask == PLAYER_MASK && contents & CAMERA_CLIP != 0 && contents & 0x08 == 0 {
+            } else {
                 // Lava is always admitted via the shared liquid hulls below.
-                camera_only.push((contents, hull));
+                let camera = player && contents & CAMERA_CLIP != 0 && contents & 0x08 == 0;
+                if player && contents & ACTOR_MASK != 0 {
+                    actor_clips.push(if camera { hull.clone() } else { hull });
+                    if camera { camera_only.push((contents, actor_clips.last().unwrap().clone())); }
+                } else if camera {
+                    camera_only.push((contents, hull));
+                }
             }
         }
         let brush_count = hulls.len();
@@ -2031,17 +2306,19 @@ impl World {
             let surface = &map.surfaces[index];
             let shader = &map.shaders[surface.shader];
             let body = shader.contents & mask != 0;
-            let camera = mask == PLAYER_MASK && shader.contents & CAMERA_DRY_MASK != 0;
-            if surface.kind != 2 || !(body || camera) || shader.flags & 0x4000 != 0 {
+            let camera = player && shader.contents & CAMERA_DRY_MASK != 0;
+            let actor = player && !body && shader.contents & ACTOR_MASK != 0;
+            if surface.kind != 2 || !(body || camera || actor) || shader.flags & 0x4000 != 0 {
                 continue;
             }
-            let mut add_patch = |hull| {
+            let mut add_patch = |hull: Hull| {
                 if body {
                     materials.retain_contents(hulls.len(), shader.contents);
                     materials.patch(hulls.len(), surface.shader);
                     hulls.push(hull);
                 } else {
-                    camera_only.push((shader.contents, hull));
+                    if actor { actor_clips.push(hull.clone()); }
+                    if camera { camera_only.push((shader.contents, hull)); }
                 }
             };
             if fast {
@@ -2075,7 +2352,7 @@ impl World {
                 }
             }
         }
-        Ok((hulls, liquids, brush_count, materials, camera_only))
+        Ok((hulls, liquids, brush_count, materials, camera_only, actor_clips))
     }
     /// Drop this world's hold on its map's static geometry while the map is unloaded.
     /// Until `restore_static` it answers static queries as an empty map. Every other
@@ -2091,23 +2368,28 @@ impl World {
     pub(crate) fn restore_static(&mut self, map: &Bsp) -> Result<()> {
         let Some(source) = self.static_source.filter(|s| s.released) else { return Ok(()); };
         let _r13_memory = crate::allocation_census::Scope::new(3);
-        let (hulls, _, _, materials, camera_only) = Self::map_hulls(map, source.mask)?;
-        self.static_geometry = StaticGeometry::shared_map_geometry(hulls, source.accelerate, materials, camera_only);
+        let (hulls, _, _, materials, camera_only, actor_clips) = Self::map_hulls(map, source.mask)?;
+        self.static_geometry = StaticGeometry::shared_map_geometry(hulls, source.accelerate, materials, camera_only, actor_clips);
         self.static_source = Some(StaticSource { released: false, ..source });
         Ok(())
     }
     #[cfg(test)]
     pub(crate) fn static_released(&self) -> bool { self.static_source.is_some_and(|s| s.released) }
+    /// Brush-model surface flags are built for the player world only: only Alice lands on
+    /// a mover's side flags. Actor and camera worlds never read them.
     fn from_bsp_mask(map: &Bsp, mask: i32, accelerate: bool) -> Result<Self> {
+        Self::from_bsp_surfaces(map, mask, accelerate, mask == PLAYER_MASK)
+    }
+    fn from_bsp_surfaces(map: &Bsp, mask: i32, accelerate: bool, surfaces: bool) -> Result<Self> {
         crate::phase_census::solid_publication();
         let _r13_memory = crate::allocation_census::Scope::new(3);
-        let (hulls, liquids, brush_count, materials, camera_only) = Self::map_hulls(map, mask)?;
+        let (hulls, liquids, brush_count, materials, camera_only, actor_clips) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
-        let geometry = StaticGeometry::shared_map_geometry(hulls, accelerate, materials, camera_only);
-        Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
+        let geometry = StaticGeometry::shared_map_geometry(hulls, accelerate, materials, camera_only, actor_clips);
+        Self::with_static(map, mask, accelerate, surfaces, RetryCollision { geometry, liquids, brush_count, patch_count })
     }
 
-    fn with_static(map: &Bsp, mask: i32, accelerate: bool, data: RetryCollision) -> Result<Self> {
+    fn with_static(map: &Bsp, mask: i32, accelerate: bool, surfaces: bool, data: RetryCollision) -> Result<Self> {
         let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
@@ -2115,17 +2397,20 @@ impl World {
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
+            query_mask: std::cell::Cell::new(QueryMask::Player),
             sight_memo: std::cell::RefCell::default(),
             sweep_memo: std::cell::RefCell::default(),
             dynamic: Vec::new(),
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: if surfaces { ModelSurfaces::load(map) } else { ModelSurfaces::default() },
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -2136,6 +2421,8 @@ impl World {
             liquids,
             dynamic_liquids: Vec::new(),
             static_geometry,
+            npc_ground: NpcGround::configured(),
+            actor_masks: actor_query_masks_configured(),
             static_source: Some(StaticSource { mask, accelerate, released: false }),
             brush_count,
             patch_count,
@@ -2149,12 +2436,13 @@ impl World {
     /// dynamic and weapon geometry can only lower the final sweep fraction.
     /// Return (visible, reused_negative_certificate).
     pub(crate) fn light_visible_cached(&self, eye: Vec3, light: Vec3) -> (bool, bool) {
-        let key = Self::query_key(eye, light, Vec3::ZERO);
+        let mask = self.query_mask.get();
+        let key = Self::query_key(eye, light, Vec3::ZERO, mask);
         let cached = self.light_certificates.borrow().entries.iter().find(|(k, _)| *k == key).map(|(_, b)| *b);
         if cached == Some(true) { return (false, true); }
         if cached.is_none() {
             let query = SweepBounds::new(eye, light, Vec3::ZERO);
-            let trace = self.static_geometry.trace(eye,light,Vec3::ZERO,&query).0;
+            let trace = self.static_geometry.trace_mask(eye,light,Vec3::ZERO,&query,mask).0;
             let blocked = trace.fraction < 0.995;
             crate::sim_maps::count("lights_certificate_builds", 1);
             let mut cache = self.light_certificates.borrow_mut();
@@ -2173,6 +2461,18 @@ impl World {
     pub(crate) fn sweep_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
     ) -> Trace {
+        self.sweep_mask_with_navigation(start, end, half, nav, self.query_mask.get())
+    }
+    /// `sweep_with_navigation` for a walking actor: the static world under `QueryMask::Actor`,
+    /// every mutable class as for the player.
+    pub(crate) fn actor_sweep_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        self.sweep_mask_with_navigation(start, end, half, nav, self.walk_mask())
+    }
+    fn sweep_mask_with_navigation(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
+    ) -> Trace {
         #[cfg(test)]
         TEST_SWEEPS.set(TEST_SWEEPS.get() + 1);
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
@@ -2180,8 +2480,8 @@ impl World {
         {
             add_counter(Counter::SweepCalls, 1);
         }
-        if self.sweep_memo.borrow().active { return self.sweep_memoized(start, end, half, nav); }
-        self.sweep_except_with_navigation(start, end, half, None, nav)
+        if self.sweep_memo.borrow().active { return self.sweep_memoized(start, end, half, nav, mask); }
+        self.sweep_except_with_navigation(start, end, half, None, nav, mask)
     }
     /// True exactly when `sweep(start, end, half)` would start in solid or stop short (fraction below 1).
     /// With `sim_sweep_blocked` it stops at the first hull that blocks, where `sweep` keeps clipping to
@@ -2192,41 +2492,42 @@ impl World {
     /// fraction is never NaN (`clip_hull` stores only finite values), so `fraction < 1` and
     /// `!(fraction >= 1)` are the same test.
     pub(crate) fn sweep_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
-        self.sweep_blocked_with(start, end, half, false, None)
+        self.sweep_blocked_with(start, end, half, false, None, self.query_mask.get())
     }
-    pub(crate) fn sweep_blocked_with_navigation(
+    /// `sweep_blocked` for a walking actor (`QueryMask::Actor`), through its window cache.
+    pub(crate) fn actor_sweep_blocked_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
     ) -> bool {
-        self.sweep_blocked_with(start, end, half, false, nav)
+        self.sweep_blocked_with(start, end, half, false, nav, self.walk_mask())
     }
     /// The same predicate for a call site that reads only this boolean, selectable on
     /// its own switch. Used by the Snark sight arm, so that arm does not widen any
     /// other caller's path.
     pub(crate) fn sight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
-        self.sweep_blocked_with(start, end, half, true, None)
+        self.sweep_blocked_with(start, end, half, true, None, self.shot_mask())
     }
     fn sweep_blocked_with(
         &self, start: Vec3, end: Vec3, half: Vec3, force: bool,
-        nav: Option<&mut NavSweepCache>,
+        nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> bool {
         let full = |t: Trace| t.start_solid || t.fraction < 1.;
         if !force && !crate::sim_maps::sweep_blocked() && !crate::sim_maps::sweep_any() {
-            return full(self.sweep_with_navigation(start, end, half, nav));
+            return full(self.sweep_mask_with_navigation(start, end, half, nav, mask));
         }
         #[cfg(test)]
         TEST_SWEEPS.set(TEST_SWEEPS.get() + 1);
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,None);
         if self.sweep_memo.borrow().active {
-            let key = Self::query_key(start, end, half);
+            let key = Self::query_key(start, end, half, mask);
             let memo = self.sweep_memo.borrow();
             if let Some(entry) = memo.slots.get(sweep_memo_slot(&key)) {
                 if entry.generation == memo.generation && entry.key == key { return full(entry.trace); }
             }
         }
-        let blocked = self.blocked_geometry(start, end, half);
+        let blocked = self.blocked_geometry(start, end, half, mask);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if std::env::var_os("LOOKING_GLASS_SWEEP_BLOCKED_VERIFY").is_some() {
-            assert_eq!(blocked, full(self.sweep_except(start, end, half, None)), "sweep_blocked differs: {start} {end} {half}");
+            assert_eq!(blocked, full(self.sweep_except_with_navigation(start, end, half, None, None, mask)), "sweep_blocked differs: {start} {end} {half} {mask:?}");
             crate::sim_maps::count("sweep_blocked_verified", 1);
         }
         blocked
@@ -2250,7 +2551,15 @@ impl World {
         probe.count[index] = probe.count[index].wrapping_add(add);
         self.flight_probe.set(probe);
     }
+    #[cfg(test)]
+    pub(crate) fn flight_grid_proofs() -> u32 { FLIGHT_GRID_PROOFS.with(std::cell::Cell::get) }
     pub(crate) fn flight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        // The flight grid and the witness hint are built over the player's hulls. An actor
+        // query sees a subset of those (player-only clips skipped) plus the monster-only
+        // clips, so a grid proof still clears the shared hulls and only the monster clips are
+        // left to test. A miss re-tests the actor witness, which is rejected when the actor
+        // filter skips its hull, then traverses with that filter, then adds the monster clips.
+        let mask = self.query_mask.get();
         // Host-only class split: each lap reads one clock; the shipped path has no timer.
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let split = flight_split_on();
@@ -2265,8 +2574,22 @@ impl World {
         }; }
         let q=SweepBounds::new(start,end,half);
         let free=self.static_geometry.flight_grid.as_ref().is_some_and(|grid|grid.proves_clear(start,end,half));
+        #[cfg(test)]
+        if free { FLIGHT_GRID_PROOFS.with(|n| n.set(n.get() + 1)); }
         lap!(0);
-        let (blocked,hit)=if free {(false,false)} else {
+        let (blocked,hit)=if mask != QueryMask::Player {
+            let g = &self.static_geometry;
+            if free {
+                (g.actor_clips_blocked(start, end, half, &q, mask), false)
+            } else {
+                let skip = g.skip_for(mask);
+                let (blocked, hit) = g.sah.as_ref().and_then(|sah|
+                    sah.blocked_hinted_skip(g,start,end,half,&q,&mut self.actor_flight_hint.borrow_mut(),skip))
+                    .map(|(blocked, hit)| (blocked || g.actor_clips_blocked(start, end, half, &q, mask), hit))
+                    .unwrap_or_else(|| (g.blocked_mask(start, end, half, &q, mask), false));
+                (blocked, hit)
+            }
+        } else if free {(false,false)} else {
             self.static_geometry.sah.as_ref().and_then(|sah|
                 sah.blocked_hinted(&self.static_geometry,start,end,half,&q,&mut self.flight_hint.borrow_mut()))
                 .unwrap_or_else(||(self.static_geometry.blocked(start,end,half,&q),false))
@@ -2325,11 +2648,11 @@ impl World {
         answer
     }
     /// Full boolean sweep: immutable static geometry, then every mutable geometry class.
-    fn blocked_geometry(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
+    fn blocked_geometry(&self, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> bool {
         self.npc_profile.sweep();
         crate::sim_maps::count("world_sweeps_blocked", 1);
         let query = SweepBounds::new(start, end, half);
-        if self.static_geometry.blocked(start, end, half, &query) { return true; }
+        if self.static_geometry.blocked_mask(start, end, half, &query, mask) { return true; }
         self.blocked_mutable(start, end, half, &query)
     }
     fn blocked_mutable(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> bool {
@@ -2353,18 +2676,18 @@ impl World {
     /// Damage traces may contact a destructible obstacle itself, but must still
     /// respect every other obstacle. Movement never supplies an exception.
     pub fn sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
-        self.sweep_except_with_navigation(start, end, half, ignore, None)
+        self.sweep_except_with_navigation(start, end, half, ignore, None, self.query_mask.get())
     }
     fn sweep_except_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
-        nav: Option<&mut NavSweepCache>,
+        nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,ignore);
         #[cfg(target_os = "vita")]
         {
             add_counter(Counter::SweepExceptCalls, 1);
         }
-        let mut result = self.sweep_geometry_with_navigation(start, end, half, nav);
+        let mut result = self.sweep_geometry_with_navigation(start, end, half, nav, mask);
         for (id, collider) in &self.weapon_obstacles {
             if Some(*id) == ignore {
                 continue;
@@ -2450,10 +2773,10 @@ impl World {
             .collect();
     }
     pub fn sweep_geometry(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
-        self.sweep_geometry_with_navigation(start, end, half, None)
+        self.sweep_geometry_with_navigation(start, end, half, None, self.query_mask.get())
     }
     fn sweep_geometry_with_navigation(
-        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
         #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
         crate::viewer::sim_audit::sample_stack("sweep_geometry");
@@ -2462,15 +2785,20 @@ impl World {
         crate::sim_maps::count("world_sweeps", 1);
         #[cfg(test)]
         if self.legacy_dynamic_sweeps {
-            return self.sweep_geometry_legacy(start, end, half);
+            return self.sweep_geometry_legacy(start, end, half, mask);
         }
         #[cfg(target_os = "vita")]
         {
             add_counter(Counter::SweepGeometryCalls, 1);
         }
-        self.sweep_dynamic(self.ledge_trace_with_navigation(start, end, half, nav), start, end, half)
+        self.sweep_dynamic_mask(self.ledge_trace_with_navigation(start, end, half, nav, mask), start, end, half, mask)
     }
     fn sweep_dynamic(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.sweep_dynamic_mask(result, start, end, half, QueryMask::Player)
+    }
+    /// `mask` only selects the static reference of the host equality check.
+    #[cfg_attr(not(all(feature="sim_maps_probe",not(target_os="vita"))), allow(unused_variables))]
+    fn sweep_dynamic_mask(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> Trace {
         let dynamic = DynamicSweep {
             colliders: &self.dynamic,
             bounds: self.dynamic_bounds,
@@ -2482,7 +2810,7 @@ impl World {
             && std::env::var_os("LOOKING_GLASS_HEDGE3_VERIFY").is_some()
             && self.dynamic_bounds.is_some_and(|b| b.overlaps(SweepBounds::new(start, end, half).bounds))
         {
-            let mut reference = self.ledge_trace(start, end, half);
+            let mut reference = self.ledge_trace_with_navigation(start, end, half, None, mask);
             for collider in &self.dynamic {
                 let t = collider.trace(start, end, half);
                 reference.start_solid |= t.start_solid;
@@ -2496,9 +2824,9 @@ impl World {
         result
     }
     #[cfg(test)]
-    pub(crate) fn sweep_geometry_legacy(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+    pub(crate) fn sweep_geometry_legacy(&self, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> Trace {
         // Independent 8de8940 dynamic loop, without the new broad phase/cache.
-        let mut result = self.ledge_trace(start, end, half);
+        let mut result = self.ledge_trace_with_navigation(start, end, half, None, mask);
         for collider in &self.dynamic {
             let t = collider.trace(start, end, half);
             result.start_solid |= t.start_solid;
@@ -2512,12 +2840,12 @@ impl World {
     }
     /// Static support probes for hanging; moving/rotating entities are excluded.
     pub fn ledge_trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
-        self.ledge_trace_with_navigation(start, end, half, None)
+        self.ledge_trace_with_navigation(start, end, half, None, self.query_mask.get())
     }
     fn ledge_trace_with_navigation(
-        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
-        let key = Self::query_key(start, end, half);
+        let key = Self::query_key(start, end, half, mask);
         if let Some(hit) = self.query_cache.borrow().get(&key).copied() {
             crate::sim_maps::count("static_query_hits", 1);
             return hit;
@@ -2531,8 +2859,8 @@ impl World {
         let mut support_hulls = 0u32;
         let query = SweepBounds::new(start, end, half);
         let (mut result,tested,_clipped) = nav
-            .and_then(|cache| cache.trace(&self.static_geometry, start, end, half, &query))
-            .unwrap_or_else(|| self.static_geometry.trace(start, end, half, &query));
+            .and_then(|cache| cache.trace(&self.static_geometry, start, end, half, &query, mask))
+            .unwrap_or_else(|| self.static_geometry.trace_mask(start, end, half, &query, mask));
         for c in &self.settled_supports {
             // Match dynamic collision's conservative broad phase, including SKIN.
             // Test the placement before asking a lazy template for its hulls.
@@ -2664,6 +2992,26 @@ impl World {
                 }
             })
     }
+    /// The ground rule NPC walkers use here.
+    pub(crate) fn npc_ground(&self) -> NpcGround {
+        self.npc_ground
+    }
+    #[cfg(test)]
+    pub(crate) fn set_npc_ground(&mut self, ground: NpcGround) {
+        self.npc_ground = ground;
+    }
+    /// Cut fixture hull `index` with the plane through `through` facing `normal`: a box
+    /// whose top is that plane where it lies below the box top.
+    #[cfg(test)]
+    pub(crate) fn tilt_fixture_hull(&mut self, index: usize, normal: Vec3, through: Vec3) {
+        let normal = normal.normalize();
+        let geometry = std::sync::Arc::get_mut(&mut self.static_geometry).expect("an unshared fixture");
+        geometry.hulls[index].planes.push(Plane { normal, distance: normal.dot(through) });
+    }
+    #[cfg(test)]
+    pub(crate) fn static_geometry_has_sah(&self) -> bool {
+        self.static_geometry.sah.is_some()
+    }
     pub fn liquid_count(&self) -> usize {
         self.liquids.len()
     }
@@ -2713,13 +3061,52 @@ impl World {
     }
 
     pub(crate) fn landing_surface_flags(&self, from: Vec3, to: Vec3, contact: Trace) -> i32 {
-        if !self.static_geometry.materials.footing_flags {
-            return 0;
+        let (start, end) = (from + PLAYER_CENTER, to + PLAYER_CENTER);
+        if self.static_geometry.materials.footing_flags {
+            if let Some(material) = self.static_surface(start, end, PLAYER_HALF, contact) {
+                return material.flags;
+            }
         }
-        self.static_surface(from + PLAYER_CENTER, to + PLAYER_CENTER, PLAYER_HALF, contact)
-            .map_or(0, |material| material.flags)
+        if self.model_surfaces.footing {
+            return self.mover_surface_flags(start, end, PLAYER_HALF, contact).unwrap_or(0);
+        }
+        0
     }
 
+    /// The winning side's flags when a settled or dynamic inline model supplies `contact`.
+    /// The winner is found in the order `sweep` merges them: settled supports, then dynamic
+    /// colliders, each in list order, the first to reach the contact fraction keeping it.
+    /// A winner that is not a model with a footing side has no flags.
+    fn mover_surface_flags(&self, start: Vec3, end: Vec3, half: Vec3, contact: Trace) -> Option<i32> {
+        if contact.start_solid || contact.fraction >= 1. {
+            return None;
+        }
+        let query = SweepBounds::new(start, end, half);
+        let near = |c: &&Collider| c.bounds.is_some_and(|b| query.overlaps(b));
+        let mut candidates = self.settled_supports.iter().chain(&self.dynamic).filter(near);
+        if !candidates.clone().any(|c| c.model.is_some_and(|tag| self.model_surfaces.has(tag))) {
+            return None;
+        }
+        candidates.find_map(|collider| {
+            let mut trace = Trace::default();
+            let mut winner = None;
+            let mut counts = sah::Counts::default();
+            for (i, hull) in collider.hulls().iter().enumerate() {
+                if !query.overlaps(hull.bounds) {
+                    continue;
+                }
+                if let Some(plane) = clip_hull_impl::<false>(hull, start, end, half, &mut trace, &mut counts) {
+                    winner = Some((i, plane));
+                }
+            }
+            if trace.fraction.to_bits() != contact.fraction.to_bits() || trace.normal != contact.normal {
+                return None;
+            }
+            let found = collider.model.zip(winner)
+                .and_then(|(tag, (hull, plane))| self.model_surfaces.lookup(tag, hull, plane));
+            Some(found.unwrap_or(0))
+        })
+    }
     /// The winning world brush side or patch. A mutable collider, including a
     /// model on top of a world floor, must not inherit that floor's material.
     /// Opt in after a hit so sight and sweep caches stay unchanged.
@@ -2877,17 +3264,20 @@ impl World {
             npc_sight_cache: std::cell::RefCell::default(),
             query_cache: std::cell::RefCell::default(),
             query_cache_active: std::cell::Cell::new(false),
+            query_mask: std::cell::Cell::new(QueryMask::Player),
             sight_memo: std::cell::RefCell::default(),
             sweep_memo: std::cell::RefCell::default(),
             dynamic: Vec::new(),
             dynamic_bounds: None,
             dynamic_buckets: std::sync::Arc::default(),
             flight_hint: std::cell::RefCell::new(None),
+            actor_flight_hint: std::cell::RefCell::new(None),
             flight_counts: std::cell::Cell::new([0;4]),
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
+            model_surfaces: Default::default(),
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -2901,6 +3291,8 @@ impl World {
             brush_count: hulls.len(),
             patch_count: 0,
             static_geometry: std::sync::Arc::new(StaticGeometry::new(hulls, tree)),
+            npc_ground: NpcGround::Legacy,
+            actor_masks: true,
             static_source: None,
             min: Vec3::splat(-10000.),
             max: Vec3::splat(10000.),
@@ -2929,6 +3321,16 @@ impl World {
     #[cfg(test)]
     pub fn ramp_fixture() -> Self {
         Self::slope_fixture(0.5)
+    }
+    /// A solid block whose top is the plane `normal · p = 0` through the origin.
+    #[cfg(test)]
+    pub fn plane_fixture(normal: Vec3) -> Self {
+        let mut world = Self::fixture(&[(vec3(-3000., -3000., -3000.), vec3(3000., 3000., 3000.))]);
+        std::sync::Arc::get_mut(&mut world.static_geometry).unwrap().hulls[0].planes.push(Plane {
+            normal: normal.normalize(),
+            distance: 0.,
+        });
+        world
     }
     #[cfg(test)]
     pub fn slope_fixture(rise_per_unit: f32) -> Self {
@@ -3118,7 +3520,108 @@ fn triangle_hull_fast(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
 }
 
 #[cfg(test)]
+impl World {
+    /// Feet at rest on the upward faces of `collider`, published in this world, with the
+    /// landing flags the retail walker reads there (a `probe`-deep body trace down, as in
+    /// `Player::tick`). Only spots where the collider itself supplies the contact, and the
+    /// static world is not as close, are returned.
+    pub(crate) fn test_mover_footings(&self, collider: &Collider, probe: f32) -> Vec<(Vec3, i32)> {
+        let mut out = Vec::new();
+        for hull in collider.hulls() {
+            let (min, max) = (hull.bounds.min, hull.bounds.max);
+            for (u, v) in [(0.5, 0.5), (0.3, 0.3), (0.7, 0.3), (0.3, 0.7), (0.7, 0.7)] {
+                let x = min.x + (max.x - min.x) * u;
+                let y = min.y + (max.y - min.y) * v;
+                let (from, to) = (vec3(x, y, max.z + 4.), vec3(x, y, max.z - 24.));
+                let fall = self.body_trace(from, to);
+                if fall.start_solid || fall.fraction >= 1. || fall.normal.z < 0.7 { continue; }
+                let feet = from.lerp(to, fall.fraction);
+                let end = feet - Vec3::Z * probe;
+                let ground = self.body_trace(feet, end);
+                let (a, b) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
+                let own = collider.trace(a, b, PLAYER_HALF);
+                let world = self.static_geometry.trace(a, b, PLAYER_HALF, &SweepBounds::new(a, b, PLAYER_HALF)).0;
+                if ground.start_solid || ground.fraction >= 1. || own.fraction != ground.fraction
+                    || world.start_solid || world.fraction <= own.fraction
+                {
+                    continue;
+                }
+                out.push((feet, self.landing_surface_flags(feet, end, ground)));
+            }
+        }
+        out
+    }
+    /// SF-01 test oracle: Alice lands at `feet` (a footing from `test_mover_footings`). Among
+    /// `colliders` in list order, the first whose own trace ties the contact wins, as in the
+    /// sweep. Returns that collider's index and the flags of the side it lands on, read straight
+    /// from the BSP: kept brushes in model order, sides in brush order, 0 for a support plane
+    /// added by the transform or a collider without a model.
+    pub(crate) fn test_landing_side(
+        map: &Bsp, colliders: &[(&Collider, Option<usize>)], feet: Vec3, probe: f32,
+    ) -> Option<(usize, i32)> {
+        let (start, end) = (feet + PLAYER_CENTER, feet - Vec3::Z * probe + PLAYER_CENTER);
+        let query = SweepBounds::new(start, end, PLAYER_HALF);
+        let mut contact: Option<Trace> = None;
+        for (collider, _) in colliders {
+            let t = collider.trace(start, end, PLAYER_HALF);
+            if !t.start_solid && t.fraction < 1. && contact.is_none_or(|c| t.fraction < c.fraction) {
+                contact = Some(t);
+            }
+        }
+        let contact = contact?;
+        colliders.iter().enumerate().find_map(|(index, (collider, model))| {
+            let mut trace = Trace::default();
+            let mut winner = None;
+            let mut counts = sah::Counts::default();
+            for (i, hull) in collider.hulls().iter().enumerate() {
+                if !query.overlaps(hull.bounds) { continue; }
+                if let Some(plane) = clip_hull_impl::<false>(hull, start, end, PLAYER_HALF, &mut trace, &mut counts) {
+                    winner = Some((i, plane));
+                }
+            }
+            if trace.fraction.to_bits() != contact.fraction.to_bits() || trace.normal != contact.normal {
+                return None;
+            }
+            let flags = model.zip(winner).map_or(0, |(model, (hull, plane))| {
+                let brushes = map.models[model].brushes.clone()
+                    .filter(|&b| map.shaders[map.brushes[b].shader].contents & PLAYER_MASK != 0);
+                let brush = &map.brushes[brushes.clone().nth(hull).expect("one hull per kept brush")];
+                let sides = brush.sides.clone();
+                let side_flags = |side: usize| map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags;
+                // A model without any footing side keeps no table and lands with no flags.
+                let footing = brushes.flat_map(|b| {
+                    let brush = &map.brushes[b];
+                    brush.sides.clone().map(|side| map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags)
+                }).any(|f| f & FOOTING_FLAGS != 0);
+                if footing && plane < sides.len() { side_flags(sides.start + plane) } else { 0 }
+            });
+            Some((index, flags))
+        })
+    }
+    /// Feet at rest on static floor within `radius` of `around`, with their landing flags.
+    pub(crate) fn test_static_footings(&self, around: Vec3, radius: f32) -> Vec<(Vec3, i32)> {
+        let mut out = Vec::new();
+        for i in -8..=8 {
+            for j in -8..=8 {
+                let x = around.x + radius * i as f32 / 8.;
+                let y = around.y + radius * j as f32 / 8.;
+                let (from, to) = (vec3(x, y, around.z + 256.), vec3(x, y, around.z - 512.));
+                let fall = self.body_trace(from, to);
+                if fall.start_solid || fall.fraction >= 1. || fall.normal.z < 0.7 { continue; }
+                let feet = from.lerp(to, fall.fraction);
+                let end = feet - Vec3::Z * 0.25;
+                let ground = self.body_trace(feet, end);
+                if ground.start_solid || ground.fraction >= 1. { continue; }
+                out.push((feet, self.landing_surface_flags(feet, end, ground)));
+            }
+        }
+        out
+    }
+}
+#[cfg(test)]
 mod dynamic_tests;
+#[cfg(test)]
+mod mask_tests;
 #[cfg(test)]
 mod tests {
     /// `mover_hull_cache` on the real movers: wchess1 lesson spikes (translation only) and the
@@ -3802,15 +4305,15 @@ mod sim_query_tests {
 /// independent uncached sweep of the same query at the same moment.
 #[cfg(test)]
 pub(crate) mod sight_log {
-    use super::Trace;
+    use super::{QueryKey, Trace};
     pub(crate) type Bits = (u32, [u32; 3], bool, bool);
     pub(crate) fn bits(t: Trace) -> Bits {
         (t.fraction.to_bits(), t.normal.to_array().map(f32::to_bits), t.start_solid, t.all_solid)
     }
     #[derive(Clone, Debug, PartialEq)]
-    pub(crate) struct Record { pub key: [u32; 9], pub returned: Bits, pub fresh: Bits }
+    pub(crate) struct Record { pub key: QueryKey, pub returned: Bits, pub fresh: Bits }
     thread_local! { static LOG: std::cell::RefCell<Option<Vec<Record>>> = const { std::cell::RefCell::new(None) }; }
-    pub(super) fn record(key: [u32; 9], returned: Trace, fresh: impl FnOnce() -> Trace) {
+    pub(super) fn record(key: QueryKey, returned: Trace, fresh: impl FnOnce() -> Trace) {
         if LOG.with(|l| l.borrow().is_none()) { return; }
         let record = Record { key, returned: bits(returned), fresh: bits(fresh()) };
         LOG.with(|l| l.borrow_mut().as_mut().unwrap().push(record));

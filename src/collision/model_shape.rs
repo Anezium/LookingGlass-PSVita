@@ -640,6 +640,7 @@ impl Template {
                 hulls,
                 candidates,
             })),
+            model: None,
         }
     }
     pub fn counts(&self) -> (usize, usize) {

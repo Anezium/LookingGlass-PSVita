@@ -364,3 +364,94 @@ fn fall(mut p: Transform, f: f32, drop: f32, x: f32, z: f32) -> Option<Transform
         * Quat::from_rotation_x((x * f).to_radians());
     Some(p)
 }
+
+#[cfg(test)]
+mod slick_tests {
+    use super::*;
+    use crate::collision::{World, SURF_SLICK};
+    use crate::movement::retail_ground_coefficients;
+
+    /// The garden4 descent chain (`*26`-`*38`) is ice on unnamed `script_object` movers.
+    /// Every spot Alice can stand on a chain mover must read the flags of the side she lands
+    /// on, from the first collider in list order that ties the contact, as the sweep keeps it.
+    /// Checked with the movers published as dynamic colliders and as settled supports.
+    #[test]
+    fn descent_chain_movers_read_the_side_they_land_on() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden4.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let objects = objects(&map)?;
+        let chain: Vec<_> = objects.iter().filter(|o| (26..=38).contains(&o.model)).collect();
+        assert_eq!(chain.len(), 13);
+        let order: Vec<_> = objects.iter().map(|o| (&o.collider, Some(o.model))).collect();
+        let ice = retail_ground_coefficients(SURF_SLICK);
+        assert_eq!(ice, (0.25, 2.));
+        let mut static_ice = 0;
+        for settled in [false, true] {
+            let colliders: Vec<_> = objects.iter().map(|o| o.collider.clone()).collect();
+            if settled {
+                world.set_dynamic(Vec::new());
+                world.set_settled_supports(colliders);
+            } else {
+                world.set_settled_supports(Vec::new());
+                world.set_dynamic(colliders);
+            }
+            let (mut spots, mut slick) = (0, 0);
+            for o in &chain {
+                let footings = world.test_mover_footings(&o.collider, 0.25);
+                if NO_STANDING_SPOT.contains(&o.model) {
+                    assert!(footings.is_empty(), "settled={settled} *{} now has a standing spot", o.model);
+                    continue;
+                }
+                assert!(!footings.is_empty(), "settled={settled} *{} has no standing spot", o.model);
+                for (feet, flags) in &footings {
+                    let (winner, expected) = World::test_landing_side(&map, &order, *feet, 0.25)
+                        .expect("a footing has a contact");
+                    assert_eq!(flags & SURF_SLICK, expected & SURF_SLICK,
+                        "settled={settled} *{} at {feet}: won by *{}", o.model, objects[winner].model);
+                    if flags & SURF_SLICK != 0 {
+                        assert_eq!(retail_ground_coefficients(*flags), ice);
+                    }
+                    spots += 1;
+                    slick += usize::from(flags & SURF_SLICK != 0);
+                }
+                let Some((at, _)) = footings.iter().find(|(_, f)| f & SURF_SLICK != 0) else {
+                    panic!("settled={settled} *{} has no slick spot", o.model);
+                };
+                if !settled {
+                    static_ice += world.test_static_footings(*at, 384.).iter()
+                        .filter(|(_, f)| f & SURF_SLICK != 0)
+                        .inspect(|(_, f)| assert_eq!(retail_ground_coefficients(*f), ice))
+                        .count();
+                }
+            }
+            println!("settled={settled}: {spots} spots on the chain, {slick} slick");
+        }
+        assert!(static_ice > 0, "no static ice beside the chain");
+        Ok(())
+    }
+    /// Chain movers with no standing spot of their own: steep or covered by a neighbour.
+    const NO_STANDING_SPOT: [usize; 3] = [26, 30, 31];
+
+    /// A mover with no footing flag keeps the normal grip.
+    #[test]
+    fn non_slick_movers_keep_normal_grip() -> anyhow::Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/garden4.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let objects = objects(&map)?;
+        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let mut grips = 0;
+        for o in objects.iter().filter(|o| !(26..=38).contains(&o.model)) {
+            for (feet, flags) in world.test_mover_footings(&o.collider, 0.25) {
+                assert_eq!(flags & SURF_SLICK, 0, "*{} at {feet}", o.model);
+                assert_eq!(retail_ground_coefficients(flags), (6., 10.));
+                grips += 1;
+            }
+        }
+        assert!(grips > 0, "no standing spot on a non-slick garden4 mover");
+        Ok(())
+    }
+}
