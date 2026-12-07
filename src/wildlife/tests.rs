@@ -86,11 +86,10 @@ fn source_melee_cues_are_consumed_once() {
             let mut g = make(k);
             g.variant = v;
             g.set(Phase::Melee);
-            assert_eq!(
-                run(&mut g, &floor(), vec3(90., 0., 48.), 175).damage,
-                if k.spider() { 10. } else { [10., 20., 10.][v] },
-                "{k:?}/{v}"
-            );
+            let f = run(&mut g, &floor(), vec3(90., 0., 48.), 175);
+            assert_eq!(f.damage, if k.spider() { 10. } else { [10., 20., 10.][v] }, "{k:?}/{v}");
+            assert_eq!(f.player_hits.len(), usize::from(k.spider()));
+            assert!(f.player_hits.iter().all(|hit| hit.kind == DamageKind::Poison));
         }
     }
 }
@@ -99,7 +98,9 @@ fn gas_hits_each_body_only_once_and_restore_keeps_victim_bits() {
     for k in [Kind::Spider, Kind::WallSpider] {
         let mut g = make(k);
         g.set(Phase::Ranged);
-        assert_eq!(run(&mut g, &floor(), vec3(190., 0., 48.), 50).damage, 10.);
+        let f = run(&mut g, &floor(), vec3(190., 0., 48.), 50);
+        assert_eq!(f.damage, 10.);
+        assert!(f.player_hits.is_empty(), "gas spray must not trigger DrugFade");
         let mut restored: Creature =
             serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
         assert_eq!(

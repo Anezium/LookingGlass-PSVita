@@ -440,6 +440,9 @@ pub(super) fn step_a_in_place(
     let force_checkpoint = false;
     let mut advance_dialogue = step.advance_dialogue;
     let mut pending_transition = step.pending_transition.take();
+    if simulate && !*sim.paused && !menu && !inventory_menu && !console_input && focused {
+        sim.stats.drug_fade.advance(dt);
+    }
     sim.stats.damage_context(sim.alice.facing(), sim.player.immersion, sim.world.liquid_at(sim.player.feet));
     macro_rules! pressed {
         ($key:expr) => {

@@ -159,6 +159,8 @@ pub struct Stats {
     ignition: Ignition,
     #[serde(skip)]
     damage_context: (f32, bool, Liquid),
+    #[serde(skip)]
+    pub(crate) drug_fade: crate::drug_fade::State,
     pub god: bool,
     #[serde(default)]
     pub notarget: bool,
@@ -197,6 +199,7 @@ impl Default for Stats {
             pain: Default::default(),
             ignition: Default::default(),
             damage_context: Default::default(),
+            drug_fade: Default::default(),
             god: false,
             notarget: false,
             invisible: 0.,
@@ -225,6 +228,7 @@ impl Stats {
             turtle_air: self.turtle_air, staff_component: self.staff_component,
             scripted_immunity: self.scripted_immunity, god: self.god,
             pain: Default::default(), ignition: Default::default(), damage_context: Default::default(),
+            drug_fade: Default::default(),
             notarget: self.notarget, invisible: self.invisible,
             sanity: self.sanity, will: self.will, owned: self.owned,
             selected: self.selected, regen_delay: self.regen_delay,
@@ -377,7 +381,11 @@ impl Stats {
 
     pub(crate) fn weapon_damage(&mut self, hit: crate::combat::Hit) {
         let source = if hit.kind.is_demon() { FireSource::Demon } else { FireSource::Alice };
-        self.receive_damage(hit.damage, hit.knockback, FireMeans::from_hit(hit.kind).map(|means| (means, source)));
+        if self.receive_damage(hit.damage, hit.knockback, FireMeans::from_hit(hit.kind).map(|means| (means, source)))
+            && hit.kind == crate::combat::DamageKind::Poison
+        {
+            self.drug_fade.trigger();
+        }
     }
 
     pub(crate) fn pain_locks_movement(&self) -> bool {
@@ -388,8 +396,8 @@ impl Stats {
         self.receive_damage(amount, Vec3::ZERO, None);
     }
 
-    /// Enemy feedback: typed fire strikes may ignite, then the aggregate
-    /// amount is debited once so pain still sees the frame's total.
+    /// Enemy feedback may ignite before the aggregate debit. Positive poison
+    /// contacts start the presentation only if Alice took damage and survived.
     pub(crate) fn feedback_damage(&mut self, f: &crate::combat::Feedback) {
         for hit in &f.player_hits {
             if let Some(means) = FireMeans::from_hit(hit.kind) {
@@ -397,7 +405,11 @@ impl Stats {
                 self.try_ignite(hit.damage, means, source);
             }
         }
-        self.damage(f.damage);
+        if self.receive_damage(f.damage, Vec3::ZERO, None)
+            && f.player_hits.iter().any(|hit| hit.kind == crate::combat::DamageKind::Poison)
+        {
+            self.drug_fade.trigger();
+        }
     }
 
     /// D23: the catch-fire gate runs before god, scripted protection and the
@@ -408,14 +420,16 @@ impl Stats {
         }
     }
 
-    fn receive_damage(&mut self, amount: f32, incoming: Vec3, fire: Option<(FireMeans, FireSource)>) {
+    fn receive_damage(&mut self, amount: f32, incoming: Vec3, fire: Option<(FireMeans, FireSource)>) -> bool {
         if let Some((means, source)) = fire {
             self.try_ignite(amount, means, source);
         }
-        if self.debit_damage(amount) && !self.ignition.burning() {
+        let survived_debit = self.debit_damage(amount);
+        if survived_debit && !self.ignition.burning() {
             let (yaw, wet, _) = self.damage_context;
             self.pain.request(amount * self.difficulty.incoming(), wet, yaw, incoming);
         }
+        survived_debit
     }
 
     fn debit_damage(&mut self, amount: f32) -> bool {
@@ -432,6 +446,7 @@ impl Stats {
             self.invisible = 0.;
             self.pain.clear();
             self.ignition.clear();
+            self.drug_fade.clear();
         }
         self.alive() && self.sanity < before
     }
@@ -447,6 +462,7 @@ impl Stats {
             self.invisible = 0.;
             self.pain.clear();
             self.ignition.clear();
+            self.drug_fade.clear();
         }
         Ok(())
     }
@@ -558,6 +574,7 @@ impl Stats {
         field.next = self.field_clock + 0.2;
     }
     pub fn restore(&mut self) {
+        self.drug_fade.clear();
         self.pain.clear();
         self.ignition.clear();
         self.invisible = 0.;
@@ -1391,6 +1408,74 @@ mod tests {
         stats.difficulty = crate::powerups::Difficulty::Hard;
         stats.update(0.05);
         assert!((stats.sanity() - (75. - 0.15 * 1.4)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn drug_fade_starts_only_on_living_alice_taking_poison() {
+        use crate::combat::{DamageKind, Feedback, Hit};
+        let incoming = |victim, damage, kind| {
+            let mut f = Feedback::default();
+            f.strike(victim, damage, Vec3::ZERO, kind);
+            f
+        };
+        let mut stats = Stats::default();
+        for f in [
+            incoming(crate::dice::ALICE, 3., DamageKind::Acid),
+            incoming(crate::dice::ALICE, 0., DamageKind::Poison),
+            incoming(crate::dice::SUMMON, 5., DamageKind::Poison),
+        ] {
+            stats.feedback_damage(&f);
+            assert!(stats.drug_fade.sample().is_none());
+        }
+        let mut mixed = incoming(crate::dice::ALICE, 3., DamageKind::Other);
+        mixed.absorb(incoming(crate::dice::ALICE, 2., DamageKind::Poison));
+        stats.god = true;
+        stats.feedback_damage(&mixed);
+        assert!(stats.drug_fade.sample().is_none());
+        stats.god = false;
+        stats.feedback_damage(&mixed);
+        assert_eq!(stats.sanity(), 92.);
+        assert!(stats.drug_fade.sample().is_some());
+
+        let mut direct = Stats::default();
+        direct.weapon_damage(Hit {
+            id: crate::dice::ALICE,
+            damage: 5.,
+            kind: DamageKind::Poison,
+            knockback: Vec3::ZERO,
+        });
+        assert!(direct.drug_fade.sample().is_some());
+    }
+
+    #[test]
+    fn drug_fade_is_runtime_only_and_clears_on_death_and_recovery() {
+        use crate::combat::{DamageKind, Feedback};
+        let mut f = Feedback::default();
+        f.strike(crate::dice::ALICE, 10., Vec3::ZERO, DamageKind::Poison);
+        let mut stats = Stats::default();
+        stats.feedback_damage(&f);
+        stats.drug_fade.advance(2.);
+        let save = serde_json::to_value(&stats).unwrap();
+        assert!(save.get("drug_fade").is_none());
+        let loaded: Stats = serde_json::from_value(save).unwrap();
+        assert_eq!(loaded.sanity(), stats.sanity());
+        assert!(loaded.drug_fade.sample().is_none());
+
+        stats.damage(1000.);
+        assert!(!stats.alive());
+        assert!(stats.drug_fade.sample().is_none());
+        stats.restore();
+        stats.feedback_damage(&f);
+        stats.set_health(0.).unwrap();
+        assert!(stats.drug_fade.sample().is_none(), "scripted death clears too");
+        stats.restore();
+        stats.feedback_damage(&f);
+        stats.restore();
+        assert!(stats.drug_fade.sample().is_none(), "footing recovery clears too");
+
+        stats.set_health(1.).unwrap();
+        stats.feedback_damage(&f);
+        assert!(stats.drug_fade.sample().is_none(), "lethal poison never starts");
     }
 
     /// Save a burning Alice one millisecond before her next 50 ms burn tick,

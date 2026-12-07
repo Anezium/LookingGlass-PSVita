@@ -70,6 +70,11 @@ pub struct Config {
     /// Miniquad timing report cadence in frames; omitted keeps the historical 10, null or 0
     /// disables it. Measurement runs set 0: the report adds 3-5 ms to p95 (r15b).
     pub log_frame_time_every: Option<u32>,
+    /// Retail poison blink, camera warp and full-screen modulation.
+    pub drug_fade: bool,
+    /// Opt-in fold of the two poison modulation passes. No effect with drug_fade off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub drug_fade_single_pass: bool,
     /// Build trigger facts once per trigger pass and rebuild after each fire.
     /// Default on since r21 (console A/B r16b: wchess2 -8.6/-9.1 ms, hatter1 -2.2/-2.4 ms).
     pub sim_trigger_facts_reuse: bool,
@@ -935,6 +940,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             log_frame_time_every: Some(10),
+            drug_fade: crate::drug_fade::platform_default(),
+            drug_fade_single_pass: false,
             sim_trigger_facts_reuse: true,
             sim_hatter_door_candidates: true,
             sim_sight_query_reuse: true,
@@ -8258,6 +8265,7 @@ mod tests {
         let ship = parse(include_bytes!("../../configs/PL-v12-ship.json"));
         let cap30 = parse(include_bytes!("../../configs/PL-v12-ship-cap30.json"));
         let mut expected = release.clone();
+        expected["drug_fade"] = false.into();
         assert!(release.get("extra_layer_shaders").is_none());
         expected["extra_layer_shaders"] = extra["extra_layer_shaders"].clone();
         for key in ["play_log_buffer", "voice_wav_cap_1_25", "wav_direct_decode", "mover_hull_cache",
@@ -8285,6 +8293,24 @@ mod tests {
         assert!(parse_runtime_config(&serde_json::to_vec(&depth_without_cap).unwrap()).is_err(),
                 "queue depth 1 needs the cap");
     }
+    #[test]
+    fn drug_fade_defaults_on_at_host_and_off_in_device_profiles() {
+        let c = parse_runtime_config(b"{}").unwrap().0;
+        assert_eq!(c.drug_fade, !cfg!(target_os = "vita"));
+        assert!(!c.drug_fade_single_pass);
+        for bytes in [
+            &include_bytes!("../../configs/PL-v12-ship.json")[..],
+            &include_bytes!("../../configs/PL-v12-ship-cap30.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship.json")[..],
+            &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+        ] {
+            let c = parse_runtime_config(bytes).unwrap().0;
+            assert!(!c.drug_fade && !c.drug_fade_single_pass);
+        }
+        let c = parse_runtime_config(br#"{"drug_fade":true,"drug_fade_single_pass":true}"#).unwrap().0;
+        assert!(c.drug_fade && c.drug_fade_single_pass);
+    }
+
     #[test]
     fn detail_layers_defaults_off_and_parses_as_a_bool() {
         assert!(!Config::default().detail_layers, "detail_layers defaults off");

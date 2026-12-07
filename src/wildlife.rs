@@ -520,7 +520,7 @@ impl Creature {
         width: f32,
         height: f32,
         damage: f32,
-        once: bool,
+        kind: DamageKind,
         out: &mut Feedback,
     ) {
         let start = self.target(0).center;
@@ -536,9 +536,9 @@ impl Creature {
             vec3(width, width, height) * self.scale,
         ) {
             let bit = if id == crate::dice::SUMMON { 2 } else { 1 };
-            if !once || self.contacts & bit == 0 {
+            if self.contacts & bit == 0 {
                 self.contacts |= bit;
-                out.strike(id, damage, forward * 35., DamageKind::Other);
+                out.strike(id, damage, forward * 35., kind);
             }
         }
     }
@@ -775,7 +775,7 @@ impl Creature {
                             if self.kind.spider() { 4. } else { 24. },
                             if self.kind.spider() { 2. } else { 32. },
                             damage,
-                            true,
+                            if self.kind.spider() { DamageKind::Poison } else { DamageKind::Other },
                             out,
                         );
                     }
@@ -800,7 +800,8 @@ impl Creature {
                     for (i, cue) in cues.iter().enumerate() {
                         if self.cues & (1 << i) == 0 && self.time >= *cue as f32 * frame {
                             self.cues |= 1 << i;
-                            self.strike(world, eye, 270., 8., 4., 10., true, out);
+                            // The authored spray deals gas, despite the animation's name.
+                            self.strike(world, eye, 270., 8., 4., 10., DamageKind::Other, out);
                         }
                     }
                 } else if self.kind == Kind::Phantom {
@@ -885,10 +886,10 @@ impl Creature {
             }
             Phase::Land => {
                 if self.kind.spider() {
-                    self.strike(world, eye, 110., 4., 2., 10., true, out);
+                    self.strike(world, eye, 110., 4., 2., 10., DamageKind::Poison, out);
                 } else if self.cues == 0 && self.time >= 2. * frame {
                     self.cues = 1;
-                    self.strike(world, eye, 130., 24., 32., 20., true, out);
+                    self.strike(world, eye, 130., 24., 32., 20., DamageKind::Other, out);
                 }
                 if self.time >= duration {
                     self.set(Phase::Recover);

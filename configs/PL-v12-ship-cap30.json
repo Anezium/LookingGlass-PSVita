@@ -1,4 +1,6 @@
 {
+  "drug_fade": false,
+  "drug_fade_single_pass": false,
   "load_texture_share": true,
   "sim_triangle_candidates": true,
   "sim_fan_candidates": true,

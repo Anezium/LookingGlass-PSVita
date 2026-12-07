@@ -368,7 +368,7 @@ pub struct Feedback {
     pub(crate) actor_hits: Vec<Hit>,
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
-    /// Typed strikes on Alice whose means can ignite her. Their amounts are
+    /// Typed strikes on Alice whose means can ignite or poison her. Their amounts are
     /// also in `damage`, so a merge that predates this field debits the same total.
     #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), serde(skip_serializing_if = "Vec::is_empty"))]
     pub(crate) player_hits: Vec<Hit>,
@@ -397,7 +397,9 @@ impl Feedback {
         } else if id == crate::dice::ALICE {
             self.damage += damage;
             self.impulse += impulse;
-            if damage.is_finite() && damage > 0. && crate::powerups::reaction::FireMeans::from_hit(kind).is_some() {
+            if damage.is_finite() && damage > 0. && (kind == DamageKind::Poison
+                || crate::powerups::reaction::FireMeans::from_hit(kind).is_some())
+            {
                 self.player_hits.push(Hit { id, damage, kind, knockback: impulse });
             }
         } else {

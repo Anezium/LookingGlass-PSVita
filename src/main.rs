@@ -59,6 +59,7 @@ mod decals;
 mod decorations;
 mod dice;
 mod dismember;
+mod drug_fade;
 mod duchess;
 mod duchess_check;
 mod electric;

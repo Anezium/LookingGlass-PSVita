@@ -1862,6 +1862,8 @@ pub async fn run(
             steam = r.steam;
             campaign = r.game.campaign;
             stats = r.game.stats;
+            // In-memory retries can bypass serde's runtime-field reset.
+            stats.drug_fade.clear();
             options.difficulty = stats.difficulty;
             player = r.game.player;
             recovery = r.game.recovery;
@@ -2129,6 +2131,7 @@ pub async fn run(
         #[cfg(feature = "native_timing")]
         timing_ready!(crate::native_timing::Reason::Fresh);
     }
+    let drug_fade_art = crate::drug_fade::Art::load(&mut assets);
     let pickup_lights = crate::particles::model_lights::PickupLights::load(&mut assets);
     let mut preview_throttle = crate::frame_profile::PreviewThrottle::default();
     #[cfg(target_os = "vita")]
@@ -4442,6 +4445,7 @@ pub async fn run(
                     scene = next.scene;
                     world = next.world;
                     stats = next_stats;
+                    stats.drug_fade.clear();
                     campaign = next_campaign;
                     hints = next.hints;
                     steam = next.steam;
@@ -4639,7 +4643,8 @@ pub async fn run(
         crate::sim_maps::probe::sample_world_viewport();
         #[cfg(feature = "vita_renderer")]
         if let Some(p) = &load_probe { p.gl("prepare-3d-returned"); }
-        let world_camera = Camera3D {
+        let drug_fade = drug_fade_art.as_ref().and_then(|_| stats.drug_fade.sample());
+        let mut world_camera = Camera3D {
             #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
             aspect:crate::sim_maps::probe::enabled().then_some(960./544.),
             #[cfg(feature="vita_renderer")]
@@ -4652,6 +4657,9 @@ pub async fn run(
             z_far: crate::render::draw_distance_far(30000.),
             ..Default::default()
         };
+        if let Some(sample) = drug_fade {
+            sample.warp_camera(&mut world_camera, environment_clock);
+        }
         #[cfg(feature="vita_renderer")]
         crate::render::vita_renderer::set_3d_camera(&world_camera);
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -5065,7 +5073,8 @@ interactions
         let captured_hud_view = snapshot_world_free.then(|| HudView::capture(&input));
         if spike_world_reads { crate::spike_log::world_last_read(); }
         let lag_free = lag_dispatch && worker_complete && snapshot_world_free && active && focused
-            && !liquid_screen.visible() // the retained lag tail does not carry a pre-HUD blend
+            && drug_fade.is_none() // the retained lag tail does not carry a pre-HUD blend
+            && !liquid_screen.visible()
             && camera_handoff.scene.letterbox.fraction() <= 0. // nor the letterbox bars
             && stats.alive() && !paused && !menu && !inventory_menu && !console.open && !console_input
             && !lag_control::mute_fences_lag(normal_key, audio.settings.muted)
@@ -5621,6 +5630,9 @@ interactions
         set_default_camera();
         liquid_screen.draw();
         if !world_only {
+            if let (Some(art), Some(sample)) = (&drug_fade_art, drug_fade) {
+                art.draw(sample, environment_clock);
+            }
             // Retail 2D pass over the unchanged 3D view: the screen blend
             // (damage flash), then the letterbox bars, then the HUD.
             hud.draw_damage_flash();
