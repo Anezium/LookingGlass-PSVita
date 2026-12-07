@@ -171,7 +171,10 @@ enable `sky_room_sky` to draw the fire-cloud stages visible through the portal
 sky rooms in grounds1 and keep. The retained path uses the live sky room with
 `sky_live` and `sky` enabled and `authored_sky` disabled, as already set in
 both profiles. `Config::validate` imposes no additional constraints for this key.
-The historical v1.1 fallback `PL-release.json` leaves it off.
+The historical v1.1 fallback `PL-release.json` leaves it off. Both variants
+also enable `fx_water_drop_true_size` for authored waterfall drop sizing and
+`blunderbuss_packed_stream` for one upload of the existing weapon particle
+draws. `blunderbuss_full_density` stays off.
 
 The 20 renderer keys added after the played RC3 input are explicit neutral
 values: `world_adjacent_batch`, `exact_blends`, `sky_cube_finish`, `fog_sky`,

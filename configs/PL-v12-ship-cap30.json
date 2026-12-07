@@ -185,6 +185,8 @@
   "display_clear_skip": false,
   "fx_attached_sphere": true,
   "fx_bubble_true_size": true,
+  "fx_water_drop_true_size": true,
+  "blunderbuss_packed_stream": true,
   "mover_advance_reuse": true,
   "world_pass_clock": false,
   "world_list_submit": true,

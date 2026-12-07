@@ -864,17 +864,22 @@ pub(crate) fn world_puff_batches_active() -> bool {
     retained_active() && c.world_puff_batches && c.particle_producer_reuse
         && c.merge_fx && c.fx_batching != "none" && c.fx_max_layers > 0
 }
-// Full-density producers opt in only during registration. Stored packets and raw
-// puffs carry the tag through material batching to the retained consumer.
+// Weapon producers tag only during registration. Stored packets and raw puffs
+// carry the tag through material batching to the retained consumer.
 #[cfg(feature="vita_renderer")]
 thread_local! { static BLUNDERBUSS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 #[cfg(feature="vita_renderer")]
 pub(crate) fn blunderbuss_active() -> bool { BLUNDERBUSS.with(std::cell::Cell::get) }
 #[cfg(feature="vita_renderer")]
+pub(crate) fn blunderbuss_full_density_active() -> bool {
+    blunderbuss_active() && crate::render::vita_renderer::config().blunderbuss_full_density
+}
+#[cfg(feature="vita_renderer")]
 pub(crate) fn blunderbuss_scope(full: bool) -> impl Drop {
+    let tagged = full || crate::render::vita_renderer::config().blunderbuss_packed_stream;
     struct Reset(bool);
     impl Drop for Reset { fn drop(&mut self) { BLUNDERBUSS.with(|b| b.set(self.0)); } }
-    Reset(BLUNDERBUSS.with(|b| b.replace(full)))
+    Reset(BLUNDERBUSS.with(|b| b.replace(tagged)))
 }
 /// Registration position preserves ties with packets submitted later in the view.
 #[cfg(feature="vita_renderer")]

@@ -301,6 +301,9 @@ pub struct Config {
     /// The retained renderer keeps its measured budget unless explicitly opted in.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blunderbuss_full_density: bool,
+    /// Pack Blunderbuss particle draws into one vertex/index upload per view.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blunderbuss_packed_stream: bool,
     /// Clipped weapon impact decals on the world. Does not change damage or impact cues.
     #[serde(skip_serializing_if = "is_on")]
     pub weapon_scorch_marks: bool,
@@ -1052,6 +1055,7 @@ impl Default for Config {
             mirror_alice: crate::config_input::mirror_alice_default(),
             hit_blood_spray: true,
             blunderbuss_full_density: false,
+            blunderbuss_packed_stream: false,
             weapon_scorch_marks: true,
             earthquake: true,
             world_uniform_persist: false,
@@ -6605,14 +6609,17 @@ mod tests {
         assert!(parse_runtime_config(br#"{"log_frame_time_every":"bad","world_state_cache":"bad"}"#).is_err());
     }
     #[test]
-    fn water_drop_size_is_opt_in_for_vita_profiles() {
-        for bytes in [RELEASE_RENDERER_PROFILE, include_bytes!("../../configs/PL-v13-ship.json"),
+    fn water_drop_size_is_on_in_ship_profiles_and_can_be_disabled() {
+        for bytes in [RELEASE_RENDERER_PROFILE,
+                      include_bytes!("../../configs/PL-v12-ship.json"),
+                      include_bytes!("../../configs/PL-v12-ship-cap30.json"),
+                      include_bytes!("../../configs/PL-v13-ship.json"),
                       include_bytes!("../../configs/PL-v13-ship-cap30.json")] {
-            let (config, _) = parse_runtime_config(bytes).unwrap();
-            assert!(!config.fx_water_drop_true_size);
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none() && config.fx_water_drop_true_size);
         }
-        let (config, _) = parse_runtime_config(br#"{"fx_water_drop_true_size":true}"#).unwrap();
-        assert!(config.fx_water_drop_true_size);
+        let (config, _) = parse_runtime_config(br#"{"fx_water_drop_true_size":false}"#).unwrap();
+        assert!(!config.fx_water_drop_true_size);
         assert!(parse_runtime_config(br#"{"fx_water_drop_true_size":"on"}"#).is_err());
         assert!(serde_json::to_value(Config::default()).unwrap().get("fx_water_drop_true_size").is_none());
     }
@@ -8313,7 +8320,8 @@ mod tests {
                     "pvs_compile_fast", "finale_checkpoint_background", "pk3_reopen_on_enodev",
                     "actor_fogfree_route", "actor_fogfree_gpu_gate", "camera_start_visible",
                     "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade", "sky_room_sky",
-                    "save_delete", "save_pages", "gamma_option", "hide_pc_video_options"] {
+                    "save_delete", "save_pages", "gamma_option", "hide_pc_video_options",
+                    "fx_water_drop_true_size", "blunderbuss_packed_stream"] {
             assert!(release.get(key).is_none_or(|v| v == false), "the fallback leaves {key} off");
             expected[key] = true.into();
         }
@@ -8364,7 +8372,7 @@ mod tests {
             &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
         ] {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
-            assert!(rejected.is_none() && !c.blunderbuss_full_density);
+            assert!(rejected.is_none() && !c.blunderbuss_full_density && c.blunderbuss_packed_stream);
             assert!(serde_json::to_value(c).unwrap().get("blunderbuss_full_density").is_none());
         }
         for value in [true, false] {
@@ -8374,6 +8382,9 @@ mod tests {
             assert_eq!(c.blunderbuss_full_density, value);
         }
         assert!(parse_runtime_config(br#"{"blunderbuss_full_density":null}"#).is_err());
+        let (c, _) = parse_runtime_config(br#"{"blunderbuss_full_density":true,"blunderbuss_packed_stream":false}"#).unwrap();
+        assert!(c.blunderbuss_full_density && !c.blunderbuss_packed_stream);
+        assert!(parse_runtime_config(br#"{"blunderbuss_packed_stream":null}"#).is_err());
     }
 
     #[test]

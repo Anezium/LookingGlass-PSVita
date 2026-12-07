@@ -582,7 +582,7 @@ fn program_choice(c: &crate::render::vita_renderer::Config) -> (Option<Specializ
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BufferRange { slot: usize, first: i32 }
 
-/// One VBO/IBO pair per view for the full-density weapon, after joint sorting
+/// One VBO/IBO pair per view for the weapon particles, after joint sorting
 /// and material merging. Rebasing indices changes only addressing: no packet
 /// order, draw state, per-vertex data, or cross-material alpha is changed.
 struct BlunderbussStream {
@@ -953,8 +953,9 @@ impl Gpu {
                 crate::sim_maps::probe::frame(),ant_dead.unwrap(),opaque,p.geometry().indices.len()/3,p.geometry().vertices.len());
         }
 
-        let program = add_route(p, [self.fx_add[0].is_some() && (p.blunderbuss || c.fx_add_lean),
-            self.fx_add[1].is_some() && (p.blunderbuss || c.fx_add_fog_free)], || add_program::fog_free(p, u))
+        let full_blunderbuss = p.blunderbuss && c.blunderbuss_full_density;
+        let program = add_route(p, [self.fx_add[0].is_some() && (full_blunderbuss || c.fx_add_lean),
+            self.fx_add[1].is_some() && (full_blunderbuss || c.fx_add_fog_free)], || add_program::fog_free(p, u))
             .unwrap_or_else(|| route(p, opaque, self.lite.is_some()
                 .then(|| specialized_program(c.fx_lite, c.fx_unlit_exact)).flatten()));
         let lean = self.lean_routes(key);
@@ -2013,7 +2014,7 @@ pub(crate) fn finish_world(
         let probe = crate::sim_maps::probe::skin_proof();
         #[cfg(not(all(feature="sim_maps_probe",target_os="macos")))]
         let probe = false;
-        if c.blunderbuss_full_density && !probe { stream.pack(&groups); }
+        if c.blunderbuss_packed_stream && !probe { stream.pack(&groups); }
         let mut packed = stream.ranges.iter().copied().peekable();
         let mut stream_slot = None;
         for (group_id, group) in groups.iter().enumerate() {
