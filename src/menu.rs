@@ -397,9 +397,9 @@ use GameRow::*;
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
-        &[(Look, 66.), (InvertLook, 91.), (Camera, 116.), (AlwaysRun, 141.),
-          (Subtitles, 166.), (SubtitleStyle, 191.), (Touch, 216.), (InvertTouch, 241.),
-          (Deadzone, 266.), (Language, 291.), (FrameLimit, 316.)]
+        &[(Look, 56.), (InvertLook, 82.), (Camera, 108.), (AlwaysRun, 134.),
+          (Subtitles, 160.), (SubtitleStyle, 186.), (Touch, 212.), (InvertTouch, 238.),
+          (Deadzone, 264.), (Language, 290.), (FrameLimit, 316.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
           (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
@@ -483,7 +483,7 @@ fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
     let language = displayed_language(&draft.language, available);
     let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
-        rect: Rect::new(65., y, 226., if vita { 24. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
+        rect: Rect::new(65., y, 226., if vita { 25. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
         text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
         art: String::new(),
         hover: String::new(),
