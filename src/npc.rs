@@ -2554,9 +2554,6 @@ pub struct Npcs {
     sim: NpcSim,
 }
 pub(crate) struct NpcSim {
-    /// Battle Royale places enemies above a player-only ceiling. On grounds2 the cast's
-    /// static queries use the actor mask of the one map world (`World::with_actor_queries`).
-    actor_queries: bool,
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
@@ -3167,7 +3164,6 @@ impl Npcs {
         };
         let spores = BTreeMap::new();
         let resident_ambushes = resident_spawns::ambushes(map, name)?;
-        let actor_queries = name == "grounds2";
         let resident_initial = actors.iter().map(|a| a.resident.clone()).collect();
         let acorn = if actors.iter().any(|a| {
             a.resident
@@ -3272,7 +3268,6 @@ impl Npcs {
                 pending_noise: Vec::new(),
                 resident_ambushes,
                 paths,
-                actor_queries,
                 resident_initial,
                 chess_ambushes,
                 imp_ambushes,
@@ -4103,11 +4098,12 @@ impl NpcSim {
         if dt <= 0. { _profile.cancel(); }
         let _detail = profile::frame(dt);
         let _sweep_memo = world.sweep_memo_scope();
-        if self.actor_queries {
-            world.with_actor_queries(|| world.with_npc_queries(|| self.update_cast(dt, world, eye)))
-        } else {
-            world.with_npc_queries(|| self.update_cast(dt, world, eye))
-        }
+        // The cast's static queries all use the actor mask, on every map: gravity, footing,
+        // walk, sight and shots then agree on one set of clips, so a walk that crosses a
+        // player-only clip never leaves the body inside a brush the rest of its queries treat
+        // as solid (EC-03). grounds2's Battle Royale also places enemies above a player-only
+        // ceiling. Alice, the camera and audio query outside this scope.
+        world.with_actor_queries(|| world.with_npc_queries(|| self.update_cast(dt, world, eye)))
     }
     fn dispatch_pain_noise(&mut self, world: &World) {
         if self.pending_noise.is_empty() { return; }

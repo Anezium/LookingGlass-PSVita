@@ -205,44 +205,101 @@ mod slick_tests {
     use crate::collision::{World, SURF_SLICK};
     use crate::movement::retail_ground_coefficients;
 
-    /// The garden3 ice floor pieces (`icefloor2nd*`) are controller-owned movers. Standing on
-    /// one before it breaks must read its brush side as slick, like the static ice beside it.
+    /// The garden3 ice floor (`icefloor2nd*`), the marble ice (`marble_ice*`) and the end
+    /// pieces (`end_piece*`, `end_fall1`) are controller-owned movers. Every spot Alice can
+    /// stand on one must read the flags of the side she lands on, from the first collider in
+    /// list order that ties the contact, as the sweep keeps it. The check runs twice: with the
+    /// pieces published as dynamic colliders and as settled supports (a piece at rest).
     #[test]
-    fn ice_floor_movers_are_slick_like_the_static_ice() -> anyhow::Result<()> {
+    fn ice_floor_movers_read_the_side_they_land_on() -> anyhow::Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
         let map = Bsp::parse(&assets.read("maps/garden3.bsp")?)?;
         let mut world = World::from_bsp(&map)?;
         let objects = load(&map)?;
-        let floor: Vec<_> = objects.iter().filter(|o| o.name.starts_with("icefloor2nd")).collect();
-        assert_eq!(floor.len(), 19);
-        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let named = |prefix: &str| objects.iter().filter(|o| o.name.starts_with(prefix)).count();
+        assert_eq!(named("icefloor2nd"), 19);
+        assert!(named("marble_ice") > 0 && named("end_piece") > 0 && named("end_fall1") == 1);
+        let tested = |o: &&Object| ["icefloor2nd", "marble_ice", "end_piece", "end_fall1"]
+            .iter().any(|p| o.name.starts_with(p));
+        let order: Vec<_> = objects.iter().map(|o| (&o.collider, Some(o.model))).collect();
         let ice = retail_ground_coefficients(SURF_SLICK);
-        let (mut slick_pieces, mut static_ice, mut grips) = (0, 0, 0);
-        for o in &floor {
-            let footings = world.test_mover_footings(&o.collider, 0.25);
-            let slick: Vec<_> = footings.iter().filter(|(_, f)| f & SURF_SLICK != 0).collect();
-            println!("{} *{}: {} footings, {} slick", o.name, o.model, footings.len(), slick.len());
-            for (feet, flags) in &slick {
-                assert_eq!(retail_ground_coefficients(*flags), ice, "{} at {feet}", o.name);
+        let mut static_ice = 0;
+        for settled in [false, true] {
+            let colliders: Vec<_> = objects.iter().map(|o| o.collider.clone()).collect();
+            if settled {
+                world.set_dynamic(Vec::new());
+                world.set_settled_supports(colliders);
+            } else {
+                world.set_settled_supports(Vec::new());
+                world.set_dynamic(colliders);
             }
-            if let Some((at, _)) = slick.first() {
-                slick_pieces += 1;
-                static_ice += world.test_static_footings(*at, 512.).iter()
-                    .filter(|(_, f)| f & SURF_SLICK != 0).count();
+            let (mut spots, mut slick, mut ties) = (0, 0, 0);
+            let mut end_ties = Vec::new();
+            let mut standing = std::collections::BTreeMap::<&str, usize>::new();
+            for o in objects.iter().filter(tested) {
+                let footings = world.test_mover_footings(&o.collider, 0.25);
+                *standing.entry(&o.name).or_default() += footings.len();
+                for (feet, flags) in &footings {
+                    let (winner, expected) = World::test_landing_side(&map, &order, *feet, 0.25)
+                        .expect("a footing has a contact");
+                    assert_eq!(flags & SURF_SLICK, expected & SURF_SLICK,
+                        "settled={settled} {} at {feet}: won by {}", o.name, objects[winner].name);
+                    assert_eq!(retail_ground_coefficients(*flags), retail_ground_coefficients(expected & SURF_SLICK));
+                    spots += 1;
+                    slick += usize::from(flags & SURF_SLICK != 0);
+                    ties += usize::from(objects[winner].name != o.name);
+                    // S2: end_fall1 and the end pieces are solid and at rest together until
+                    // 0.6 s after the end event. Whichever comes first in list order keeps a
+                    // tied contact; record who wins.
+                    if (o.name == "end_fall1") != (objects[winner].name == "end_fall1")
+                        && (o.name.starts_with("end_piece") || objects[winner].name.starts_with("end_piece"))
+                    {
+                        let own = World::test_landing_side(&map, &[(&o.collider, Some(o.model))], *feet, 0.25)
+                            .map(|(_, f)| f & SURF_SLICK != 0);
+                        end_ties.push((o.name.clone(), objects[winner].name.clone(), expected & SURF_SLICK != 0, own));
+                    }
+                    if flags & SURF_SLICK != 0 {
+                        assert_eq!(retail_ground_coefficients(*flags), ice);
+                    }
+                }
             }
+            println!("settled={settled}: {spots} spots, {slick} slick, {ties} won by an earlier tied piece");
+            println!("standing spots per piece: {standing:?}");
+            println!("end_fall1 against end_piece*, (stood on, won by, slick, own side slick): {end_ties:?}");
+            // Every ice floor piece reads as ice somewhere. A piece with no standing spot of
+            // its own (all covered by its neighbours or the static floor) is named here.
+            for o in objects.iter().filter(|o| o.name.starts_with("icefloor2nd")) {
+                let footings = world.test_mover_footings(&o.collider, 0.25);
+                let Some((at, _)) = footings.iter().find(|(_, f)| f & SURF_SLICK != 0) else {
+                    panic!("settled={settled} {} has no slick spot", o.name);
+                };
+                if !settled {
+                    static_ice += world.test_static_footings(*at, 512.).iter()
+                        .filter(|(_, f)| f & SURF_SLICK != 0).count();
+                }
+            }
+            for name in NO_STANDING_SPOT {
+                assert_eq!(standing.get(name).copied(), Some(0), "settled={settled} {name}");
+            }
+            assert!(spots > 200 && slick > spots / 2, "settled={settled}: {slick} of {spots}");
         }
+        assert!(static_ice > 0, "no static ice beside the ice floor");
+        // Pieces without a footing side keep the normal grip.
+        world.set_settled_supports(Vec::new());
+        world.set_dynamic(objects.iter().map(|o| o.collider.clone()).collect());
+        let mut grips = 0;
         for o in objects.iter().filter(|o| world_has_no_footing_side(&map, o.model)) {
             for (_, flags) in world.test_mover_footings(&o.collider, 0.25) {
                 assert_eq!(retail_ground_coefficients(flags), (6., 10.), "{}", o.name);
                 grips += 1;
             }
         }
-        assert!(slick_pieces >= 15, "only {slick_pieces} of 19 ice floor pieces read as ice");
-        assert!(static_ice > 0, "no static ice beside the ice floor");
         assert!(grips > 0, "no standing spot on a non-slick garden3 mover");
         Ok(())
     }
+    /// Tested pieces with no standing spot of their own.
+    const NO_STANDING_SPOT: [&str; 0] = [];
 
     fn world_has_no_footing_side(map: &Bsp, model: usize) -> bool {
         map.models[model].brushes.clone().all(|i| {

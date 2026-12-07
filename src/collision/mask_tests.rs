@@ -101,12 +101,9 @@ fn npc_query_cache_and_nav_windows_never_cross_masks() {
         let mut nav = NavSweepCache::default();
         for _ in 0..2 {
             assert!(blocked(world.actor_sweep_with_navigation(WEST.0, WEST.1, BODY, Some(&mut nav))));
-            assert_eq!(nav.mask(), Some(QueryMask::Actor));
             assert!(!blocked(world.sweep_with_navigation(WEST.0, WEST.1, BODY, Some(&mut nav))));
-            assert_eq!(nav.mask(), Some(QueryMask::Player));
             assert!(blocked(world.sweep_with_navigation(EAST.0, EAST.1, BODY, Some(&mut nav))));
             assert!(!blocked(world.actor_sweep_with_navigation(EAST.0, EAST.1, BODY, Some(&mut nav))));
-            assert_eq!(nav.mask(), Some(QueryMask::Actor));
         }
         // The NPC query cache keys both masks apart.
         world.with_npc_queries(|| {
@@ -118,6 +115,33 @@ fn npc_query_cache_and_nav_windows_never_cross_masks() {
             }
             assert_eq!(world.query_cache.borrow().len(), 4);
         });
+    });
+}
+
+/// A Card Guard step: a gravity sweep under the player mask, then the walk's sweeps and a
+/// corner probe under the actor mask, from one `NavSweepCache`. The windows hold candidates
+/// only, so the mask switch keeps them: each window gathers once over many steps, and every
+/// answer still matches the uncached sweep of its own mask.
+#[test]
+fn card_guard_nav_windows_are_reused_across_masks() {
+    with_test_switches([false, false, true, false], || {
+        let world = clipped_world(true);
+        let mut nav = NavSweepCache::default();
+        let mut feet = vec3(-40., 0., 0.1);
+        for _ in 0..16 {
+            let center = feet + Vec3::Z * (BODY.z + 0.1);
+            let fall = world.sweep_with_navigation(center, center - Vec3::Z * 4., BODY, Some(&mut nav));
+            assert_eq!(bits(fall), bits(world.sweep(center, center - Vec3::Z * 4., BODY)));
+            let step = center + Vec3::X * 2.;
+            let walk = world.actor_sweep_with_navigation(center, step, BODY, Some(&mut nav));
+            assert_eq!(bits(walk), bits(world.actor_sweep_with_navigation(center, step, BODY, None)));
+            let corner = step + vec3(8., 8., -BODY.z);
+            let probe = world.actor_sweep_with_navigation(corner, corner - Vec3::Z * 18., Vec3::ZERO, Some(&mut nav));
+            assert_eq!(bits(probe), bits(world.actor_sweep_with_navigation(corner, corner - Vec3::Z * 18., Vec3::ZERO, None)));
+            feet.x += 2.;
+        }
+        assert!(nav.has_candidates());
+        assert_eq!(nav.gathers(), 2, "one body and one point window over 16 steps and two masks");
     });
 }
 
@@ -378,4 +402,55 @@ fn stock_grounds2_actor_scope_answers_as_the_former_actor_world() -> anyhow::Res
         assert_eq!(world.query_mask(), QueryMask::Player);
     }
     Ok(())
+}
+
+/// EC-03 H1: the whole cast update runs under the actor mask on every map, so an actor whose
+/// walk took it into a player-only clip (a skool2 clip) still falls, finds its footing and
+/// sees Alice; on the player mask each of those queries starts inside the clip. Flyers in the
+/// same scope keep the flight grid: a grid proof clears the shared hulls and only the monster
+/// clips are tested after it.
+#[test]
+fn actors_inside_a_player_clip_keep_gravity_footing_sight_and_the_flight_grid() {
+    for sah in [false, true] {
+        let mut world = clipped_world(sah);
+        let geometry = std::sync::Arc::get_mut(&mut world.static_geometry).unwrap();
+        geometry.flight_grid = flight_grid::FlightGrid::build(&geometry.hulls);
+        assert!(geometry.flight_grid.is_some());
+        // Feet inside the player clip (x 100..110), 30 units above the floor.
+        let feet = vec3(105., 0., 30.);
+        let center = feet + Vec3::Z * BODY.z;
+        let eye = vec3(400., 0., 40.);
+        let queries = || {
+            let fall = world.sweep(center, center - Vec3::Z * 60., BODY);
+            let footing = world.actor_footing(feet, Vec3::Z * BODY.z, BODY, 1024.);
+            let sight = world.sweep(center, eye, Vec3::splat(0.5));
+            let npc_sight = world.npc_sight(center, eye);
+            (fall, footing, sight, npc_sight)
+        };
+        let (fall, footing, sight, npc_sight) = queries();
+        assert!(fall.start_solid && sight.start_solid && npc_sight.start_solid, "sah={sah}: the player mask");
+        let (fall, footing_actor, sight, npc_sight) = world.with_actor_queries(queries);
+        assert!(!fall.start_solid && fall.fraction < 1., "sah={sah}: {fall:?}");
+        let landed = center.z - 60. * fall.fraction - BODY.z;
+        assert!(landed.abs() < 0.5, "sah={sah}: lands on the floor at {landed}");
+        assert!(footing_actor.is_some_and(|f| f.z.abs() < 0.5), "sah={sah}: {footing_actor:?} (player {footing:?})");
+        assert!(!sight.start_solid && sight.fraction >= 1., "sah={sah}: {sight:?}");
+        assert!(!npc_sight.start_solid && npc_sight.fraction >= 1., "sah={sah}: {npc_sight:?}");
+
+        world.with_actor_queries(|| {
+            let proofs = World::flight_grid_proofs();
+            // Open air far from every clip: the grid proves it clear.
+            assert!(!world.flight_blocked(vec3(-600., -600., 400.), vec3(-500., -600., 400.), BODY));
+            assert!(World::flight_grid_proofs() > proofs, "sah={sah}: the grid answers actor flight");
+            // A short axial hop through the monster clip, where the grid sees nothing: the grid
+            // proves it clear of the shared hulls and the monster clip still blocks it.
+            let proofs = World::flight_grid_proofs();
+            assert!(world.flight_blocked(vec3(-50., 0., 100.), vec3(-150., 0., 100.), BODY));
+            assert!(World::flight_grid_proofs() > proofs, "sah={sah}: grid proof, then the monster clips");
+            // Through the player clip: the grid cannot prove it, the masked sweep lets it pass.
+            assert!(!world.flight_blocked(EAST.0 + Vec3::Z * 60., EAST.1 + Vec3::Z * 60., BODY));
+        });
+        assert!(world.flight_blocked(EAST.0 + Vec3::Z * 60., EAST.1 + Vec3::Z * 60., BODY));
+        assert!(!world.flight_blocked(vec3(-50., 0., 100.), vec3(-150., 0., 100.), BODY));
+    }
 }

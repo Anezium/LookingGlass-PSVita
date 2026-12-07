@@ -2,14 +2,15 @@
 use super::*;
 
 /// Separate windows keep the small corner probes from scanning the body's wider corridor.
-/// The windows hold spatial candidates only and the mask filter runs per query, but the
-/// cache still remembers the mask it served: a query under another mask clears both windows,
-/// so player and actor sweeps never share an entry.
+/// A window holds the spatial candidates of a padded region over `hulls`, gathered without
+/// any mask, and stores no answer. The mask filter runs per hull when a query clips the
+/// candidates (`trace_ordered`), and the monster-only clips are added after it, so player
+/// and actor sweeps share the windows without sharing a result. A Card Guard's gravity
+/// sweep and its walk can alternate masks every step without gathering twice.
 #[derive(Default)]
 pub(crate) struct NavSweepCache {
     point: Window,
     body: Window,
-    mask: Option<QueryMask>,
 }
 
 pub(super) struct Window {
@@ -17,11 +18,21 @@ pub(super) struct Window {
     ranks: [u32; sah::CANDIDATES],
     len: usize,
     dense: bool,
+    /// Regions gathered so far.
+    #[cfg(test)]
+    gathers: u32,
 }
 
 impl Default for Window {
     fn default() -> Self {
-        Self { region: None, ranks: [0; sah::CANDIDATES], len: 0, dense: false }
+        Self {
+            region: None,
+            ranks: [0; sah::CANDIDATES],
+            len: 0,
+            dense: false,
+            #[cfg(test)]
+            gathers: 0,
+        }
     }
 }
 
@@ -31,9 +42,10 @@ impl NavSweepCache {
         self.point.region = None;
         self.body.region = None;
     }
+    /// Regions gathered by both windows so far.
     #[cfg(test)]
-    pub(crate) fn mask(&self) -> Option<QueryMask> {
-        self.mask
+    pub(crate) fn gathers(&self) -> u32 {
+        self.point.gathers + self.body.gathers
     }
     #[cfg(test)]
     pub(crate) fn has_candidates(&self) -> bool {
@@ -50,10 +62,6 @@ impl NavSweepCache {
         mask: QueryMask,
     ) -> Option<(Trace, u32, u32)> {
         let hierarchy = geometry.sah.as_ref()?;
-        if self.mask != Some(mask) {
-            self.clear();
-            self.mask = Some(mask);
-        }
         let window = if half == Vec3::ZERO {
             &mut self.point
         } else {
@@ -114,6 +122,10 @@ impl Window {
             };
             self.region = Some(region);
             self.len = 0;
+            #[cfg(test)]
+            {
+                self.gathers += 1;
+            }
             // With all axes parallel the existing overlap predicate is just the AABB test.
             let enclosing = SweepBounds {
                 bounds: region,

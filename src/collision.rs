@@ -33,8 +33,9 @@ const PLAYER_MASK: i32 = 0x0201_0001;
 const ACTOR_MASK: i32 = 0x0202_0001;
 /// The contents a static query collides with. The map world holds the player's hulls and,
 /// beside them, the monster-only clips; an actor query skips the player-only clips and adds
-/// the monster clips. Every entry point is a player query unless it says otherwise; only the
-/// actor ground-walk family (`combat::walk_body_with_navigation`) asks for `Actor`.
+/// the monster clips. Every entry point is a player query unless it says otherwise. The
+/// actor ground-walk family (`combat::walk_body_with_navigation`) names `Actor`, and every
+/// unnamed query inside `with_actor_queries` (the NPC cast update, the grounds2 guards) uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueryMask { Player, Actor }
 impl QueryMask {
@@ -66,6 +67,11 @@ impl NpcGround {
         let on = std::env::var_os("LOOKING_GLASS_RETAIL_NPC_NAV").is_none_or(|v| v != "0");
         if on { Self::Retail } else { Self::Legacy }
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// Flight queries the flight grid proved clear, on this thread.
+    static FLIGHT_GRID_PROOFS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 /// Endpoint, extent and mask bits of one query. Caches key on all of them, so a player
 /// and an actor query along the same segment never share an answer.
@@ -2051,8 +2057,9 @@ impl World {
     }
 
     /// Inside `run`, every query that does not name a mask uses the actor mask, as a world
-    /// built for actors would. grounds2's cast stands under a player-only clip floor that
-    /// covers the map. Nested scopes keep the outer mask; the previous mask comes back on exit.
+    /// built for actors would. The NPC cast update runs inside it on every map, so an actor's
+    /// gravity, footing, walk, sight and shots agree on one set of clips. Nested scopes keep
+    /// the outer mask; the previous mask comes back on exit.
     pub(crate) fn with_actor_queries<T>(&self, run: impl FnOnce() -> T) -> T {
         struct Restore<'a>(&'a World, QueryMask);
         impl Drop for Restore<'_> {
@@ -2111,7 +2118,7 @@ impl World {
             {
                 crate::phase_census::solid_publication();
                 let _memory = crate::allocation_census::Scope::new(3);
-                let world = Self::with_static(map, PLAYER_MASK, true, RetryCollision {
+                let world = Self::with_static(map, PLAYER_MASK, true, false, RetryCollision {
                     geometry: player.static_geometry.clone(),
                     liquids: player.liquids.clone(),
                     brush_count: player.brush_count,
@@ -2121,7 +2128,7 @@ impl World {
                 return Ok(world);
             }
         }
-        Self::from_bsp(map)
+        Self::from_bsp_surfaces(map, PLAYER_MASK, true, false)
     }
 
     /// Taking the static liquids invalidates the outgoing world. The caller must
@@ -2141,12 +2148,13 @@ impl World {
     pub(crate) fn from_bsp_retry(map: &Bsp, collision: Option<RetryCollision>) -> Result<Self> {
         let Some(collision) = collision else { return Self::from_bsp(map); };
         crate::phase_census::solid_publication();
-        Self::with_static(map, PLAYER_MASK, true, collision)
+        Self::with_static(map, PLAYER_MASK, true, true, collision)
     }
 
-    /// Scripted actors use solid and monster-clip, not Alice's player-only clips.
+    /// Scripted actors use solid and monster-clip, not Alice's player-only clips: the same
+    /// `ACTOR_MASK` an actor query on the map world uses.
     pub fn actor_world(map: &Bsp) -> Result<Self> {
-        Self::from_bsp_mask(map, 1 | 0x20000, true)
+        Self::from_bsp_mask(map, ACTOR_MASK, true)
     }
     /// Static hulls under `mask`, liquids, the brush count, landing materials, camera-only
     /// hulls and, for the player mask, the monster-only clips that actor queries add.
@@ -2295,16 +2303,21 @@ impl World {
     }
     #[cfg(test)]
     pub(crate) fn static_released(&self) -> bool { self.static_source.is_some_and(|s| s.released) }
+    /// Brush-model surface flags are built for the player world only: only Alice lands on
+    /// a mover's side flags. Actor and camera worlds never read them.
     fn from_bsp_mask(map: &Bsp, mask: i32, accelerate: bool) -> Result<Self> {
+        Self::from_bsp_surfaces(map, mask, accelerate, mask == PLAYER_MASK)
+    }
+    fn from_bsp_surfaces(map: &Bsp, mask: i32, accelerate: bool, surfaces: bool) -> Result<Self> {
         crate::phase_census::solid_publication();
         let _r13_memory = crate::allocation_census::Scope::new(3);
         let (hulls, liquids, brush_count, materials, camera_only, actor_clips) = Self::map_hulls(map, mask)?;
         let patch_count = hulls.len() - brush_count;
         let geometry = StaticGeometry::shared_map_geometry(hulls, accelerate, materials, camera_only, actor_clips);
-        Self::with_static(map, mask, accelerate, RetryCollision { geometry, liquids, brush_count, patch_count })
+        Self::with_static(map, mask, accelerate, surfaces, RetryCollision { geometry, liquids, brush_count, patch_count })
     }
 
-    fn with_static(map: &Bsp, mask: i32, accelerate: bool, data: RetryCollision) -> Result<Self> {
+    fn with_static(map: &Bsp, mask: i32, accelerate: bool, surfaces: bool, data: RetryCollision) -> Result<Self> {
         let RetryCollision { geometry: static_geometry, liquids, brush_count, patch_count } = data;
         Ok(Self {
             traversal: crate::traversal::Traversal::load(map)?,
@@ -2324,7 +2337,7 @@ impl World {
             flight_probe: std::cell::Cell::default(),
             light_certificates: std::cell::RefCell::default(),
             npc_profile: Default::default(),
-            model_surfaces: ModelSurfaces::load(map),
+            model_surfaces: if surfaces { ModelSurfaces::load(map) } else { ModelSurfaces::default() },
             #[cfg(test)]
             legacy_dynamic_sweeps: false,
             #[cfg(test)]
@@ -2464,11 +2477,14 @@ impl World {
         probe.count[index] = probe.count[index].wrapping_add(add);
         self.flight_probe.set(probe);
     }
+    #[cfg(test)]
+    pub(crate) fn flight_grid_proofs() -> u32 { FLIGHT_GRID_PROOFS.with(std::cell::Cell::get) }
     pub(crate) fn flight_blocked(&self, start: Vec3, end: Vec3, half: Vec3) -> bool {
-        // The flight grid and the witness hint are built for the player's hulls.
-        if self.query_mask.get() != QueryMask::Player {
-            return self.blocked_geometry(start, end, half, self.query_mask.get());
-        }
+        // The flight grid and the witness hint are built over the player's hulls. An actor
+        // query sees a subset of those (player-only clips skipped) plus the monster-only
+        // clips, so a grid proof still clears the shared hulls and only the monster clips are
+        // left to test. The hint may name a skipped hull, so a miss takes the masked sweep.
+        let mask = self.query_mask.get();
         // Host-only class split: each lap reads one clock; the shipped path has no timer.
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let split = flight_split_on();
@@ -2483,8 +2499,17 @@ impl World {
         }; }
         let q=SweepBounds::new(start,end,half);
         let free=self.static_geometry.flight_grid.as_ref().is_some_and(|grid|grid.proves_clear(start,end,half));
+        #[cfg(test)]
+        if free { FLIGHT_GRID_PROOFS.with(|n| n.set(n.get() + 1)); }
         lap!(0);
-        let (blocked,hit)=if free {(false,false)} else {
+        let (blocked,hit)=if mask != QueryMask::Player {
+            let blocked = if free {
+                self.static_geometry.actor_clips_blocked(start, end, half, &q, mask)
+            } else {
+                self.static_geometry.blocked_mask(start, end, half, &q, mask)
+            };
+            (blocked, false)
+        } else if free {(false,false)} else {
             self.static_geometry.sah.as_ref().and_then(|sah|
                 sah.blocked_hinted(&self.static_geometry,start,end,half,&q,&mut self.flight_hint.borrow_mut()))
                 .unwrap_or_else(||(self.static_geometry.blocked(start,end,half,&q),false))
@@ -3431,6 +3456,53 @@ impl World {
             }
         }
         out
+    }
+    /// SF-01 test oracle: Alice lands at `feet` (a footing from `test_mover_footings`). Among
+    /// `colliders` in list order, the first whose own trace ties the contact wins, as in the
+    /// sweep. Returns that collider's index and the flags of the side it lands on, read straight
+    /// from the BSP: kept brushes in model order, sides in brush order, 0 for a support plane
+    /// added by the transform or a collider without a model.
+    pub(crate) fn test_landing_side(
+        map: &Bsp, colliders: &[(&Collider, Option<usize>)], feet: Vec3, probe: f32,
+    ) -> Option<(usize, i32)> {
+        let (start, end) = (feet + PLAYER_CENTER, feet - Vec3::Z * probe + PLAYER_CENTER);
+        let query = SweepBounds::new(start, end, PLAYER_HALF);
+        let mut contact: Option<Trace> = None;
+        for (collider, _) in colliders {
+            let t = collider.trace(start, end, PLAYER_HALF);
+            if !t.start_solid && t.fraction < 1. && contact.is_none_or(|c| t.fraction < c.fraction) {
+                contact = Some(t);
+            }
+        }
+        let contact = contact?;
+        colliders.iter().enumerate().find_map(|(index, (collider, model))| {
+            let mut trace = Trace::default();
+            let mut winner = None;
+            let mut counts = sah::Counts::default();
+            for (i, hull) in collider.hulls().iter().enumerate() {
+                if !query.overlaps(hull.bounds) { continue; }
+                if let Some(plane) = clip_hull_impl::<false>(hull, start, end, PLAYER_HALF, &mut trace, &mut counts) {
+                    winner = Some((i, plane));
+                }
+            }
+            if trace.fraction.to_bits() != contact.fraction.to_bits() || trace.normal != contact.normal {
+                return None;
+            }
+            let flags = model.zip(winner).map_or(0, |(model, (hull, plane))| {
+                let brushes = map.models[model].brushes.clone()
+                    .filter(|&b| map.shaders[map.brushes[b].shader].contents & PLAYER_MASK != 0);
+                let brush = &map.brushes[brushes.clone().nth(hull).expect("one hull per kept brush")];
+                let sides = brush.sides.clone();
+                let side_flags = |side: usize| map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags;
+                // A model without any footing side keeps no table and lands with no flags.
+                let footing = brushes.flat_map(|b| {
+                    let brush = &map.brushes[b];
+                    brush.sides.clone().map(|side| map.shaders[map.side_shaders.get(side).copied().unwrap_or(brush.shader)].flags)
+                }).any(|f| f & FOOTING_FLAGS != 0);
+                if footing && plane < sides.len() { side_flags(sides.start + plane) } else { 0 }
+            });
+            Some((index, flags))
+        })
     }
     /// Feet at rest on static floor within `radius` of `around`, with their landing flags.
     pub(crate) fn test_static_footings(&self, around: Vec3, radius: f32) -> Vec<(Vec3, i32)> {

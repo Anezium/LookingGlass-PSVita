@@ -5,7 +5,6 @@ pub(super) struct Data {
     pub clip: (usize, Vec3),
     pub path: Vec<Vec3>,
     pub support: World,
-    pub arena: World,
     pub length: f32,
     pub cameras: Vec<crate::fortress::spline::Spline>,
     pub spawns: Vec<Transform>,
@@ -120,7 +119,6 @@ impl Data {
         }
         let pawn = pose(&map.entities[277]);
         Ok(Self {
-            arena: World::actor_world(map)?,
             decor: vec![brush(map, 5)?, brush(map, 380)?],
             support: world,
             floor,
