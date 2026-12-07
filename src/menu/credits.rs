@@ -13,6 +13,18 @@ use super::*;
 pub(super) const LINE: f32 = 20.;
 /// `resetscroll 161` on the Rogue logo.
 pub(super) const ROGUE_ROW: f32 = 161.;
+/// The stock `AutoScroll` rectangle and speed, used when a credits.urc lacks a usable one.
+pub(super) const STOCK_VIEW: Rect = Rect { x: 30., y: 95., w: 246., h: 280. };
+pub(super) const STOCK_SPEED: f32 = 1.2;
+/// More rows than any credits file needs; a longer list is cut here.
+const MAX_LINES: usize = 4095;
+/// The two logo buttons the Credits page swaps.
+const LOGOS: [&str; 2] = ["EA_Glow", "Rogue_Glow"];
+
+/// Both logo buttons exist in the credits layout. Without them the page has no logo button.
+pub(super) fn logos_present(widgets: &[Widget]) -> bool {
+    LOGOS.iter().all(|name| widgets.iter().any(|w| w.kind == "Button" && w.value("name") == *name))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Inline {
@@ -39,22 +51,54 @@ pub(super) struct Credits {
 }
 
 impl Credits {
-    /// Reads the `addline` and `addimage` rows of `credits.urc` in file order.
-    pub(super) fn parse(source: &str, rect: Rect, speed: f32) -> Result<Self> {
+    /// The scroller described by a credits.urc and its parsed widgets. It never fails: a file
+    /// without an `AutoScroll` widget uses the stock viewport and speed, and the rows go
+    /// through [`Credits::parse`], which skips what it cannot read. A localized or modded pack
+    /// gets degraded credits (empty at worst), never a menu that does not load.
+    pub(super) fn from_layout(source: &str, widgets: &[Widget]) -> Self {
+        let scroll = widgets.iter().find(|w| w.kind == "AutoScroll");
+        if scroll.is_none() {
+            eprintln!("[lg/menu] credits.urc has no AutoScroll widget; using the stock viewport");
+        }
+        let rect = scroll.map_or(STOCK_VIEW, |w| w.rect);
+        let speed = scroll
+            .and_then(|w| w.value("scrollspeed").parse::<f32>().ok())
+            .unwrap_or(STOCK_SPEED);
+        if !logos_present(widgets) {
+            eprintln!("[lg/menu] credits.urc lacks EA_Glow or Rogue_Glow; no logo button");
+        }
+        Self::parse(source, rect, speed)
+    }
+    /// Reads the `addline` and `addimage` rows of `credits.urc` in file order. A line that
+    /// does not tokenize and an `addimage` with a bad number are skipped and counted; a bad
+    /// viewport or speed falls back to the stock one. Zero rows give an empty scroller.
+    pub(super) fn parse(source: &str, rect: Rect, speed: f32) -> Self {
+        let rect = if rect.w > 0. && rect.h >= LINE && rect.x.is_finite() && rect.y.is_finite() {
+            rect
+        } else {
+            STOCK_VIEW
+        };
+        let speed = if speed.is_finite() && (0. ..=100.).contains(&speed) { speed } else { STOCK_SPEED };
         let mut out = Self { rect, speed, rogue: true, ..Self::default() };
+        let mut skipped = 0;
         for line in source.lines() {
-            let t = bsp::tokens(line)?;
+            let Ok(t) = bsp::tokens(line) else {
+                skipped += 1;
+                continue;
+            };
             match t.first().map(String::as_str) {
-                Some("addline") => out.lines.push(t.get(1).cloned().unwrap_or_default()),
+                Some("addline") if out.lines.len() < MAX_LINES => {
+                    out.lines.push(t.get(1).cloned().unwrap_or_default())
+                }
                 Some("addimage") if t.len() == 6 => {
-                    let n = t[2..6]
-                        .iter()
-                        .map(|s| s.parse::<f32>())
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    ensure!(
-                        n.iter().all(|v| v.is_finite() && v.abs() <= 4096.) && n[2] >= 0. && n[3] >= 0.,
-                        "Invalid credits image"
-                    );
+                    let n = t[2..6].iter().map(|s| s.parse::<f32>()).collect::<Vec<_>>();
+                    let n = n.into_iter().collect::<std::result::Result<Vec<_>, _>>().ok().filter(|n| {
+                        n.iter().all(|v| v.is_finite() && v.abs() <= 4096.) && n[2] >= 0. && n[3] >= 0.
+                    });
+                    let Some(n) = n else {
+                        skipped += 1;
+                        continue;
+                    };
                     out.images.push(Inline {
                         row: out.lines.len(),
                         name: t[1].to_ascii_lowercase(),
@@ -65,9 +109,13 @@ impl Credits {
                 _ => (),
             }
         }
-        ensure!(!out.lines.is_empty() && out.lines.len() < 4096, "Invalid credits text");
-        ensure!(rect.w > 0. && rect.h >= LINE, "Invalid credits viewport");
-        Ok(out)
+        if skipped > 0 || out.lines.is_empty() {
+            eprintln!(
+                "[lg/menu] credits.urc rows={} images={} skipped={skipped}",
+                out.lines.len(), out.images.len()
+            );
+        }
+        out
     }
     /// Rows the viewport shows.
     pub(super) fn visible(&self) -> f32 {
@@ -108,8 +156,10 @@ impl Credits {
         self.position = if self.rogue { ROGUE_ROW } else { 0. };
         self.rogue = !self.rogue;
     }
-    /// Rows inside the viewport: index, row rectangle and opacity. A row cut by the viewport
-    /// edge fades by the part still inside, so text never draws outside the scissor.
+    /// Rows inside the viewport: index, row rectangle and opacity. There is no GL scissor: a
+    /// row cut by the viewport edge is drawn whole, faded by the part still inside, so it can
+    /// show up to one row (20 px) above or below the viewport at low opacity. Pictures are
+    /// cropped exactly ([`Credits::pictures`]).
     pub(super) fn rows(&self) -> impl Iterator<Item = (usize, Rect, f32)> + '_ {
         let first = self.position.floor().max(0.) as usize;
         let last = ((self.position + self.visible()).ceil().max(0.) as usize + 1).min(self.lines.len());
@@ -186,7 +236,7 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const VIEW: Rect = Rect { x: 30., y: 95., w: 246., h: 280. };
+    const VIEW: Rect = STOCK_VIEW;
 
     fn sample() -> Credits {
         let mut source = String::from("addimage \"ui/credits/alice\" 96 5 64 128\n");
@@ -197,7 +247,7 @@ mod tests {
             }
         }
         source.push_str("// addimage \"ui/credits/rabbit\" 60 0 128 128\n");
-        Credits::parse(&source, VIEW, 1.2).unwrap()
+        Credits::parse(&source, VIEW, 1.2)
     }
 
     fn assert_inside(r: Rect) {
@@ -213,8 +263,41 @@ mod tests {
         assert_eq!(c.images[0], Inline { row: 0, name: "ui/credits/alice".into(), offset: vec2(96., 5.), size: vec2(64., 128.) });
         assert_eq!(c.images[1].row, 4, "the bar follows Row 3");
         assert!(c.rogue);
-        assert!(Credits::parse("addimage \"x\" 1 2 -3 4\naddline \"a\"", VIEW, 1.).is_err());
-        assert!(Credits::parse("", VIEW, 1.).is_err());
+    }
+
+    #[test]
+    fn damaged_or_non_stock_credits_degrade_instead_of_failing() {
+        // A bad addimage number is skipped; the rows around it stay.
+        let c = Credits::parse("addimage \"x\" 1 2 -3 4\naddimage \"y\" 1 two 3 4\naddline \"a\"", VIEW, 1.);
+        assert_eq!((c.lines.len(), c.images.len()), (1, 0));
+        // Zero rows: an empty scroller that ticks, pages and wraps without drawing anything.
+        let mut empty = Credits::parse("", VIEW, 1.);
+        assert!(empty.lines.is_empty() && empty.images.is_empty());
+        empty.open();
+        for i in 0..100 {
+            empty.tick(i as f64 * 0.05);
+            empty.page(1);
+            empty.page(-1);
+            assert!(empty.rows().next().is_none() && empty.pictures().next().is_none());
+        }
+        empty.logo();
+        // A bad viewport or speed uses the stock ones.
+        let c = Credits::parse("addline \"a\"", Rect::new(0., 0., 0., 0.), f32::NAN);
+        assert_eq!((c.rect, c.speed), (STOCK_VIEW, STOCK_SPEED));
+        // A line that does not tokenize is skipped.
+        let c = Credits::parse("addline \"a\"\naddline \"oops\naddline \"b\"", VIEW, 1.);
+        assert_eq!(c.lines, vec!["a".to_string(), "b".to_string()]);
+        // A minimal localized credits.urc: no AutoScroll and no logo buttons. It still parses
+        // into credits and offers no logo button.
+        let source = "resource\nLabel\n{\nname \"Title\"\nrect 0 0 640 480\n}\naddline \"Merci\"\naddline \"Fin\"\n";
+        let widgets = layout(source).unwrap();
+        assert!(!logos_present(&widgets));
+        let c = Credits::from_layout(source, &widgets);
+        assert_eq!(c.rect, STOCK_VIEW);
+        assert_eq!(c.lines.first().map(String::as_str), Some("Merci"));
+        assert_eq!(c.lines.last().map(String::as_str), Some("Fin"));
+        // No widgets at all (unreadable file): empty credits.
+        assert!(Credits::from_layout("", &[]).lines.is_empty());
     }
 
     #[test]
@@ -297,7 +380,7 @@ mod tests {
         let scroll = widgets.iter().find(|w| w.kind == "AutoScroll").unwrap();
         assert_eq!(scroll.rect, VIEW);
         assert_eq!(scroll.value("scrollspeed"), "1.2");
-        let c = Credits::parse(&source, scroll.rect, 1.2)?;
+        let c = Credits::parse(&source, scroll.rect, 1.2);
         assert_eq!(c.lines.len(), 258);
         assert_eq!(c.lines[169], "=== For Rogue Entertainment ===");
         let count = |n: &str| c.images.iter().filter(|i| i.name == n).count();

@@ -16,6 +16,7 @@ mod save_screen;
 mod chapters;
 mod credits;
 mod fx;
+mod thunder;
 pub use chapters::ChapterChoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +263,16 @@ fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let tex = crate::texture::upload_rgba8(im.width, im.height, &im.pixels);
     tex.set_filter(FilterMode::Linear);
     Ok(tex)
+}
+
+/// Thunder on the Settings mirror (thunder.rs). Its three WAVs stay resident with the menu
+/// (about 350 KB), so the Vita needs `menu_thunder` until a console session measures the menu
+/// heap with them. Host builds play it.
+fn menu_thunder_enabled() -> bool {
+    #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+    { crate::render::vita_renderer::config().menu_thunder }
+    #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+    { true }
 }
 
 // Extra touch rows fit above the stock Game footer on the Vita screen.
@@ -597,6 +608,8 @@ pub struct Menu {
     controls_page: usize,
     using_pad: bool,
     credits: credits::Credits,
+    /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
+    thunder: Option<thunder::Thunder>,
     mirror: crate::npc::Puppet,
     mirror_target: RenderTarget,
     material: crate::character::SkinMaterial,
@@ -610,30 +623,35 @@ impl Menu {
         let specs = texture::read_materials(assets)?;
         timing.mark("materials");
         let mut layouts = BTreeMap::new();
-        let mut credits = None;
+        let mut credits = credits::Credits::default();
         for name in ["main", "controls", "loadsave", "newgame", "quit", "credits"] {
             let path = format!("ui/{name}.urc");
+            if name == "credits" {
+                // Credits never stop the menu from loading: a missing, localized or damaged
+                // credits.urc gives a degraded scroller (empty at worst) and no logo button.
+                let (source, widgets): (String, Vec<Widget>) = match assets.read(&path).map(|data| {
+                    crate::story::decode_localized_text(&data, assets.text_encoding(&path)).into_owned()
+                }) {
+                    Ok(source) => match layout(&source) {
+                        Ok(widgets) => (source, widgets),
+                        Err(e) => {
+                            eprintln!("[lg/menu] credits.urc layout unusable, credits left empty: {e:#}");
+                            (String::new(), Vec::new())
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[lg/menu] credits.urc unreadable, credits left empty: {e:#}");
+                        (String::new(), Vec::new())
+                    }
+                };
+                credits = credits::Credits::from_layout(&source, &widgets);
+                layouts.insert(name.into(), widgets);
+                continue;
+            }
             let data = assets.read(&path)?;
             let source = crate::story::decode_localized_text(&data, assets.text_encoding(&path));
             let widgets = layout(&source)?;
-            if name == "credits" {
-                let scroll = widgets
-                    .iter()
-                    .find(|w| w.kind == "AutoScroll")
-                    .context("Missing original credits scroller")?;
-                let speed = scroll.value("scrollspeed").parse::<f32>().ok()
-                    .filter(|v| v.is_finite() && (0. ..=100.).contains(v))
-                    .unwrap_or(1.2);
-                credits = Some(credits::Credits::parse(&source, scroll.rect, speed)?);
-            }
             layouts.insert(name.into(), widgets);
-        }
-        let credits = credits.context("Missing original credits")?;
-        for name in ["EA_Glow", "Rogue_Glow"] {
-            ensure!(
-                layouts["credits"].iter().any(|w| w.kind == "Button" && w.value("name") == name),
-                "Missing original credits button: {name}"
-            );
         }
         for name in ["newgame", "loadgame", "settings", "quit", "backtogame"] {
             ensure!(
@@ -740,6 +758,19 @@ impl Menu {
                 sounds.insert(path, bytes);
             }
         }
+        // The mirror thunder needs the flickering mirror art, the label that draws it, and
+        // all three cracks.
+        let thunder = (menu_thunder_enabled()
+            && layouts["controls"].iter().any(|w| w.kind == "Label" && w.art().eq_ignore_ascii_case(thunder::MIRROR))
+            && arts.get(thunder::MIRROR).is_some_and(|stages| thunder::flicker(stages, 0.).is_some())
+            && thunder::SOUNDS.iter().all(|path| assets.contains(path)))
+        .then(thunder::Thunder::default);
+        if thunder.is_some() {
+            for path in thunder::SOUNDS {
+                let bytes: std::sync::Arc<[u8]> = assets.read(path)?.into();
+                sounds.insert(path.into(), bytes);
+            }
+        }
         let save_film = save_screen::Film::load(assets, &sounds)?;
         timing.mark("textures");
         let mut mirror =
@@ -782,6 +813,7 @@ impl Menu {
             controls_page: 0,
             using_pad: false,
             credits,
+            thunder,
             mirror,
             mirror_target: render_target_ex(
                 384,
@@ -952,25 +984,21 @@ impl Menu {
             }
             Page::Controls => controls_buttons(self.vita, self.controls_pad, self.controls_page),
             Page::Game => game_buttons(self.vita, &self.draft, &self.available_languages, self.startup_cap_30),
-            Page::Credits => vec![
-                back(),
+            Page::Credits => [
+                Some(back()),
                 // credits.urc shows Rogue_Glow and hides EA_Glow on open; each swaps for the other.
-                self.button_named(
+                // A credits.urc without both logo buttons gets no logo button at all.
+                credits::logos_present(&self.layouts["credits"]).then(|| self.button_named(
                     "credits",
                     if self.credits.rogue { "Rogue_Glow" } else { "EA_Glow" },
                     Click::CreditLogo,
-                ),
-                Button::text(
-                    Rect::new(320., 410., 100., 35.),
-                    "Previous",
-                    Click::CreditScroll(-1),
-                ),
-                Button::text(
-                    Rect::new(430., 410., 100., 35.),
-                    "Next",
-                    Click::CreditScroll(1),
-                ),
-            ],
+                )),
+                Some(Button::text(Rect::new(320., 410., 100., 35.), "Previous", Click::CreditScroll(-1))),
+                Some(Button::text(Rect::new(430., 410., 100., 35.), "Next", Click::CreditScroll(1))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             Page::Video => {
                 let label = self.layouts["controls"]
                     .iter()
@@ -1220,6 +1248,24 @@ impl Menu {
         next_frame().await;
         Ok(())
     }
+    /// One frame of the Settings mirror thunder: a crack when the mirror flash rises past half
+    /// brightness, at most one every 5 s (thunder.rs). Only the Settings pages show the mirror.
+    fn thunder_frame(&mut self, page: Page, audio: &mut audio::Audio) {
+        let Some(thunder) = &mut self.thunder else { return };
+        if page.layout() != "controls" {
+            thunder.leave();
+            return;
+        }
+        let now = get_time();
+        let crack = self
+            .arts
+            .get(thunder::MIRROR)
+            .and_then(|stages| thunder::flicker(stages, now as f32))
+            .and_then(|level| thunder.tick(now, level));
+        if let Some(path) = crack {
+            self.play_sound(audio, path);
+        }
+    }
     /// A urc button sound, if the button names one and the file was read.
     fn play_sound(&self, audio: &mut audio::Audio, path: &str) {
         if let Some(bytes) = self.sounds.get(path) {
@@ -1360,9 +1406,8 @@ impl Menu {
                 continue;
             }
             // Flicker, pulse and scroll come from the art's ui.shader stages (fx.rs). The Settings
-            // mirror's reflect_lightning flickers here; its thunder (`sound/ui/thunder_1..3`, timed
-            // by the UIAlice3D widget, `alice.exe` 0x4c69bc) waits for a retail capture of the
-            // interval and would hook onto this widget.
+            // mirror's reflect_lightning flickers here; its thunder follows the same flicker
+            // (`thunder_frame`, thunder.rs).
             self.art(canvas, widget.art(), widget.rect, 1.);
         }
         if page == Page::Video {
@@ -1661,6 +1706,7 @@ impl Menu {
             if page == Page::Credits {
                 self.credits.tick(get_time());
             }
+            self.thunder_frame(page, audio);
             let canvas = Canvas::new(screen_width(), screen_height());
             let mouse = Vec2::from(mouse_position());
             // Vita Cross emits both Enter and a left click. Keep Cross as an

@@ -79,6 +79,10 @@ pub(super) struct Stopped {
 #[derive(Default)]
 pub(super) struct FrontEnd {
     track: Option<Track>,
+    /// The handle of a stopped track whose release timed out. The mixer may still hold its
+    /// decoder and buffer, so the next [`FrontEnd::stop`] waits on it again and no new track
+    /// starts until it is gone.
+    unreleased: Option<Weak<()>>,
     /// Tracks started since creation; only a start that found no live track counts.
     pub(super) starts: u32,
 }
@@ -86,12 +90,18 @@ impl FrontEnd {
     pub(super) fn playing(&self) -> bool {
         self.track.is_some()
     }
+    /// A stopped track's buffer that the mixer had not dropped when its wait ended.
+    pub(super) fn release_pending(&self) -> bool {
+        self.unreleased.as_ref().is_some_and(|held| held.strong_count() > 0)
+    }
     /// Starts `sink` as the front-end track unless one is already live. The cue is the `.mus`
     /// row: its `volume` (0.6) and `fadetime` (5 s) apply; the music setting is the caller's.
+    /// A start while an earlier buffer is still resident is refused, so two copies never coexist.
     pub(super) fn start(&mut self, sink: Sink, cue: &Music, held: Weak<()>, now: Instant) -> bool {
-        if self.track.is_some() {
+        if self.track.is_some() || self.release_pending() {
             return false;
         }
+        self.unreleased = None;
         sink.set_volume(0.);
         sink.play();
         self.track = Some(Track { sink, volume: cue.volume, fade: cue.fade, started: now, held });
@@ -110,18 +120,27 @@ impl FrontEnd {
         }
     }
     /// Interrupt semantics: no fade and no retirement. The sink is stopped and dropped at once,
-    /// then this waits up to `wait` for the mixer to drop the decoder and its buffer. `None`
-    /// when no track was live.
+    /// then this waits up to `wait` for the mixer to drop the decoder and its buffer. When the
+    /// wait times out the handle is kept, and the next call waits on it again (`released` stays
+    /// false until the buffer is gone). `None` when no track was live and none is pending.
     pub(super) fn stop(&mut self, wait: Duration) -> Option<Stopped> {
-        let track = self.track.take()?;
-        let Track { sink, held, .. } = track;
-        sink.stop();
-        drop(sink);
+        let held = match self.track.take() {
+            Some(Track { sink, held, .. }) => {
+                sink.stop();
+                drop(sink);
+                held
+            }
+            None => self.unreleased.take()?,
+        };
         let start = Instant::now();
         while held.strong_count() > 0 && start.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(1));
         }
-        Some(Stopped { released: held.strong_count() == 0, waited: start.elapsed() })
+        let released = held.strong_count() == 0;
+        if !released {
+            self.unreleased = Some(held);
+        }
+        Some(Stopped { released, waited: start.elapsed() })
     }
 }
 
@@ -316,5 +335,56 @@ mod tests {
         let stopped = front.stop(Duration::from_millis(5)).unwrap();
         assert!(!stopped.released);
         drop(output);
+    }
+
+    #[test]
+    fn a_timed_out_release_is_kept_and_waited_on_again() {
+        let cue = intro_cue();
+        let mut front = FrontEnd::default();
+        let (sink, output) = Sink::new_idle();
+        let (source, held) = looped_track();
+        let probe = held.clone();
+        sink.append(source);
+        assert!(front.start(sink, &cue, held, Instant::now()));
+        // The mixer is stalled: the first stop times out with the buffer still resident.
+        let first = front.stop(Duration::from_millis(5)).unwrap();
+        assert!(!first.released && !front.playing() && front.release_pending());
+        assert_eq!(probe.strong_count(), 1);
+        // A second stop while the mixer is still stalled keeps reporting it.
+        assert!(!front.stop(Duration::from_millis(5)).unwrap().released);
+        // No second copy starts while the first buffer is resident.
+        let (again, _o) = Sink::new_idle();
+        let (_s, h) = looped_track();
+        assert!(!front.start(again, &cue, h, Instant::now()));
+        assert_eq!(front.starts, 1);
+        // The mixer runs again: the follow-up stop sees the buffer go.
+        let (run, worker) = mixer(output);
+        let later = front.stop(RELEASE_WAIT).expect("the pending release");
+        assert!(later.released, "{later:?}");
+        assert_eq!(probe.strong_count(), 0);
+        assert!(!front.release_pending());
+        assert_eq!(front.stop(RELEASE_WAIT), None, "nothing left to wait for");
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn release_level_waits_again_on_a_buffer_an_earlier_stop_left_behind() {
+        let mut audio = super::super::Audio::new(true, None);
+        let (sink, output) = Sink::new_idle();
+        let (source, held) = looped_track();
+        let probe = held.clone();
+        sink.append(source);
+        assert!(audio.frontend.start(sink, &intro_cue(), held, Instant::now()));
+        // A menu exit with the mixer stalled: the 500 ms wait ends with the buffer resident.
+        audio.stop_frontend_music();
+        assert!(audio.frontend.release_pending() && probe.strong_count() == 1);
+        // The mixer resumes before the level build; the load boundary waits for the release.
+        let (run, worker) = mixer(output);
+        audio.release_level();
+        assert_eq!(probe.strong_count(), 0, "the 9 MB buffer is gone before the loader runs");
+        assert!(!audio.frontend.release_pending());
+        run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 }

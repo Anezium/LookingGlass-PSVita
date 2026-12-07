@@ -1,7 +1,8 @@
 //! Menu art drawn from `scripts/ui.shader`: every stage of a shader, with its blend,
 //! `rgbGen`/`alphaGen wave` (sin, noise, ...), `tcMod scroll`, `tcMod rotate` and `animMap`.
 //! The waves are the level renderer's (`materials::Wave`, `materials::wave_table`). Each stage is
-//! one 2D quad (two to four for a scrolling stage); nothing here allocates per frame.
+//! one 2D quad (two to four for a scrolling stage). The art lookup lowercases its name, one
+//! small `String` per call, as the old menu art did.
 use super::*;
 use crate::materials::{Blend, TcMod, Wave};
 use macroquad::miniquad::{PipelineParams, ShaderSource};
@@ -65,18 +66,23 @@ impl ArtStage {
             },
         }
     }
+    /// Whether the stage draws at `fade`. A `Filter` or `DoubleFilter` stage multiplies the
+    /// framebuffer by the texture, and a vertex colour cannot fade that toward "no change"
+    /// (`lerp(1, tex, fade)`): at fade 0 the texture would still darken. Such a stage is skipped
+    /// below full fade. Only `ui/credits/bill` uses `Filter` today, at fade 1.
+    pub(super) fn draws_at(&self, fade: f32) -> bool {
+        fade >= 1. || !matches!(self.blend, Blend::Filter | Blend::DoubleFilter)
+    }
     /// The vertex colour for this frame. Blends that ignore the source alpha carry the
-    /// caller's fade in the colour instead.
+    /// caller's fade in the colour instead; filter stages are drawn only at full fade
+    /// ([`ArtStage::draws_at`]).
     pub(super) fn color(&self, frame: StageFrame, fade: f32) -> Color {
         match self.blend {
             Blend::Add | Blend::ColorAdd => {
                 let c = frame.rgb * frame.alpha * fade;
                 Color::new(c, c, c, 1.)
             }
-            Blend::Filter | Blend::DoubleFilter => {
-                let c = 1. - (1. - frame.rgb) * fade;
-                Color::new(c, c, c, 1.)
-            }
+            Blend::Filter | Blend::DoubleFilter => Color::new(frame.rgb, frame.rgb, frame.rgb, 1.),
             _ => Color::new(frame.rgb, frame.rgb, frame.rgb, frame.alpha * fade),
         }
     }
@@ -183,7 +189,7 @@ impl Menu {
         let Some(stages) = self.arts.get(&name.to_ascii_lowercase()) else { return };
         let time = get_time() as f32;
         let dest = canvas.rect(rect);
-        for stage in stages {
+        for stage in stages.iter().filter(|stage| stage.draws_at(fade)) {
             let frame = stage.frame(time);
             let Some(texture) = self.textures.get(&stage.images[frame.image]) else { continue };
             let bound = self.blends.bind(stage.blend);
@@ -252,6 +258,21 @@ mod tests {
     }
     fn stock(specs: &BTreeMap<String, crate::texture::MaterialSpec>, name: &str) -> Vec<ArtStage> {
         stages(name, specs.get(name), |_| true, || None)
+    }
+
+    #[test]
+    fn filter_stages_draw_only_at_full_fade() {
+        let mut stage = ArtStage::still("ui/credits/bill".into());
+        for blend in [Blend::Filter, Blend::DoubleFilter] {
+            stage.blend = blend;
+            assert!(stage.draws_at(1.));
+            assert!(!stage.draws_at(0.) && !stage.draws_at(0.99), "a fading filter would still darken");
+            assert_eq!(stage.color(stage.frame(0.), 1.), Color::new(1., 1., 1., 1.));
+        }
+        for blend in [Blend::Alpha, Blend::Add] {
+            stage.blend = blend;
+            assert!(stage.draws_at(0.) && stage.draws_at(0.5));
+        }
     }
 
     #[test]

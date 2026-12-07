@@ -2867,7 +2867,8 @@ impl Audio {
     /// moving between menu pages never restarts it. The caller decides when the front end is
     /// showing; the in-game pause menu never calls this.
     pub fn start_frontend_music(&mut self, assets: &mut Assets) {
-        if self.frontend.playing() || !frontend_music_enabled() {
+        // A stopped track the mixer has not dropped yet: no second 9 MB copy until it goes.
+        if self.frontend.playing() || self.frontend.release_pending() || !frontend_music_enabled() {
             return;
         }
         let Some(playback) = &self.playback else { return; };
@@ -2904,7 +2905,8 @@ impl Audio {
     }
     /// Stops the front-end soundtrack with interrupt semantics: no fade, nothing left in
     /// `retiring`, the sink dropped and the MP3 buffer freed before this returns. Level loads,
-    /// films and every menu exit call it.
+    /// films and every menu exit call it. If an earlier stop timed out with the buffer still
+    /// resident, this waits on that buffer again, so `release_level` re-checks it before a load.
     pub fn stop_frontend_music(&mut self) {
         if let Some(stopped) = self.frontend.stop(frontend::RELEASE_WAIT) {
             for old in self.retiring.drain(..) {
