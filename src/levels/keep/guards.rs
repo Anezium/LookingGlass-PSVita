@@ -11,6 +11,13 @@ impl Body {
             Self::Card(g) => (g.kind.model(), g.scale),
         }
     }
+    /// The stock TIKI of this body.
+    pub fn model(&self) -> &'static str {
+        match self {
+            Self::Basic(g) => if g.ranged { "cardguard_diamond" } else { "cardguard_club" },
+            Self::Card(g) => g.kind.model(),
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Basic(g) => g.validate_save(),

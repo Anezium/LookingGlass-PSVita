@@ -354,6 +354,15 @@ pub(super) fn step_a(
 
 /// Resident NPCs still report a message and a sound. A chess shield's block
 /// is audible but refuses the damage, so it is not pain.
+/// Debit an owner's strikes on Alice, after queueing her `blood_spray`
+/// (`alice.tik` `bloodmodel`) where they land.
+fn enemy_damage(stats: &mut Stats, alice: &mut character::AliceSim, feet: Vec3, f: &crate::combat::Feedback) {
+    if let Some(request) = crate::bursts::alice_struck(stats.alive(), feet + crate::collision::PLAYER_CENTER, f) {
+        alice.queue_burst(request);
+    }
+    stats.feedback_damage(f);
+}
+
 fn npc_outcome(message: &str, sound: &'static str, damage: f32) -> crate::combat::HitOutcome {
     if message == "Shield blocked the hit" {
         crate::combat::HitOutcome::blocked(Some(sound))
@@ -1054,7 +1063,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &feedback.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.feedback_damage(&feedback);
+                enemy_damage(sim.stats, sim.alice, sim.player.feet, &feedback);
                 if feedback.will_drain > 0. {
                     sim.stats
                         .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1093,7 +1102,7 @@ pub(super) fn step_a_in_place(
                 for &hit in &f.summon_hits {
                     sim.alice.hit_summon(hit);
                 }
-                sim.stats.feedback_damage(&f);
+                enemy_damage(sim.stats, sim.alice, sim.player.feet, &f);
                 sim.player.knockback(f.impulse);
                 audio_step.feedback(f);
                 if before_stage == crate::duchess::Stage::Waiting && d.cinematic() {
@@ -1398,7 +1407,7 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.feedback_damage(&f);
+            enemy_damage(sim.stats, sim.alice, sim.player.feet, &f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
@@ -1443,7 +1452,7 @@ pub(super) fn step_b_in_place(
             for &hit in &f.summon_hits {
                 sim.alice.hit_summon(hit);
             }
-            sim.stats.feedback_damage(&f);
+            enemy_damage(sim.stats, sim.alice, sim.player.feet, &f);
             sim.player.knockback(f.impulse);
             audio_step.feedback(f);
         }
@@ -1492,7 +1501,7 @@ pub(super) fn step_b_in_place(
         for &hit in &feedback.summon_hits {
             sim.alice.hit_summon(hit);
         }
-        sim.stats.feedback_damage(&feedback);
+        enemy_damage(sim.stats, sim.alice, sim.player.feet, &feedback);
         if feedback.will_drain > 0. {
             sim.stats
                 .spend_will(feedback.will_drain.min(sim.stats.will()));
@@ -1639,10 +1648,24 @@ pub(super) fn step_b_in_place(
                 hit.kind = hit.kind.means();
             }
             let delivered = crate::combat::Contact { kind: hit.kind, ..contact };
-            let score = |audio_step: &mut AudioStep, outcome: &HitOutcome| {
+            // Only a live, traceable victim bleeds: a corpse is not in `targets`.
+            // Every owner names the stock model behind the id; NPCs carry it parsed.
+            let spray = targets.iter().any(|t| t.id == hit.id).then(|| {
+                sim.interactions.blood_model(hit.id).and_then(crate::bursts::spray_of)
+                    .or_else(|| sim.npcs.blood_model(hit.id))
+            }).flatten();
+            let blood = crate::bursts::Request::Blood {
+                victim: hit.id as u64, spray: spray.unwrap_or(crate::bursts::Kind::Blood),
+                at: contact.point.unwrap_or(hit_origin), means: hit.kind,
+            };
+            let score = |alice: &mut character::AliceSim, audio_step: &mut AudioStep, outcome: &HitOutcome| {
                 audio_step.alice_inflicted_pain(&contact, outcome);
                 if let Some(sound) = outcome.sound {
                     audio_step.effect(sound, Some(hit_origin));
+                }
+                // Blood marks damage the owner accepted: no spray for a block or a refused hit.
+                if spray.is_some() && outcome.accepted > 0. {
+                    alice.queue_burst(blood);
                 }
             };
             if hit.id == crate::duchess::ID {
@@ -1651,7 +1674,7 @@ pub(super) fn step_b_in_place(
                     continue;
                 }
                 if let Some(outcome) = sim.interactions.duchess.as_mut().map(|d| d.hit_outcome(hit.damage)) {
-                    score(audio_step, &outcome);
+                    score(sim.alice, audio_step, &outcome);
                 }
                 continue;
             }
@@ -1663,7 +1686,7 @@ pub(super) fn step_b_in_place(
                 None => crate::level::hit_outcome(&mut sim.interactions.levels, &delivered),
             };
             if let Some(outcome) = level {
-                score(audio_step, &outcome);
+                score(sim.alice, audio_step, &outcome);
                 continue;
             }
             if hit.id >= crate::encounters::BASE {
@@ -1673,7 +1696,7 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit(hit))
                 {
-                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
+                    score(sim.alice, audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
@@ -1695,23 +1718,14 @@ pub(super) fn step_b_in_place(
                     .as_mut()
                     .and_then(|s| s.hit_attack(hit))
                 {
-                    score(audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
+                    score(sim.alice, audio_step, &HitOutcome::from_sound(hit.damage, Some(sound)));
                 }
                 continue;
             }
-            // Only a live, traceable actor bleeds: a corpse is not in `targets`.
-            let spray = targets.iter().any(|t| t.id == hit.id)
-                .then(|| sim.npcs.blood_model(hit.id))
-                .flatten();
             if let Some((message, sound)) = sim.npcs.hit(hit) {
-                if let Some(spray) = spray {
-                    sim.alice.queue_burst(crate::bursts::Request::Blood {
-                        victim: hit.id as u64, spray, at: contact.point.unwrap_or(hit_origin), means: hit.kind,
-                    });
-                }
                 let outcome = npc_outcome(&message, sound, hit.damage);
                 hud_ops.push(HudOp::Announce(message.into()));
-                score(audio_step, &outcome);
+                score(sim.alice, audio_step, &outcome);
             }
         }
         sim.world.set_weapon_obstacles(sim.alice.ice_targets());

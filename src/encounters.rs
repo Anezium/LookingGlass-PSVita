@@ -324,6 +324,14 @@ impl Encounters {
             })
             .collect()
     }
+    /// The stock TIKI of the actor behind a target id.
+    pub fn blood_model(&self, id: usize) -> Option<&'static str> {
+        Some(match &self.actors.get(id.checked_sub(BASE)?)?.enemy {
+            Enemy::Guard(g) => if g.ranged { "cardguard_diamond" } else { "cardguard_club" },
+            Enemy::Boojum(_) => "c_boojum",
+            Enemy::Ladybug(_) => "c_ladybug",
+        })
+    }
     pub fn hit(&mut self, hit: combat::Hit) -> Option<&'static str> {
         let a = self.actors.get_mut(hit.id.checked_sub(BASE)?)?;
         if !a.active || !a.enabled {

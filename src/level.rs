@@ -378,6 +378,9 @@ pub trait LevelController: Any + Send {
     /// The TIKI `reticlesize` behind a target id: the orbit radius of its paired reticle
     /// (fgame `0x100bb5e0`). `None` keeps the reticle's own fallback.
     fn reticle_size(&self, _id: usize) -> Option<f32> { None }
+    /// The stock model behind a target id, for its TIKI `bloodmodel` spray
+    /// (`bursts::spray_of`). `None` draws no blood.
+    fn blood_model(&self, _id: usize) -> Option<&str> { None }
     /// Apply a hit; the sound to play at the target, if any.
     fn hit(&mut self, _hit: Hit) -> Option<&'static str> {
         None

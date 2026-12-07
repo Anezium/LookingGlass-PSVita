@@ -393,6 +393,13 @@ impl LevelController for Encounter {
     fn reticle_size(&self, id: usize) -> Option<f32> {
         (id == self.saved.kind.base()).then(|| crate::targeting::reticle_size("c_jabberwock")).flatten()
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        if id == self.saved.kind.base() {
+            return Some("c_jabberwock");
+        }
+        let index = id.checked_sub(self.saved.kind.base() + 100)?;
+        Some(self.saved.waves.get(index)?.actor.kind.model())
+    }
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.arena);
     }

@@ -156,6 +156,10 @@ impl LevelController for Centipede {
     fn reticle_size(&self, id: usize) -> Option<f32> {
         (BASE..BASE + 100).contains(&id).then(|| crate::targeting::reticle_size("c_centipede")).flatten()
     }
+    /// The larvae (`c_larva`) declare no `bloodmodel`.
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        (BASE..BASE + 100).contains(&id).then_some("c_centipede")
+    }
     fn id(&self) -> &'static str {
         "centipede2"
     }

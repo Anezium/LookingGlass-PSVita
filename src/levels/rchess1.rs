@@ -388,6 +388,13 @@ impl LevelController for Encounter {
         );
         t
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        if id == BASE {
+            return Some("c_chess_red_king");
+        }
+        let id = id.checked_sub(BASE + 100)?;
+        Some(self.saved.pieces.iter().find(|(i, _)| *i == id)?.1.kind.model())
+    }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
         if h.id == BASE {
             if self.saved.phase == Phase::Fight {

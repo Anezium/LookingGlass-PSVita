@@ -584,6 +584,9 @@ impl LevelController for Funhouse {
     fn hostile_target(&self, id: usize) -> bool {
         self.targets().iter().any(|t| t.id == id)
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        self.saved.bosses.iter().chain(&self.saved.minis).find(|b| b.id == id).map(|b| b.model())
+    }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
         self.hit_outcome(&crate::combat::Contact::from_alice(h, crate::combat::Inflictor::Unknown)).sound
     }

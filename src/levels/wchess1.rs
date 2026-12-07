@@ -724,6 +724,9 @@ impl LevelController for Realm {
             .iter()
             .any(|a| a.id() == id && a.piece.kind != crate::chess::Kind::Bishop)
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        self.saved.cast.iter().find(|a| a.id() == id).map(|a| a.model.as_str())
+    }
     fn hit(&mut self, h: crate::combat::Hit) -> Option<&'static str> {
         self.cast_hit(h)
     }

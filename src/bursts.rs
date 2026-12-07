@@ -86,12 +86,102 @@ pub(crate) fn blood_model(tiki: &str) -> Option<Kind> {
     })
 }
 
+/// The `bloodmodel` of every stock TIKI that declares one, by model name.
+/// Owners without parsed model data (encounters, level controllers, Pool,
+/// school2, the Duchess) look their victims up here, as `targeting` does for
+/// `reticlesize`. `blood_models_match_the_stock_tikis` checks the table.
+const BLOOD_MODELS: [(&str, Kind); 64] = [
+    ("alice", Kind::Blood),
+    ("c_antlion", Kind::GreenBlood),
+    ("c_antlion-underground", Kind::GreenBlood),
+    ("c_armyant", Kind::GreenBlood),
+    ("c_armyantcorp", Kind::GreenBlood),
+    ("c_bloodrose", Kind::Blood),
+    ("c_boojum", Kind::Blood),
+    ("c_centipede", Kind::Blood),
+    ("c_chess_bishop", Kind::Blood),
+    ("c_chess_king", Kind::Blood),
+    ("c_chess_knight", Kind::Blood),
+    ("c_chess_pawn", Kind::Blood),
+    ("c_chess_red_bishop", Kind::Blood),
+    ("c_chess_red_king", Kind::Blood),
+    ("c_chess_red_knight", Kind::Blood),
+    ("c_chess_red_pawn", Kind::Blood),
+    ("c_chess_red_rook", Kind::Blood),
+    ("c_chess_rook", Kind::Blood),
+    ("c_clockwork", Kind::Sparks),
+    ("c_demon_king", Kind::Blood),
+    ("c_demon_lesser", Kind::Blood),
+    ("c_demon_normal", Kind::Blood),
+    ("c_duchess", Kind::Blood),
+    ("c_evilmushroom", Kind::Blood),
+    ("c_fireimp", Kind::Blood),
+    ("c_firesnark", Kind::Blood),
+    ("c_fishfootman", Kind::Blood),
+    ("c_frogfootman", Kind::Blood),
+    ("c_jabberspawn", Kind::Blood),
+    ("c_jabberspawn-asleep", Kind::Blood),
+    ("c_jabberspawn-asleep2", Kind::Blood),
+    ("c_jabberspawn-asleep3", Kind::Blood),
+    ("c_jabberspawn2", Kind::Blood),
+    ("c_jabberspawn3", Kind::Blood),
+    ("c_jabberwock", Kind::Blood),
+    ("c_ladybug", Kind::Sparks),
+    ("c_madhatter", Kind::Blood),
+    ("c_magmamen", Kind::Blood),
+    ("c_phantasm", Kind::Blood),
+    ("c_q2_body", Kind::Blood),
+    ("c_q2_t01", Kind::Blood),
+    ("c_q2_t02", Kind::Blood),
+    ("c_q2_t03", Kind::Blood),
+    ("c_q2_t04", Kind::Blood),
+    ("c_queen1", Kind::Blood),
+    ("c_snark", Kind::Blood),
+    ("c_snark_biteonly", Kind::Blood),
+    ("c_spider", Kind::Blood),
+    ("c_spider_wall", Kind::Blood),
+    ("c_torchgnome", Kind::Blood),
+    ("c_torchgnome2", Kind::Blood),
+    ("c_torchgnome3", Kind::Blood),
+    ("c_torchgnome4", Kind::Blood),
+    ("c_torchgnome5", Kind::Blood),
+    ("c_torchgnome6", Kind::Blood),
+    ("c_tweedle_dee", Kind::Blood),
+    ("c_tweedle_dum", Kind::Blood),
+    ("c_tweedle_mini_dee", Kind::Blood),
+    ("c_tweedle_mini_dum", Kind::Blood),
+    ("cardguard_club", Kind::Blood),
+    ("cardguard_diamond", Kind::Blood),
+    ("cardguard_heart", Kind::Blood),
+    ("cardguard_spade", Kind::Blood),
+    ("fx_duchess_cranium", Kind::Blood),];
+
+/// The spray of a stock model (`c_boojum`, `models/c_boojum.tik`), if it bleeds.
+pub(crate) fn spray_of(model: &str) -> Option<Kind> {
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    let model = model.strip_suffix(".tik").unwrap_or(model);
+    BLOOD_MODELS.iter().find(|(name, _)| name.eq_ignore_ascii_case(model)).map(|(_, kind)| *kind)
+}
+
 /// Whether a hit of this means draws blood. PR #22 lists fire, eyebeam, lava, gas,
 /// slime, drowning, falling, lifedrain, radiation and sling as bloodless; the
 /// port's means map to them as Fire/OnFire (fire), EyeStaff (eyebeam), Poison
 /// (gas) and Acid (slime). Liquid, fall and drowning damage never reach a contact.
 pub(crate) fn bleeds(kind: DamageKind) -> bool {
     !matches!(kind, DamageKind::Fire | DamageKind::OnFire | DamageKind::EyeStaff | DamageKind::Poison | DamageKind::Acid)
+}
+
+/// The spray for owner strikes on a live Alice, if any of the damage bleeds.
+/// `player_hits` lists the typed strikes that can ignite her (fire means); the
+/// rest of `damage` comes from claws, bites, blades and bolts.
+pub(crate) fn alice_struck(alive: bool, at: Vec3, f: &crate::combat::Feedback) -> Option<Request> {
+    let bloodless: f32 = f.player_hits.iter().filter(|h| !bleeds(h.kind)).map(|h| h.damage).sum();
+    (alive && f.damage.is_finite() && f.damage - bloodless > 0.).then_some(Request::Blood {
+        victim: crate::dice::ALICE as u64,
+        spray: Kind::Blood,
+        at,
+        means: DamageKind::Other,
+    })
 }
 
 const VICTIM_GAP: f32 = 0.2;
@@ -455,6 +545,54 @@ mod tests {
             clear();
             ART.with(|art| *art.borrow_mut() = None);
         });
+    }
+
+    #[test]
+    fn enemy_strikes_bleed_alice_unless_all_of_it_burns() {
+        let mut f = crate::combat::Feedback::default();
+        assert_eq!(alice_struck(true, Vec3::Z, &f), None);
+        f.strike(crate::dice::ALICE, 12., Vec3::ZERO, DamageKind::Other);
+        assert!(matches!(alice_struck(true, Vec3::Z, &f), Some(Request::Blood { spray: Kind::Blood, .. })));
+        assert_eq!(alice_struck(false, Vec3::Z, &f), None, "a dead Alice does not bleed");
+        let mut fire = crate::combat::Feedback::default();
+        fire.strike(crate::dice::ALICE, 8., Vec3::ZERO, DamageKind::Fire);
+        if !fire.player_hits.is_empty() {
+            assert_eq!(alice_struck(true, Vec3::Z, &fire), None, "fire alone draws no blood");
+        }
+        fire.absorb(f);
+        assert!(alice_struck(true, Vec3::Z, &fire).is_some());
+    }
+
+    #[test]
+    fn spray_lookup_accepts_bare_and_tiki_paths() {
+        assert_eq!(spray_of("cardguard_club"), Some(Kind::Blood));
+        assert_eq!(spray_of("models/c_ladybug.tik"), Some(Kind::Sparks));
+        assert_eq!(spray_of("c_armyantcorp.tik"), Some(Kind::GreenBlood));
+        assert_eq!(spray_of("c_larva"), None);
+        assert_eq!(spray_of("c_chess_queen"), None);
+    }
+
+    #[test]
+    fn blood_models_match_the_stock_tikis() {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return };
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let names: Vec<String> = assets.names()
+            .filter(|n| n.to_ascii_lowercase().starts_with("models/") && n.to_ascii_lowercase().ends_with(".tik"))
+            .map(str::to_owned)
+            .collect();
+        let mut found = Vec::new();
+        for name in names {
+            let text = String::from_utf8_lossy(&assets.read(&name).unwrap()).into_owned();
+            if let Some(kind) = blood_model(&text) {
+                let model = name.to_ascii_lowercase();
+                found.push((model["models/".len()..model.len() - ".tik".len()].to_owned(), kind));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.dedup();
+        let mut table: Vec<(String, Kind)> = BLOOD_MODELS.iter().map(|(m, k)| (m.to_string(), *k)).collect();
+        table.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found, table);
     }
 
     #[test]

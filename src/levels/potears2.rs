@@ -556,6 +556,9 @@ impl LevelController for PoolTwo {
             .map(|g| g.target(guards::BASE + g.id))
             .collect()
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        Some(self.saved.guards.iter().find(|g| guards::BASE + g.id == id)?.model())
+    }
     fn hit(&mut self, hit: Hit) -> Option<&'static str> {
         if self.scripted() {
             return None;

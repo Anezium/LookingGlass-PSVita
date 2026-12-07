@@ -701,6 +701,12 @@ impl LevelController for Garden {
     fn targets(&self) -> Vec<crate::combat::Target> {
         self.encounter_targets()
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        if let Some(a) = self.saved.ants.iter().find(|a| BASE + a.id == id) {
+            return Some(a.model());
+        }
+        self.saved.ladies.iter().any(|l| BASE + l.id == id).then_some("c_ladybug")
+    }
     fn hit(&mut self, h: crate::combat::Hit) -> Option<&'static str> {
         self.encounter_hit(h)
     }

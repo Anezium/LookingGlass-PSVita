@@ -233,6 +233,11 @@ impl Pool {
             .map(|(i, a)| a.target(ants::IDS[i]))
             .collect()
     }
+    /// The stock TIKI of the boulder ant behind a target id.
+    pub fn blood_model(&self, id: usize) -> Option<&'static str> {
+        let i = ants::IDS.iter().position(|&n| n == id)?;
+        Some(self.state.boulders.as_ref()?.ants[i].model())
+    }
     pub fn hit(&mut self, hit: Hit) -> Option<Option<&'static str>> {
         let i = ants::IDS.iter().position(|&id| id == hit.id)?;
         Some(self.state.boulders.as_mut().unwrap().ants[i].hit(hit))

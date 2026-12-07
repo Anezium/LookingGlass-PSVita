@@ -392,7 +392,10 @@ impl Queen {
 
 impl LevelController for Queen {
     fn reticle_size(&self, id: usize) -> Option<f32> {
-        crate::targeting::reticle_size(match id.checked_sub(BASE)? {
+        crate::targeting::reticle_size(self.blood_model(id)?)
+    }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        Some(match id.checked_sub(BASE)? {
             0 => "c_queen1",
             1 => "c_q2_body",
             2 => "c_q2_t01",

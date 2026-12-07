@@ -855,6 +855,18 @@ impl School2 {
     pub fn hit(&mut self, id: usize, damage: f32) -> Option<&'static str> {
         self.hit_kind(id, damage, crate::combat::DamageKind::Other)
     }
+    /// The stock TIKI of the enemy behind a target id, in `hit_attack` order.
+    pub fn blood_model(&self, id: usize) -> Option<&'static str> {
+        let index = id.checked_sub(ENEMY_BASE)?;
+        let guard = |g: &Guard| if g.ranged { "cardguard_diamond" } else { "cardguard_club" };
+        if index < self.boojums.len() {
+            Some("c_boojum")
+        } else if index >= 200 {
+            self.reinforcements.get(index - 200).map(guard)
+        } else {
+            self.guards.get(index.checked_sub(100)?).map(guard)
+        }
+    }
     pub fn hit_kind(
         &mut self,
         id: usize,

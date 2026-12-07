@@ -381,6 +381,12 @@ impl LevelController for Encounter {
     fn reticle_size(&self, id: usize) -> Option<f32> {
         (id == BASE).then(|| crate::targeting::reticle_size("c_madhatter")).flatten()
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        if id == BASE {
+            return Some("c_madhatter");
+        }
+        id.checked_sub(BASE + 100).and_then(|i| self.saved.waves.get(i)).map(|_| crate::clockwork::MODEL)
+    }
     fn static_worlds(&mut self, visit: &mut dyn FnMut(&mut crate::collision::World)) {
         visit(&mut self.data.arena);
     }

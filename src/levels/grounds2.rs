@@ -362,6 +362,9 @@ impl LevelController for Royale {
             .map(|(i, a)| a.body.target(BASE + i))
             .collect()
     }
+    fn blood_model(&self, id: usize) -> Option<&str> {
+        Some(self.saved.actors.get(id.checked_sub(BASE)?)?.body.kind.model())
+    }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
         let a = self.saved.actors.get_mut(h.id.checked_sub(BASE)?)?;
         if !a.spawned {

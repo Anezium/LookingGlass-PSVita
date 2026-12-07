@@ -408,6 +408,29 @@ impl Interactions {
         self.levels.iter().find(|s| s.hit_range().is_some_and(|r| r.contains(&id)))
             .and_then(|s| s.ctl.reticle_size(id))
     }
+    /// The stock model behind a target id that a non-NPC owner holds, in the
+    /// contact loop's dispatch order, for its TIKI `bloodmodel` spray.
+    pub fn blood_model(&self, id: usize) -> Option<&str> {
+        if id == crate::duchess::ID {
+            return self.duchess.is_some().then_some("c_duchess");
+        }
+        if let Some(model) = self.pool.as_ref().and_then(|p| p.blood_model(id)) {
+            return Some(model);
+        }
+        if let Some(owner) = level::hit_owner(&self.levels, id) {
+            return self.levels[owner].ctl.blood_model(id);
+        }
+        if id >= crate::encounters::BASE {
+            return self.encounters.as_ref()?.blood_model(id);
+        }
+        if id >= crate::interaction::SHOT_BASE {
+            return None;
+        }
+        if id >= crate::school2::ENEMY_BASE {
+            return self.school2.as_ref()?.blood_model(id);
+        }
+        None
+    }
     pub fn levels_targets(&self) -> Vec<Target> {
         let mut targets = level::targets(&self.levels);
         targets.extend(self.pool.iter().flat_map(|p| p.targets()));
