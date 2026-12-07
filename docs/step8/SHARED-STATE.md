@@ -453,6 +453,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx/prepared.rs:7` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx/retained/fill_cuts.rs:17` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx/retained/fill_cuts.rs:19` | `ZERO_ALPHA` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 24. |
+| `src/render_fx/silhouette.rs:94` | `thread_local!` | state | Optional silhouette view readiness and pipelines stay on the graphics owner. No simulation worker access. |
+| `src/render_fx/silhouette.rs:95` | `HAS_STENCIL` | state | Set at main 3D target prepare. Camera apertures and non-retained views do not arm silhouette collection. |
+| `src/render_fx/silhouette.rs:97` | `PROGRAMS` | cache | The graphics owner lazily compiles the CPU-stream and GPU-skin shadow pipelines once for the live context. |
 | `src/render_fx/retained.rs:22` | `HOST_COUNTS` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 25. |
 | `src/render_fx/retained.rs:22` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx.rs:108` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
