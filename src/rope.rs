@@ -145,8 +145,6 @@ pub(crate) struct Swings {
     // that used grip displacement as rider velocity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held_air_time: Option<f32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pain_checked: bool,
     ropes: std::collections::BTreeMap<crate::entity::Id, Swing>,
 }
 
@@ -174,7 +172,6 @@ impl Swings {
             self.ropes.len() <= 128
                 && self.held.is_none_or(|id| self.ropes.contains_key(&id))
                 && self.held_air_time.is_none_or(|t| self.held.is_some() && (0. ..ROPE_THINK).contains(&t))
-                && (!self.pain_checked || self.held.is_some())
                 && self.ropes.values().all(|s| s.angle.is_finite()
                     && s.angle.abs().max_element() <= ANGLE_LIMIT
                     && s.rate.is_finite()
@@ -288,7 +285,6 @@ impl Swings {
         entry.rate += grab_rate(velocity, span);
         self.held = Some(r.id);
         self.held_air_time = Some(0.);
-        self.pain_checked = false;
         *feet = target;
         Some(span)
     }
@@ -304,10 +300,6 @@ impl Swings {
         }
     }
 
-    pub(crate) fn begin_pain_evaluation(&mut self) -> bool {
-        self.held.is_some() && !std::mem::replace(&mut self.pain_checked, true)
-    }
-
     pub(crate) fn release(
         &mut self, id: crate::entity::Id, launch: Option<(Vec3, f32)>,
     ) -> Option<Vec3> {
@@ -316,7 +308,6 @@ impl Swings {
         }
         self.held = None;
         self.held_air_time = None;
-        self.pain_checked = false;
         launch.map(|(forward, rope_length)| {
             let swing = self.ropes.get_mut(&id).unwrap();
             let kick = forward * 100.;
@@ -389,7 +380,6 @@ impl Swings {
             swing.finish_held_think(air.truncate());
             *air_time = (dt - until_think).max(0.);
             *velocity = Vec3::ZERO;
-            self.pain_checked = false;
         } else {
             *air_time += dt;
         }
@@ -712,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn angular_rope_hit_keeps_live_impulse_until_pain_evaluation_releases() -> anyhow::Result<()> {
+    fn angular_rope_hit_rolls_once_even_if_the_pain_clip_stays_queued() -> anyhow::Result<()> {
         use crate::movement::{Controls, Player, RopeGrip};
         let (world, id) = open_rope_world();
         let rope = world.traversal.rope(id).unwrap();
@@ -720,29 +710,57 @@ mod tests {
         let length = caught.swings.mount(&world, rope, &mut caught.feet, Vec3::ZERO).unwrap();
         caught.rope = Some(RopeGrip { id, length, rise: 0. });
         let impulse = vec3(-37., 14., 11.);
-        let input = Controls { wish: Vec2::X, ..Default::default() };
         let mut stats = crate::inventory::Stats::default();
         let mut miss = stats.clone();
-        assert!(miss.pain.rope_release_draw() < 0.1); // The next draw misses.
-        stats.damage(10.);
+        miss.pain.rope_release_draw(); // Seed 2531011, the recorded acorn miss.
         miss.damage(10.);
 
+        // A save between impact and movement must restore the pending hit.
+        miss = serde_json::from_value(serde_json::to_value(&miss)?)?;
         let mut kept = caught.clone();
         kept.knockback(impulse);
         assert_eq!(kept.velocity, impulse);
+        let mut expected = miss.pain.clone();
+        assert!(expected.rope_release_draw() >= 0.1);
         kept.prepare_rope_damage(&mut miss);
-        let after_draw = serde_json::to_value(&miss.pain)?;
-        for _ in 0..5 {
+        assert_eq!(serde_json::to_value(&miss.pain)?["seed"], serde_json::to_value(&expected)?["seed"]);
+        for slice in 0..36 {
             kept.prepare_rope_damage(&mut miss);
-            kept.tick(&world, input);
+            kept.tick(&world, Controls::default());
             assert!(kept.swings.held(id));
-            assert_eq!(kept.velocity, impulse);
+            if slice < 5 {
+                assert_eq!(kept.velocity, impulse);
+            }
         }
-        assert_eq!(serde_json::to_value(&miss.pain)?, after_draw);
+        assert_eq!(kept.velocity, Vec3::ZERO);
+        assert_eq!(miss.pain.current.unwrap().elapsed, 0.);
+        assert_eq!(serde_json::to_value(&miss.pain)?["seed"], serde_json::to_value(&expected)?["seed"]);
 
+        // New hits can raise the signal even though the old clip is still
+        // queued. The second draw misses and the third releases.
+        assert!(expected.rope_release_draw() >= 0.1);
+        assert!(expected.rope_release_draw() < 0.1);
+        miss.damage(10.);
+        kept.prepare_rope_damage(&mut miss);
+        kept.tick(&world, Controls::default());
+        assert!(kept.swings.held(id));
+        miss.damage(10.);
+        kept.prepare_rope_damage(&mut miss);
+        kept.tick(&world, Controls::default());
+        assert!(kept.rope.is_none() && kept.rope_locked(id));
+        assert_eq!(serde_json::to_value(&miss.pain)?["seed"], serde_json::to_value(&expected)?["seed"]);
+
+        // Off-rope evaluation consumes damage without spending a draw or
+        // turning the queued animation into a later release.
+        stats.damage(10.);
+        Player::retail(caught.feet).prepare_rope_damage(&mut stats);
+        caught.prepare_rope_damage(&mut stats);
+        assert!(!caught.angular_pain_release());
         caught.knockback(impulse);
+        stats.damage(10.);
         assert!(caught.swings.held(id));
         caught.prepare_rope_damage(&mut stats);
+        let input = Controls { wish: Vec2::X, ..Default::default() };
         caught.tick(&world, input);
         assert!(caught.rope.is_none() && caught.rope_locked(id));
         let expected = impulse + vec3(100., 0., 300. - 800. / 120.);

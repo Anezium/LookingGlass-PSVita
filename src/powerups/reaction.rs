@@ -220,9 +220,21 @@ pub(crate) struct PainState {
     pub current: Option<Pain>,
     cooldown: f32,
     seed: u32,
+    // A hit can arrive between movement steps, including before a save.
+    // Old saves only carry the animation, which must not synthesize a hit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    damage_pending: bool,
 }
 
 impl PainState {
+    pub(crate) fn mark_damage(&mut self) {
+        self.damage_pending = true;
+    }
+
+    pub(crate) fn take_damage_signal(&mut self) -> bool {
+        std::mem::take(&mut self.damage_pending)
+    }
+
     pub(crate) fn rope_release_draw(&mut self) -> f32 {
         // fgamex86 0x100aca80 calls the CRT RNG at 0x10109fd6.
         crate::dice::crt_draw(&mut self.seed) as f32 / 32768.
@@ -262,6 +274,7 @@ impl PainState {
     pub(crate) fn clear(&mut self) {
         self.current = None;
         self.cooldown = 0.;
+        self.damage_pending = false;
     }
 
     /// Port guard for REVIEW-W2 P2-4: a ledge or script hold resets the action

@@ -626,9 +626,11 @@ impl Player {
     pub(crate) fn prepare_rope_damage(&mut self, stats: &mut crate::inventory::Stats) {
         self.grip_dead = !stats.alive();
         self.grip_impaired = stats.pain.current.is_some() || self.grip_dead;
-        if !self.grip_dead && stats.pain.current.is_some() && self.swings.begin_pain_evaluation() {
-            // global/alice_torso.st: PAIN CHANCE 0.1 in the held states.
-            // Draw only when PAIN is true, from Alice's saved pain stream.
+        // Stock PAIN reads the damage signal at 0x100a6fc0, and the state
+        // evaluator clears it at 0x100afe37 even if CHANCE misses (or Alice
+        // isn't on a rope). The queued pain animation is independent.
+        let hit = stats.pain.take_damage_signal();
+        if hit && !self.grip_dead && self.swings.owner().is_some() {
             let draw = stats.pain.rope_release_draw();
             self.grip_pain_release = draw < 0.1;
             crate::route::trace(|| format!(
