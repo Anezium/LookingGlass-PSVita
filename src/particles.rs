@@ -2055,6 +2055,8 @@ fn shared_materials() -> Result<Vec<std::rc::Rc<Material>>> {
 /// randomness; sample the tag at birth so existing particles do not follow it.
 pub struct Attached {
     persisted: Vec<PersistedEmitter>,
+    #[cfg(feature="vita_renderer")]
+    fixed_burst_ends: Option<Box<[Option<u32>]>>,
     // Both parts remain on the art owner and are sampled together for attached effects.
     steam: Steam,
     // Keep emitted world poses while time advances: moving the owning actor
@@ -2252,6 +2254,8 @@ impl Attached {
     pub(crate) fn fork(&self) -> Self {
         Self {
             persisted: Vec::new(),
+            #[cfg(feature="vita_renderer")]
+            fixed_burst_ends: None,
             births: Default::default(),
             age: 0.,
             reuse_scratch: false,
@@ -2269,6 +2273,43 @@ impl Attached {
         let mut instance = self.fork();
         instance.reuse_scratch = true;
         instance
+    }
+    /// Warm a fixed-rotation hit spray with no births at or beyond `until`.
+    /// Keep the normal sampler's age window, birth numbers, pose and RNG.
+    #[cfg(feature="vita_renderer")]
+    pub(crate) fn fork_hit_spray(&self, until: f32, lifetime: f32) -> Self {
+        let mut instance = self.fork_cached();
+        let mut puffs = 0usize;
+        let ends = self.steam.sim.emitters.iter().map(|e| {
+            let end = if let Some((at, count)) = e.spec.burst {
+                (at < until).then(|| population::spawn_count(count, population::EFFECT_DETAIL).saturating_sub(1))
+            } else {
+                // Search the exact original birth-clock division, including its rounding at the boundary.
+                let mut lo = 0u64;
+                let mut hi = ((lifetime * e.spec.rate).floor() as u32) as u64 + 1;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if (mid as f32 / e.spec.rate) < until { lo = mid + 1; } else { hi = mid; }
+                }
+                lo.checked_sub(1).map(|i| i as u32)
+            };
+            let capacity = end.map_or(0, |i| i.min(1024) as usize + 1);
+            puffs = (puffs + capacity).min(4096);
+            instance.persisted.push(PersistedEmitter { first: 0, slots: std::collections::VecDeque::with_capacity(capacity) });
+            end
+        }).collect();
+        instance.fixed_burst_ends = Some(ends);
+        instance.steam.sim.puffs.reserve(puffs);
+        instance.order.reserve(puffs);
+        instance
+    }
+    fn clear_persisted_window(&mut self) {
+        #[cfg(feature="vita_renderer")]
+        if self.fixed_burst_ends.is_some() {
+            for e in &mut self.persisted { e.slots.clear(); }
+            return;
+        }
+        self.persisted.clear();
     }
     /// Reuse this instance for a new effect that starts at age zero: the next
     /// sample sees time go back and drops every earlier birth.
@@ -2346,6 +2387,8 @@ impl Attached {
         }
         Ok(Some(Self {
             persisted: Vec::new(),
+            #[cfg(feature="vita_renderer")]
+            fixed_burst_ends: None,
             births: Default::default(),
             age: 0.,
             reuse_scratch: false,
@@ -2446,10 +2489,10 @@ impl Attached {
     ) {
         self.steam.sim.puffs.clear();
         if !age.is_finite() || age < 0. || !scale.is_finite() || scale <= 0. {
-            self.persisted.clear();
+            self.clear_persisted_window();
             return;
         }
-        if age < self.age { self.persisted.clear(); }
+        if age < self.age { self.clear_persisted_window(); }
         self.age = age;
         self.persisted.resize_with(self.steam.sim.emitters.len(), Default::default);
         let mut full = false;
@@ -2469,8 +2512,16 @@ impl Attached {
             } else {
                 ((age - e.spec.life.high).max(0.) * e.spec.rate).ceil() as u32
             };
-            emitter.window(first.max(last.saturating_sub(1024)), last, |birth| e.spec.burst
-                .map_or(birth as f32 / e.spec.rate, |(at, _)| at));
+            let first = first.max(last.saturating_sub(1024));
+            #[cfg(feature="vita_renderer")]
+            let last = match &self.fixed_burst_ends {
+                Some(ends) => match ends[index] {
+                    Some(end) => last.min(end),
+                    None => { emitter.slots.clear(); continue; }
+                },
+                None => last,
+            };
+            emitter.window(first, last, |birth| e.spec.burst.map_or(birth as f32 / e.spec.rate, |(at, _)| at));
             let window_first = emitter.first;
             for (position, slot) in emitter.slots.iter_mut().enumerate() {
                 if full || self.steam.sim.puffs.len() >= 4096 {
@@ -2772,6 +2823,27 @@ pub(crate) mod tests {
         crate::sim_maps::with_fx_attached_persist(true, || persisted.sample(age, scale, pose(1), enabled));
         assert_eq!(puff_bits(legacy), puff_bits(persisted), "frame {frame} age {age}");
         assert_eq!(*calls[0].borrow(), *calls[1].borrow(), "pose calls, frame {frame} age {age}");
+    }
+    #[cfg(feature="vita_renderer")]
+    #[test]
+    fn warmed_hit_spray_matches_the_persisted_sampler_at_and_after_cutoff() {
+        crate::sim_maps::with_fx_attached_persist(true, || {
+            let mut original = persist_fixture();
+            original.steam.sim.emitters[3].spec.burst = Some((0.15, 40));
+            let mut warmed = original.fork_hit_spray(0.15, 1.8);
+            let before: Vec<_> = warmed.persisted.iter().map(|e| e.slots.capacity()).collect();
+            let pose = |_, _: Option<&str>| crate::skeletal::Transform { translation: vec3(7., -12., 1.), rotation: Quat::IDENTITY };
+            let gate = |_: &str, at, on| on && at < 0.15;
+            for age in [0., 0.01, 0.14999998, 0.15, 0.15000002, 0.19, 0.8, 1.79, 0., 0.39] {
+                original.sample(age, 1., pose, gate);
+                warmed.sample(age, 1., pose, gate);
+                assert_eq!(puff_bits(&original), puff_bits(&warmed), "age {age}");
+                assert_eq!(original.output_bits(Vec3::Y), warmed.output_bits(Vec3::Y), "age {age}");
+            }
+            warmed.restart();
+            warmed.sample(0., 1., pose, gate);
+            assert_eq!(before, warmed.persisted.iter().map(|e| e.slots.capacity()).collect::<Vec<_>>());
+        });
     }
     #[test]
     fn persisted_sample_matches_the_map_through_time_rewind_gates_scale_and_spec_edits() {
@@ -3138,6 +3210,8 @@ pub(crate) mod tests {
     pub(crate) fn attached_fixture(count: usize) -> Attached {
         Attached {
             persisted: Vec::new(),
+            #[cfg(feature="vita_renderer")]
+            fixed_burst_ends: None,
             births: Default::default(),
             age: 0.,
             reuse_scratch: false,

@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(off.cut(m, behind.0, behind.1), None);
     }
     fn pass_with(points: &[Vec3]) -> Pass {
-        Pass {#[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread:crate::game_thread::GameThread::default(),geometry:None,effect:false, blunderbuss: false,blend_index:0,depth_equal:false,
+        Pass {#[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread:crate::game_thread::GameThread::default(),geometry:None,effect:false, blunderbuss: false, blood: false,blend_index:0,depth_equal:false,
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:points.iter().map(|p| Vertex::new(p.x,p.y,p.z,0.,0.,WHITE)).collect(),indices:Vec::new(),texture:None}),
@@ -219,7 +219,7 @@ mod tests {
         let mut g = super::super::super::prepared::Geometry::new(quad(5.));
         let mut bounds = Bounds::default();
         let mut scanned = 0;
-        let mut pass = Pass {#[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread:crate::game_thread::GameThread::default(),geometry:None,effect:false, blunderbuss: false,blend_index:0,depth_equal:false,
+        let mut pass = Pass {#[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread:crate::game_thread::GameThread::default(),geometry:None,effect:false, blunderbuss: false, blood: false,blend_index:0,depth_equal:false,
             #[cfg(target_os="vita")] world_static:None,
             #[cfg(target_os="vita")] world_geometry_counted:false,
             mesh:Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,vertices:Vec::new(),indices:Vec::new(),texture:None}),material:None,lit:false,clamp:false,cutout:0.,

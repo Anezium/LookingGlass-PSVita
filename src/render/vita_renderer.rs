@@ -297,6 +297,9 @@ pub struct Config {
     /// Hit-triggered bloodmodel sprays. Independent of the retail com_blood preference.
     #[serde(skip_serializing_if = "is_on")]
     pub hit_blood_spray: bool,
+    /// Keep stock hit blood, but reuse its emitter storage, pack uploads and use lean sprite shaders.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hit_blood_optimize: bool,
     /// Restore the authored Blunderbuss particle counts, lifetimes and growth.
     /// The retained renderer keeps its measured budget unless explicitly opted in.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1054,6 +1057,7 @@ impl Default for Config {
             rage_box_light: false,
             mirror_alice: crate::config_input::mirror_alice_default(),
             hit_blood_spray: true,
+            hit_blood_optimize: false,
             blunderbuss_full_density: false,
             blunderbuss_packed_stream: false,
             weapon_scorch_marks: true,

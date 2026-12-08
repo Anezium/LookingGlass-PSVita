@@ -83,7 +83,8 @@ pub(super) fn alpha(blend_index: usize) -> bool { blend_index == 1 }
 
 /// A packet for which every line `LEAN` leaves out of `render::FRAGMENT` is a no-op.
 pub(super) fn lean_pass(p: &Pass, c: &crate::render::vita_renderer::Config) -> bool {
-    lean_pass_with(p, c.fx_alpha_lean || p.blunderbuss && c.blunderbuss_full_density)
+    lean_pass_with(p, c.fx_alpha_lean || p.blunderbuss && c.blunderbuss_full_density
+        || p.blood && c.hit_blood_optimize)
 }
 /// `fx_alpha_lean` admits the plain alpha blend too. `FogMode` is 0 there, and both programs
 /// pass it to the unchanged `fogged` call as the full program does below 3.5.
@@ -145,7 +146,7 @@ mod tests {
     fn pass() -> Pass {
         Pass {
             gpu_skin: None,
-            _game_thread: crate::game_thread::GameThread::default(), geometry: None, effect: true, blunderbuss: false,
+            _game_thread: crate::game_thread::GameThread::default(), geometry: None, effect: true, blunderbuss: false, blood: false,
             blend_index: crate::render::blend_index(crate::materials::Blend::AlphaAdd), depth_equal: false,
             #[cfg(target_os = "vita")] world_static: None,
             #[cfg(target_os = "vita")] world_geometry_counted: false,

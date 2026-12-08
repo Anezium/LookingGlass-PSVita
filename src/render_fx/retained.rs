@@ -510,7 +510,7 @@ pub(crate) struct Gpu {
     stats: Stats,
     preparation: [Vec<super::prepared::Cache>; 2],
     packet_storage: Vec<(usize, usize, BufferRange, [f32; UNIFORM_FLOATS], bool)>,
-    blunderbuss_stream: BlunderbussStream,
+    particle_stream: ParticleStream,
     range_storage: Vec<std::ops::Range<usize>>,
     shared_storage: std::collections::HashMap<usize, usize>,
     alpha_storage: Vec<(f32, Source)>,
@@ -582,30 +582,31 @@ fn program_choice(c: &crate::render::vita_renderer::Config) -> (Option<Specializ
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BufferRange { slot: usize, first: i32 }
 
-/// One VBO/IBO pair per view for the weapon particles, after joint sorting
+/// One VBO/IBO pair per view for selected particles, after joint sorting
 /// and material merging. Rebasing indices changes only addressing: no packet
 /// order, draw state, per-vertex data, or cross-material alpha is changed.
-struct BlunderbussStream {
+struct ParticleStream {
     mesh: Mesh,
     ranges: Vec<(usize, usize, i32)>,
 }
-impl Default for BlunderbussStream {
+impl Default for ParticleStream {
     fn default() -> Self {
         Self { mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: Vec::new(), indices: Vec::new(), texture: None }), ranges: Vec::new() }
     }
 }
-impl BlunderbussStream {
+impl ParticleStream {
     fn clear(&mut self) {
         self.mesh.vertices.clear();
         self.mesh.indices.clear();
         self.ranges.clear();
     }
 
-    fn pack(&mut self, groups: &[super::Group]) {
+    fn pack(&mut self, groups: &[super::Group], blunderbuss: bool, blood: bool) {
         for (g, group) in groups.iter().enumerate() {
             for (p, pass) in group.passes.iter().enumerate() {
-                if !pass.blunderbuss || !pass.effect || pass.gpu_skin.is_some() { continue; }
+                if !(blunderbuss && pass.blunderbuss || blood && pass.blood)
+                    || !pass.effect || pass.gpu_skin.is_some() { continue; }
                 let mesh = pass.geometry();
                 if mesh.indices.is_empty() || !pass.geometry.as_ref().map_or_else(|| valid_mesh(mesh), |g| g.valid) { continue; }
                 let base = self.mesh.vertices.len();
@@ -668,8 +669,8 @@ impl Gpu {
         // A failed additive program leaves its packets on the route they had before.
         let c = crate::render::vita_renderer::config();
         let sources = add_program::sources();
-        let fx_add = [(c.fx_add_lean || c.blunderbuss_full_density, &sources[0]),
-            (c.fx_add_lean && c.fx_add_fog_free || c.blunderbuss_full_density, &sources[1])];
+        let fx_add = [(c.fx_add_lean || c.blunderbuss_full_density || c.hit_blood_optimize, &sources[0]),
+            (c.fx_add_lean && c.fx_add_fog_free || c.blunderbuss_full_density || c.hit_blood_optimize, &sources[1])];
         let fx_add = [0, 1].map(|i| fx_add[i].0.then(|| {
             crate::frame_profile::shader_creation();
             let _shader_name = crate::shader_cache::Name::new(add_program::NAMES[i]);
@@ -723,7 +724,7 @@ impl Gpu {
             ring_phase: 0,
             stats: Stats::default(),
             preparation: Default::default(), packet_storage: Vec::new(),
-            blunderbuss_stream: BlunderbussStream::default(),
+            particle_stream: ParticleStream::default(),
             range_storage: Vec::new(), shared_storage: Default::default(),
             alpha_storage: Vec::new(), opaque_storage: Vec::new(), recycle_storage: Vec::new(),
             alpha_sort: Vec::new(),
@@ -890,7 +891,7 @@ impl Gpu {
             .chain(self.fx_add.iter_mut().flatten().filter(|_| add_program::additive(key.0)
                 || add_program::alpha(key.0) && {
                 let c = crate::render::vita_renderer::config();
-                c.fx_alpha_lean || c.blunderbuss_full_density
+                c.fx_alpha_lean || c.blunderbuss_full_density || c.hit_blood_optimize
             }).map(|l| (l.shader, &mut l.pipelines)))
             .chain(self.actor_lean.iter_mut().flatten().filter(|_| key.0 < ACTOR_LEAN_BLENDS).map(|l| (l.shader, &mut l.pipelines)));
         for (shader, pipelines) in shaders {
@@ -954,8 +955,9 @@ impl Gpu {
         }
 
         let full_blunderbuss = p.blunderbuss && c.blunderbuss_full_density;
-        let program = add_route(p, c, [self.fx_add[0].is_some() && (full_blunderbuss || c.fx_add_lean),
-            self.fx_add[1].is_some() && (full_blunderbuss || c.fx_add_fog_free)], || add_program::fog_free(p, u))
+        let lean_owner = full_blunderbuss || p.blood && c.hit_blood_optimize;
+        let program = add_route(p, c, [self.fx_add[0].is_some() && (lean_owner || c.fx_add_lean),
+            self.fx_add[1].is_some() && (lean_owner || c.fx_add_fog_free)], || add_program::fog_free(p, u))
             .unwrap_or_else(|| route(p, opaque, self.lite.is_some()
                 .then(|| specialized_program(c.fx_lite, c.fx_unlit_exact)).flatten()));
         let lean = self.lean_routes(key);
@@ -1158,7 +1160,7 @@ impl Gpu {
                 (false, ..) => "actor_other",
             };
             crate::sim_maps::probe::draw_query::mark(
-                if p.effect {"fx"} else {"actors"}, class,
+                if p.effect && p.blood {"blood"} else if p.effect {"fx"} else {"actors"}, class,
                 p.blend_index, None, 0, name.as_deref());
         }
         #[cfg(all(feature="sim_maps_probe",target_os="macos"))]
@@ -1595,6 +1597,10 @@ fn merge_cached_options<'a>(
     let mut version_storage = std::mem::take(&mut cache.version_scratch);
     let versioned = crate::render::vita_renderer::config().fx_prepare_cache;
     for (&target, sources) in cache.destination_ids.iter().zip(&cache.destinations) {
+        // Ownership is not a material key. Re-read it even when the merge plan or geometry is reused.
+        if sources.iter().any(|&source| groups[source].passes[0].blood) {
+            groups[target].passes[0].blood = true;
+        }
         version_storage.clear();
         let certified = versioned &&
             std::iter::once(target).chain(sources.iter().copied()).all(|id| {
@@ -2007,14 +2013,16 @@ pub(crate) fn finish_world(
                 skin.pack_new_streams(&groups);
             }
         }
-        let mut stream = std::mem::take(&mut gpu.blunderbuss_stream);
+        let mut stream = std::mem::take(&mut gpu.particle_stream);
         stream.clear();
         // The GL byte-for-byte actor packet oracle assumes each packet owns its buffer.
         #[cfg(all(feature="sim_maps_probe",target_os="macos"))]
         let probe = crate::sim_maps::probe::skin_proof();
         #[cfg(not(all(feature="sim_maps_probe",target_os="macos")))]
         let probe = false;
-        if c.blunderbuss_packed_stream && !probe { stream.pack(&groups); }
+        if (c.blunderbuss_packed_stream || c.hit_blood_optimize) && !probe {
+            stream.pack(&groups, c.blunderbuss_packed_stream, c.hit_blood_optimize);
+        }
         let mut packed = stream.ranges.iter().copied().peekable();
         let mut stream_slot = None;
         for (group_id, group) in groups.iter().enumerate() {
@@ -2033,8 +2041,17 @@ pub(crate) fn finish_world(
                     (Some(_), None, _) => gpu.upload(packets.len(), p, Some(&stream.mesh), &mut leaves)
                         .inspect(|&slot| {
                             stream_slot = Some(slot);
-                            count("vita_blunderbuss_streams", 1);
-                            count("vita_blunderbuss_stream_draw_ranges", stream.ranges.len() as u64);
+                            let parts = stream.ranges.iter().map(|&(g, i, _)| &groups[g].passes[i]);
+                            let cannon = parts.clone().filter(|p| p.blunderbuss).count() as u64;
+                            let blood = parts.filter(|p| p.blood).count() as u64;
+                            if c.blunderbuss_packed_stream && cannon > 0 {
+                                count("vita_blunderbuss_streams", 1);
+                                count("vita_blunderbuss_stream_draw_ranges", cannon);
+                            }
+                            if c.hit_blood_optimize && blood > 0 {
+                                count("vita_blood_streams", 1);
+                                count("vita_blood_stream_draw_ranges", blood);
+                            }
                         }),
                     (None, _, Some(slot)) => {
                         crate::phase_census::count(1, 1);
@@ -2077,7 +2094,7 @@ pub(crate) fn finish_world(
         }
         leaves.publish();
         gpu.shared_storage = shared_uploads;
-        gpu.blunderbuss_stream = stream;
+        gpu.particle_stream = stream;
         let cpu_us = (upload_started.elapsed().as_micros() as u64).saturating_sub(gpu.stats.upload_gl_us);
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadCpu, cpu_us);
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadGl, gpu.stats.upload_gl_us);
@@ -2779,8 +2796,8 @@ mod tests {
             group
         };
         let mut groups = [cannon(1.), fixture_group(), cannon(3.)];
-        let mut stream = BlunderbussStream::default();
-        stream.pack(&groups);
+        let mut stream = ParticleStream::default();
+        stream.pack(&groups, true, false);
         assert_eq!(stream.ranges, [(0, 0, 0), (2, 0, 3)]);
         assert_eq!(stream.mesh.indices, [0, 1, 2, 3, 4, 5]);
         assert!(vertices_equal(&stream.mesh.vertices[..3], &groups[0].passes[0].mesh.vertices));
@@ -2790,7 +2807,7 @@ mod tests {
         let pass = &mut groups[2].passes[0];
         let vertex = pass.mesh.vertices[0];
         pass.mesh.vertices.resize(60_000, vertex);
-        stream.pack(&groups);
+        stream.pack(&groups, true, false);
         assert!(stream.ranges.is_empty() && stream.mesh.vertices.is_empty() && stream.mesh.indices.is_empty());
     }
 
@@ -2815,7 +2832,7 @@ mod tests {
             passes: vec![Pass {
                 #[cfg(feature="vita_renderer")] gpu_skin: None, _game_thread: crate::game_thread::GameThread::default(),
                 geometry:None,
-                effect: false, blunderbuss: false,
+                effect: false, blunderbuss: false, blood: false,
                 blend_index: 1,
                 depth_equal: false,
                 mesh: Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,

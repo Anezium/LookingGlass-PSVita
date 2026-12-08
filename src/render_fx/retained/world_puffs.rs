@@ -12,6 +12,7 @@ pub(crate) struct Puff {
     pub blend: Blend,
     pub before_group: usize,
     pub blunderbuss: bool,
+    pub blood: bool,
 }
 fn normalized(blend: Blend) -> Blend { if blend == Blend::Add { Blend::AlphaAdd } else { blend } }
 fn puff_key(p: &Puff) -> PacketKey {
@@ -171,6 +172,11 @@ impl Bank {
                 if let Source::Actor(id) = first { batch.output = id; }
                 continue;
             }
+            let blood = batch.members.iter().any(|source| match *source {
+                Source::Puff(id) => puffs[id].blood,
+                Source::Actor(id) => groups[id].passes[0].blood,
+                Source::World(_) => false,
+            });
             let geometry = Self::pack(batch, groups, puffs);
             let mut p = match first {
                 Source::Actor(id) => groups[id].passes.pop().unwrap(),
@@ -184,7 +190,7 @@ impl Bank {
                 }
                 Source::World(_) => unreachable!(),
             };
-            p.effect = true; p.geometry = Some(geometry);
+            p.effect = true; p.blood = blood; p.geometry = Some(geometry);
             for &source in &batch.members {
                 if let Source::Actor(id) = source { groups[id].passes.clear(); }
             }
@@ -212,7 +218,7 @@ mod tests {
     use super::*;
     fn puff(tag: usize, blend: Blend) -> Puff {
         Puff { vertices: std::array::from_fn(|i| Vertex::new(tag as f32, i as f32, 0., i as f32, 0., WHITE)),
-            texture: None, upload_identity: None, blend, before_group: 0, blunderbuss: false }
+            texture: None, upload_identity: None, blend, before_group: 0, blunderbuss: false, blood: false }
     }
     struct Restore(super::super::super::Frame);
     impl Drop for Restore {

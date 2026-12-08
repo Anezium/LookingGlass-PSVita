@@ -275,8 +275,8 @@ fn crown_alpha(age: f32, frame_time: f32, frames: usize) -> Option<f32> {
 struct Art {
     sprays: [Option<Attached>; 5],
     crown: Option<Crown>,
-    /// Emitter clocks forked once from `sprays` and reused: a new burst takes a
-    /// free instance of its kind and rewinds it, so a fight forks nothing per frame.
+    /// A new burst rewinds a free instance of its kind. Optimized hit sprays
+    /// reserve every instance up front; the other bursts are warmed on demand.
     instances: Vec<Instance>,
 }
 struct Instance {
@@ -372,7 +372,22 @@ pub(crate) fn load_art(assets: &mut Assets) -> Result<()> {
         })
         .map_err(|e| eprintln!("[lg/bursts] fx_splashsmall crown did not load: {e:#}"))
         .ok();
-    ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown, instances: Vec::with_capacity(SLOTS) }));
+    #[cfg(feature="vita_renderer")]
+    let instances = {
+        let mut instances = Vec::with_capacity(SLOTS);
+        if crate::render::vita_renderer::config().hit_blood_optimize {
+            for (kind, template) in Kind::ALL.into_iter().zip(&sprays) {
+                if let Some(template) = template.as_ref().filter(|_| kind.blood()) {
+                    instances.extend((0..kind.cap()).map(|_| Instance { kind, serial: None,
+                        effect: template.fork_hit_spray(kind.emits(), kind.life()) }));
+                }
+            }
+        }
+        instances
+    };
+    #[cfg(not(feature="vita_renderer"))]
+    let instances = Vec::with_capacity(SLOTS);
+    ART.with(|art| *art.borrow_mut() = Some(Art { sprays, crown, instances }));
     Ok(())
 }
 
@@ -424,6 +439,9 @@ pub(crate) fn draw(camera: Vec3, atmosphere: &Atmosphere) {
                     }
                 });
                 let emits = b.kind.emits();
+                #[cfg(feature="vita_renderer")]
+                let _blood = (b.kind.blood() && (crate::render::vita_renderer::config().hit_blood_optimize
+                    || cfg!(all(feature="sim_maps_probe", not(target_os="vita"))))).then(crate::render_fx::blood_scope);
                 instances[slot].effect.draw(
                     b.age,
                     1.,
