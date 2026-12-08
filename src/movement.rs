@@ -1882,7 +1882,7 @@ mod tests {
             }
             clock.advance(FIXED_DT, &fresh_world, &mut p, Controls { jump: true, ..Default::default() });
             let mut jumper = p.clone();
-            for _ in 0..15 { clock.advance(FIXED_DT, &fresh_world, &mut jumper, Controls::default()); }
+            for _ in 0..jump_delay(false) { clock.advance(FIXED_DT, &fresh_world, &mut jumper, Controls::default()); }
             assert!(jumper.feet.z > p.feet.z && !jumper.grounded);
             // Dispatch lethal actor hits, then publish the same-frame roster removals.
             for (i, g) in guards.iter_mut().enumerate() {
