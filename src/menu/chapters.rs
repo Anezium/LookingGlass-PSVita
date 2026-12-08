@@ -32,7 +32,7 @@ impl Menu {
         loop {
             let focused = crate::look::window_focused();
             input.update(prefs, focused);
-            audio.update(0., Vec3::ZERO, 0., true, true);
+            update_menu_audio(audio, get_frame_time(), Vec3::ZERO, 0., !self.frontend && !self.post_game, focused);
             let hit = chapters.update(input, choices.len(), difficulty);
             let result = if is_quit_requested() {
                 Some(ChapterChoice::Quit)

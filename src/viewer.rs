@@ -4225,6 +4225,8 @@ pub async fn run(
             inventory_menu,
             console_input,
             focused,
+            pause_menu_audio: focused && !escape_menu.post_game && !quit_after_frame
+                && (opening_escape_menu || pending_menu_save.is_some()),
             scripted_view,
             bench,
             elapsed,

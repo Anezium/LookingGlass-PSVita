@@ -51,6 +51,7 @@ pub(crate) enum AudioOp {
         world_dt: f32,
         yaw: f32,
         paused: bool,
+        pause_menu_audio: bool,
         voice_paused: bool,
     },
 }
@@ -211,11 +212,16 @@ impl AudioStep {
                     world_dt,
                     yaw,
                     paused,
+                    pause_menu_audio,
                     voice_paused,
                 } => {
                     audio.prepare(assets, world, listener, submerged, dt);
                     audio.tick_director(assets, if paused { 0. } else { dt });
-                    audio.update_clocks(dt, world_dt, listener, yaw, paused, voice_paused);
+                    if pause_menu_audio {
+                        audio.update_pause_menu(dt, listener, yaw);
+                    } else {
+                        audio.update_clocks(dt, world_dt, listener, yaw, paused, voice_paused);
+                    }
                 }
             }
         }
@@ -225,9 +231,131 @@ impl AudioStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{output, Playback};
+    use crate::audio::{frontend, output, Music, Playback};
     use crate::collision::World;
+    use rodio::buffer::SamplesBuffer;
     use std::io::{Cursor, Write};
+
+    const PCM_RATE: u32 = 44_100;
+    const BLOCK_FRAMES: usize = output::SAMPLES / 2;
+    const PREVIEW_BLOCKS: usize = 25; // ~290 ms after setting the frozen-frame controls.
+
+    fn music_fixture(block_mix: bool) -> (Audio, output::Mixer, Music, Vec<f32>) {
+        let mut audio = Audio::new(true, None);
+        audio.settings = super::super::Settings { music: 1., effects: 1., muted: false };
+        audio.scene_presented();
+        let (mixer, source) = output::mixer_for_test(block_mix);
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        let cue = Music {
+            path: "offset-fixture".into(), volume: 1., fade: 0.,
+            looping: false, restart: false, interrupt: false,
+        };
+        // Every frame is nonzero and unique, with no rounding in the source gain.
+        let samples = (0..64 * BLOCK_FRAMES)
+            .flat_map(|i| {
+                let offset = 0.125 + i as f32 / 262_144.;
+                [offset, -offset]
+            })
+            .collect();
+        (audio, source, cue, samples)
+    }
+
+    fn render_blocks(mixer: &mut output::Mixer, pcm: &mut Vec<f32>, blocks: usize) {
+        pcm.extend(mixer.take(blocks * output::SAMPLES));
+    }
+
+    fn silent_frames(pcm: &[f32]) -> usize {
+        let (mut current, mut longest) = (0, 0);
+        for frame in pcm.chunks_exact(2) {
+            current = if frame.iter().all(|sample| sample.abs() < 1e-6) {
+                current + 1
+            } else {
+                0
+            };
+            longest = longest.max(current);
+        }
+        longest
+    }
+
+    fn assert_gapless_offsets(pcm: &[f32], source: &[f32]) {
+        let gap = silent_frames(pcm);
+        assert!(gap <= PCM_RATE as usize / 50, "gap exceeds 20 ms: {gap} frames");
+        if let Some(i) = pcm.iter().zip(source).position(|(actual, expected)| actual != expected) {
+            panic!("source offset broke at mixed frame {}, channel {}", i / 2, i % 2);
+        }
+        assert!(pcm.len() <= source.len());
+    }
+
+    #[test]
+    fn level_music_pcm_keeps_its_offsets_across_pause_preview_menu_and_resume() -> anyhow::Result<()> {
+        // The listener owner needs an Assets mount, but this test uses no game data.
+        let root = std::env::temp_dir().join(format!("lg-pause-preview-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let mut pack = zip::ZipWriter::new(std::fs::File::create(root.join("test.pk3"))?);
+        pack.start_file("fixture.txt", zip::write::FileOptions::default())?;
+        pack.finish()?;
+        let mut assets = Assets::open(&root)?;
+        let world = World::fixture(&[]);
+        for block_mix in [false, true] {
+            for keep_preview_music in [false, true] {
+                let (mut audio, mut mixer, cue, samples) = music_fixture(block_mix);
+                let sink = audio.playback.as_ref().unwrap().sink();
+                sink.append(SamplesBuffer::new(2, PCM_RATE, samples.clone()));
+                audio.music = Some((sink, cue));
+                let mut pcm = Vec::new();
+                let mut listen = |audio: &mut Audio, paused, pause_menu_audio| {
+                    let mut step = AudioStep::default();
+                    step.ops.push(AudioOp::Listen {
+                        listener: Vec3::ZERO, submerged: false, yaw: 0.,
+                        dt: 1. / 30., world_dt: 1. / 30.,
+                        paused, pause_menu_audio, voice_paused: paused,
+                    });
+                    step.apply(audio, &mut assets, &world);
+                };
+                listen(&mut audio, false, false);
+                render_blocks(&mut mixer, &mut pcm, 3);
+                // The old viewer used the generic pause path for this thumbnail frame.
+                listen(&mut audio, true, keep_preview_music);
+                render_blocks(&mut mixer, &mut pcm, PREVIEW_BLOCKS);
+                // A modal pause page, the chapter chooser, then return to the pause page.
+                for _ in 0..3 {
+                    crate::menu::update_menu_audio(&mut audio, 1. / 30., Vec3::ZERO, 0., true, true);
+                    render_blocks(&mut mixer, &mut pcm, 3);
+                }
+                listen(&mut audio, false, false);
+                render_blocks(&mut mixer, &mut pcm, 3);
+                if keep_preview_music {
+                    assert_gapless_offsets(&pcm, &samples);
+                } else {
+                    // Negative control: the same path loses ~290 ms and stops the source clock.
+                    assert!(silent_frames(&pcm) > PCM_RATE as usize / 4);
+                    let resumed_sample = (3 + PREVIEW_BLOCKS + 2) * output::SAMPLES;
+                    assert_ne!(pcm[resumed_sample], samples[resumed_sample]);
+                }
+            }
+        }
+        drop(assets);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn title_music_pcm_keeps_its_offsets_across_menu_pages_and_chapters() {
+        for block_mix in [false, true] {
+            let (mut audio, mut mixer, cue, samples) = music_fixture(block_mix);
+            let sink = audio.playback.as_ref().unwrap().sink();
+            let (source, held) = frontend::Held::new(SamplesBuffer::new(2, PCM_RATE, samples.clone()));
+            sink.append(source);
+            audio.frontend.start(sink, &cue, held, std::time::Instant::now());
+            let mut pcm = Vec::new();
+            for focused in [true, true, false, true] {
+                crate::menu::update_menu_audio(&mut audio, 0., Vec3::ZERO, 0., false, focused);
+                render_blocks(&mut mixer, &mut pcm, 3);
+            }
+            assert_gapless_offsets(&pcm, &samples);
+            assert_eq!(audio.frontend.starts, 1);
+        }
+    }
 
     #[test]
     fn actor_pain_scores_the_player_attacker_not_aggregate_feedback() {
@@ -399,6 +527,7 @@ mod tests {
                 world_dt: DT,
                 yaw: 0.,
                 paused: false,
+                pause_menu_audio: false,
                 voice_paused: false,
             });
             step.apply(&mut replay, &mut assets, &world);
