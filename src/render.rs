@@ -53,7 +53,7 @@ pub use fog_view::capture as capture_fog_views;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod fidelity_view;
 mod camera_portal;
-pub(crate) use camera_portal::MirrorAlice;
+pub(crate) use camera_portal::{MirrorAlice, MirrorCull};
 #[cfg(not(target_os = "vita"))]
 pub(crate) use camera_portal::check_mirror_alice;
 mod texture_prep;

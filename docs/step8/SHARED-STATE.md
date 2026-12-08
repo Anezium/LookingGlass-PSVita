@@ -765,6 +765,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/weapons.rs:1042` | `thread_local!` | state | TLS block. No. Test fixture or override. Keep scoped to its test thread or harness. |
 | `src/weapons.rs:967` | `thread_local!` | cache | Alice's mirror and main model draws borrow the owner-thread prop scope. |
 | `src/weapons.rs:968` | `MIRROR_PROP_FRAME` | cache | The current frame token and reflected-view bit. Restored at scope exit, including unwind. Not read by simulation. |
+| `src/weapons.rs:969` | `MIRROR_CULL` | cache | The reflected aperture volume for the owner-thread attachment draws. Cleared on scope exit and never read by simulation. |
 | `src/world_marks.rs:62` | `ART` | cache | World impact-mark textures and their material blends, uploaded once on the first scene load and read by the draw on the graphics owner. Never written during a frame. |
 | `src/world_marks.rs:61` | `thread_local!` | state | TLS block. World impact-mark textures, graphics owner only. |
 | `src/viewer/sim_audit.rs:147` | `thread_local!` | diagnostic | The worker owns stack-depth samples. The owner never reads or changes this thread's sampler. |

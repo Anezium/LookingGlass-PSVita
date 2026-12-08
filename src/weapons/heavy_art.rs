@@ -538,6 +538,9 @@ impl Art {
             atmosphere: Default::default(),
         })
     }
+    pub(super) fn cannon_may_reflect(&self, pose: Transform, scale: f32, cull: &crate::render::MirrorCull) -> bool {
+        self.props[0].may_reflect(pose, scale, cull)
+    }
     pub fn cannon(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.props[0].draw_frame(pose, scale, fullbright, time, false);
     }

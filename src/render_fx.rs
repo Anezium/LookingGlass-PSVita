@@ -93,7 +93,23 @@ struct Group {
 pub(crate) struct MirrorAliceSubmissions {
     pub draws: usize,
     pub vertices: usize,
+    pub skin_jobs: usize,
+    pub skin_vertices: usize,
+    pub prop_updates: usize,
+    pub uniform_writes: usize,
+    pub upload_bytes: usize,
 }
+
+// The legacy recipe material is shared by many skin surfaces. Fog is fixed
+// for a reflected view, while lighting depends only on these two pass flags.
+struct MirrorUniforms {
+    material: Rc<Material>,
+    lighting: (bool, bool),
+    words: [f32; 3],
+    style: (bool, f32, f32, Vec4, f32),
+    appearance: Vec4,
+}
+
 #[derive(Default)]
 struct Frame {
     active: bool,
@@ -125,6 +141,8 @@ struct Frame {
     mirror_alice_atmosphere: Option<Atmosphere>,
     mirror_alice_groups: std::ops::Range<usize>,
     mirror_alice_submissions: MirrorAliceSubmissions,
+    mirror_alice_opaque: Vec<Pass>,
+    mirror_alice_uniforms: Vec<MirrorUniforms>,
 }
 thread_local! {
     static FRAME: RefCell<Frame> = RefCell::default();
@@ -333,8 +351,10 @@ pub fn begin_view(camera: &Camera3D, time: f32, atmosphere: &Atmosphere, fullbri
     set_projection(camera.matrix());
 }
 fn same_style(a: &Pass, b: &Pass) -> bool {
-    a.mesh.upload_identity == b.mesh.upload_identity
-        && a.material.as_ref().zip(b.material.as_ref()).is_some_and(|(a,b)| Rc::ptr_eq(a,b))
+    a.mesh.upload_identity == b.mesh.upload_identity && same_raster_style(a, b)
+}
+fn same_raster_style(a: &Pass, b: &Pass) -> bool {
+    a.material.as_ref().zip(b.material.as_ref()).is_some_and(|(a,b)| Rc::ptr_eq(a,b))
         && a.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id)
             == b.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id)
         && a.lit == b.lit
@@ -362,12 +382,58 @@ pub(crate) fn draw_mirror_alice(atmosphere: &Atmosphere, measure: bool, draw: im
         f.groups.len()
     });
     draw();
-    FRAME.with(|f| {
+    let opaque = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         f.drawing_mirror_alice = false;
         f.mirror_alice_groups = start..f.groups.len();
+        std::mem::take(&mut f.mirror_alice_opaque)
+    });
+    // Only reflected model recipes use this scope. It has no direct draws,
+    // camera, or depth-state transitions. Keep original packet order and only
+    // join adjacent identical raster state, before the existing alpha sort.
+    for p in &opaque { draw_pass(p, None, true); }
+    FRAME.with(|f| f.borrow_mut().retained.extend(opaque.into_iter()
+        .map(|p| (p.material.expect("legacy pass material"), p.mesh.into_data().texture))));
+}
+
+fn queue_mirror_opaque(passes: Vec<Pass>) {
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        for p in passes {
+            if p.mesh.indices.is_empty() { continue; }
+            // Below both the default and viewer macroquad batch capacities.
+            if let Some(last) = f.mirror_alice_opaque.last_mut().filter(|last| {
+                last.mesh.vertices.len() + p.mesh.vertices.len() < 10_000
+                    && last.mesh.indices.len() + p.mesh.indices.len() < 5_000
+                    && same_raster_style(last, &p)
+            }) {
+                let offset = last.mesh.vertices.len() as u16;
+                last.mesh.vertices.extend_from_slice(&p.mesh.vertices);
+                last.mesh.indices.extend(p.mesh.indices.iter().map(|&i| i + offset));
+            } else {
+                f.mirror_alice_opaque.push(p);
+            }
+        }
     });
 }
+
+pub(crate) fn mirror_skin_work(vertices: usize) {
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.drawing_mirror_alice && f.measure_mirror_alice {
+            f.mirror_alice_submissions.skin_jobs += 1;
+            f.mirror_alice_submissions.skin_vertices += vertices;
+        }
+    });
+}
+
+pub(crate) fn mirror_prop_update() {
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.drawing_mirror_alice && f.measure_mirror_alice { f.mirror_alice_submissions.prop_updates += 1; }
+    });
+}
+
 pub(crate) fn take_mirror_alice_submissions() -> MirrorAliceSubmissions {
     FRAME.with(|f| std::mem::take(&mut f.borrow_mut().mirror_alice_submissions))
 }
@@ -377,37 +443,59 @@ fn draw_pass(p: &Pass, indices: Option<&[u16]>, mirror_alice: bool) {
     let _world_submit = p.world_static.map(|static_batch| crate::frame_profile::world_span("world_submit", static_batch));
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
-        if mirror_alice && f.measure_mirror_alice {
-            let (draws, vertices) = match indices {
-                Some(indices) => (indices.len().div_ceil(65532), indices.len()),
-                None => (usize::from(!p.mesh.indices.is_empty()), p.mesh.vertices.len()),
-            };
-            f.mirror_alice_submissions.draws += draws;
-            f.mirror_alice_submissions.vertices += if draws == 0 { 0 } else { vertices };
-        }
         let m = p.material.as_ref().expect("legacy pass material");
-        let atmosphere = if mirror_alice { f.mirror_alice_atmosphere.as_ref() } else { None };
-        atmosphere.unwrap_or(&f.atmosphere).apply(m, f.camera);
-        let [fullbright, lit, fx_model] = lighting_words(p, f.fullbright);
-        m.set_uniform("Fullbright", fullbright);
-        m.set_uniform("Lit", lit);
-        m.set_uniform("ClampUV", if p.clamp { 1_f32 } else { 0. });
-        m.set_uniform("Cutout", p.cutout);
-        m.set_uniform("CutoutReference", p.cutout_reference);
-        m.set_uniform("Gain", p.gain);
-        m.set_uniform("FogMode", p.fog);
-        m.set_uniform("SkyFade", 0_f32);
-        m.set_uniform("FxModel", fx_model);
-        m.set_uniform(
-            "FxAppearance",
-            vec4(
-                p.appearance.dissolve,
-                if p.appearance.ghost { 1. } else { 0. },
-                p.appearance.power,
-                p.filter_fade,
-            ),
-        );
-        crate::lighting::apply(m, p.model, !f.fullbright && p.lit);
+        let words = lighting_words(p, f.fullbright);
+        let appearance = vec4(p.appearance.dissolve, f32::from(p.appearance.ghost), p.appearance.power, p.filter_fade);
+        let style = (p.clamp, p.cutout, p.cutout_reference, p.gain, p.fog);
+        let lighting = (p.model, !f.fullbright && p.lit);
+        let (fog_dirty, light_dirty, words_dirty, style_dirty, appearance_dirty) = if mirror_alice {
+            let new = MirrorUniforms { material: m.clone(), lighting, words, style, appearance };
+            if let Some(slot) = f.mirror_alice_uniforms.iter_mut().find(|state| Rc::ptr_eq(&state.material, m)) {
+                let old = std::mem::replace(slot, new);
+                (false, old.lighting != lighting, old.words != words, old.style != style, old.appearance != appearance)
+            } else {
+                f.mirror_alice_uniforms.push(new);
+                (true, true, true, true, true)
+            }
+        } else {
+            // Non-Alice passes in the global alpha sort can use the same material.
+            f.mirror_alice_uniforms.retain(|state| !Rc::ptr_eq(&state.material, m));
+            (true, true, true, true, true)
+        };
+        if fog_dirty {
+            let atmosphere = if mirror_alice { f.mirror_alice_atmosphere.as_ref() } else { None };
+            atmosphere.unwrap_or(&f.atmosphere).apply(m, f.camera);
+            m.set_uniform("SkyFade", 0_f32);
+        }
+        if words_dirty {
+            let [fullbright, lit, fx_model] = words;
+            m.set_uniform("Fullbright", fullbright);
+            m.set_uniform("Lit", lit);
+            m.set_uniform("FxModel", fx_model);
+        }
+        if style_dirty {
+            m.set_uniform("ClampUV", f32::from(p.clamp));
+            m.set_uniform("Cutout", p.cutout);
+            m.set_uniform("CutoutReference", p.cutout_reference);
+            m.set_uniform("Gain", p.gain);
+            m.set_uniform("FogMode", p.fog);
+        }
+        if appearance_dirty { m.set_uniform("FxAppearance", appearance); }
+        if light_dirty { crate::lighting::apply(m, lighting.0, lighting.1); }
+        if mirror_alice && f.measure_mirror_alice {
+            let (draws, vertices, indices) = match indices {
+                Some(indices) => (indices.len().div_ceil(65532), indices.len(), indices.len()),
+                None => (usize::from(!p.mesh.indices.is_empty()), p.mesh.vertices.len(), p.mesh.indices.len()),
+            };
+            let cost = &mut f.mirror_alice_submissions;
+            cost.draws += draws;
+            if draws != 0 {
+                cost.vertices += vertices;
+                cost.upload_bytes += vertices * std::mem::size_of::<Vertex>() + indices * std::mem::size_of::<u16>();
+            }
+            cost.uniform_writes += 10 * usize::from(fog_dirty) + 16 * usize::from(light_dirty)
+                + 3 * usize::from(words_dirty) + 5 * usize::from(style_dirty) + usize::from(appearance_dirty);
+        }
         gl_use_material(m);
         if let Some(indices) = indices {
             // Interleaved surfaces can contribute just one triangle per run.
@@ -498,10 +586,11 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         return;
     }
     if !transparent {
-        let reflected = FRAME.with(|f| f.borrow().drawing_mirror_alice);
-        for p in &passes {
-            draw_pass(p, None, reflected);
+        if FRAME.with(|f| f.borrow().drawing_mirror_alice) {
+            queue_mirror_opaque(passes);
+            return;
         }
+        for p in &passes { draw_pass(p, None, false); }
         FRAME.with(|f| {
             f.borrow_mut()
                 .retained
@@ -605,7 +694,8 @@ pub fn finish() -> (usize, usize) {
                     && end - start < 20000
                     && groups[order[end].1].passes.len() == 1
                     && mirror_alice_groups.contains(&order[end].1) == mirror_alice
-                    && same_style(p, &groups[order[end].1].passes[0])
+                    && if mirror_alice { same_raster_style(p, &groups[order[end].1].passes[0]) }
+                       else { same_style(p, &groups[order[end].1].passes[0]) }
                 {
                     end += 1;
                 }

@@ -456,6 +456,22 @@ impl Art {
             self.aura.draw(mesh, state);
         }
     }
+    pub(crate) fn reflection_padding(&self, state: &State) -> f32 {
+        if state.form == Some(Form::Rage) { self.aura.displacement_bound() } else { 0. }
+    }
+    pub(crate) fn may_reflect(&self, state: &State, pose: &[Transform], root: Transform, scale: f32,
+        cull: &crate::render::MirrorCull) -> bool {
+        let anchor = |bone: usize| Transform {
+            translation: root.point(pose[bone].translation * scale), rotation: root.rotation * pose[bone].rotation,
+        };
+        if state.form == Some(Form::Tea) && state.performing && state.age < 4.75
+            && self.cup.1.may_reflect(anchor(self.cup.0), scale, cull) { return true; }
+        self.props.iter().any(|a| state.form == Some(a.form) && state.age >= a.start && {
+            let fraction = ((state.age - a.start) / a.growth).clamp(0., 1.);
+            let growth = if a.form == Form::Rage { effects::ease(fraction) } else { fraction };
+            a.prop.expanded_may_reflect(anchor(a.tag), scale * a.scale * growth, self.reflection_padding(state), cull)
+        })
+    }
     pub fn draw(
         &mut self,
         state: &State,
@@ -490,9 +506,12 @@ impl Art {
                 translation: root.point(pose[a.tag].translation * scale),
                 rotation: root.rotation * pose[a.tag].rotation,
             };
+            let scale = scale * a.scale * growth;
+            let padding = if a.form == Form::Rage { self.aura.displacement_bound() } else { 0. };
+            if !a.prop.may_reflect_in_scope(anchor, scale, padding) { continue; }
             for mesh in a.prop.meshes_at(
                 anchor,
-                scale * a.scale * growth,
+                scale,
                 fullbright,
                 state.age - a.start,
                 a.form == Form::Tea,
