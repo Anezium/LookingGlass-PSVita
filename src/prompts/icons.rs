@@ -1,7 +1,7 @@
 //! Inline Vita control labels. The optional art stays in the player's data pack.
-use crate::assets::Assets;
 use image::{imageops, Rgba, RgbaImage};
 use macroquad::prelude::*;
+use std::{fs::File, io::Read, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
@@ -28,16 +28,6 @@ impl Button {
             Self::Square => "Square",
             Self::Triangle => "Triangle",
             Self::Dpad => "D-pad",
-        }
-    }
-
-    fn file(self) -> &'static str {
-        match self {
-            Self::Cross => "cross_button_ps3.tga",
-            Self::Circle => "circle_button_ps3.tga",
-            Self::Square => "square_button_ps3.tga",
-            Self::Triangle => "tri_button_ps3.tga",
-            Self::Dpad => "dpad_ps3.tga",
         }
     }
 
@@ -95,29 +85,67 @@ const CELL: u32 = 48;
 const GUTTER: u32 = 1;
 const STRIDE: u32 = CELL + 2 * GUTTER;
 const SIDE: u32 = CELL - 4;
-const MAX_ICON_DIMENSION: u32 = 256;
+const MAX_ICON_DIMENSION: u32 = 512;
+const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+const ICON_PACKS: [&str; 2] = ["pak6_ps3_buttons.pk3", "pak6_VorpalFix.pk3"];
+// The first five slots follow Button's discriminants. The controls diagram
+// is allowed here but is not an inline glyph.
+const ICON_FILES: [&str; 6] = [
+    "cross_button_ps3.tga",
+    "circle_button_ps3.tga",
+    "square_button_ps3.tga",
+    "tri_button_ps3.tga",
+    "dpad_ps3.tga",
+    "controls_ps3.tga",
+];
+
+fn load_local_icons(base: &Path) -> [Option<RgbaImage>; ICON_FILES.len()] {
+    let mut icons = std::array::from_fn(|_| None);
+    for filename in ICON_PACKS {
+        let pack = match File::open(base.join(filename)) {
+            Ok(file) => zip::ZipArchive::new(file).map_err(std::io::Error::other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        let mut pack = match pack {
+            Ok(pack) => pack,
+            Err(error) => {
+                eprintln!("[lg/prompt-icons] cannot open {filename}: {error}");
+                continue;
+            }
+        };
+        for (icon, name) in icons.iter_mut().zip(ICON_FILES) {
+            if icon.is_some() {
+                continue;
+            }
+            // Do not enumerate or normalize names, and never open unlisted payloads.
+            let decoded = (|| {
+                let mut entry = pack.by_name(name)?;
+                let size = entry.size();
+                if entry.name_raw() != name.as_bytes() || size > MAX_ICON_BYTES {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::with_capacity(size as usize);
+                (&mut entry).take(MAX_ICON_BYTES + 1).read_to_end(&mut bytes)?;
+                Ok::<_, zip::result::ZipError>((bytes.len() as u64 == size)
+                    .then(|| decode_icon(&bytes)).flatten())
+            })();
+            match decoded {
+                Ok(Some(image)) => *icon = Some(image),
+                Err(zip::result::ZipError::FileNotFound) => (),
+                _ => eprintln!("[lg/prompt-icons] invalid {name} in {filename}; ignoring"),
+            }
+        }
+    }
+    icons
+}
 
 pub(crate) struct Atlas(Texture2D);
 
 impl Atlas {
-    pub(crate) fn load(assets: &mut Assets) -> Self {
-        let (pixels, supplied) = pixels(|button| {
-            let name = button.file();
-            if !assets.contains(name) {
-                return None;
-            }
-            match assets
-                .read_limited(name, 512 * 1024)
-                .ok()
-                .and_then(|bytes| decode_icon(&bytes))
-            {
-                Some(icon) => Some(icon),
-                None => {
-                    eprintln!("[lg/prompt-icons] invalid {name}; using generated glyph");
-                    None
-                }
-            }
-        });
+    pub(crate) fn load(base: &Path) -> Self {
+        let mut local = load_local_icons(base);
+        let (pixels, supplied) = pixels(|button| local[button as usize].take());
         eprintln!(
             "[lg/prompt-icons] local={} generated={}",
             supplied,
@@ -169,25 +197,20 @@ fn pixels(mut local: impl FnMut(Button) -> Option<RgbaImage>) -> (RgbaImage, usi
 fn checked_tga(bytes: &[u8]) -> Option<&[u8]> {
     let header = bytes.get(..18)?;
     let image_type = header[2];
-    let mapped = matches!(image_type, 1 | 9);
-    if !matches!(image_type, 1..=3 | 9..=11) || header[1] != u8::from(mapped) {
+    // Truecolor only. The decoder must never interpret untrusted palette indices.
+    if !matches!(image_type, 2 | 10) || header[1] != 0 {
         return None;
     }
     let word = |offset| u16::from_le_bytes([header[offset], header[offset + 1]]) as usize;
     let (width, height) = (word(12), word(14));
     if !(1..=MAX_ICON_DIMENSION as usize).contains(&width)
         || !(1..=MAX_ICON_DIMENSION as usize).contains(&height)
-        || !matches!(header[16], 8 | 16 | 24 | 32)
+        || !matches!(header[16], 24 | 32)
     {
         return None;
     }
     let bytes_per_pixel = usize::from(header[16]) / 8;
-    let palette_size = if mapped {
-        word(5) * usize::from(header[7]).div_ceil(8)
-    } else {
-        0
-    };
-    let start = header.len() + usize::from(header[0]) + palette_size;
+    let start = header.len() + usize::from(header[0]);
     let mut limit = bytes.len();
     if bytes.ends_with(b"TRUEVISION-XFILE.\0") {
         // A v2 footer (and any declared metadata before it) is not pixel data.
@@ -205,9 +228,8 @@ fn checked_tga(bytes: &[u8]) -> Option<&[u8]> {
     }
     let mut data = bytes.get(start..limit)?;
     let mut remaining = width * height;
-    if image_type < 9 {
-        let end = start + remaining * bytes_per_pixel;
-        return (end <= limit).then(|| &bytes[..end]);
+    if image_type == 2 {
+        return bytes.get(..start + remaining * bytes_per_pixel).filter(|data| data.len() <= limit);
     }
     while remaining != 0 {
         let (&packet, rest) = data.split_first()?;
@@ -225,7 +247,7 @@ fn decode_icon(bytes: &[u8]) -> Option<RgbaImage> {
     let mut limits = image::io::Limits::default();
     limits.max_image_width = Some(MAX_ICON_DIMENSION);
     limits.max_image_height = Some(MAX_ICON_DIMENSION);
-    limits.max_alloc = Some(1024 * 1024);
+    limits.max_alloc = Some(4 * u64::from(MAX_ICON_DIMENSION).pow(2));
     reader.limits(limits);
     let mut image = reader.decode().ok()?.to_rgba8();
     let (mut left, mut top) = image.dimensions();
@@ -369,6 +391,147 @@ mod tests {
             let (atlas, supplied) = pixels(|_| decode_icon(&bad));
             assert_eq!(supplied, 0);
             assert_eq!(atlas, fallback);
+        }
+    }
+
+    fn raw_tga(bgr: [u8; 3]) -> Vec<u8> {
+        let mut bytes = vec![0; 18];
+        bytes[2] = 2;
+        bytes[12] = 1;
+        bytes[14] = 1;
+        bytes[16] = 24;
+        bytes.extend(bgr);
+        bytes
+    }
+
+    #[test]
+    fn s7_local_art_uses_only_exact_archive_and_member_names() -> anyhow::Result<()> {
+        use std::io::Write;
+        let base = crate::config_input::TestDir::new("prompt-icon-packs");
+        let red = raw_tga([0, 0, 255]);
+        let green = raw_tga([0, 255, 0]);
+        let blue = raw_tga([255, 0, 0]);
+        let pack = |filename: &str, members: &[(&str, &[u8])]| -> anyhow::Result<()> {
+            let mut out = zip::ZipWriter::new(File::create(base.0.join(filename))?);
+            for &(name, data) in members {
+                out.start_file(name, zip::write::FileOptions::default())?;
+                out.write_all(data)?;
+            }
+            out.finish()?;
+            Ok(())
+        };
+        pack("pak0.pk3", &[("dpad_ps3.tga", &green)])?;
+        pack("pak6_elsewhere.pk3", &[("dpad_ps3.tga", &red)])?;
+        assert!(load_local_icons(&base.0).iter().all(Option::is_none));
+        pack(ICON_PACKS[0], &[
+            ("cross_button_ps3.tga", &red),
+            ("circle_button_ps3.tga", b"not a tga"),
+            ("SQUARE_BUTTON_PS3.TGA", &red),
+            ("./dpad_ps3.tga", &red),
+            ("textures/tri_button_ps3.tga", &red),
+            ("controls_ps3.tga", &blue),
+            ("extra.tga", &red),
+        ])?;
+        pack(ICON_PACKS[1], &[
+            ("cross_button_ps3.tga", &blue),
+            ("circle_button_ps3.tga", &green),
+            ("tri_button_ps3.tga", &blue),
+            ("nested/dpad_ps3.tga", &green),
+        ])?;
+        let local = load_local_icons(&base.0);
+        let samples = local.map(|icon| icon.map(|i| i.get_pixel(0, 0).0));
+        assert_eq!(samples, [
+            Some([255, 0, 0, 255]), Some([0, 255, 0, 255]), None,
+            Some([0, 0, 255, 255]), None, Some([0, 0, 255, 255]),
+        ]);
+        std::fs::write(base.0.join(ICON_PACKS[0]), b"broken ZIP")?;
+        let mut local = load_local_icons(&base.0);
+        let (_, supplied) = pixels(|button| local[button as usize].take());
+        assert_eq!(supplied, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn s7_tga_accepts_only_bounded_truecolor() {
+        let raw = raw_tga([9, 7, 255]);
+        assert_eq!(decode_icon(&raw).unwrap().get_pixel(0, 0).0, [255, 7, 9, 255]);
+        let mut max = raw[..18].to_vec();
+        max[12..16].copy_from_slice(&[0, 2, 0, 2]);
+        max.resize(18 + 512 * 512 * 3, 255);
+        assert!(decode_icon(&max).is_some());
+        max[12] = 1;
+        assert!(decode_icon(&max).is_none());
+        max[12..16].copy_from_slice(&[0, 0, 1, 0]);
+        assert!(decode_icon(&max).is_none());
+
+        let mut mapped = raw[..18].to_vec();
+        mapped[1] = 1;
+        mapped[2] = 1;
+        mapped[5] = 1;
+        mapped[7] = 24;
+        mapped[16] = 8;
+        mapped.extend([9, 7, 255, 0]); // Valid palette image, but not prompt art.
+        assert!(decode_icon(&mapped).is_none());
+        let mut gray = raw.clone();
+        gray[2] = 3;
+        gray[16] = 8;
+        assert!(decode_icon(&gray).is_none());
+        let mut short_color = raw.clone();
+        short_color[16] = 16;
+        assert!(decode_icon(&short_color).is_none());
+        let mut id = raw.clone();
+        id[0] = 255;
+        assert!(decode_icon(&id).is_none());
+    }
+
+    #[test]
+    fn s7_tga_fuzzes_random_truncated_and_palette_inputs() {
+        let mut state = 0x7d80_d9a5_u32;
+        let mut byte = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        let mut raw = raw_tga([4, 5, 6]);
+        raw[0] = 3;
+        raw.splice(18..18, [7, 8, 9]);
+        let mut rle = vec![0; 18];
+        rle[2] = 10;
+        rle[12] = 3;
+        rle[14] = 1;
+        rle[16] = 32;
+        rle[17] = 8;
+        rle.extend([0x81, 1, 2, 3, 255, 0, 4, 5, 6, 255]);
+        for valid in [raw, rle.clone()] {
+            assert!(decode_icon(&valid).is_some());
+            for end in 0..valid.len() {
+                assert!(decode_icon(&valid[..end]).is_none());
+            }
+        }
+        let mut footer_cuts_pixels = rle;
+        footer_cuts_pixels.extend([22, 0, 0, 0, 0, 0, 0, 0]);
+        footer_cuts_pixels.extend(b"TRUEVISION-XFILE.\0");
+        assert!(decode_icon(&footer_cuts_pixels).is_none());
+        for _ in 0..16_384 {
+            let len = usize::from(byte());
+            let mut bytes = (0..len).map(|_| byte()).collect::<Vec<_>>();
+            let _ = decode_icon(&bytes); // An unwind fails the test.
+            if bytes.len() < 18 { continue; }
+            // Steer random inputs into the truecolor packet parser as well.
+            bytes[0] &= 7;
+            bytes[1] = 0;
+            bytes[2] = if byte() & 1 == 0 { 2 } else { 10 };
+            bytes[12..16].copy_from_slice(&[byte() % 16 + 1, 0, byte() % 16 + 1, 0]);
+            bytes[16] = if byte() & 1 == 0 { 24 } else { 32 };
+            bytes[17] &= 0x30;
+            if let Some(icon) = decode_icon(&bytes) {
+                assert!(icon.width() <= SIDE && icon.height() <= SIDE);
+            }
+            bytes[1] = 1;
+            bytes[2] = if byte() & 1 == 0 { 1 } else { 9 };
+            bytes[16] = [8, 16, 24, 32][usize::from(byte() & 3)];
+            assert!(decode_icon(&bytes).is_none());
         }
     }
 

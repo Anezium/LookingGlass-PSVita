@@ -284,7 +284,6 @@ pub struct Loaded {
 pub struct Store {
     pub directory: PathBuf,
     fingerprint: String,
-    legacy_fingerprint: Option<String>,
     /// A replay builds every save as usual but never writes it: the player's saves stay as they were.
     discard_writes: bool,
 }
@@ -293,14 +292,8 @@ impl Store {
         Self {
             directory,
             fingerprint,
-            legacy_fingerprint: None,
             discard_writes: false,
         }
-    }
-    pub(crate) fn for_assets(directory: PathBuf, assets: &mut Assets) -> Result<Self> {
-        let mut store = Self::new(directory, assets.fingerprint()?);
-        store.legacy_fingerprint = assets.legacy_save_fingerprint().map(str::to_owned);
-        Ok(store)
     }
     pub fn discarding_writes(mut self) -> Self {
         self.discard_writes = true;
@@ -431,7 +424,7 @@ impl Store {
             "This save uses an unsupported format version"
         );
         ensure!(
-            e.game_data == self.fingerprint || self.legacy_fingerprint.as_deref() == Some(e.game_data.as_str()),
+            e.game_data == self.fingerprint,
             "This save belongs to different game data"
         );
         let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&e.payload)?));
@@ -634,7 +627,6 @@ impl Store {
         Self {
             directory: self.directory.join("finale-checkpoint"),
             fingerprint: self.fingerprint.clone(),
-            legacy_fingerprint: self.legacy_fingerprint.clone(),
             discard_writes: self.discard_writes,
         }
     }
@@ -894,7 +886,6 @@ impl CheckpointWriter {
         let store = Store {
             directory: store.directory.clone(),
             fingerprint: store.fingerprint.clone(),
-            legacy_fingerprint: store.legacy_fingerprint.clone(),
             discard_writes: store.discard_writes,
         };
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -2047,58 +2038,6 @@ pub(crate) mod tests {
         store.write(Slot::Extra(9), &game).unwrap();
         assert_eq!(fs::read(scratch.file(Slot::One)).unwrap(), fs::read(scratch.file(Slot::Extra(9))).unwrap());
         assert_eq!(store.read(Slot::Extra(9)).unwrap().saved_at, 4_242);
-    }
-    #[test]
-    fn s7_old_saves_with_and_without_supplemental_packs_load() -> Result<()> {
-        use std::io::Write;
-        fn pack(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-            let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
-            for &(name, data) in files {
-                zip.start_file(name, zip::write::FileOptions::default())?;
-                zip.write_all(data)?;
-            }
-            zip.finish()?;
-            Ok(())
-        }
-
-        // Captured from the pre-S7 sorted, last-wins CRC/size algorithm (locale excluded).
-        const RETAIL: &str = "f1c9f9658f0a0b4d454471b0f7de61d37da21650ccfccaad19025206e1748f0e";
-        const SUPPLEMENTAL: &str = "fa19792e36cb4b1f38caa78b202b489375f0557e4780e737e8ec8b0a27d1572f";
-        let base = crate::config_input::TestDir::new("legacy-save-base");
-        let scratch = format12::Scratch::new("legacy-pack-saves");
-        let path = base.0.join("pak0.pk3");
-        pack(&path, &[("shared", b"retail"), ("unchanged", b"retail-only")])?;
-        let game = village();
-        let stock = Store::new(scratch.0.clone(), RETAIL.into());
-        stock.write(Slot::One, &game)?;
-        let old = Store::new(scratch.0.clone(), SUPPLEMENTAL.into());
-        old.write(Slot::Two, &game)?;
-        old.finale_store().write(Slot::Auto, &game)?;
-        let mut assets = Assets::open(&base.0)?;
-        assert!(Store::for_assets(scratch.0.clone(), &mut assets)?.read(Slot::One).is_ok());
-
-        pack(&base.0.join("aaa-extra.pk3"), &[("shared", b"early"), ("early", b"unique")])?;
-        pack(&base.0.join("pak6.pk3"), &[("SHARED", b"late"), ("bonus", b"art")])?;
-        fs::create_dir(base.0.join("loc"))?;
-        pack(&base.0.join("loc/base_f.pk3"), &[("shared", b"locale")])?;
-        let mut assets = Assets::open_configured(&base.0, false, false, Some(crate::assets::PackLanguage::French))?;
-        let store = Store::for_assets(scratch.0.clone(), &mut assets)?;
-        assert_eq!(assets.fingerprint()?, RETAIL);
-        assert_eq!(assets.read("shared")?, b"locale");
-        store.read(Slot::One)?;
-        store.read(Slot::Two)?;
-        store.finale_store().read(Slot::Auto)?;
-        store.write(Slot::Two, &game)?;
-        assert_eq!(serde_json::from_slice::<Envelope>(&fs::read(store.path(Slot::Two, false))?)?.game_data, RETAIL);
-        assert_eq!(serde_json::from_slice::<Envelope>(&fs::read(store.path(Slot::Two, true))?)?.game_data, SUPPLEMENTAL);
-        Store::new(scratch.0.clone(), "unrelated".into()).write(Slot::Three, &game)?;
-        assert!(store.read(Slot::Three).is_err());
-        // Removal does not invalidate saves that have been rewritten by S7.
-        fs::remove_file(base.0.join("aaa-extra.pk3"))?;
-        fs::remove_file(base.0.join("pak6.pk3"))?;
-        let mut assets = Assets::open(&base.0)?;
-        assert!(!Store::for_assets(scratch.0.clone(), &mut assets)?.read(Slot::Two)?.backup);
-        Ok(())
     }
     #[test]
     fn delete_removes_only_the_selected_slot_and_its_backup() {

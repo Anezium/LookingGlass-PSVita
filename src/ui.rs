@@ -508,7 +508,7 @@ impl Ui {
             font,
             body,
             courier,
-            prompt_atlas: crate::preferences::Preferences::vita_emulation().then(|| icons::Atlas::load(assets)),
+            prompt_atlas: crate::preferences::Preferences::vita_emulation().then(|| icons::Atlas::load(&assets.base)),
             left: load_texture(assets, "ui/dialog/leftframe.tga")?,
             right: load_texture(assets, "ui/dialog/rightframe.tga")?,
             talk: load_texture(assets, "gfx/2d/talkmenu.tga")?,

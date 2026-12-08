@@ -742,7 +742,7 @@ async fn enter_natural(
 
 #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
 pub(crate) async fn check_transition_loading(assets: &mut Assets, options: &Options) -> Result<()> {
-    let store = Store::for_assets(options.save_dir.clone(), assets)?;
+    let store = Store::new(options.save_dir.clone(), assets.fingerprint()?);
     let loaded = store.read(Slot::Auto)?;
     let mut game = loaded.game;
     let leaving = game.level()?.clone();
@@ -1509,8 +1509,9 @@ pub async fn run(
     }
     eprintln!("[lg/startup] route options ready; save store begin");
     let save_store_start = std::time::Instant::now();
+    let fingerprint = assets.fingerprint()?;
     let store_start = std::time::Instant::now();
-    let store = Store::for_assets(options.save_dir.clone(), &mut assets)?;
+    let store = Store::new(options.save_dir.clone(), fingerprint);
     // A tape session (src/replay) picks the start and, for a replay, the control settings.
     let mut replay = crate::replay::Session::open(&mut options, &store, std::sync::Arc::make_mut(&mut preferences))?;
     #[cfg(feature="vita_renderer")]
@@ -6477,7 +6478,7 @@ pub(crate) async fn check_skin_overlap(_: &mut Assets, _: &Options) -> Result<()
 #[cfg(all(feature="vita_renderer", not(target_os="vita")))]
 pub(crate) async fn check_renderer_host(assets: &mut Assets, options: &Options) -> Result<()> {
     crate::light_profile::set_mode(crate::frame_profile::Mode::Full);
-    let store = Store::for_assets(options.save_dir.clone(), assets)?;
+    let store = Store::new(options.save_dir.clone(), assets.fingerprint()?);
     let loaded = store.read(Slot::Auto)?;
     anyhow::ensure!(!loaded.backup, "reference primary save must be valid");
     let mut state = save::Restored::build(assets, loaded.game)?;

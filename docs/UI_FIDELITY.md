@@ -55,6 +55,9 @@ In Settings → Game, **Button Prompts** switches between **Icons** (default)
 and **Text**. Icons replace Cross, Circle, Square, Triangle and D-pad in
 Vita control hints, while keyboard and mouse prompts on desktop stay as text.
 The port draws its own colored symbols if there is no compatible local button
-art. A user-supplied optional PK3 in `base/` can contribute new assets, but
-cannot replace retail or active language entries. Adding or removing that pack
-does not change the retail save identity. No controller artwork is distributed.
+art. The prompt loader looks only for exact icon names in `base/pak6_ps3_buttons.pk3`
+then `base/pak6_VorpalFix.pk3`. Those packs never supply gameplay assets. Only
+24-bit or 32-bit truecolor TGA art (raw or RLE, up to 512 pixels per side) is
+accepted. Saves use the pre-S7 data identity, which includes top-level PK3
+directory metadata, so keep the same pack set when loading an existing save.
+No controller artwork is distributed.

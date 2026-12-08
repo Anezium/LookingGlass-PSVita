@@ -316,7 +316,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("lg-audio-step-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
-        let mut archive = zip::ZipWriter::new(std::fs::File::create(root.join("test.pk3"))?);
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(root.join("pak0.pk3"))?);
         archive.start_file(CUE, zip::write::FileOptions::default())?;
         archive.write_all(wav.get_ref())?;
         archive.finish()?;
