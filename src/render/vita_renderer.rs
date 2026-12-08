@@ -8364,8 +8364,12 @@ mod tests {
 
     #[test]
     fn blunderbuss_full_density_is_an_independent_opt_in_in_all_ship_profiles() {
+        let (legacy, rejected) = parse_runtime_config(b"{}").unwrap();
+        assert!(rejected.is_none() && !legacy.blunderbuss_full_density && !legacy.blunderbuss_packed_stream);
+        let legacy = serde_json::to_value(legacy).unwrap();
+        assert!(legacy.get("blunderbuss_full_density").is_none());
+        assert!(legacy.get("blunderbuss_packed_stream").is_none());
         for bytes in [
-            &b"{}"[..],
             &include_bytes!("../../configs/PL-v12-ship.json")[..],
             &include_bytes!("../../configs/PL-v12-ship-cap30.json")[..],
             &include_bytes!("../../configs/PL-v13-ship.json")[..],
