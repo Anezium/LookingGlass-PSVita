@@ -98,7 +98,7 @@ mod tests {
         let mut stats = crate::inventory::Stats::weapon_preview();
         // Leave the damage target list empty to exercise actual published bodies.
         world.set_actor_bodies([full_hull_only]);
-        let try_place = |world, state: &mut State, eye, stats: &mut crate::inventory::Stats| {
+        let try_place = |world: &World, state: &mut State, eye, stats: &mut crate::inventory::Stats| {
             state.place_funded(&Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats))
         };
         assert!(try_place(&world, &mut state, away, &mut stats).is_none());

@@ -3955,7 +3955,7 @@ mod tests {
                     *top = Plane { normal, distance: -2. * normal.z }; // z = (x - 16) / 8
                 }
                 world.set_dynamic(vec![Collider::from_hulls(vec![deck.clone()])]);
-                let walk = |world| walk_body_result(world, feet, Vec3::X, half, 0, None, rule);
+                let walk = |world: &World| walk_body_result(world, feet, Vec3::X, half, 0, None, rule);
                 assert!(walk(&world).moved(), "deck alone supports step: {rule:?}, sloped={sloped}");
                 let mut hulls = World::box_hulls(&[wall]);
                 hulls.push(deck);
