@@ -97,33 +97,56 @@ impl Swing {
         vec3(self.angle.x.sin(), self.angle.y.sin(), -1.).normalize()
     }
 
-    fn advance(&mut self, attached: bool, dt: f32) {
-        // Retail drifts by angular speed (rad/s) times seconds, then applies
-        // the stick kick, restoring kick and damping once per think. Spread
-        // the think over the fixed physics slices for continuous swept contact.
-        let ticks = dt / ROPE_THINK;
-        self.angle = (self.angle + self.rate * ticks)
+    fn drift(&mut self, dt: f32) {
+        self.angle = (self.angle + self.rate * (dt / ROPE_THINK))
             .clamp(Vec2::splat(-ANGLE_LIMIT), Vec2::splat(ANGLE_LIMIT));
-        let sine = vec2(self.angle.x.sin(), self.angle.y.sin());
-        self.rate -= sine * (40. / self.span) * dt;
-        self.rate *= (if attached { 0.99_f32 } else { 0.95_f32 }).powf(ticks);
     }
 
-    fn pump(&mut self, rider_velocity: Vec2) {
+    fn advance_free(&mut self, dt: f32) {
+        self.drift(dt);
+        let sine = vec2(self.angle.x.sin(), self.angle.y.sin());
+        self.rate -= sine * (40. / self.span) * dt;
+        self.rate *= 0.95_f32.powf(dt / ROPE_THINK);
+    }
+
+    fn finish_held_think(&mut self, rider_velocity: Vec2) {
+        // 0x100cd5c4..0x100cd79a: the stick kick, restoring kick and
+        // damping follow the completed, clamped drift, once per think.
         let cosine = vec2(self.angle.x.cos(), self.angle.y.cos());
+        let sine = vec2(self.angle.x.sin(), self.angle.y.sin());
         let kick = (0.2 * cosine * rider_velocity / self.span)
             .clamp(Vec2::splat(-0.017), Vec2::splat(0.017));
-        self.rate += kick * (ROPE_THINK * 0.99);
+        self.rate = (self.rate + (kick - sine * (40. / self.span)) * ROPE_THINK) * 0.99;
+    }
+
+    fn import_rate(&mut self) {
+        for i in 0..2 {
+            let speed_sign = self.rate[i].signum();
+            let angle = self.angle[i] * speed_sign;
+            // Bound an old rate by the work available from rest at the
+            // opposite turn. Ignore damping and allow the largest possible
+            // pump over the entire arc, plus one discrete restoring kick.
+            let gravity = 40. / self.span;
+            let work = gravity * (angle.cos() - ANGLE_LIMIT.cos())
+                + 0.017 * (angle + ANGLE_LIMIT);
+            let rate = ((2. * work.max(0.)).sqrt() + (gravity + 0.017) * ROPE_THINK)
+                * ROPE_THINK;
+            // A legacy pose could already be pushing into the clamp. It
+            // cannot contribute more than the remaining reachable angle.
+            self.rate[i] = speed_sign * self.rate[i].abs().min(rate).min(ANGLE_LIMIT - angle);
+        }
     }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Swings {
     held: Option<crate::entity::Id>,
-    // Player velocity accumulates until the rope think consumes it. None on a
-    // held grip identifies records that used grip displacement as velocity.
+    // Phase of the held think. None on an old held grip identifies records
+    // that used grip displacement as rider velocity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held_air_time: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pain_checked: bool,
     ropes: std::collections::BTreeMap<crate::entity::Id, Swing>,
 }
 
@@ -151,6 +174,7 @@ impl Swings {
             self.ropes.len() <= 128
                 && self.held.is_none_or(|id| self.ropes.contains_key(&id))
                 && self.held_air_time.is_none_or(|t| self.held.is_some() && (0. ..ROPE_THINK).contains(&t))
+                && (!self.pain_checked || self.held.is_some())
                 && self.ropes.values().all(|s| s.angle.is_finite()
                     && s.angle.abs().max_element() <= ANGLE_LIMIT
                     && s.rate.is_finite()
@@ -264,27 +288,24 @@ impl Swings {
         entry.rate += grab_rate(velocity, span);
         self.held = Some(r.id);
         self.held_air_time = Some(0.);
+        self.pain_checked = false;
         *feet = target;
         Some(span)
     }
 
     /// Import an old angular grip once, before a step or an immediate release.
-    /// A saturated old rate can keep pointing into the clamp while the grip
-    /// is stationary. Keep the inward component but allow only the angular
-    /// displacement that the old pose could actually make in one think.
+    /// Old rates used oversized kicks and could point into the clamp even
+    /// while the hand was stationary. Preserve the pose, not excess speed.
     pub(crate) fn import_held_velocity(&mut self, velocity: &mut Vec3) {
         if let Some(id) = self.held.filter(|_| self.held_air_time.is_none()) {
-            let swing = self.ropes.get_mut(&id).unwrap();
-            // Do not change ordinary old grips. A pinned axis is the only one
-            // whose rate is known not to represent even the next displacement.
-            for i in 0..2 {
-                if swing.angle[i].abs() == ANGLE_LIMIT && swing.angle[i] * swing.rate[i] > 0. {
-                    swing.rate[i] = 0.;
-                }
-            }
+            self.ropes.get_mut(&id).unwrap().import_rate();
             *velocity = Vec3::ZERO;
             self.held_air_time = Some(0.);
         }
+    }
+
+    pub(crate) fn begin_pain_evaluation(&mut self) -> bool {
+        self.held.is_some() && !std::mem::replace(&mut self.pain_checked, true)
     }
 
     pub(crate) fn release(
@@ -295,6 +316,7 @@ impl Swings {
         }
         self.held = None;
         self.held_air_time = None;
+        self.pain_checked = false;
         launch.map(|(forward, rope_length)| {
             let swing = self.ropes.get_mut(&id).unwrap();
             let kick = forward * 100.;
@@ -316,7 +338,7 @@ impl Swings {
             }
             let old = swing.angle;
             let from = r.anchor + swing.direction() * r.length;
-            swing.advance(false, dt);
+            swing.advance_free(dt);
             let to = r.anchor + swing.direction() * r.length;
             let hit = world.sweep(from, to, Vec3::splat(0.5));
             if hit.start_solid || hit.fraction < 1. {
@@ -356,16 +378,18 @@ impl Swings {
             *feet = target;
         }
         let old = swing.angle;
-        // Pmove produces live dry-air velocity without gravity. The rope
-        // consumes that velocity once per think, not the grip's swept delta.
+        // Sample one signed command at the 50-ms boundary and apply the
+        // matching dry-air acceleration to the live velocity (including
+        // any hit). Do not blend intermediate commands or feed in swept
+        // grip displacement. The body still sweeps at 120 Hz.
         let until_think = ROPE_THINK - *air_time;
-        let air_dt = dt.min(until_think);
-        *velocity = crate::movement::dry_air_accel(*velocity, wish, air_speed, air_dt);
-        swing.advance(true, dt);
+        swing.drift(dt);
         if dt + 1e-7 >= until_think {
-            swing.pump(velocity.truncate());
-            *air_time = (dt - air_dt).max(0.);
-            *velocity = crate::movement::dry_air_accel(Vec3::ZERO, wish, air_speed, *air_time);
+            let air = crate::movement::dry_air_accel(*velocity, wish, air_speed, ROPE_THINK);
+            swing.finish_held_think(air.truncate());
+            *air_time = (dt - until_think).max(0.);
+            *velocity = Vec3::ZERO;
+            self.pain_checked = false;
         } else {
             *air_time += dt;
         }
@@ -679,10 +703,75 @@ mod tests {
             assert_eq!(p.feet, saved.feet);
             assert!(world.body_clear(p.feet) && p.feet.z <= roof.z - 64.);
         }
-        p.grip_impaired = true;
+        let mut stats = crate::inventory::Stats::default();
+        stats.set_health(0.)?;
+        p.prepare_rope_damage(&mut stats);
         p.tick(&world, Controls::default());
         assert!(p.rope.is_none() && p.rope_locked(id));
         Ok(())
+    }
+
+    #[test]
+    fn angular_rope_hit_keeps_live_impulse_until_pain_evaluation_releases() -> anyhow::Result<()> {
+        use crate::movement::{Controls, Player, RopeGrip};
+        let (world, id) = open_rope_world();
+        let rope = world.traversal.rope(id).unwrap();
+        let mut caught = Player::retail(rope.anchor - Vec3::Z * 150.);
+        let length = caught.swings.mount(&world, rope, &mut caught.feet, Vec3::ZERO).unwrap();
+        caught.rope = Some(RopeGrip { id, length, rise: 0. });
+        let impulse = vec3(-37., 14., 11.);
+        let input = Controls { wish: Vec2::X, ..Default::default() };
+        let mut stats = crate::inventory::Stats::default();
+        let mut miss = stats.clone();
+        assert!(miss.pain.rope_release_draw() < 0.1); // The next draw misses.
+        stats.damage(10.);
+        miss.damage(10.);
+
+        let mut kept = caught.clone();
+        kept.knockback(impulse);
+        assert_eq!(kept.velocity, impulse);
+        kept.prepare_rope_damage(&mut miss);
+        let after_draw = serde_json::to_value(&miss.pain)?;
+        for _ in 0..5 {
+            kept.prepare_rope_damage(&mut miss);
+            kept.tick(&world, input);
+            assert!(kept.swings.held(id));
+            assert_eq!(kept.velocity, impulse);
+        }
+        assert_eq!(serde_json::to_value(&miss.pain)?, after_draw);
+
+        caught.knockback(impulse);
+        assert!(caught.swings.held(id));
+        caught.prepare_rope_damage(&mut stats);
+        caught.tick(&world, input);
+        assert!(caught.rope.is_none() && caught.rope_locked(id));
+        let expected = impulse + vec3(100., 0., 300. - 800. / 120.);
+        assert!(caught.velocity.abs_diff_eq(expected, 1e-4), "{:?} != {expected:?}", caught.velocity);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_rope_rate_bounds_review_pose_and_preserves_ordinary_and_returning_rates() {
+        for (angle, rate, bound) in [
+            (-1.4753, -0.2103, 0.017),
+            (1.4753, 0.2103, 0.017),
+            (-0.25, -0.006, 0.006),
+            (-1.4753, 0.002, 0.002),
+        ] {
+            let id = crate::entity::Id(1);
+            let mut s = Swings {
+                held: Some(id),
+                ropes: [(id, Swing { angle: Vec2::X * angle, rate: Vec2::X * rate, span: 500. })].into(),
+                ..Default::default()
+            };
+            let mut velocity = Vec3::X * -800.;
+            s.import_held_velocity(&mut velocity);
+            assert_eq!(velocity, Vec3::ZERO);
+            assert_eq!(s.ropes[&id].angle.x, angle);
+            let launch = s.release(id, Some((Vec3::Y, 900.))).unwrap();
+            assert!((launch.x.abs() - bound * 10000.).abs() < 6., "{launch:?}");
+            assert_eq!(launch.yz(), vec2(100., 300.));
+        }
     }
 
     #[test]
@@ -770,7 +859,12 @@ mod tests {
     fn angular_damping_and_limits_use_the_simulation_clock() {
         for (attached, damping) in [(true, 0.99), (false, 0.95)] {
             let mut s = Swing { angle: Vec2::ZERO, rate: vec2(2., -2.), span: 300. };
-            s.advance(attached, 0.05);
+            if attached {
+                s.drift(ROPE_THINK);
+                s.finish_held_think(Vec2::ZERO);
+            } else {
+                s.advance_free(ROPE_THINK);
+            }
             let expected = (2. - (40. / 300.) * 1.5_f32.sin() * ROPE_THINK) * damping;
             assert!(s.rate.abs_diff_eq(vec2(expected, -expected), 1e-6));
             assert_eq!(s.angle, vec2(1.5, -1.5));
@@ -948,19 +1042,40 @@ mod tests {
     }
 
     #[test]
+    fn held_rope_samples_only_the_think_boundary_command() {
+        let (world, id) = open_rope_world();
+        let rope = world.traversal.rope(id).unwrap();
+        let run = |before: Vec2| {
+            let mut s = Swings::default();
+            let mut feet = rope.anchor - Vec3::Z * 200.;
+            let mut span = s.mount(&world, rope, &mut feet, Vec3::ZERO).unwrap();
+            let mut v = Vec3::ZERO;
+            for i in 0..6 {
+                let wish = if i == 5 { Vec2::X } else { before };
+                s.step(&world, rope, &mut feet, &mut span, &mut v, 0., wish, 200., 1. / 120.);
+            }
+            assert_eq!(v, Vec3::ZERO);
+            s.ropes[&id].rate
+        };
+        let rate = run(Vec2::X);
+        assert_eq!(run(-Vec2::X), rate);
+        assert_eq!(run(Vec2::Y), rate);
+        assert!(rate.x > 0. && rate.y == 0.);
+    }
+
+    #[test]
     fn pumping_a_500_unit_span_grows_beyond_the_constant_stick_lean() {
         let pump = |s: &Swing| crate::movement::Controls {
             wish: if s.rate.x < 0. { -Vec2::X } else { Vec2::X },
             ..Default::default()
         };
-        // The live command integrates across each think. Reversing early in
-        // that window spends part of it braking the old input before pumping.
-        let (_, angles) = long_rope(pump, Vec3::ZERO, 18.);
+        // A 120-Hz reversal does not dilute the command sampled at the think.
+        let (_, angles) = long_rope(pump, Vec3::ZERO, 12.);
         let half = angles.iter().position(|a| a.abs() >= 0.5).map(|i| i as f32 / 120.);
         let top = peak(&angles);
         println!("span 500 pumped: 0.5 rad after {half:?} s, peak {top}");
-        assert!(half.is_some_and(|t| (11.5..13.5).contains(&t)), "{half:?}");
-        assert!((0.55..0.70).contains(&top), "pump peak {top}");
+        assert!(half.is_some_and(|t| (9.0..10.6).contains(&t)), "{half:?}");
+        assert!((0.50..0.65).contains(&top), "pump peak {top}");
     }
 
     #[test]
@@ -983,7 +1098,7 @@ mod tests {
             let rate = vec2(0.8, -0.6) * ROPE_THINK;
             let mut s = Swings { held: Some(id), held_air_time: Some(0.), ropes: [(id, Swing {
                 angle: vec2(0.6, -0.3), rate, span,
-            })].into() };
+            })].into(), ..Default::default() };
             let velocity = s.release(id, Some((Vec3::Y, 600.))).unwrap();
             assert!(velocity.abs_diff_eq(vec3(0.8 * span, 100. - 0.6 * span, 300.), 1e-4));
             assert_eq!(s.ropes[&id].rate, rate - Vec2::Y * (100. * ROPE_THINK / 600.));

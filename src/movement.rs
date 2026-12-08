@@ -305,6 +305,10 @@ pub struct Player {
     pub(crate) swings: crate::rope::Swings,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) grip_impaired: bool,
+    #[serde(skip)]
+    grip_pain_release: bool,
+    #[serde(skip)]
+    grip_dead: bool,
     #[serde(default, skip_serializing_if = "crate::rope::RegrabLockouts::is_empty")]
     rope_lockouts: crate::rope::RegrabLockouts,
     #[serde(default, skip_serializing_if = "zero")]
@@ -437,6 +441,8 @@ impl Player {
             rope: None,
             swings: Default::default(),
             grip_impaired: false,
+            grip_pain_release: false,
+            grip_dead: false,
             rope_lockouts: Default::default(),
             managed_rope_clock: 0.,
             knockback_time: 0.,
@@ -614,6 +620,25 @@ impl Player {
             self.managed_rope_clock -= FIXED_DT;
             self.tick_rope_lockouts();
         }
+        self.knockback_time = (self.knockback_time - dt.clamp(0., 0.1)).max(0.);
+    }
+
+    pub(crate) fn prepare_rope_damage(&mut self, stats: &mut crate::inventory::Stats) {
+        self.grip_dead = !stats.alive();
+        self.grip_impaired = stats.pain.current.is_some() || self.grip_dead;
+        if !self.grip_dead && stats.pain.current.is_some() && self.swings.begin_pain_evaluation() {
+            // global/alice_torso.st: PAIN CHANCE 0.1 in the held states.
+            // Draw only when PAIN is true, from Alice's saved pain stream.
+            let draw = stats.pain.rope_release_draw();
+            self.grip_pain_release = draw < 0.1;
+            crate::route::trace(|| format!(
+                "rope pain grip={:?} draw={draw:.6} release={}", self.swings.owner(), self.grip_pain_release
+            ));
+        }
+    }
+
+    pub(crate) fn angular_pain_release(&self) -> bool {
+        self.grip_dead || self.grip_pain_release
     }
 
     pub(crate) fn release_rope_with_controls(
@@ -641,6 +666,7 @@ impl Player {
     fn finish_rope_release(&mut self, id: crate::entity::Id, launch: Option<(Vec3, f32)>) {
         self.rope_lockouts.release(id);
         let angular_launch = self.swings.release(id, launch);
+        self.grip_pain_release = false;
         if self.script_motion == 1 {
             self.script_motion = 0;
         }
@@ -664,7 +690,13 @@ impl Player {
             return;
         }
         self.cancel_climb();
-        self.release_rope();
+        if self.swings.owner().is_some() {
+            // Keep the new impulse live even when the previous saved
+            // velocity was only the angular grip's swept displacement.
+            self.swings.import_held_velocity(&mut self.velocity);
+        } else {
+            self.release_rope();
+        }
         self.velocity = (self.velocity + impulse).clamp_length_max(10000.);
         self.knockback_time = 0.2;
         if self.velocity.z > 1. {
@@ -674,6 +706,7 @@ impl Player {
     pub(crate) fn apply_authored_damage_kick(&mut self, authored: Vec3, client_self_hit: bool, flags: u32) {
         if self.retail_motion {
             let impulse = damage_kick(authored, client_self_hit, flags);
+            self.swings.import_held_velocity(&mut self.velocity);
             self.velocity = (self.velocity + impulse).clamp_length_max(10000.);
             if impulse.z > 1. {
                 self.grounded = false;
@@ -741,10 +774,20 @@ impl Player {
         // Keep Space's existing climb binding. E while rising jumps off, as
         // does a jump-only edge from callers that expose a separate control.
         let jump_off = (input.jump && input.rise <= 0.) || (input.use_pressed && input.rise > 0.);
-        if input.use_pressed || jump_off || self.grip_impaired {
+        let angular = self.swings.owner().is_some();
+        let forced = if angular { self.angular_pain_release() } else { self.grip_impaired };
+        if input.use_pressed || jump_off || forced {
             if let Some(grip) = self.rope.take() {
                 let length = world.traversal.rope(grip.id).map_or(grip.length, |r| r.length);
-                self.release_rope_with_controls(world, grip.id, length, jump_off && !self.grip_impaired, *input);
+                let boost = if angular { jump_off || forced } else { jump_off && !forced };
+                let before = self.velocity;
+                self.release_rope_with_controls(world, grip.id, length, boost, *input);
+                if angular && forced {
+                    crate::route::trace(|| format!(
+                        "rope pain release grip={:?} at {:?} velocity {before:?} -> {:?}",
+                        grip.id, self.feet, self.velocity
+                    ));
+                }
                 input.jump = false;
                 input.use_pressed = false;
                 return false;

@@ -66,7 +66,7 @@ impl Interactions {
     pub fn prepare_player(&mut self, stats: &mut crate::inventory::Stats, player: &mut Player) {
         let _hook=crate::phase_census::span(crate::phase_census::Region::PlayerHooks);
         crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::PlayerHooks,1);
-        player.grip_impaired = stats.pain.current.is_some() || !stats.alive();
+        player.prepare_rope_damage(stats);
         stats.minimum_sanity = 0.;
         for s in &mut self.levels {
             s.ctl.prepare_player(stats, player);

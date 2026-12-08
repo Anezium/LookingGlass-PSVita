@@ -223,6 +223,11 @@ pub(crate) struct PainState {
 }
 
 impl PainState {
+    pub(crate) fn rope_release_draw(&mut self) -> f32 {
+        // fgamex86 0x100aca80 calls the CRT RNG at 0x10109fd6.
+        crate::dice::crt_draw(&mut self.seed) as f32 / 32768.
+    }
+
     pub(crate) fn request(&mut self, damage: f32, wet: bool, yaw: f32, incoming: Vec3) {
         if self.cooldown > 0. || self.current.is_some() {
             return;

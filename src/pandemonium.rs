@@ -728,14 +728,16 @@ impl Pandemonium {
         }
         let requested = std::mem::take(&mut self.rope_release_requested);
         let jump_off = (input.jump && input.rise <= 0.) || (requested && input.rise > 0.);
-        if requested || jump_off || player.knockback_time > 0. || player.grip_impaired {
+        let angular = self.state.grip.as_ref().is_some_and(|g| g.angular);
+        let forced = if angular { player.angular_pain_release() } else { player.grip_impaired || player.knockback_time > 0. };
+        if requested || jump_off || forced {
             if let Some(grip) = self.state.grip.take() {
                 if !grip.angular && player.knockback_time <= 0. {
                     player.velocity = grip.velocity;
                 }
                 player.release_rope_with_controls(
                     world, self.rope_ids[grip.index], self.ropes[grip.index].2,
-                    jump_off && !player.grip_impaired, input,
+                    if angular { jump_off || forced } else { jump_off && !player.grip_impaired }, input,
                 );
                 return false;
             }
@@ -2042,7 +2044,9 @@ mod tests {
                 assert_eq!(p.feet, saved.feet);
                 assert!(world.body_clear(p.feet));
             }
-            p.grip_impaired = true;
+            let mut stats = crate::inventory::Stats::default();
+            stats.set_health(0.)?;
+            p.prepare_rope_damage(&mut stats);
             assert!(!pan.control(dt, &world, &mut p, Controls::default()));
             assert!(p.rope_locked(id) && !p.rope_locked(pan.rope_ids[1 - index]));
         }
