@@ -26,6 +26,8 @@ pub(crate) const FADE: f32 = 150.;
 /// Most shadows drawn in one frame.
 pub(crate) const MAX: usize = 24;
 const FAN: usize = ShadowInput::VERTICES;
+#[cfg(feature = "vita_renderer")]
+pub(crate) const MAX_BATCH_VERTICES: usize = MAX * FAN;
 const TRIANGLES: usize = FAN - 2;
 
 /// One living, drawn NPC: its feet and its shadow radius.

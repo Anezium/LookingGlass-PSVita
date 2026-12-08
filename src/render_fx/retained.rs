@@ -2028,7 +2028,7 @@ pub(crate) fn finish_world(
     }
     if let Some(publish) = fallback {
         let original_groups = groups.len();
-        publish(&admitted);
+        silhouette::publish_fallback(publish, &admitted);
         // These are ordinary alpha blobs, never part of a caster's opaque upload.
         // Keep the NPC fans batched and place both batches in the joint alpha list.
         FRAME.with_borrow_mut(|f| groups.append(&mut f.groups));

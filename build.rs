@@ -19,6 +19,7 @@ fn reads_sce_headroom(mut script: &str) -> bool {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(vitagl_scaled_stencil_abi)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("vita") {
         // Bind persistent GPU binaries to the exact linked vitaGL archive.
         let sdk = std::env::var("VITASDK").expect("VITASDK is required for binary cache identity");
@@ -41,6 +42,11 @@ fn main() {
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(bytes))
         }).collect::<Vec<_>>().join(":");
+        // Only this archive has the framebuffer layout verified by the scaled
+        // stencil owner. Other VitaGL builds keep the depth-only scaled target.
+        if identity.starts_with("6842d410b2571fe4a31d4fe933dd76c5679330a28e80a5c27b1539a534d91b3b:") {
+            println!("cargo:rustc-cfg=vitagl_scaled_stencil_abi");
+        }
         println!("cargo:rustc-env=LG_VITAGL_ID={identity}");
         for symbol in ["malloc", "calloc", "realloc", "free", "memalign", "_malloc_r", "_calloc_r", "_realloc_r", "_memalign_r", "_free_r", "vglGetProcAddress", "glTexImage2D", "vglSwapBuffers", "sceGxmDisplayQueueAddEntry", "sceDisplaySetFrameBuf", "sceCtrlPeekBufferPositive", "pthread_getspecific", "sceGxmBeginScene", "sceGxmEndScene", "sceDisplayWaitVblankStartMulti", "sceGxmSetFragmentTexture", "sceGxmSetVertexStream", "sceGxmSetVertexProgram", "sceGxmSetFragmentProgram", "sceGxmSetVertexDefaultUniformBuffer", "sceGxmSetFragmentDefaultUniformBuffer", "sceGxmDrawInstanced"] {
             println!("cargo:rustc-link-arg=-Wl,--wrap={symbol}");

@@ -120,6 +120,8 @@ struct Frame {
     world_puffs: Vec<retained::world_puffs::Puff>,
     #[cfg(feature = "vita_renderer")]
     silhouette: silhouette::View,
+    #[cfg(feature = "vita_renderer")]
+    shadow_fallback_vertices: usize,
     vertices: usize,
     dropped: usize,
     retained: Vec<(Rc<Material>, Option<Texture2D>)>,

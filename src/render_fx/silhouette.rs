@@ -115,11 +115,23 @@ pub(crate) fn arm(alice: Option<Vec3>) -> bool {
             super::retained_active(), HAS_STENCIL.get(), c.actor_single_prepare_active()));
         return false;
     }
+    arm_frame(alice)
+}
+
+const FALLBACK_VERTICES: usize = crate::npc_shadow::MAX_BATCH_VERTICES + crate::lighting::ShadowInput::VERTICES;
+
+fn arm_frame(alice: Option<Vec3>) -> bool {
     FRAME.with_borrow_mut(|f| {
+        // Charge the maximum two blob batches up front. Every producer, including
+        // prepared actors and packed puffs, already uses this same vertex ledger.
+        debug_assert_eq!(f.shadow_fallback_vertices, 0);
+        if f.vertices.saturating_add(FALLBACK_VERTICES) > super::MAX_VERTICES { return false; }
+        f.vertices += FALLBACK_VERTICES;
+        f.shadow_fallback_vertices = FALLBACK_VERTICES;
         f.silhouette.armed = true;
         f.silhouette.alive = alice;
-    });
-    true
+        true
+    })
 }
 
 pub(crate) struct Body(Option<(Owner, Vec3, usize)>);
@@ -244,6 +256,13 @@ pub(super) fn admit(draws: &mut Vec<(Owner, Draw)>, mut uploaded: impl FnMut(usi
 /// Publish at most two legacy batches after silhouette upload is known. The
 /// borrowed world stays in the viewer, never in the thread-local frame.
 pub(crate) type Fallback<'a> = Option<&'a mut dyn FnMut(&Admitted)>;
+
+pub(super) fn publish_fallback(publish: &mut dyn FnMut(&Admitted), admitted: &Admitted) {
+    FRAME.with_borrow_mut(|f| f.vertices -= std::mem::take(&mut f.shadow_fallback_vertices));
+    // Only the two blob producers can use the released room here. Their regular
+    // submit calls account for the actual vertices; admitted casters cost none.
+    publish(admitted);
+}
 
 impl View {
     pub(super) fn take(&mut self) -> Vec<(Owner, Draw)> { std::mem::take(&mut self.selected) }
@@ -456,7 +475,7 @@ pub(crate) fn check_pass_restore() -> anyhow::Result<()> {
         let fields = [0x0B90, 0x0B92, 0x0B93, 0x0B94, 0x0B95, 0x0B96, 0x0B97, 0x0B98,
             0x8800, 0x8801, 0x8802, 0x8803, 0x8CA3, 0x8CA4, 0x8CA5,
             0x0B71, 0x0B72, 0x0B74, 0x0B44, 0x0B46, 0x0C11, 0x0BE2, 0x80C8, 0x80C9,
-            0x80CA, 0x80CB, 0x8009, 0x883D, 0x8B8D, 0x8895];
+            0x80CA, 0x80CB, 0x8009, 0x883D, 0x8B8D, 0x8895, 0x8894];
         let mut state = Vec::new();
         for field in fields {
             let mut value = 0;
@@ -466,6 +485,17 @@ pub(crate) fn check_pass_restore() -> anyhow::Result<()> {
         let mut mask = [0i32; 4];
         unsafe { gl::glGetIntegerv(0x0C23, mask.as_mut_ptr()); }
         state.extend(mask);
+        unsafe {
+            let mut active = 0;
+            gl::glGetIntegerv(0x84E0, &mut active); // GL_ACTIVE_TEXTURE
+            for unit in 0..3 {
+                gl::glActiveTexture(gl::GL_TEXTURE0 + unit);
+                let mut texture = 0;
+                gl::glGetIntegerv(0x8069, &mut texture); // GL_TEXTURE_BINDING_2D
+                state.push(texture);
+            }
+            gl::glActiveTexture(active as u32);
+        }
         state
     }
     let cpu = PROGRAMS.with_borrow(|p| p.as_ref().and_then(|p| p.cpu)).expect("probed stencil program");
@@ -473,34 +503,46 @@ pub(crate) fn check_pass_restore() -> anyhow::Result<()> {
     let vertices = [vec3(-1., -1., 0.), vec3(3., -1., 0.), vec3(-1., 3., 0.)].map(|p|
         Vertex { position: p, uv: Vec2::ZERO, normal: Vec4::ZERO, color: [255; 4] });
     let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
+    let other_vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
     let index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0u16, 1, 2]));
     let other_index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&[2u16, 0, 1]));
+    let images = [255, 170, 85].map(|v| ctx.new_texture_from_rgba8(1, 1, &[v, v, v, 255]));
+    let other_images = [17, 34, 51].map(|v| ctx.new_texture_from_rgba8(1, 1, &[v, v, v, 255]));
     let incoming = ctx.new_shader(ShaderSource::Glsl {
         vertex: "#version 100\nattribute vec3 position; void main() { gl_Position = vec4(position, 1.0); }",
-        fragment: "#version 100\nprecision mediump float; void main() { gl_FragColor = vec4(1.0); }",
-    }, ShaderMeta { images: vec![], uniforms: UniformBlockLayout { uniforms: vec![] } })?;
+        fragment: "#version 100\nprecision mediump float; uniform sampler2D A, B, C; void main() { gl_FragColor = (texture2D(A, vec2(0.5)) + texture2D(B, vec2(0.5)) + texture2D(C, vec2(0.5))) / 3.0; }",
+    }, ShaderMeta { images: ["A", "B", "C"].map(str::to_owned).to_vec(), uniforms: UniformBlockLayout { uniforms: vec![] } })?;
     let pipeline = ctx.new_pipeline(&[BufferLayout { stride: std::mem::size_of::<Vertex>() as i32, ..Default::default() }],
         &[VertexAttribute::new("position", VertexFormat::Float3)], incoming, PipelineParams {
             depth_write: true, depth_test: Comparison::Greater, cull_face: CullFace::Back,
             color_write: (true, false, true, false), ..Default::default()
         });
-    let resume = Resume { pipeline, vertex, index, images: [TextureId::from_raw_id(RawId::OpenGl(0)); 3], depth_write: true };
-    restore(ctx, cpu, resume, 0);
+    let resume = Resume { pipeline, vertex, index, images, depth_write: true };
+    restore(ctx, cpu, resume, 3);
     let expected = snapshot();
     anyhow::ensure!(expected[0] == 0 && expected[16] == 1, "invalid stencil/depth control");
     let draw = Draw { group: 0, receiver: Receiver { flatten: Mat4::IDENTITY, square: vec4(0., 0., 4., 0.5) } };
     for _ in 0..2 {
         let result = {
             let _guard = PassState::begin(resume);
-            draw_cpu(vertex, other_index, 3, &draw.uniforms(Mat4::IDENTITY));
+            // A projection uses no samplers today. Deliberately change all
+            // three through Miniquad to independently check their restoration.
+            let ctx = unsafe { get_internal_gl() }.quad_context;
+            ctx.apply_bindings_from_slice(&[other_vertex], other_index, &other_images);
+            draw_cpu(other_vertex, other_index, 3, &draw.uniforms(Mat4::IDENTITY));
             snapshot()
         };
         anyhow::ensure!(result[0] == 1 && result[16] == 0, "stencil or read-only depth missing inside pass");
+        let bindings = result.len() - 3;
+        anyhow::ensure!(result[29..31].iter().zip(&expected[29..31]).all(|(a, b)| a != b)
+            && result[bindings..].iter().zip(&expected[bindings..]).all(|(a, b)| a != b),
+            "state fixture must replace both buffers and all three sampler bindings");
         anyhow::ensure!(snapshot() == expected, "silhouette leaked pipeline/buffer/depth/stencil state");
         anyhow::ensure!(unsafe { gl::glGetError() } == 0, "GL error in silhouette state check");
     }
     let ctx = unsafe { get_internal_gl() }.quad_context;
-    for id in [vertex, index, other_index] { ctx.delete_buffer(id); }
+    for id in [vertex, other_vertex, index, other_index] { ctx.delete_buffer(id); }
+    for id in images.into_iter().chain(other_images) { ctx.delete_texture(id); }
     ctx.delete_pipeline(pipeline);
     ctx.delete_shader(incoming);
     Ok(())
@@ -524,6 +566,48 @@ mod tests {
 
     fn draw_for(group: usize) -> Draw {
         Draw { group, receiver: Receiver { flatten: Mat4::IDENTITY, square: Vec4::ZERO } }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "vita"))]
+    fn refused_silhouettes_publish_both_blob_batches_at_the_vertex_cap() {
+        use super::super::{test_support, MAX_VERTICES};
+        use crate::npc_shadow::{NpcShadows, MAX_BATCH_VERTICES};
+        let world = World::fixture(&[(vec3(-512., -512., -10.), vec3(512., 512., 0.))]);
+        let casters: Vec<_> = (0..crate::npc_shadow::MAX).map(|i| Caster {
+            owner: Default::default(), feet: vec3(i as f32 * 8., 10., 0.), radius: 8.,
+        }).collect();
+        let mut npcs = NpcShadows::new();
+        test_support::begin_direct(Vec3::ZERO, Vec3::Z, 0., Default::default());
+        test_support::set_frame_vertices(MAX_VERTICES - FALLBACK_VERTICES - 4);
+        assert!(arm_frame(Some(Vec3::ZERO)));
+        let mesh = crate::mesh::Mesh::new(crate::mesh::MeshData {
+            upload_identity: None, surface: None, texture: None,
+            vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 4], indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        super::super::effect(&mesh, crate::materials::Blend::Alpha);
+        super::super::effect(&mesh, crate::materials::Blend::Alpha);
+        assert_eq!(test_support::frame_vertices(), MAX_VERTICES);
+        let mut draws = vec![(Owner::Alice, draw_for(0)), (Owner::Npc(casters[0].owner), draw_for(1))];
+        let refused = admit(&mut draws, |_| false);
+        crate::lighting::with_fixture_shadow_texture(test_support::texture(7), || {
+            publish_fallback(&mut |admitted| {
+                assert!(!admitted.replaces(Owner::Npc(casters[0].owner)));
+                npcs.draw(&world, Vec3::ZERO, &casters);
+                if !admitted.replaces(Owner::Alice) { crate::lighting::shadow(&world, Vec3::ZERO, 22.); }
+            }, &refused);
+        });
+        let result = test_support::snapshot();
+        assert_eq!(result.vertices, MAX_VERTICES, "fallback consumes only the room reserved for it");
+        assert_eq!(result.dropped, 1, "only the overflowing ordinary packet is dropped");
+        assert_eq!(result.groups.len(), 3, "ordinary packet plus both fallback batches");
+        for ((transparent, passes), count) in result.groups[1..].iter().zip([MAX_BATCH_VERTICES, crate::lighting::ShadowInput::VERTICES]) {
+            assert!(*transparent);
+            assert_eq!(passes.len(), 1);
+            assert_eq!(passes[0].vertices.len(), count);
+            assert_eq!(passes[0].indices.len(), count / crate::lighting::ShadowInput::VERTICES * 24 * 3);
+        }
+        test_support::end_frame();
     }
 
     #[test]
