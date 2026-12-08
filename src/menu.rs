@@ -14,6 +14,8 @@ use macroquad::prelude::*;
 use std::collections::BTreeMap;
 mod save_screen;
 mod chapters;
+#[cfg(test)]
+pub(crate) use chapters::update_chapter_audio;
 mod credits;
 mod fx;
 mod thunder;

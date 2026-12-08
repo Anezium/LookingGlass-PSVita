@@ -10,6 +10,12 @@ pub enum ChapterChoice {
     Quit,
 }
 
+pub(crate) fn update_chapter_audio(
+    audio: &mut audio::Audio, assets: &mut Assets, dt: f32, frontend: bool, post_game: bool, focused: bool,
+) {
+    update_menu_audio(audio, assets, dt, Vec3::ZERO, 0., !frontend && !post_game, focused);
+}
+
 impl Menu {
     /// The same chapter navigation as the in-game overlay, over the original menu art.
     pub async fn choose_chapter(
@@ -33,7 +39,7 @@ impl Menu {
         loop {
             let focused = crate::look::window_focused();
             input.update(prefs, focused);
-            update_menu_audio(audio, assets, get_frame_time(), Vec3::ZERO, 0., !self.frontend && !self.post_game, focused);
+            update_chapter_audio(audio, assets, get_frame_time(), self.frontend, self.post_game, focused);
             let hit = chapters.update(input, choices.len(), difficulty);
             let result = if is_quit_requested() {
                 Some(ChapterChoice::Quit)

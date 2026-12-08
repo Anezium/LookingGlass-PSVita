@@ -334,7 +334,7 @@ mod tests {
         let game = crate::save::tests::jlair2_game();
         let preview = crate::save_preview::Preview::fixture(macroquad::prelude::WHITE);
         for block_mix in [false, true] {
-            for keep_preview_music in [false, true] {
+            for (keep_opening, keep_new_game) in [(true, true), (false, true), (true, false)] {
                 let (mut audio, mut mixer, cue, samples) = music_fixture(block_mix);
                 let sink = audio.playback.as_ref().unwrap().sink();
                 sink.append(SamplesBuffer::new(2, PCM_RATE, samples.clone()));
@@ -344,13 +344,15 @@ mod tests {
                 render_blocks(&mut mixer, &mut pcm, 3);
                 // The old viewer used the generic pause path for this thumbnail frame.
                 let opening = pause_menu_preview_pending(true, None, None);
-                listen(&mut audio, &mut assets, true, keep_preview_music && opening);
+                listen(&mut audio, &mut assets, true, keep_opening && opening);
                 render_blocks(&mut mixer, &mut pcm, PREVIEW_BLOCKS);
                 // A modal pause page, the chapter chooser, then return to the pause page.
-                for _ in 0..3 {
-                    pause_page(&mut audio, &mut assets);
-                    render_blocks(&mut mixer, &mut pcm, 3);
-                }
+                pause_page(&mut audio, &mut assets);
+                render_blocks(&mut mixer, &mut pcm, 3);
+                crate::menu::update_chapter_audio(&mut audio, &mut assets, 1. / 30., false, false, true);
+                render_blocks(&mut mixer, &mut pcm, 3);
+                pause_page(&mut audio, &mut assets);
+                render_blocks(&mut mixer, &mut pcm, 3);
                 // Exercise a writable Save with a real thumbnail and a Load rejected before scene release.
                 let saving = pause_menu_preview_pending(false, Some(Slot::One), None);
                 listen(&mut audio, &mut assets, true, saving);
@@ -364,20 +366,25 @@ mod tests {
                 render_blocks(&mut mixer, &mut pcm, 3);
                 // A confirmed New Game takes a clean preview even if its required autosave fails.
                 let replacing = pause_menu_preview_pending(false, None, Some(Difficulty::Normal));
-                listen(&mut audio, &mut assets, true, replacing);
+                let new_game_start = pcm.len();
+                listen(&mut audio, &mut assets, true, keep_new_game && replacing);
                 render_blocks(&mut mixer, &mut pcm, PREVIEW_BLOCKS);
                 assert!(blocked.write_with_preview(Slot::Auto, &game, Some(&preview)).is_err());
                 pause_page(&mut audio, &mut assets);
                 render_blocks(&mut mixer, &mut pcm, 3);
-                if keep_preview_music {
+                if keep_opening && keep_new_game {
                     // The score must already be continuous on return to the menu, before Resume.
                     assert_gapless_offsets(&pcm, &samples);
+                } else if keep_opening {
+                    // Isolate the older New Game route: everything up to confirmation still matches.
+                    assert_gapless_offsets(&pcm[..new_game_start], &samples);
+                    assert!(silent_frames(&pcm[new_game_start..]) > PCM_RATE as usize / 4);
                 }
                 listen(&mut audio, &mut assets, false, false);
                 render_blocks(&mut mixer, &mut pcm, 3);
-                if keep_preview_music {
+                if keep_opening && keep_new_game {
                     assert_gapless_offsets(&pcm, &samples);
-                } else {
+                } else if !keep_opening {
                     // Negative control: the same path loses ~290 ms and stops the source clock.
                     assert!(silent_frames(&pcm) > PCM_RATE as usize / 4);
                     let resumed_sample = (3 + PREVIEW_BLOCKS + 2) * output::SAMPLES;
@@ -403,7 +410,7 @@ mod tests {
         writer.finalize()?;
         let (_fixture, mut assets) = PauseFixture::mount("eof", &[(FALLBACK, wav.get_ref())])?;
         for block_mix in [false, true] {
-            for preview in [false, true] {
+            for path in 0..3 {
                 let (mut audio, mut mixer, cue, samples) = music_fixture(block_mix);
                 let initial = &samples[..(2 * BLOCK_FRAMES - 16) * 2];
                 let sink = audio.playback.as_ref().unwrap().sink();
@@ -423,8 +430,11 @@ mod tests {
                 audio.director.score(50.);
                 audio.director.scene(true);
                 let paused_tick = |audio: &mut Audio, assets: &mut Assets| {
-                    if preview { listen(audio, assets, true, true); }
-                    else { pause_page(audio, assets); }
+                    match path {
+                        0 => pause_page(audio, assets),
+                        1 => listen(audio, assets, true, true),
+                        _ => crate::menu::update_chapter_audio(audio, assets, 1. / 30., false, false, true),
+                    }
                 };
                 paused_tick(&mut audio, &mut assets);
                 render_blocks(&mut mixer, &mut pcm, 1);
