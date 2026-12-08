@@ -510,8 +510,8 @@ pub(crate) fn check_pass_restore() -> anyhow::Result<()> {
     let other_images = [17, 34, 51].map(|v| ctx.new_texture_from_rgba8(1, 1, &[v, v, v, 255]));
     let incoming = ctx.new_shader(ShaderSource::Glsl {
         vertex: "#version 100\nattribute vec3 position; void main() { gl_Position = vec4(position, 1.0); }",
-        fragment: "#version 100\nprecision mediump float; uniform sampler2D A, B, C; void main() { gl_FragColor = (texture2D(A, vec2(0.5)) + texture2D(B, vec2(0.5)) + texture2D(C, vec2(0.5))) / 3.0; }",
-    }, ShaderMeta { images: ["A", "B", "C"].map(str::to_owned).to_vec(), uniforms: UniformBlockLayout { uniforms: vec![] } })?;
+        fragment: "#version 100\nprecision mediump float; uniform sampler2D base_image, mask_image, detail_image; void main() { gl_FragColor = (texture2D(base_image, vec2(0.5)) + texture2D(mask_image, vec2(0.5)) + texture2D(detail_image, vec2(0.5))) / 3.0; }",
+    }, ShaderMeta { images: ["base_image", "mask_image", "detail_image"].map(str::to_owned).to_vec(), uniforms: UniformBlockLayout { uniforms: vec![] } })?;
     let pipeline = ctx.new_pipeline(&[BufferLayout { stride: std::mem::size_of::<Vertex>() as i32, ..Default::default() }],
         &[VertexAttribute::new("position", VertexFormat::Float3)], incoming, PipelineParams {
             depth_write: true, depth_test: Comparison::Greater, cull_face: CullFace::Back,
