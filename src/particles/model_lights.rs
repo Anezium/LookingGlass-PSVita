@@ -247,7 +247,8 @@ pub(crate) fn fixture_assets(tag: &str, files: &[(&str, &[u8])]) -> Result<(Asse
     use std::io::Write;
     let root = std::env::temp_dir().join(format!("lg-cosmetic-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&root)?;
-    let mut archive = zip::ZipWriter::new(std::fs::File::create(root.join("fixture.pk3"))?);
+    // These fixtures exercise retail definition parsing, not the optional-pack policy.
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(root.join("pak0.pk3"))?);
     for (name, bytes) in files {
         archive.start_file(*name, zip::write::FileOptions::default())?;
         archive.write_all(bytes)?;
