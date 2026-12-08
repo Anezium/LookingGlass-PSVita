@@ -581,6 +581,7 @@ pub mod draw_query {
     const QUERY_RESULT: u32 = 0x8866;
     const BLEND: u32 = 0x0BE2;
     const DEPTH_TEST: u32 = 0x0B71;
+    const STENCIL_TEST: u32 = 0x0B90;
     const DEPTH_WRITEMASK: u32 = 0x0B72;
     const BLEND_SRC_RGB: u32 = 0x80C9;
     const BLEND_DST_RGB: u32 = 0x80C8;
@@ -624,7 +625,7 @@ pub mod draw_query {
         raster_samples: u64,
         viewport: [i32; 4],
     }
-    pub struct RasterState { depth_func: u32, depth_write: i32, color_mask: [i32; 4] }
+    pub struct RasterState { depth_func: u32, depth_write: i32, color_mask: [i32; 4], stencil: bool }
 
     thread_local! {
         static ARMED: Cell<bool> = const { Cell::new(false) };
@@ -789,8 +790,12 @@ pub mod draw_query {
             depth_func: state_i32(DEPTH_FUNC) as u32,
             depth_write: state_i32(DEPTH_WRITEMASK),
             color_mask: state_i32_array(COLOR_WRITEMASK),
+            stencil: state_i32(STENCIL_TEST) != 0,
         };
         unsafe {
+            // The duplicate query counts pre-depth/stencil raster work. Never
+            // let it write coverage that masks a later production shadow draw.
+            if state.stencil { gl::glDisable(STENCIL_TEST); }
             gl::glDepthFunc(ALWAYS);
             gl::glDepthMask(0);
             gl::glColorMask(0, 0, 0, 0);
@@ -808,6 +813,7 @@ pub mod draw_query {
                 state.color_mask[2] as u8, state.color_mask[3] as u8);
             gl::glDepthFunc(state.depth_func);
             gl::glDepthMask(u8::from(state.depth_write != 0));
+            if state.stencil { gl::glEnable(STENCIL_TEST); }
         }
     }
     fn finish_previous() {

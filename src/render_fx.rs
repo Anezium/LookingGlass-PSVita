@@ -16,6 +16,8 @@ use anyhow::Result;
 pub(crate) mod retained;
 #[cfg(feature="vita_renderer")]
 mod actor_cache;
+#[cfg(feature = "vita_renderer")]
+pub(crate) mod silhouette;
 #[cfg(feature="vita_renderer")]
 pub(crate) mod actor_publication;
 pub(crate) mod actor_vertices;
@@ -136,6 +138,10 @@ struct Frame {
     group_pool: Vec<Vec<Pass>>,
     #[cfg(feature="vita_renderer")]
     world_puffs: Vec<retained::world_puffs::Puff>,
+    #[cfg(feature = "vita_renderer")]
+    silhouette: silhouette::View,
+    #[cfg(feature = "vita_renderer")]
+    shadow_fallback_vertices: usize,
     vertices: usize,
     dropped: usize,
     retained: Vec<(Rc<Material>, Option<Texture2D>)>,

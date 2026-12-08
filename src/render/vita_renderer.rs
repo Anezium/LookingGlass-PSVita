@@ -78,6 +78,10 @@ pub struct Config {
     /// Opt-in fold of the two poison modulation passes. No effect with drug_fade off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drug_fade_single_pass: bool,
+    /// Replace supported actor blobs with depth/stencil-tested planar silhouettes.
+    /// Requires a retained view with stencil and immediate actor packet publication.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_silhouette_shadows: bool,
     /// Build trigger facts once per trigger pass and rebuild after each fire.
     /// Default on since r21 (console A/B r16b: wchess2 -8.6/-9.1 ms, hatter1 -2.2/-2.4 ms).
     pub sim_trigger_facts_reuse: bool,
@@ -967,6 +971,7 @@ impl Default for Config {
             log_frame_time_every: Some(10),
             drug_fade: None,
             drug_fade_single_pass: false,
+            actor_silhouette_shadows: false,
             sim_trigger_facts_reuse: true,
             sim_hatter_door_candidates: true,
             sim_sight_query_reuse: true,
@@ -4500,7 +4505,7 @@ impl Renderer {
             Box::new(crate::render_fx::retained::Gpu::prewarm(gpu_skin_actors).expect("retained actor shader"))
         });
     }
-    pub(super) fn finish_fx(&mut self, interop_flush: bool) -> (usize, usize) {
+    pub(super) fn finish_fx(&mut self, interop_flush: bool, fallback: crate::render_fx::silhouette::Fallback<'_>) -> (usize, usize) {
         let probe_finish = water_probe::tick();
         let _pass_clock = crate::pass_clock::scope(crate::pass_clock::FX_FINISH);
         let mut gpu = self.fx_gpu.take().unwrap_or_else(|| {
@@ -4732,7 +4737,7 @@ impl Renderer {
                 );
             }
             water_probe::add(|f| &mut f.world_submit_time, probe_world);
-        }, Some(&totals));
+        }, Some(&totals), fallback);
         self.prepared.clear();
         world.clear();
         self.alpha_order = world;

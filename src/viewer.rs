@@ -5253,6 +5253,17 @@ interactions
             use macroquad::camera::Camera;
             crate::render_fx::set_projection(world_camera.matrix());
         }
+        let draw_alice_shadow = draw_world && if snapshot_enabled {
+            dynamic_input.alice_shadow
+        } else {
+            show_alice && stats.invisible <= 0.
+        };
+        #[cfg(feature = "vita_renderer")]
+        let silhouette = draw_world && !world_only && !(snapshot_enabled && snapshot_world_free)
+            && crate::render_fx::silhouette::arm(
+                (draw_alice_shadow && draw_alice_body && !alice_ghost).then_some(alice_feet));
+        #[cfg(not(feature = "vita_renderer"))]
+        let silhouette = false;
         #[cfg(feature = "vita_renderer")]
         if let Some(p) = &load_probe {
             p.camera(&world_camera, tail_snapshot.as_ref().map_or_else(||player.feet,|s|s.feet), paused, skip_id);
@@ -5361,7 +5372,7 @@ interactions
         if !world_only && !crate::character::skinning::overlap::single_frame() {
         {
             let _characters_profile = crate::frame_profile::span("characters_setup");
-            if draw_world && (if snapshot_enabled {dynamic_input.alice_shadow} else {show_alice && stats.invisible<=0.}) {
+            if draw_alice_shadow && !silhouette {
                 if let Some(input)=&shadow_input {crate::lighting::draw_shadow_input(input);}else{crate::lighting::shadow(&world,player.feet,22.);}
             }
             alice.atmosphere(&scene.atmosphere, camera);
@@ -5381,7 +5392,9 @@ interactions
                 fullbright,
                 snapshot_world_free,
             );
-            if draw_world { npcs.draw_shadows(&world, camera); }
+            if draw_world && !silhouette { npcs.draw_shadows(&world, camera); }
+            #[cfg(feature = "vita_renderer")]
+            if silhouette { npcs.prepare_silhouettes(&world); }
             alice.drain_marks(&mut pending_marks);
             world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
             alice.drain_bursts(&mut pending_bursts);
@@ -5537,7 +5550,23 @@ interactions
             crate::lighting::flares(camera, (target - camera).normalize_or_zero());
         }
         let direct_fx = crate::render_fx::retained_active();
-        if !world_only || !scene.retained_active() { scene.finish_fx(true); }
+        if !world_only || !scene.retained_active() {
+            #[cfg(feature = "vita_renderer")]
+            if silhouette {
+                use crate::render_fx::silhouette::{Admitted, Owner};
+                scene.finish_retained_fx(true, Some(&mut |admitted: &Admitted| {
+                    npcs.draw_shadow_fallbacks(&world, camera, admitted);
+                    if draw_alice_shadow && !admitted.replaces(Owner::Alice) {
+                        if let Some(input) = &shadow_input { crate::lighting::draw_shadow_input(input); }
+                        else { crate::lighting::shadow(&world, player.feet, 22.); }
+                    }
+                }));
+            } else {
+                scene.finish_fx(true);
+            }
+            #[cfg(not(feature = "vita_renderer"))]
+            scene.finish_fx(true);
+        }
         drop(census_block); census_block = crate::phase_census::span(crate::phase_census::Region::FirstPerson);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         { drop(host_block); host_block = crate::frame_profile::span("frame_first_person"); }

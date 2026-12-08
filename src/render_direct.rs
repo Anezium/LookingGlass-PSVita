@@ -16,7 +16,7 @@ pub(crate) fn submission(bindings: bool, raster: bool) -> Submission {
 pub(crate) fn begin() { deferred::begin(); }
 pub(crate) fn end() { deferred::end(); }
 
-#[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+#[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
 mod draw_query_hook {
     use std::{cell::Cell, ffi::{c_char, c_void}, sync::OnceLock};
     use crate::sim_maps::probe::draw_query;
@@ -31,11 +31,25 @@ mod draw_query_hook {
                      fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void; }
         static LIB: OnceLock<usize> = OnceLock::new();
         let handle = *LIB.get_or_init(|| {
+            #[cfg(target_os="macos")]
             let path = c"/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL";
+            #[cfg(target_os="linux")]
+            let path = c"libGL.so.1";
             unsafe { dlopen(path.as_ptr(), 1) as usize }
         });
         assert_ne!(handle, 0, "OpenGL library unavailable");
         let name = std::ffi::CString::new(name).expect("GL name");
+        #[cfg(target_os="linux")]
+        {
+            // The Linux census is run with Miniquad's GLX backend on Xvfb.
+            // Use the same context-aware resolver as its normal dispatch.
+            let symbol = unsafe { dlsym(handle as _, c"glXGetProcAddressARB".as_ptr()) };
+            assert!(!symbol.is_null(), "GLX procedure resolver unavailable");
+            let resolve: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+                unsafe { std::mem::transmute(symbol) };
+            unsafe { resolve(name.as_ptr()) }
+        }
+        #[cfg(target_os="macos")]
         unsafe { dlsym(handle as _, name.as_ptr()) }
     }
     type Elements = unsafe extern "C" fn(u32, i32, u32, *const c_void, i32);
@@ -74,7 +88,7 @@ mod draw_query_hook {
     pub(super) fn begin() { FIRST_DEFERRED.with(|slot| slot.set(true)); }
     pub(super) fn end() { FIRST_DEFERRED.with(|slot| slot.set(false)); }
 }
-#[cfg(not(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe")))]
+#[cfg(not(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe")))]
 mod draw_query_hook {
     pub(super) fn install() {}
     pub(super) fn register(_: u32, _: &str) {}
@@ -165,23 +179,23 @@ mod gl_trace {
 /// Framework batches have no submission site; the first one after `present`
 /// is the upscale, every later one is HUD.
 mod deferred {
-    #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+    #[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
     pub(super) fn begin() { if crate::sim_maps::probe::draw_query::table_active() { super::draw_query_hook::begin(); } }
-    #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+    #[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
     pub(super) fn end() { if crate::sim_maps::probe::draw_query::table_active() { super::draw_query_hook::end(); } }
-    #[cfg(not(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe")))]
+    #[cfg(not(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe")))]
     pub(super) fn begin() {}
-    #[cfg(not(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe")))]
+    #[cfg(not(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe")))]
     pub(super) fn end() {}
 }
 
 pub(crate) fn register(program: u32, name: &str) {
-    #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+    #[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
     if crate::sim_maps::probe::draw_query::table_active() { draw_query_hook::register(program, name); }
     let _ = (program, name);
 }
 pub(crate) fn unregister(program: u32) {
-    #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+    #[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
     draw_query_hook::unregister(program);
     let _ = program;
 }
@@ -195,7 +209,7 @@ pub(crate) fn install() {
             "the vitaGL scene model owns the GL table alone");
         vgl_scenes::install_raw();
     }
-    #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
+    #[cfg(all(any(target_os="macos", target_os="linux"), feature="sim_maps_probe"))]
     if crate::sim_maps::probe::draw_query::table_active() { draw_query_hook::install(); }
     #[cfg(all(target_os="macos", not(target_os="vita"), feature="sim_maps_probe"))]
     if crate::sim_maps::probe::gl_trace_enabled() {

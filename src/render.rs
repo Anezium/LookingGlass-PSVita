@@ -2851,12 +2851,19 @@ impl Scene {
         let _ = flush;
         #[cfg(feature = "vita_renderer")]
         if crate::render_fx::retained_active() {
-            if let Some(renderer) = self.retained.as_mut() {
-                renderer.finish_fx(flush);
-                return;
-            }
+            self.finish_retained_fx(flush, None);
+            return;
         }
         crate::render_fx::finish();
+    }
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn finish_retained_fx(&mut self, flush: bool, fallback: crate::render_fx::silhouette::Fallback<'_>) {
+        if let Some(renderer) = self.retained.as_mut() {
+            renderer.finish_fx(flush, fallback);
+        } else {
+            debug_assert!(fallback.is_none());
+            crate::render_fx::finish();
+        }
     }
     /// Macroquad submits the aperture quads at the flush, and each of its draws ends the pass it
     /// drew in. When the retained world left the scaled pass open for its effects, open it again

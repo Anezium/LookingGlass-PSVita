@@ -453,6 +453,7 @@ pub async fn check() -> Result<()> {
 
 /// Exercise scaled depth, transparent interop, opaque upscale and native HUD.
 pub async fn scale_check()->Result<()> {
+    super::scale::check_silhouette_stencil(check_first_rejected_stencil_frame)?;
     let camera=Camera3D{position:Vec3::Z*10.,target:Vec3::ZERO,up:Vec3::Y,projection:Projection::Orthographics,fovy:4.,z_near:0.1,z_far:50.,..Default::default()};
     let mut gpu=render_fx::retained::Gpu::new()?;
     crate::lighting::fixture_lights(vec![]);
@@ -505,5 +506,41 @@ pub async fn scale_check()->Result<()> {
         next_frame().await;
     }
     println!("PASS scaled depth, alpha interop, native HUD and zero program creation after startup (120 frames)");
+    Ok(())
+}
+
+fn check_first_rejected_stencil_frame() -> Result<()> {
+    use macroquad::miniquad::gl::*;
+    let camera = Camera3D { position: Vec3::Z * 10., target: Vec3::ZERO, up: Vec3::Y,
+        projection: Projection::Orthographics, fovy: 4., aspect: Some(1.), z_near: 0.1, z_far: 50., ..Default::default() };
+    render_fx::retained::begin_view(&camera, 0., &Default::default(), true, false);
+    let mut gpu = render_fx::retained::Gpu::new()?;
+    begin_3d_pass(PassAction::Clear { color: Some((0., 0., 0., 1.)), depth: Some(1.), stencil: None });
+    unsafe { get_internal_gl().quad_context.end_render_pass(); }
+    let mut floor = quad(0., WHITE);
+    let mut occluder = quad(1., RED);
+    for v in &mut floor.vertices { v.position.x *= 5.; v.position.y *= 5.; }
+    for v in &mut occluder.vertices { v.position.x *= 0.6; v.position.y *= 0.6; }
+    // Near first, so a missing depth attachment lets the farther floor erase it.
+    for mesh in [occluder, floor] {
+        render_fx::submit(vec![render_fx::pass(mesh, &Stage::default(), true, false, Appearance::default())?], false);
+    }
+    let world = crate::collision::World::fixture(&[(vec3(-12., -12., -10.), vec3(12., 12., 0.))]);
+    let white = crate::texture::upload_rgba8(1, 1, &[255; 4]);
+    crate::lighting::with_fixture_shadow_texture(white, || crate::lighting::shadow(&world, Vec3::ZERO, 1.4));
+    let (_, dropped) = render_fx::retained::finish(&mut gpu, &[], false, |_| unreachable!());
+    ensure!(dropped == 0, "first fallback frame dropped a packet");
+    let mut pixels = [[0u8; 4]; 3];
+    begin_3d_pass(PassAction::Nothing);
+    unsafe {
+        for (x, pixel) in [32, 46, 61].into_iter().zip(&mut pixels) {
+            glReadPixels(x, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
+        }
+        get_internal_gl().quad_context.end_render_pass();
+    }
+    ensure!(unsafe { glGetError() } == 0, "GL error in first fallback frame");
+    ensure!(pixels[0][..3] == [255, 0, 0] && pixels[1][..3].iter().all(|v| (65..=120).contains(v))
+        && pixels[2][..3] == [255; 3], "first fallback depth/visible blob/outside samples: {pixels:?}");
+    println!("PASS first fallback frame keeps depth occlusion and the contact blob: {pixels:?}");
     Ok(())
 }

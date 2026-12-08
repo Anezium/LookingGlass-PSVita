@@ -1364,8 +1364,12 @@ pub fn guard_timing(assets: &mut Assets) -> Result<Timing> {
 impl ModelArt {
     /// Retail shadow radius `frameRadius * tikiScale * entityScale * 0.5` (DR-13), with the
     /// pose-reach radius the visual LOD already uses as `frameRadius`.
-    fn shadow_caster(&self, feet: Vec3, scale: f32) -> crate::npc_shadow::Caster {
-        crate::npc_shadow::Caster { feet, radius: self.data.visual_radius * self.data.def.scale * scale * 0.5 }
+    fn shadow_caster(&self, _owner: crate::character::skinning::identity::ActorId, feet: Vec3, scale: f32) -> crate::npc_shadow::Caster {
+        crate::npc_shadow::Caster {
+            #[cfg(feature = "vita_renderer")]
+            owner: _owner,
+            feet, radius: self.data.visual_radius * self.data.def.scale * scale * 0.5,
+        }
     }
     fn draw_electric(&mut self, remaining: f32) {
         let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
@@ -1580,6 +1584,8 @@ impl ModelArt {
         let skin_scale = d.def.scale * scale;
         self.remember_skin(pose, scales, transform, skin_scale, fullbright, 1.);
         let d = self.data.as_ref();
+        #[cfg(feature = "vita_renderer")]
+        let shadow_body = crate::render_fx::silhouette::Body::npc(transform.translation, alive);
         let skin_visible = crate::character::draw_skin_scaled(
             &d.skeleton,
             &mut self.meshes,
@@ -1590,6 +1596,8 @@ impl ModelArt {
             &scales,
             self.glow_subset,
         );
+        #[cfg(feature = "vita_renderer")]
+        drop(shadow_body);
         let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);
         let _leaf=crate::phase_census::span(crate::phase_census::Region::ActorNpcOverlays);
         crate::phase_census::overlay_call();
@@ -2663,6 +2671,20 @@ impl Npcs {
         resources.shadows.draw(world, eye, &resources.shadow_casters);
     }
 
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn prepare_silhouettes(&self, world: &World) {
+        crate::render_fx::silhouette::prepare(world, &self.art.resources.shadow_casters);
+    }
+
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn draw_shadow_fallbacks(&mut self, world: &World, eye: Vec3,
+        admitted: &crate::render_fx::silhouette::Admitted) {
+        use crate::render_fx::silhouette::Owner;
+        let resources = &mut self.art.resources;
+        resources.shadow_casters.retain(|caster| !admitted.replaces(Owner::Npc(caster.owner)));
+        resources.shadows.draw(world, eye, &resources.shadow_casters);
+    }
+
     pub(crate) fn sim_mut(&mut self) -> &mut NpcSim { &mut self.sim }
 
     pub(crate) fn into_parts(self) -> (NpcSim, NpcArt) {
@@ -3444,7 +3466,7 @@ impl NpcArtResources {
                     let _electric = crate::character::skinning::CullGuard::reason(body.electric>0.,crate::phase_census::ELECTRIC);
                     self.material.bind();
                     let model = &mut self.models[model_slot];
-                    if body.alive { self.shadow_casters.push(model.shadow_caster(body.transform.translation, body.scale)); }
+                    if body.alive { self.shadow_casters.push(model.shadow_caster(identity, body.transform.translation, body.scale)); }
                     model.draw_resolved_pose(&body.pose, &body.scales, 0.,body.time,body.alive,
                         body.transform,body.scale,fullbright,true,&body.visual,None,&BTreeMap::new());
                     if body.frozen { model.draw_frozen(); }
@@ -3474,7 +3496,7 @@ impl NpcArtResources {
                     visual_lod::Decision::Exact=>0,visual_lod::Decision::Hidden=>1,
                     visual_lod::Decision::Refresh=>2,visual_lod::Decision::Reuse=>3 }] += 1; }
                 if decision != visual_lod::Decision::Hidden {
-                    self.shadow_casters.push(self.models[model_slot].shadow_caster(body.transform.translation, body.scale));
+                    self.shadow_casters.push(self.models[model_slot].shadow_caster(identity, body.transform.translation, body.scale));
                 }
                 match decision {
                     visual_lod::Decision::Hidden => continue,
@@ -3744,7 +3766,7 @@ impl NpcArtResources {
             let model = &mut self.models[actor.model];
             if !dead && (actor.clock.is_some() || actor.imp.is_some() || actor.chess.is_some()
                 || actor.ant.is_some() || actor.guard.is_some()) && actor.resident.is_none() {
-                self.shadow_casters.push(model.shadow_caster(actor.position(), actor.spawn.scale));
+                self.shadow_casters.push(model.shadow_caster(actor.skin_identity, actor.position(), actor.spawn.scale));
             }
             if let Some(p) = &actor.resident {
                 p.draw(model, fullbright, &self.material);
@@ -3819,7 +3841,7 @@ impl NpcArtResources {
                 visual_lod::Decision::Refresh => 2, visual_lod::Decision::Reuse => 3,
             }] += 1; }
             if decision != visual_lod::Decision::Hidden {
-                self.shadow_casters.push(model.shadow_caster(transform.translation, actor.spawn.scale));
+                self.shadow_casters.push(model.shadow_caster(actor.skin_identity, transform.translation, actor.spawn.scale));
             }
             match decision {
                 visual_lod::Decision::Hidden => continue,

@@ -951,6 +951,13 @@ pub(crate) fn resolve_shadow(world:&World,feet:Vec3,radius:f32)->(Option<ShadowI
 }
 /// The shared contact-shadow image (`markshadow`), once `load_art` found it.
 pub(crate) fn shadow_texture() -> Option<Texture2D> { SHADOW.with(|s| s.borrow().clone()) }
+#[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]
+pub(crate) fn with_fixture_shadow_texture<T>(texture: Texture2D, draw: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Texture2D>);
+    impl Drop for Reset { fn drop(&mut self) { SHADOW.with(|s| s.replace(self.0.take())); } }
+    let _reset = Reset(SHADOW.with(|s| s.replace(Some(texture))));
+    draw()
+}
 pub(crate) fn draw_shadow_input(input:&Option<ShadowInput>) {
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Decals) {return;}
     let Some(input)=input else{return;};
