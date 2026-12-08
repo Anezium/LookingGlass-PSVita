@@ -654,8 +654,9 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     };
     let fence = load_probe(&mut r)?;
     r.rebuild(&map)?;
-    let mut pawn = r.saved.cast.iter().find(|a| !a.white && a.piece.kind == crate::chess::Kind::Pawn)
-        .context("no red pawn in stock cast")?.clone();
+    let pawn_slot = r.saved.cast.iter().position(|a| !a.white && a.piece.kind == crate::chess::Kind::Pawn)
+        .context("no red pawn in stock cast")?;
+    let mut pawn = r.saved.cast[pawn_slot].clone();
     let half = pawn.piece.target(pawn.id()).half;
     let (lo, hi) = fence.bounds_for_review().unwrap();
     let point = (lo + hi) * 0.5;
@@ -671,7 +672,12 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     pawn.flight = None;
     pawn.walk = None;
     pawn.foe = None;
-    r.saved.cast = vec![pawn];
+    // Keep every stock roster identity so the production save loader can restore it.
+    for actor in &mut r.saved.cast {
+        actor.piece.active = false;
+        actor.piece.spawn_delay = None;
+    }
+    r.saved.cast[pawn_slot] = pawn;
     let snap = serde_json::to_vec(&r.snapshot())?;
     let side = Vec3::Z.cross(axis).abs();
     let lo = from.min(to) - axis * 400.;
@@ -711,12 +717,12 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
             w.set_dynamic(corridor.to_vec());
             let solid = w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid);
             let r = owner.levels[0].ctl.as_any_mut().downcast_mut::<Realm>().unwrap();
-            let before = r.saved.cast[0].piece.feet;
+            let before = r.saved.cast[pawn_slot].piece.feet;
             r.fight(&mut crate::level::Combat {
                 dt: FIXED_DT, world: &w, player: &bait, stats: &mut stats,
                 story: &mut story, notarget: false, summon: None, threatens: &|_| false,
             });
-            let actor = &r.saved.cast[0].piece;
+            let actor = &r.saved.cast[pawn_slot].piece;
             if solid && (actor.feet - before).dot(axis) == 0.
                 && actor.phase == crate::chess::Phase::Chase
             {
