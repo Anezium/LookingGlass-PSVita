@@ -1105,48 +1105,15 @@ pub(crate) fn walk_body_result(
     let offset = Vec3::Z * (half.z + 0.1);
     let center = feet + offset;
     let walk = world.walking_queries(center, half);
-    let mut attempt = |delta| match ground {
+    let next = match ground {
         NpcGround::Legacy => walk_legacy(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
         NpcGround::Retail => walk_retail(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
     };
-    if !walk.has_overlap() {
-        return attempt(delta);
+    if next.moved() && walk.deepens_overlap(next.feet + offset) {
+        Walk::stay(feet, MoveOutcome::Stuck)
+    } else {
+        next
     }
-
-    let requested = delta.truncate();
-    let wanted = requested.normalize_or_zero();
-    if wanted != Vec2::ZERO {
-        let stride = requested.length();
-        let clear = |end: Walk, direction| {
-            end.moved() && walk.escape_distances(end.feet + offset, half, direction).0 == 0.
-        };
-        for (dir, distance) in walk.escape_candidates(center, half, wanted) {
-            // Prove the whole exit using this ground rule, not just the first inch
-            // toward a wall. None of the probes can skip solids outside the initial set.
-            let end = attempt((dir * distance).extend(0.));
-            if !clear(end, dir) { continue; }
-            if walk.single_overlap() && dir.dot(wanted) <= 0. {
-                // Preserve the refusal to walk deeper into an isolated hull when
-                // nothing obstructs the requested route. An obstructed request may
-                // detour, even in the opposite direction if that is the only exit.
-                let (last, _) = walk.escape_distances(center, half, wanted);
-                if last.is_finite()
-                    && clear(attempt((wanted * (last + crate::collision::SKIN)).extend(0.)), wanted)
-                {
-                    break;
-                }
-            }
-            if distance <= stride { return end; }
-            let next = attempt((dir * stride).extend(0.));
-            if next.moved()
-                && walk.escape_distances(next.feet + offset, half, dir).1
-                    < walk.escape_distances(center, half, dir).1
-            {
-                return next;
-            }
-        }
-    }
-    Walk::stay(feet, MoveOutcome::Stuck)
 }
 
 /// The rule before Wave 3: lift 16, all-or-nothing sweep, down 34 (18 below the start), floor
@@ -1184,8 +1151,8 @@ fn walk_legacy(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = walk.sweep(
-                p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
+            let support = walk.support(
+                next + Vec3::Z * (half.z + 0.1), p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
             );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
                 return Walk::stay(feet, MoveOutcome::BlockedFall);
@@ -1273,9 +1240,10 @@ fn retail_bottom(
         vec3(0.5 * half.x, 0.5 * half.y, 0.),
     ];
     let probe = vec3(PROBE_HALF, PROBE_HALF, 0.);
+    let center = feet + Vec3::Z * (half.z + 0.1);
     if probes.iter().all(|o| {
         let p = feet + *o - Vec3::Z;
-        walk.sweep(p, p, probe, nav.as_deref_mut()).start_solid
+        walk.support(center, p, p, probe, nav.as_deref_mut()).start_solid
     }) {
         return true;
     }
@@ -1283,7 +1251,7 @@ fn retail_bottom(
     // that point.
     let mut floor = |o: Vec3| {
         let p = feet + o;
-        let t = walk.sweep(p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
+        let t = walk.support(center, p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
         if t.start_solid {
             Some(p.z)
         } else {

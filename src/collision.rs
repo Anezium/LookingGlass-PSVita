@@ -15,7 +15,8 @@ use crate::frame_profile::{add_counter, Counter};
 use anyhow::{ensure, Result};
 #[cfg(test)]
 use macroquad::prelude::vec3;
-use macroquad::prelude::{Quat, Vec2, Vec3};
+use macroquad::prelude::{Quat, Vec3};
+use std::collections::BTreeMap;
 // Count logical navigation queries once, including a blocked query that falls
 // back to a full sweep. Nested geometry and collider tests are implementation details.
 #[cfg(test)]
@@ -166,92 +167,116 @@ struct Hull {
     bounds: Bounds,
 }
 
-/// Only hulls that contained the mover when this locomotion step began.
-#[derive(Default)]
-struct Egress<'a>(Vec<&'a Hull>);
-impl Egress<'_> {
-    fn skips(&self, hull: &Hull) -> bool {
-        self.0.iter().any(|&h| std::ptr::eq(h, hull))
+/// Brush entities use their current publication slot, ice its weapon entity id.
+/// These identities are scoped to one immutable world borrow.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WalkSolid { Mover(usize), Fence(usize), Ice(usize) }
+
+type OverlappedSolids<'a> = BTreeMap<WalkSolid, (&'a Collider, f32)>;
+
+#[derive(Clone, Copy, Default)]
+enum TraceIgnore<'a> {
+    #[default]
+    None,
+    PlayerIce(&'a [&'a Hull]),
+    Walk { solids: &'a OverlappedSolids<'a>, support_body: Option<(Vec3, Vec3)> },
+}
+
+#[derive(Clone, Copy)]
+enum HullIgnore { None, All, BeforeExit(f32) }
+
+impl HullIgnore {
+    fn skips(self, hull: &Hull, start: Vec3, end: Vec3, half: Vec3) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::BeforeExit(exit) => hull.overlap_span(start, end, half, 0.)
+                .is_some_and(|(enter, _)| enter < exit),
+        }
     }
 }
 
-/// Share the egress decision across the lift, stride, drop and support probes.
-/// The exception never enters a geometry memo or escapes this walking step.
+impl TraceIgnore<'_> {
+    fn walk_collider(
+        self, id: WalkSolid, collider: &Collider, start: Vec3, end: Vec3, half: Vec3,
+    ) -> HullIgnore {
+        let Self::Walk { solids, support_body } = self else { return HullIgnore::None };
+        if !solids.contains_key(&id) { return HullIgnore::None; }
+        if let Some((center, half)) = support_body {
+            // A corner probe is not a moving body. An entity still overlapping
+            // the landing box must not provide floor support for that box.
+            return if collider.penetration_depth(center, half) > 0. {
+                HullIgnore::All
+            } else { HullIgnore::None };
+        }
+        let hulls = collider.hulls();
+        if let [hull] = hulls {
+            return if hull.overlaps_box(start, half) { HullIgnore::All } else { HullIgnore::None };
+        }
+        // A compound brush may have disjoint pieces. Only skip the initial
+        // connected overlap along this sweep, never a later re-entry.
+        let mut spans: Vec<_> = hulls.iter()
+            .filter_map(|h| h.overlap_span(start, end, half, 0.)).collect();
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut exit = 0_f32;
+        for (enter, leave) in spans {
+            if enter >= exit { break; }
+            exit = exit.max(leave);
+        }
+        if exit >= 1. { HullIgnore::All }
+        else if exit > 0. { HullIgnore::BeforeExit(exit) }
+        else { HullIgnore::None }
+    }
+}
+
+/// A per-walker set rebuilt from published geometry every stride. Loads already
+/// republish that geometry, so there is no new save state to reconcile.
 pub(crate) struct WalkQueries<'a> {
     world: &'a World,
-    egress: Egress<'a>,
+    solids: OverlappedSolids<'a>,
+    center: Vec3,
+    half: Vec3,
 }
 impl WalkQueries<'_> {
-    pub(crate) fn has_overlap(&self) -> bool { !self.egress.0.is_empty() }
-
-    pub(crate) fn single_overlap(&self) -> bool { self.egress.0.len() == 1 }
-
-    /// Distance to the last exit and the sum of exit distances along this ray.
-    /// Nearest-face depth alone can increase on a necessary detour, or stay
-    /// constant between two opposed walls even as both side exits get closer.
-    pub(crate) fn escape_distances(&self, center: Vec3, half: Vec3, direction: Vec2) -> (f32, f32) {
-        let mut last: f32 = 0.;
-        let mut total = 0.;
-        for hull in &self.egress.0 {
-            if !hull.overlaps_box(center, half) { continue; }
-            let first = hull.planes.iter().filter_map(|p| {
-                let speed = p.normal.truncate().dot(direction);
-                (speed > 1e-4).then(|| (p.distance + p.normal.abs().dot(half) - p.normal.dot(center)) / speed)
-            }).fold(f32::INFINITY, f32::min);
-            last = last.max(first);
-            total += first;
-        }
-        (last, total)
+    /// Test the actual stride, not its artificial lift and support probes. A
+    /// long move must not cut through deeper material even if it ends outside.
+    pub(crate) fn deepens_overlap(&self, end: Vec3) -> bool {
+        if self.solids.is_empty() { return false; }
+        let query = SweepBounds::new(self.center, end, self.half);
+        self.solids.values().any(|&(collider, depth)| collider.hulls().iter().any(|h| {
+            query.overlaps(h.bounds)
+                && h.overlap_span(self.center, end, self.half, depth + 1e-4).is_some()
+        }))
     }
 
-    pub(crate) fn escape_candidates(&self, center: Vec3, half: Vec3, wanted: Vec2) -> Vec<(Vec2, f32)> {
-        // The nearest boundary of the union can be on a face or at the
-        // intersection of two faces. Also test bisectors when a non-overlapped
-        // solid blocks the direct approach to a face.
-        let mut planes = Vec::new();
-        for hull in &self.egress.0 {
-            for p in &hull.planes {
-                let side = p.normal.truncate();
-                let length = side.length();
-                if length <= 1e-4 { continue; }
-                let plane = (side / length, (p.distance + p.normal.abs().dot(half) - p.normal.dot(center)) / length);
-                if !planes.contains(&plane) { planes.push(plane); }
-            }
+    fn trace(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+        support_body: Option<(Vec3, Vec3)>,
+    ) -> Trace {
+        if self.solids.is_empty() {
+            self.world.actor_sweep_with_navigation(start, end, half, nav)
+        } else {
+            // Keep the static cache. Do not memoize mutable answers that depend
+            // on which set the caller's stride started in.
+            #[cfg(test)]
+            TEST_SWEEPS.set(TEST_SWEEPS.get() + 1);
+            let ignore = TraceIgnore::Walk { solids: &self.solids, support_body };
+            self.world.sweep_filtered(start, end, half, None, nav, self.world.walk_mask(), ignore)
         }
-        let mut directions = vec![wanted];
-        let mut add = |dir: Vec2| {
-            if dir != Vec2::ZERO && !directions.contains(&dir) { directions.push(dir); }
-        };
-        for &(normal, _) in &planes { add(normal); }
-        for (i, &(a, da)) in planes.iter().enumerate() {
-            for &(b, db) in &planes[..i] {
-                let det = a.perp_dot(b);
-                if det.abs() <= 1e-4 { continue; }
-                add((a + b).normalize_or_zero());
-                add(((da * b.perp() - db * a.perp()) / -det).normalize_or_zero());
-            }
-        }
-        let mut candidates: Vec<_> = directions.into_iter().filter_map(|dir| {
-            let (last, _) = self.escape_distances(center, half, dir);
-            last.is_finite().then_some((dir, last + SKIN))
-        }).collect();
-        // Stable sort preserves hull/face order for ties after input alignment.
-        candidates.sort_by(|(a, da), (b, db)| {
-            da.total_cmp(db).then_with(|| b.dot(wanted).total_cmp(&a.dot(wanted)))
-        });
-        candidates
     }
 
     pub(crate) fn sweep(&self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>) -> Trace {
-        if self.egress.0.is_empty() {
-            self.world.actor_sweep_with_navigation(start, end, half, nav)
-        } else {
-            self.world.sweep_with_egress(start, end, half, None, nav, self.world.walk_mask(), &self.egress)
-        }
+        self.trace(start, end, half, nav, None)
+    }
+
+    pub(crate) fn support(
+        &self, center: Vec3, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>,
+    ) -> Trace {
+        self.trace(start, end, half, nav, Some((center, self.half)))
     }
 
     pub(crate) fn blocked(&self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>) -> bool {
-        if self.egress.0.is_empty() {
+        if self.solids.is_empty() {
             self.world.actor_sweep_blocked_with_navigation(start, end, half, nav)
         } else {
             let trace = self.sweep(start, end, half, nav);
@@ -265,6 +290,23 @@ impl Hull {
         center.cmpgt(self.bounds.min - half).all()
             && center.cmplt(self.bounds.max + half).all()
             && self.planes.iter().all(|p| p.normal.dot(center) < p.distance + p.normal.abs().dot(half))
+    }
+
+    /// Open segment interval inside the expanded hull, inset by `depth`.
+    /// No skin: touching a face is separation, and tangency is not overlap.
+    fn overlap_span(&self, start: Vec3, end: Vec3, half: Vec3, depth: f32) -> Option<(f32, f32)> {
+        let mut enter = f32::NEG_INFINITY;
+        let mut leave = f32::INFINITY;
+        for p in &self.planes {
+            let expanded = p.distance + p.normal.abs().dot(half);
+            let a = (expanded - p.normal.dot(start)) - depth;
+            let b = (expanded - p.normal.dot(end)) - depth;
+            if a <= 0. && b <= 0. { return None; }
+            if a <= 0. { enter = enter.max(a / (a - b)); }
+            if b <= 0. { leave = leave.min(a / (a - b)); }
+            if enter >= leave { return None; }
+        }
+        Some((enter, leave))
     }
 
     /// Exact convex-volume membership, the same test `World::liquid_at` applies to static liquids.
@@ -825,6 +867,15 @@ impl Collider {
         let bounds = hulls.iter().map(|h| h.bounds).reduce(Bounds::union);
         Ok(Self { hulls, bounds, lazy: None, model: Some(ModelTag { index: index as u32, solids_only }) })
     }
+    fn penetration_depth(&self, center: Vec3, half: Vec3) -> f32 {
+        // Use the deepest constituent convex hull for a compound entity.
+        self.hulls().iter().filter(|h| {
+            center.cmpgt(h.bounds.min - half).all() && center.cmplt(h.bounds.max + half).all()
+        }).map(|h| h.planes.iter().map(|p| {
+            (p.distance + p.normal.abs().dot(half)) - p.normal.dot(center)
+        }).fold(f32::INFINITY, f32::min)).fold(0., f32::max)
+    }
+
     pub fn trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.trace_query(start, end, half, &SweepBounds::new(start, end, half))
     }
@@ -835,9 +886,9 @@ impl Collider {
         for h in self.hulls() { visit(h); }
     }
     fn trace_query(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> Trace {
-        self.trace_query_with_egress(start, end, half, query, &Egress::default())
+        self.trace_query_filtered(start, end, half, query, HullIgnore::None)
     }
-    fn trace_query_with_egress(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, egress: &Egress<'_>) -> Trace {
+    fn trace_query_filtered(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, ignore: HullIgnore) -> Trace {
         #[cfg(target_os = "vita")]
         let (mut tested, mut clipped) = (0u32, 0u32);
         let mut out = Trace::default();
@@ -847,7 +898,7 @@ impl Collider {
                 {
                     tested += 1;
                 }
-                if query.overlaps(h.bounds) && !egress.skips(h) {
+                if query.overlaps(h.bounds) && !ignore.skips(h, start, end, half) {
                     #[cfg(target_os = "vita")]
                     {
                         clipped += 1;
@@ -1355,7 +1406,10 @@ struct DynamicSweep<'a> {
 }
 
 impl DynamicSweep<'_> {
-    fn sweep(&self, mut result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+    fn sweep(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        self.sweep_filtered(result, start, end, half, TraceIgnore::None)
+    }
+    fn sweep_filtered(&self, mut result: Trace, start: Vec3, end: Vec3, half: Vec3, ignore: TraceIgnore<'_>) -> Trace {
         if self.colliders.is_empty() {
             return result;
         }
@@ -1384,14 +1438,16 @@ impl DynamicSweep<'_> {
         add_counter(Counter::DynamicCollidersTested, count as u32);
         let mut rejected = 0;
         for n in 0..count {
-            let collider = &self.colliders[candidates.as_ref().map_or(n, |v| v[n])];
+            let index = candidates.as_ref().map_or(n, |v| v[n]);
+            let collider = &self.colliders[index];
             if collider.bounds.is_none_or(|b| !b.overlaps(query.bounds)) {
                 rejected += 1;
                 continue;
             }
             // Reuse reciprocal directions/padding rather than rebuilding them
             // for every dynamic collider. Slab rejection and clip remain exact.
-            let t = collider.trace_query(start, end, half, &query);
+            let filter = ignore.walk_collider(WalkSolid::Mover(index), collider, start, end, half);
+            let t = collider.trace_query_filtered(start, end, half, &query, filter);
             result.start_solid |= t.start_solid;
             result.all_solid |= t.all_solid;
             if t.fraction < result.fraction {
@@ -2939,24 +2995,27 @@ impl World {
         &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
         nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
-        self.sweep_with_egress(start, end, half, ignore, nav, mask, &Egress::default())
+        self.sweep_filtered(start, end, half, ignore, nav, mask, TraceIgnore::None)
     }
-    fn sweep_with_egress(
+    fn sweep_filtered(
         &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
-        nav: Option<&mut NavSweepCache>, mask: QueryMask, egress: &Egress<'_>,
+        nav: Option<&mut NavSweepCache>, mask: QueryMask, filter: TraceIgnore<'_>,
     ) -> Trace {
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,ignore);
         #[cfg(target_os = "vita")]
         {
             add_counter(Counter::SweepExceptCalls, 1);
         }
-        let mut result = self.sweep_geometry_with_egress(start, end, half, nav, mask, egress);
+        let mut result = self.sweep_geometry_filtered(start, end, half, nav, mask, filter);
         for (id, collider) in &self.weapon_obstacles {
             if Some(*id) == ignore {
                 continue;
             }
+            let walk = filter.walk_collider(WalkSolid::Ice(*id), collider, start, end, half);
             for h in collider.hulls().iter() {
-                if !egress.skips(h) {
+                let player_skip = matches!(filter, TraceIgnore::PlayerIce(hulls)
+                    if hulls.iter().any(|&inside| std::ptr::eq(inside, h)));
+                if !player_skip && !walk.skips(h, start, end, half) {
                     clip_hull(h, start, end, half, &mut result);
                 }
             }
@@ -2964,25 +3023,26 @@ impl World {
         result
     }
 
-    fn locomotion_egress(&self, start: Vec3, half: Vec3, include_fences: bool) -> Egress<'_> {
-        let mut egress = Egress::default();
-        if self.body_rule.solid && (!self.weapon_obstacles.is_empty()
-            || (include_fences && !self.actor_fences.is_empty()))
-        {
-            let query = SweepBounds::new(start, start, half);
-            let fences = include_fences
-                .then_some(self.actor_fences.as_slice()).unwrap_or_default();
-            for collider in fences.iter().chain(self.weapon_obstacles.iter().map(|(_, c)| c)) {
-                if collider.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
-                egress.0.extend(collider.hulls().iter().filter(|h| h.overlaps_box(start, half)));
+    pub(crate) fn walking_queries<'a>(&'a self, center: Vec3, half: Vec3) -> WalkQueries<'a> {
+        let mut solids = BTreeMap::new();
+        if self.body_rule.solid {
+            let query = SweepBounds::new(center, center, half);
+            let mut add = |id, collider: &'a Collider| {
+                if collider.bounds.is_none_or(|b| !query.overlaps(b)) { return; }
+                let depth = collider.penetration_depth(center, half);
+                if depth > 0. { solids.insert(id, (collider, depth)); }
+            };
+            if self.dynamic_bounds.is_some_and(|b| b.overlaps(query.bounds)) {
+                for (i, collider) in self.dynamic.iter().enumerate() { add(WalkSolid::Mover(i), collider); }
             }
+            if self.walk_mask() == QueryMask::Actor {
+                for (i, collider) in self.actor_fences.iter().enumerate() { add(WalkSolid::Fence(i), collider); }
+            }
+            for (id, collider) in &self.weapon_obstacles { add(WalkSolid::Ice(*id), collider); }
         }
-        egress
+        WalkQueries { world: self, solids, center, half }
     }
 
-    pub(crate) fn walking_queries(&self, center: Vec3, half: Vec3) -> WalkQueries<'_> {
-        WalkQueries { world: self, egress: self.locomotion_egress(center, half, self.walk_mask() == QueryMask::Actor) }
-    }
     /// Visible scenery can block the view without changing player or weapon collision.
     pub fn set_camera_obstacles(&mut self, obstacles: Vec<Collider>) {
         crate::phase_census::solid_publication();
@@ -3063,11 +3123,11 @@ impl World {
     fn sweep_geometry_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
-        self.sweep_geometry_with_egress(start, end, half, nav, mask, &Egress::default())
+        self.sweep_geometry_filtered(start, end, half, nav, mask, TraceIgnore::None)
     }
-    fn sweep_geometry_with_egress(
+    fn sweep_geometry_filtered(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
-        egress: &Egress<'_>,
+        ignore: TraceIgnore<'_>,
     ) -> Trace {
         #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
         crate::viewer::sim_audit::sample_stack("sweep_geometry");
@@ -3083,36 +3143,41 @@ impl World {
             add_counter(Counter::SweepGeometryCalls, 1);
         }
         let mut result = self.sweep_dynamic_mask(
-            self.ledge_trace_with_navigation(start, end, half, nav, mask), start, end, half, mask,
+            self.ledge_trace_with_navigation(start, end, half, nav, mask), start, end, half, mask, ignore,
         );
         if mask == QueryMask::Actor && !self.actor_fences.is_empty() {
             let query = SweepBounds::new(start, end, half);
-            for fence in &self.actor_fences {
-                merge_separate_trace(&mut result, fence.trace_query_with_egress(start, end, half, &query, egress));
+            for (i, fence) in self.actor_fences.iter().enumerate() {
+                let filter = ignore.walk_collider(WalkSolid::Fence(i), fence, start, end, half);
+                merge_separate_trace(&mut result, fence.trace_query_filtered(start, end, half, &query, filter));
             }
         }
         result
     }
     fn sweep_dynamic(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
-        self.sweep_dynamic_mask(result, start, end, half, QueryMask::Player)
+        self.sweep_dynamic_mask(result, start, end, half, QueryMask::Player, TraceIgnore::None)
     }
     /// `mask` only selects the static reference of the host equality check.
     #[cfg_attr(not(all(feature="sim_maps_probe",not(target_os="vita"))), allow(unused_variables))]
-    fn sweep_dynamic_mask(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> Trace {
+    fn sweep_dynamic_mask(
+        &self, result: Trace, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask, ignore: TraceIgnore<'_>,
+    ) -> Trace {
         let dynamic = DynamicSweep {
             colliders: &self.dynamic,
             bounds: self.dynamic_bounds,
             buckets: &self.dynamic_buckets,
         };
-        let result = dynamic.sweep(result, start, end, half);
+        let result = dynamic.sweep_filtered(result, start, end, half, ignore);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if !self.dynamic.is_empty()
             && std::env::var_os("LOOKING_GLASS_HEDGE3_VERIFY").is_some()
             && self.dynamic_bounds.is_some_and(|b| b.overlaps(SweepBounds::new(start, end, half).bounds))
         {
             let mut reference = self.ledge_trace_with_navigation(start, end, half, None, mask);
-            for collider in &self.dynamic {
-                let t = collider.trace(start, end, half);
+            let query = SweepBounds::new(start, end, half);
+            for (i, collider) in self.dynamic.iter().enumerate() {
+                let filter = ignore.walk_collider(WalkSolid::Mover(i), collider, start, end, half);
+                let t = collider.trace_query_filtered(start, end, half, &query, filter);
                 reference.start_solid |= t.start_solid;
                 reference.all_solid |= t.all_solid;
                 if t.fraction < reference.fraction { reference.fraction = t.fraction; reference.normal = t.normal; }
@@ -3445,13 +3510,19 @@ impl World {
 
     fn player_trace(&self, feet: Vec3, end: Vec3, locomotion: bool) -> Trace {
         let (start, end) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
-        let egress = if locomotion && start != end && !self.weapon_obstacles.is_empty() {
-            self.locomotion_egress(start, PLAYER_HALF, false)
-        } else { Egress::default() };
-        let mut hit = if egress.0.is_empty() {
+        let mut overlapping_ice = Vec::new();
+        if locomotion && start != end && self.body_rule.solid && !self.weapon_obstacles.is_empty() {
+            let query = SweepBounds::new(start, start, PLAYER_HALF);
+            for (_, collider) in &self.weapon_obstacles {
+                if collider.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
+                overlapping_ice.extend(collider.hulls().iter().filter(|h| h.overlaps_box(start, PLAYER_HALF)));
+            }
+        }
+        let mut hit = if overlapping_ice.is_empty() {
             self.sweep(start, end, PLAYER_HALF)
         } else {
-            self.sweep_with_egress(start, end, PLAYER_HALF, None, None, self.query_mask.get(), &egress)
+            self.sweep_filtered(start, end, PLAYER_HALF, None, None, self.query_mask.get(),
+                TraceIgnore::PlayerIce(&overlapping_ice))
         };
         if self.player_bodies.get() {
             self.clip_bodies(start, end, PLAYER_HALF, crate::dice::ALICE, &mut hit);
@@ -4066,6 +4137,27 @@ mod dynamic_tests;
 mod mask_tests;
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn s8_fix_compound_mover_cannot_be_reentered_after_a_gap_in_the_stride() {
+        let floor = [(vec3(-160., -160., -40.), vec3(160., 160., 0.))];
+        let first = (vec3(-8., -80., 0.), vec3(8., 80., 160.));
+        for rule in [NpcGround::Legacy, NpcGround::Retail] {
+            let mut world = World::fixture(&floor);
+            world.set_body_rule(BodyRule { solid: true, tops: true });
+            let into_second = |world: &World| crate::combat::walk_body_result(
+                world, vec3(6., 0., 0.1), Vec3::X * 26., vec3(10., 10., 20.), 0, None, rule,
+            );
+            world.set_dynamic(vec![Collider::from_hulls(World::box_hulls(&[
+                first, (vec3(36., -80., 0.), vec3(40., 80., 160.)),
+            ]))]);
+            assert_eq!(into_second(&world).outcome, crate::combat::MoveOutcome::Blocked);
+            world.set_dynamic(vec![Collider::from_hulls(World::box_hulls(&[
+                first, (vec3(20., -80., 0.), vec3(24., 80., 160.)),
+            ]))]);
+            assert!(into_second(&world).moved(), "continuous compound overlap ({rule:?})");
+        }
+    }
+
     /// `mover_hull_cache` on the real movers: wchess1 lesson spikes (translation only) and the
     /// potears1 lily pads and branch (rotating every frame). `model_from` against
     /// `Collider::model` bit for bit over their motion, host ns per collider build split by phase,
