@@ -1722,6 +1722,7 @@ mod continuity {
             // visit and a living Dice summon together as a late-state control.
             let name = "potears1";
             let map = Bsp::parse(&assets.read("maps/potears1.bsp").unwrap()).unwrap();
+            let mut waiting = Vec::new();
             for (case, released) in [("pool-boulder-three-wait", false), ("pool-boulder-three-live", true)] {
                 let mut interactions = Interactions::load(&map).unwrap();
                 let mut world = World::from_bsp(&map).unwrap();
@@ -1755,11 +1756,18 @@ mod continuity {
                 assert_eq!(live, saved, "{case}");
                 let ants = interactions.pool.as_ref().unwrap().targets();
                 assert_eq!(ants.len(), if released { 2 } else { 0 });
-                assert_eq!(live.len(), 1 + ants.len() + usize::from(released));
                 for ant in ants {
                     assert!(live.contains(&crate::collision::BodyObstacle::from_target(ant)));
+                    assert!(!waiting.contains(&ant.id), "an unreleased ant occupied the visit");
                 }
                 assert_eq!(live.iter().any(|body| body.id == crate::dice::SUMMON), released);
+                if let Some(summon) = state.target() {
+                    assert!(live.contains(&crate::collision::BodyObstacle::from_target(summon)));
+                }
+                if !released {
+                    // Other Pool encounter actors are already active at this point.
+                    waiting.extend(live.iter().map(|body| body.id));
+                }
                 println!("PASS {case} occupied bodies including Alice: {}", live.len());
             }
             macroquad::miniquad::window::quit();
