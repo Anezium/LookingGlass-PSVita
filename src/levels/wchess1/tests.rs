@@ -706,6 +706,7 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
         w.set_actor_query_masks(true);
         owner.sync(&mut w);
         assert!(w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid), "restore missed active fence");
+        let mut bait = bait.clone();
         let mut stats = Stats::for_level("wchess1", None);
         let mut story = Story::load(&mut assets, "wchess1");
         let mut rows = Vec::new();
@@ -719,7 +720,7 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
             let r = owner.levels[0].ctl.as_any_mut().downcast_mut::<Realm>().unwrap();
             let before = r.saved.cast[pawn_slot].piece.feet;
             r.fight(&mut crate::level::Combat {
-                dt: FIXED_DT, world: &w, player: &bait, stats: &mut stats,
+                dt: FIXED_DT, world: &w, player: &mut bait, stats: &mut stats,
                 story: &mut story, notarget: false, summon: None, threatens: &|_| false,
             });
             let actor = &r.saved.cast[pawn_slot].piece;

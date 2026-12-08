@@ -1866,7 +1866,7 @@ mod tests {
             p.retail_motion = true;
             p.velocity = vec3(approach * 60., 0., -160.);
             let mut clock = FixedClock::default();
-            clock.advance(FIXED_DT, &world, &mut p, Controls::default());
+            clock.advance(1. / 120., &world, &mut p, Controls::default());
             assert!(p.grounded);
             assert!(p.feet.x.abs() < 15.);
             let bytes = serde_json::to_vec(&(p, guards)).unwrap();
@@ -1880,9 +1880,9 @@ mod tests {
                 let _scope = fresh_world.player_body_scope();
                 assert_eq!(fresh_world.body_support(p.feet, end, fresh_world.body_trace(p.feet, end)), Some(SupportKey::Body(10)));
             }
-            clock.advance(FIXED_DT, &fresh_world, &mut p, Controls { jump: true, ..Default::default() });
+            clock.advance(1. / 120., &fresh_world, &mut p, Controls { jump: true, ..Default::default() });
             let mut jumper = p.clone();
-            for _ in 0..jump_delay(false) { clock.advance(FIXED_DT, &fresh_world, &mut jumper, Controls::default()); }
+            for _ in 0..jump_delay(false) { clock.advance(1. / 120., &fresh_world, &mut jumper, Controls::default()); }
             assert!(jumper.feet.z > p.feet.z && !jumper.grounded);
             // Dispatch lethal actor hits, then publish the same-frame roster removals.
             for (i, g) in guards.iter_mut().enumerate() {
@@ -1891,7 +1891,7 @@ mod tests {
                 fresh_world.sync_target_body(i + 10, || (g.health > 0.).then(|| g.target(i + 10)));
             }
             let z = p.feet.z;
-            for _ in 0..15 { clock.advance(FIXED_DT, &fresh_world, &mut p, Controls::default()); }
+            for _ in 0..15 { clock.advance(1. / 120., &fresh_world, &mut p, Controls::default()); }
             assert!(p.feet.z < z && !p.grounded && p.jump_request.is_none());
         }
     }
