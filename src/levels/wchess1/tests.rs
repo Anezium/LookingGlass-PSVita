@@ -627,8 +627,8 @@ fn s8_fix_chess_fences_publish_at_move_wait_and_lesson_exit() -> Result<()> {
     Ok(())
 }
 
-/// Logic tape with the retail bishop brush and a real red pawn's walk hull. The
-/// floor is isolated so the published fence is the only changing collision input.
+/// Logic replay of a stock pawn chasing Alice across the real bishop brush. The
+/// test corridor isolates that fence from the other lesson geometry.
 #[test]
 fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
@@ -654,7 +654,7 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     };
     let fence = load_probe(&mut r)?;
     r.rebuild(&map)?;
-    let pawn = r.saved.cast.iter().find(|a| !a.white && a.piece.kind == crate::chess::Kind::Pawn)
+    let mut pawn = r.saved.cast.iter().find(|a| !a.white && a.piece.kind == crate::chess::Kind::Pawn)
         .context("no red pawn in stock cast")?.clone();
     let half = pawn.piece.target(pawn.id()).half;
     let (lo, hi) = fence.bounds_for_review().unwrap();
@@ -664,7 +664,25 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     let from = point - axis * span - Vec3::Z * half.z;
     let to = from + axis * (2. * span);
     assert!(fence.trace(from + Vec3::Z * half.z, to + Vec3::Z * half.z, half).fraction < 1.);
+    let pawn_id = pawn.id();
+    pawn.piece = crate::chess::Piece::new(crate::chess::Kind::Pawn,
+        from + Vec3::Z * crate::collision::SKIN, axis.y.atan2(axis.x), pawn.piece.scale, pawn_id);
+    pawn.pad = None;
+    pawn.flight = None;
+    pawn.walk = None;
+    pawn.foe = None;
+    r.saved.cast = vec![pawn];
     let snap = serde_json::to_vec(&r.snapshot())?;
+    let side = Vec3::Z.cross(axis).abs();
+    let lo = from.min(to) - axis * 400.;
+    let hi = from.max(to) + axis * 400.;
+    let side_gap = half.dot(side) + 10.;
+    let corridor = [
+        Collider::box_bounds(lo - side * 64. - Vec3::Z * 40., hi + side * 64.),
+        Collider::box_bounds(lo - side * 64., hi - side * side_gap + Vec3::Z * 180.),
+        Collider::box_bounds(lo + side * side_gap, hi + side * 64. + Vec3::Z * 180.),
+    ];
+    let bait = Player::new(to + axis * 135. + Vec3::Z * crate::collision::SKIN);
     let mut samples = Vec::new();
     for pass in 0..2 {
         let mut owner = Interactions::empty();
@@ -677,33 +695,48 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
         let mut p = Player::new(r.data.square(Piece::Bishop, 5) + Vec3::Z * crate::collision::SKIN);
         r.direction(direction, &p);
         owner.levels.push(crate::level::Slot { reg: &REGISTRATION, ctl: Box::new(r) });
-        let mut w = World::fixture(&[(from.min(to) - vec3(400., 400., 40.), from.max(to) + vec3(400., 400., 0.))]);
+        let mut w = World::fixture(&[]);
         w.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
         w.set_actor_query_masks(true);
         owner.sync(&mut w);
         assert!(w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid), "restore missed active fence");
-        let mut actor = pawn.clone();
-        actor.piece.feet = from + Vec3::Z * crate::collision::SKIN;
+        let mut stats = Stats::for_level("wchess1", None);
+        let mut story = Story::load(&mut assets, "wchess1");
         let mut rows = Vec::new();
         let (mut blocked_before, mut opened, mut crossed) = (0, None, None);
         for tick in 0..1200 {
             owner.advance_school(FIXED_DT, &map, &mut w, &mut p)?;
-            w.set_dynamic(vec![]); // Keep the walk corridor independent of other lesson props.
+            // Stage only the walk corridor for the combat phase. The preceding
+            // mover phase still uses the real board graph and its regular props.
+            w.set_dynamic(corridor.to_vec());
             let solid = w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid);
-            let stride = axis * (to - actor.piece.feet).dot(axis).clamp(0., 2.);
-            let step = crate::combat::walk_body_result(&w, actor.piece.feet, stride, half, 0, None, w.npc_ground());
-            if solid && !step.moved() { blocked_before += 1; }
-            if !solid { opened.get_or_insert(tick); }
-            actor.piece.feet = step.feet;
-            rows.push((solid, step.outcome, actor.piece.feet.to_array().map(f32::to_bits)));
-            if (to - actor.piece.feet).dot(axis) < 0.01 {
+            let r = owner.levels[0].ctl.as_any_mut().downcast_mut::<Realm>().unwrap();
+            let before = r.saved.cast[0].piece.feet;
+            r.fight(&mut crate::level::Combat {
+                dt: FIXED_DT, world: &w, player: &bait, stats: &mut stats,
+                story: &mut story, notarget: false, summon: None, threatens: &|_| false,
+            });
+            let actor = &r.saved.cast[0].piece;
+            if solid && (actor.feet - before).dot(axis) == 0.
+                && actor.phase == crate::chess::Phase::Chase
+            {
+                blocked_before += 1;
+            }
+            if solid {
+                assert!((actor.feet - point).dot(axis) < 0., "pawn crossed an active fence");
+            } else {
+                opened.get_or_insert(tick);
+            }
+            rows.push((solid, actor.phase, actor.feet.to_array().map(f32::to_bits)));
+            w.set_dynamic(vec![]);
+            if (to - actor.feet).dot(axis) <= 0. {
                 crossed = Some(tick);
                 break;
             }
         }
         assert!(blocked_before > 0, "pawn never touched the solid brush");
         assert!(opened.zip(crossed).is_some_and(|(o, c)| c > o), "pawn never crossed after toggle");
-        println!("S8_FENCE_REPLAY pass={pass} pawn={} blocked_ticks={blocked_before} opened={opened:?} crossed={crossed:?} frames={}", pawn.id(), rows.len());
+        println!("S8_FENCE_REPLAY pass={pass} pawn={} blocked_ticks={blocked_before} opened={opened:?} crossed={crossed:?} frames={}", pawn_id, rows.len());
         samples.push(rows);
     }
     assert_eq!(samples[0], samples[1]);
