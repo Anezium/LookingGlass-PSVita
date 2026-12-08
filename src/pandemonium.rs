@@ -728,12 +728,17 @@ impl Pandemonium {
         }
         let requested = std::mem::take(&mut self.rope_release_requested);
         let jump_off = (input.jump && input.rise <= 0.) || (requested && input.rise > 0.);
-        if requested || jump_off || player.knockback_time > 0. || player.grip_impaired {
+        let angular = self.state.grip.as_ref().is_some_and(|g| g.angular);
+        let forced = if angular { player.angular_pain_release() } else { player.grip_impaired || player.knockback_time > 0. };
+        if requested || jump_off || forced {
             if let Some(grip) = self.state.grip.take() {
-                if player.knockback_time <= 0. {
+                if !grip.angular && player.knockback_time <= 0. {
                     player.velocity = grip.velocity;
                 }
-                player.finish_rope_release(self.rope_ids[grip.index], jump_off && !player.grip_impaired);
+                player.release_rope_with_controls(
+                    world, self.rope_ids[grip.index], self.ropes[grip.index].2,
+                    if angular { jump_off || forced } else { jump_off && !player.grip_impaired }, input,
+                );
                 return false;
             }
         }
@@ -742,6 +747,7 @@ impl Pandemonium {
             if let Some(r) = player.swings.available(world, player, player.facing_vector(input.wish), true) {
                 if let Some(index) = self.rope_ids.iter().position(|&id| id == r.id) {
                     if let Some(length) = player.swings.mount(world, r, &mut player.feet, player.velocity) {
+                        player.velocity = Vec3::ZERO;
                         self.state.grip = Some(Grip { index, length, hand: player.rope_hand(), velocity: player.velocity, angular: true });
                     }
                 }
@@ -761,7 +767,8 @@ impl Pandemonium {
             player.swings.free_step(world, step);
             if player.swings.held(id) {
                 let rope = world.traversal.ropes.iter().find(|r| r.id == id).expect("managed map rope");
-                player.swings.step(world, rope, &mut player.feet, &mut grip.length, &mut grip.velocity, input, step);
+                player.step_angular_rope(world, rope, &mut grip.length, input, step);
+                grip.velocity = player.velocity;
                 continue;
             }
             crate::rope::step_grip(
@@ -1971,6 +1978,44 @@ mod tests {
     }
 
     #[test]
+    fn fd301402_managed_rope_save_releases_and_can_resume_neutral() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        // Same uncluttered harness used to pump the actual managed rope on
+        // fd301402. Its BSP anchor, bounds, owner and persisted grip are real.
+        let mut world = World::fixture(&[]);
+        world.traversal = crate::traversal::Traversal::load(&map)?;
+        world.traversal.managed_ropes = true;
+        let data: serde_json::Value = serde_json::from_str(include_str!("testdata/s15-fd301402-managed-rope.json"))?;
+        let restore = |pan: &mut Pandemonium| -> Result<Player> {
+            pan.restore(&serde_json::from_value(data["pandemonium"].clone())?, &map)?;
+            let p: Player = serde_json::from_value(data["player"].clone())?;
+            p.validate_save()?;
+            p.validate_world(&world)?;
+            pan.validate_player(&p)?;
+            Ok(p)
+        };
+        let mut pan = Pandemonium::load(&mut assets, &map)?;
+        let mut player = restore(&mut pan)?;
+        let id = pan.rope_ids[0];
+        assert_eq!(player.velocity, Vec3::ZERO);
+        let dt = crate::movement::FIXED_DT;
+        assert!(!pan.control(dt, &world, &mut player, Controls { jump: true, wish: -Vec2::X, ..Default::default() }));
+        assert!(player.velocity.abs_diff_eq(vec3(-100., 0., 300.), 1e-4));
+        assert!(player.rope_locked(id) && pan.state.grip.is_none());
+        let mut player = restore(&mut pan)?;
+        let start = player.feet;
+        for _ in 0..120 {
+            assert!(pan.control(dt, &world, &mut player, Controls::default()));
+            pan.validate_player(&player)?;
+            assert_eq!(player.velocity, Vec3::ZERO);
+        }
+        assert!(player.feet.x > start.x && player.swings.held(id));
+        Ok(())
+    }
+
+    #[test]
     fn both_stock_managed_grips_require_touch_and_facing_and_restore_mid_swing() -> Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
@@ -1999,7 +2044,9 @@ mod tests {
                 assert_eq!(p.feet, saved.feet);
                 assert!(world.body_clear(p.feet));
             }
-            p.grip_impaired = true;
+            let mut stats = crate::inventory::Stats::default();
+            stats.set_health(0.)?;
+            p.prepare_rope_damage(&mut stats);
             assert!(!pan.control(dt, &world, &mut p, Controls::default()));
             assert!(p.rope_locked(id) && !p.rope_locked(pan.rope_ids[1 - index]));
         }

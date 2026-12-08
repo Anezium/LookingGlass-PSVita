@@ -447,8 +447,11 @@ impl Stats {
             self.pain.clear();
             self.ignition.clear();
             self.drug_fade.clear();
+        } else if self.sanity < before {
+            self.pain.mark_damage();
+            return true;
         }
-        self.alive() && self.sanity < before
+        false
     }
 
     pub fn set_health(&mut self, value: f32) -> Result<()> {

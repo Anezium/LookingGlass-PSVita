@@ -1,0 +1,120 @@
+{
+  "pandemonium": {
+    "age": 0.0,
+    "board_from": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cart": "Waiting",
+    "cinema": {
+      "beat": null,
+      "home": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "home_set": false,
+      "line": 0,
+      "line_time": 0.0,
+      "return_done": false,
+      "shot": 0,
+      "shot_time": 0.0,
+      "time": 0.0,
+      "version": 1,
+      "warning_done": false
+    },
+    "departure": false,
+    "dialogue_done": false,
+    "exit_sent": false,
+    "flight": 0.0,
+    "grip": {
+      "angular": true,
+      "hand": [
+        -3905.109619140625,
+        2032.0,
+        82.00350952148438
+      ],
+      "index": 0,
+      "length": 500.0,
+      "velocity": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "key": false,
+    "key_time": 0.0,
+    "leaving": false,
+    "return_time": 0.0,
+    "returned": false,
+    "rides": 0,
+    "time": 0.0
+  },
+  "player": {
+    "air_speed": 200.0,
+    "breath": {
+      "hits": 0,
+      "next_hurt": 0.0,
+      "shell": false,
+      "submerged": 0.0
+    },
+    "climb": null,
+    "climb_direction": [
+      0.0,
+      0.0
+    ],
+    "climb_height": 0.0,
+    "climbs": 0,
+    "feet": [
+      -3905.109619140625,
+      2032.0,
+      10.003509521484375
+    ],
+    "gait_phase": 0.0,
+    "ground_normal": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "grounded": false,
+    "immersion": {
+      "kind": "Dry",
+      "level": 0
+    },
+    "jumps": 0,
+    "knockback_time": 0.0,
+    "landing_speed": 0.0,
+    "landings": 0,
+    "liquid_damage": 0.0,
+    "retail_motion": true,
+    "rope": null,
+    "script_facing": -10.874783515930176,
+    "script_motion": 1,
+    "steam": false,
+    "swimming": false,
+    "swings": {
+      "held": 74,
+      "ropes": {
+        "74": {
+          "angle": [
+            -1.5,
+            0.0
+          ],
+          "rate": [
+            -0.18419359624385834,
+            0.0
+          ],
+          "span": 500.0
+        }
+      }
+    },
+    "updraft_time": 0.0,
+    "velocity": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "water_jump_ticks": 0
+  }
+}

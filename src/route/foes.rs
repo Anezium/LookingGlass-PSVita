@@ -53,8 +53,17 @@ impl Route {
             n.level_patrols(&self.interactions.levels);
             n.victim_health(crate::snark::VictimHealth { alice: Some(self.stats.sanity()), summon: None });
             let f = n.update(if busy {0.} else {dt}, &self.world, self.player.eye());
+            let before = self.stats.sanity();
+            let grip = self.player.swings.owner();
             self.stats.feedback_damage(&f);
             self.player.knockback(f.impulse);
+            if grip.is_some() && f.damage > 0. {
+                trace(|| format!(
+                    "native rope hit t{} at {:?} damage {} (sanity {before} -> {}) impulse {:?} grip {grip:?} -> {:?} velocity {:?}",
+                    self.ticks, self.player.feet, f.damage, self.stats.sanity(), f.impulse,
+                    self.player.swings.owner(), self.player.velocity
+                ));
+            }
             self.damage += f.damage;
         }
     }

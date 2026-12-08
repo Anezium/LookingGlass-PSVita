@@ -166,6 +166,11 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
 }
 fn steer(r: &mut Route, goal: Vec3, mode: &str) -> Result<()> {
     let mut last = r.player.feet;
+    let jump = matches!(mode, "jump" | "gap");
+    let trace_jump = jump && std::env::var_os("LOOKING_GLASS_ROUTE_TRACE").is_some();
+    let mut airborne = false;
+    let mut first_contact = false;
+    let mut apex = last;
     for n in 0..3600 {
         if r.interactions.scripted() {
             r.wait_for_cinematic()?;
@@ -177,22 +182,54 @@ fn steer(r: &mut Route, goal: Vec3, mode: &str) -> Result<()> {
         if mode == "grab" && r.player.rope.is_some() {
             return Ok(());
         }
-        if d.truncate().length() < 20. && d.z.abs() < 52. && mode != "grab" {
+        if d.truncate().length() < 20. && d.z.abs() < 52. && mode != "grab"
+            && (mode != "gap" || r.player.grounded)
+        {
             return Ok(());
         }
         let stuck = n % 120 == 119 && r.player.feet.distance(last) < 18.;
         if n % 120 == 119 {
             last = r.player.feet;
         }
+        let before = r.player.feet;
+        let was_grounded = r.player.grounded;
+        let jumps = r.player.jumps;
+        if trace_jump && n == 0 {
+            let end = before - Vec3::Z * 0.25;
+            let floor = r.world.body_trace(before, end);
+            let support = r.world.body_support(before, end, floor);
+            println!("GARDEN1 gap press {before:?} velocity {:?} ground={was_grounded} support={support:?} normal={:?}", r.player.velocity, floor.normal);
+        }
+        if trace_jump && airborne && !first_contact {
+            let end = before + r.player.velocity * crate::movement::FIXED_DT;
+            let hit = r.world.body_trace(before, end);
+            if hit.fraction < 1. {
+                println!("GARDEN1 gap first contact probe n={n} at {:?} normal {:?}", before.lerp(end, hit.fraction), hit.normal);
+                first_contact = true;
+            }
+        }
         r.tick(Controls {
             wish: d.truncate().normalize_or_zero(),
             swim: d.normalize_or_zero(),
             rise: if d.z.abs() > 25. { d.z.signum() } else { 0. },
             run: true,
-            jump: (mode == "jump" && n == 0) || (mode.is_empty() && stuck),
+            jump: (jump && n == 0) || (mode.is_empty() && stuck),
             use_pressed: mode == "grab" && n % 4 == 0 && r.player.rope.is_none(),
             ..Default::default()
         })?;
+        if trace_jump {
+            if r.player.jumps > jumps {
+                airborne = true;
+                println!("GARDEN1 gap takeoff n={n} from {before:?} velocity {:?}", r.player.velocity);
+            }
+            if r.player.feet.z > apex.z { apex = r.player.feet; }
+            if airborne && r.player.velocity.z <= 0. {
+                if n % 15 == 0 || (!was_grounded && r.player.grounded) {
+                    println!("GARDEN1 gap flight n={n} at {:?} apex {apex:?} velocity {:?} ground={}", r.player.feet, r.player.velocity, r.player.grounded);
+                }
+                airborne = !r.player.grounded;
+            }
+        }
         if r.transition.is_some() {
             return Ok(());
         }
