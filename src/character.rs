@@ -654,6 +654,16 @@ pub(crate) struct MirrorAliceFrame {
     bounds: Option<Option<(Vec3, Vec3)>>,
     skinned: bool,
     prop_frame: u64,
+    reflection: MirrorVisibility,
+    world_held: Option<crate::weapons::HeldInput>,
+}
+
+#[derive(Default)]
+struct MirrorVisibility {
+    body: bool,
+    held: bool,
+    attachments: bool,
+    power: bool,
 }
 
 impl MirrorAliceFrame {
@@ -664,14 +674,24 @@ impl MirrorAliceFrame {
             next.set(id);
             id
         });
-        Self { live_pose: None, bounds: None, skinned: false, prop_frame }
+        Self { live_pose: None, bounds: None, skinned: false, prop_frame,
+            reflection: MirrorVisibility::default(), world_held: None }
     }
 
-    fn body_visible(&mut self, skeleton: &Skeleton, pose: &[Transform], root: Transform, scale: f32) -> bool {
-        scale > 0. && !self.bounds.get_or_insert_with(|| {
+    fn body_bounds(&mut self, skeleton: &Skeleton, pose: &[Transform], root: Transform, scale: f32) -> Option<(Vec3, Vec3)> {
+        *self.bounds.get_or_insert_with(|| {
+            #[cfg(feature = "vita_renderer")]
+            if let Some(boxes) = &skeleton.cull_boxes {
+                return skinning::world_bounds_prepared(boxes, skeleton.bones.len(), pose, &[],
+                    skinning::rotation(root.rotation), root.translation, scale);
+            }
             skinning::world_bounds_from_pose(&skeleton.skin_bounds, pose, &[],
                 skinning::rotation(root.rotation), root.translation, scale)
-        }).is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi))
+        })
+    }
+
+    fn live_pose(&mut self, sim: &AliceSim) -> std::rc::Rc<[Transform]> {
+        self.live_pose.get_or_insert_with(|| sim.face.pose(&sim.skeleton, &sim.actions.pose, sim.mouth, None).into()).clone()
     }
 
     /// Keep the mirror and the ordinary body on the same posed positions. A
@@ -691,6 +711,7 @@ impl MirrorAliceFrame {
                 crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
         };
         if !self.skinned {
+            crate::render_fx::mirror_skin_work(meshes.iter().flatten().map(|mesh| mesh.vertices.len()).sum());
             skinning::with_palette(palette, pose, &[], |palette| {
                 let params = skinning::Params { pose, scales: &[], palette, transform: root,
                     scale, flat, fullbright, alpha: 1., light };
@@ -1410,7 +1431,7 @@ impl AliceArt {
         let cached;
         let prepared;
         let pose = if let Some(frame) = shared.as_deref_mut() {
-            cached = frame.live_pose.get_or_insert_with(|| prepare().into()).clone();
+            cached = frame.live_pose(sim);
             &*cached
         } else {
             prepared = skinning::prepared::pose(
@@ -1421,7 +1442,10 @@ impl AliceArt {
         };
         let root = Transform { translation: feet, rotation: Quat::from_rotation_z(sim.facing) };
         let scale = sim.scale * sim.animator.fall_scale;
-        let visible = !reflected || shared.as_deref_mut().unwrap().body_visible(&self.skeleton, pose, root, scale);
+        let visible = !reflected || shared.as_ref().unwrap().reflection.body;
+        let power = !reflected || shared.as_ref().unwrap().reflection.power;
+        let attachments = !reflected || shared.as_ref().unwrap().reflection.attachments;
+        let held = !reflected || shared.as_ref().unwrap().reflection.held;
         let _skin_guard = skinning::CullGuard::preserve(sim.visuals.ice_locked()
             || sim.power_pose.state.form == Some(crate::power_pose::Form::Rage));
         if visible {
@@ -1429,16 +1453,16 @@ impl AliceArt {
                 sim.visuals.ice_locked(), pose, root, scale, fullbright, shared, reflected);
         }
         if skinning::overlap::gather_only() { return; }
-        self.power_art.draw(&sim.power_pose.state, pose, root, scale, fullbright);
-        self.material.bind_appearance(Appearance { ghost, ..Default::default() });
-        self.acting.draw(&sim.acting, &self.skeleton, pose, root, scale, fullbright);
+        if power { self.power_art.draw(&sim.power_pose.state, pose, root, scale, fullbright); }
+        if !reflected { self.material.bind_appearance(Appearance { ghost, ..Default::default() }); }
+        if attachments { self.acting.draw(&sim.acting, &self.skeleton, pose, root, scale, fullbright); }
         if !reflected && sim.animator.motion != Motion::Death {
             self.water_art.draw_input(sim.water.render_state(), pose, root, sim.scale,
                 sim.animator.time, fullbright);
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
-        if !matches!(sim.animator.motion, Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship)
-            && !sim.acting.hide_weapon() && !sim.power_pose.state.performing {
+        if held && (reflected || (!matches!(sim.animator.motion, Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship)
+            && !sim.acting.hide_weapon() && !sim.power_pose.state.performing)) {
             if let Some(input) = world_held {
                 self.visual_art.draw_held_models(input, fullbright);
             } else {
@@ -1469,7 +1493,8 @@ impl AliceArt {
                 crate::render::vita_renderer::config().skin_frustum_cull, false, &self.meshes).0;
             #[cfg(not(feature = "vita_renderer"))]
             let main_culls = false;
-            let visible = !main_culls || frame.body_visible(&self.skeleton, pose, root, scale);
+            let visible = !main_culls || (scale > 0. && !frame.body_bounds(&self.skeleton, pose, root, scale)
+                .is_some_and(|(lo, hi)| crate::render::outside_bounds(lo, hi)));
             if visible && !skinning::overlap::gather_only() {
                 frame.draw_skin(&self.skeleton, &mut self.meshes, pose, root, scale, fullbright);
             }
@@ -1487,7 +1512,7 @@ impl AliceArt {
     }
 
     fn draw(&mut self, input: &BodyInput, fullbright: bool, ghost: bool,
-        mut shared: Option<&mut MirrorAliceFrame>, reflected: bool, world_held: Option<&crate::weapons::HeldInput>) {
+        shared: Option<&mut MirrorAliceFrame>, reflected: bool, world_held: Option<&crate::weapons::HeldInput>) {
         self.power_art.remaining(input.power_remaining);
         let _identity = self.skin_identity.scope();
         let pose = &input.pose;
@@ -1495,12 +1520,16 @@ impl AliceArt {
         let rotation = input.transform.rotation;
         let _skin_guard = skinning::CullGuard::preserve(input.frozen
             || input.power.form == Some(crate::power_pose::Form::Rage));
-        if !reflected || shared.as_deref_mut().unwrap().body_visible(&self.skeleton, pose, input.transform, input.scale) {
+        let visible = !reflected || shared.as_ref().unwrap().reflection.body;
+        let power = !reflected || shared.as_ref().unwrap().reflection.power;
+        let attachments = !reflected || shared.as_ref().unwrap().reflection.attachments;
+        let held = !reflected || shared.as_ref().unwrap().reflection.held;
+        if visible {
             self.draw_body_skin(&input.power, input.face_time, input.alive, input.frozen,
                 pose, input.transform, input.scale, fullbright, shared, reflected);
         }
         if skinning::overlap::gather_only() { return; }
-        self.power_art.draw(
+        if power { self.power_art.draw(
             &input.power,
             &pose,
             Transform {
@@ -1509,12 +1538,9 @@ impl AliceArt {
             },
             input.scale,
             fullbright,
-        );
-        self.material.bind_appearance(Appearance {
-            ghost,
-            ..Default::default()
-        });
-        self.acting.draw_attachments(&input.attachments, pose, input.transform, input.scale, fullbright);
+        ); }
+        if !reflected { self.material.bind_appearance(Appearance { ghost, ..Default::default() }); }
+        if attachments { self.acting.draw_attachments(&input.attachments, pose, input.transform, input.scale, fullbright); }
         if input.alive && !reflected {
             self.water_art.draw_input(
                 input.water, &pose,
@@ -1528,7 +1554,7 @@ impl AliceArt {
             );
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
-        if input.show_held {
+        if held && input.show_held {
             if reflected {
                 self.visual_art.draw_held_models(world_held.unwrap_or(&input.held), fullbright);
             } else {
@@ -2060,31 +2086,82 @@ impl Character {
         self.draw_body_view(feet, fullbright, ghost, frame, false);
     }
 
+    pub(crate) fn admit_mirror(&self, feet: Vec3, frame: &mut Option<MirrorAliceFrame>, cull: &crate::render::MirrorCull) -> bool {
+        if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return false; }
+        let was_admitted = frame.is_some();
+        let candidate = frame.get_or_insert_with(MirrorAliceFrame::new);
+        let input = self.art.body_input.as_ref().filter(|input| self.art.valid_body_input(input));
+        let sim = &self.sim;
+        let live_pose;
+        let (pose, root, scale, power, frozen, show_held) = if let Some(input) = input {
+            (&input.pose[..], input.transform, input.scale, &input.power, input.frozen, input.show_held)
+        } else {
+            live_pose = candidate.live_pose(sim);
+            let root = Transform { translation: feet + Vec3::Z * sim.animator.offset, rotation: Quat::from_rotation_z(sim.facing) };
+            (&live_pose[..], root, sim.scale * sim.animator.fall_scale, &sim.power_pose.state,
+                sim.visuals.ice_locked(), !matches!(sim.animator.motion, Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship)
+                    && !sim.acting.hide_weapon() && !sim.power_pose.state.performing)
+        };
+        let bounds = candidate.body_bounds(&self.art.skeleton, pose, root, scale);
+        let pad = (if frozen { 10.1 } else { 0. }) + self.art.power_art.reflection_padding(power);
+        let body = scale > 0. && !bounds.is_some_and(|(lo, hi)| cull.excludes(lo - pad, hi + pad));
+        let power = self.art.power_art.may_reflect(power, pose, root, scale, cull);
+        let attachments = if let Some(input) = input {
+            self.art.acting.attachments_may_reflect(&input.attachments, pose, root, scale, cull)
+        } else {
+            self.art.acting.live_attachments_may_reflect(&sim.acting, &self.art.skeleton, pose, root, scale, cull)
+        };
+        let held = show_held && {
+            let held = match input {
+                Some(input) if !sim.visuals.in_first_person() => &input.held,
+                _ => candidate.world_held.get_or_insert_with(|| {
+                    let mut held = crate::weapons::HeldInput::default();
+                    sim.visuals.extract_mirror_held(&sim.actions, &sim.anchors, &mut held);
+                    held
+                }),
+            };
+            self.art.visual_art.held_may_reflect(held, cull)
+        };
+        let admitted = body || power || attachments || held;
+        candidate.reflection = MirrorVisibility { body, power, attachments, held };
+        if !admitted && !was_admitted { *frame = None; }
+        admitted
+    }
+
     pub(crate) fn draw_mirror(&mut self, feet: Vec3, fullbright: bool, ghost: bool,
-        frame: &mut MirrorAliceFrame) {
-        if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::LiveActors) { return; }
-        // Do not publish a second gameplay shadow or tick water/emitter history.
+        frame: &mut MirrorAliceFrame, eye: Vec3) {
+        // All reflected models (including surface overlays) use render_fx's
+        // per-layer atmosphere. No water, emitters or default skin shader.
+        self.art.power_art.atmosphere(eye);
         self.draw_body_view(feet, fullbright, ghost, Some(frame), true);
     }
 
     fn draw_body_view(&mut self, feet: Vec3, fullbright: bool, ghost: bool,
-        frame: Option<&mut MirrorAliceFrame>, reflected: bool) {
+        mut frame: Option<&mut MirrorAliceFrame>, reflected: bool) {
         let material = self.art.material.clone();
         let prop_view = frame.as_ref().map(|frame| (frame.prop_frame, reflected));
-        let draw = || material.draw(Appearance { ghost, ..Default::default() }, || {
+        let world_held = if reflected { frame.as_mut().unwrap().world_held.take() } else { None };
+        let mut frame = frame;
+        let draw = || {
             let input = self.art.body_input.take();
-            let mut world_held = crate::weapons::HeldInput::default();
-            if reflected { self.sim.visuals.extract_mirror_held(&self.sim.actions, &self.sim.anchors, &mut world_held); }
             if let Some(input) = input.as_ref().filter(|input| self.art.valid_body_input(input)) {
-                let held = (reflected && self.sim.visuals.in_first_person()).then_some(&world_held);
-                self.art.draw(input, fullbright, ghost, frame, reflected, held);
+                self.art.draw(input, fullbright, ghost, frame.as_deref_mut(), reflected, world_held.as_ref());
             } else {
                 self.art.assert_live_fallback();
-                self.art.draw_live(&self.sim, feet, fullbright, ghost, frame, reflected,
-                    reflected.then_some(&world_held));
+                self.art.draw_live(&self.sim, feet, fullbright, ghost, frame.as_deref_mut(), reflected, world_held.as_ref());
             }
             self.art.body_input = input;
-        });
+            if reflected { frame.as_mut().unwrap().world_held = world_held; }
+        };
+        let draw = || {
+            if reflected {
+                crate::render_fx::appearance(crate::render_fx::Appearance { ghost, ..Default::default() });
+                draw();
+                crate::render_fx::appearance(crate::render_fx::Appearance::default());
+            } else {
+                material.draw(Appearance { ghost, ..Default::default() }, draw);
+            }
+        };
         if let Some(scope) = prop_view {
             crate::weapons::with_mirror_prop_frame(scope, draw);
         } else {

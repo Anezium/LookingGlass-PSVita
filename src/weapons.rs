@@ -966,6 +966,16 @@ pub(crate) struct Prop {
 }
 thread_local! {
     static MIRROR_PROP_FRAME: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    static MIRROR_CULL: std::cell::RefCell<Option<crate::render::MirrorCull>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn with_mirror_cull<T>(cull: crate::render::MirrorCull, draw: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) { MIRROR_CULL.with(|scope| { scope.take(); }); }
+    }
+    MIRROR_CULL.with(|scope| { assert!(scope.replace(Some(cull)).is_none()); });
+    let _restore = Restore;
+    draw()
 }
 pub(crate) fn with_mirror_prop_frame<T>(view: (u64, bool), draw: impl FnOnce() -> T) -> T {
     struct Restore(Option<(u64, bool)>);
@@ -1278,6 +1288,26 @@ impl Prop {
         });
         attachment.point(position * self.geometry.scale)
     }
+    pub(crate) fn may_reflect(&self, attachment: Transform, scale: f32, cull: &crate::render::MirrorCull) -> bool {
+        self.expanded_may_reflect(attachment, scale, 0., cull)
+    }
+
+    pub(crate) fn expanded_may_reflect(&self, attachment: Transform, scale: f32, extra: f32,
+        cull: &crate::render::MirrorCull) -> bool {
+        if scale <= 0. { return false; }
+        if !self.bounds.0.cmple(self.bounds.1).all() { return true; }
+        let (lo, hi) = placed_box(self.bounds, self.geometry.scale * scale, attachment);
+        // All TAN frames are enclosed, including their interpolations. Pad the
+        // transformed box for interpolation and quaternion rounding.
+        let pad = (lo.abs().max(hi.abs()) + attachment.translation.abs() + 1.) * (64. * f32::EPSILON) + extra;
+        !cull.excludes(lo - pad, hi + pad)
+    }
+
+    pub(crate) fn may_reflect_in_scope(&self, attachment: Transform, scale: f32, extra: f32) -> bool {
+        MIRROR_CULL.with(|scope| scope.borrow().as_ref()
+            .is_none_or(|cull| self.expanded_may_reflect(attachment, scale, extra, cull)))
+    }
+
     pub(crate) fn draw(&mut self, attachment: Transform, scale: f32, fullbright: bool) {
         self.draw_frame(attachment, scale, fullbright, 0., false);
     }
@@ -1291,9 +1321,8 @@ impl Prop {
     ) {
         if crate::character::skinning::overlap::gather_only() { return; }
         let shared_view = MIRROR_PROP_FRAME.with(std::cell::Cell::get);
-        if shared_view.is_some_and(|(_, reflected)| reflected) && self.bounds.0.cmple(self.bounds.1).all() {
-            let (lo, hi) = placed_box(self.bounds, self.geometry.scale * scale, attachment);
-            if crate::render::outside_bounds(lo, hi) { return; }
+        if shared_view.is_some_and(|(_, reflected)| reflected) && !self.may_reflect_in_scope(attachment, scale, 0.) {
+            return;
         }
         #[cfg(feature="vita_renderer")]
         {
@@ -1309,6 +1338,7 @@ impl Prop {
             let key = (frame, [x, y, z, qx, qy, qz, qw, scale.to_bits(), time.to_bits(),
                 u32::from(fullbright), u32::from(looping)]);
             if self.mirror_frame != Some(key) {
+                if shared_view.is_some_and(|(_, reflected)| reflected) { crate::render_fx::mirror_prop_update(); }
                 self.animate(attachment, scale, fullbright, time, looping);
                 self.mirror_frame = Some(key);
             }
@@ -2817,6 +2847,12 @@ impl VisualArt {
             prop.reset_render_cache();
         }
     }
+    pub(crate) fn held_may_reflect(&self, input: &HeldInput, cull: &crate::render::MirrorCull) -> bool {
+        input.cannon.is_some_and(|(at,size,_)| self.heavy_art.cannon_may_reflect(at,size,cull))
+            || input.wand.is_some_and(|(at,size,_)| self.ice_art.wand_may_reflect(at,size,cull))
+            || input.commands.iter().any(|&(slot,at,size,_,_)| self.props[slot].may_reflect(at,size,cull))
+    }
+
     pub(crate) fn draw_held_models(&mut self, input: &HeldInput, fullbright: bool) {
         if let Some((at,size,time))=input.cannon { self.heavy_art.cannon(at,size,time,fullbright); }
         if let Some((at,size,time))=input.wand { self.ice_art.wand(at,size,time,fullbright); }

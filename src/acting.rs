@@ -365,6 +365,24 @@ impl Art {
     pub(crate) fn valid_attachments(&self, input: &[(usize, usize, f32, f32)]) -> bool {
         input.iter().all(|&(slot, _, _, _)| slot < self.props.len())
     }
+    pub(crate) fn attachments_may_reflect(&self, input: &[(usize, usize, f32, f32)], pose: &[Transform], root: Transform,
+        scale: f32, cull: &crate::render::MirrorCull) -> bool {
+        input.iter().any(|&(slot, bone, size, _)| {
+            self.props.values().nth(slot).unwrap().may_reflect(Transform {
+                translation: root.point(pose[bone].translation * scale), rotation: root.rotation * pose[bone].rotation,
+            }, scale * size, cull)
+        })
+    }
+    pub(crate) fn live_attachments_may_reflect(&self, sim: &Acting, skeleton: &Skeleton, pose: &[Transform], root: Transform,
+        scale: f32, cull: &crate::render::MirrorCull) -> bool {
+        if sim.state.current.is_none() { return false; }
+        sim.visual().attachments.into_iter().any(|(tag, a)| {
+            let bone = skeleton.bones.iter().position(|b| b.name == tag).unwrap();
+            self.props[&a.model].may_reflect(Transform {
+                translation: root.point(pose[bone].translation * scale), rotation: root.rotation * pose[bone].rotation,
+            }, scale * a.scale, cull)
+        })
+    }
     pub(crate) fn draw_attachments(&mut self, input: &[(usize, usize, f32, f32)], pose: &[Transform], transform: Transform, scale: f32, bright: bool) {
         for &(slot, bone, size, age) in input {
             self.props.values_mut().nth(slot).unwrap().draw_frame(

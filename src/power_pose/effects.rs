@@ -52,6 +52,18 @@ impl Aura {
             remaining: Cell::new(0.),
         })
     }
+    pub(super) fn displacement_bound(&self) -> f32 {
+        self.deforms.iter().map(|d| {
+            let wave = |w: &crate::materials::Wave| w.values[0].abs() + w.values[1].abs();
+            match d {
+                crate::materials::Deform::Wave(_, w) => wave(w),
+                crate::materials::Deform::Move(direction, w) => direction.abs().max_element() * wave(w),
+                crate::materials::Deform::Bulge([_, height, _]) => height.abs(),
+                // The aura's position() leaves these two kinds unchanged.
+                crate::materials::Deform::Sprite(_) | crate::materials::Deform::WaveNormal(..) => 0.,
+            }
+        }).sum::<f32>() * 1.001
+    }
     pub fn draw(&self, mesh: &Mesh, state: &State) {
         // The native light begins at seven seconds. The short ramps avoid a
         // hard visual switch while inventory remains the sole duration owner.

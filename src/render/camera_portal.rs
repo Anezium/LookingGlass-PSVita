@@ -192,7 +192,7 @@ fn clipped_projection(projection: Mat4, view: Mat4, plane: Vec4) -> Mat4 {
 /// Narrow the culling frustum to the projected aperture. Its rectangular
 /// bound is conservative even for a non-rectangular aperture. When part of
 /// the aperture crosses the virtual eye, retain the full clipped frustum.
-fn aperture_culling_matrix(matrix: Mat4, points: impl Iterator<Item = Vec3>) -> Mat4 {
+fn aperture_culling_matrix(matrix: Mat4, points: impl Iterator<Item = Vec3>, guard: Vec2) -> Mat4 {
     let mut lo = Vec2::ONE;
     let mut hi = -Vec2::ONE;
     for point in points {
@@ -202,12 +202,84 @@ fn aperture_culling_matrix(matrix: Mat4, points: impl Iterator<Item = Vec3>) -> 
         lo = lo.min(p);
         hi = hi.max(p);
     }
+    // The target is linearly sampled. Include an entire texel on either side
+    // before clipping to the render target, including grazing pixel centers.
+    lo = (lo - guard).max(-Vec2::ONE);
+    hi = (hi + guard).min(Vec2::ONE);
     let span = hi - lo;
     if span.min_element() <= 0.0001 { return matrix; }
     let center = (hi + lo) * 0.5;
     Mat4::from_scale((Vec2::splat(2.) / span).extend(1.))
         * Mat4::from_translation((-center).extend(0.)) * matrix
 }
+const MIRROR_EDGE_LIMIT: usize = 12;
+
+pub(crate) struct MirrorCull {
+    matrix: Mat4,
+    plane: Vec4,
+    edges: [Vec4; MIRROR_EDGE_LIMIT],
+    edge_count: usize,
+}
+
+/// Test only actual aperture edges with every vertex on their interior side.
+/// Concave/disconnected meshes therefore retain a conservative convex bound.
+/// If any vertex crosses the virtual eye, skip these optional side planes.
+fn mirror_cull(matrix: Mat4, plane: Vec4, local: &[Vec3], indices: &[u16], origin: Vec3, rotation: Quat, guard: Vec2) -> MirrorCull {
+    let mut cull = MirrorCull {
+        matrix: aperture_culling_matrix(matrix, local.iter().map(|p| origin + rotation * *p), guard),
+        plane, edges: [Vec4::ZERO; MIRROR_EDGE_LIMIT], edge_count: 0,
+    };
+    if local.len() > MIRROR_EDGE_LIMIT { return cull; }
+    let mut points = [Vec2::ZERO; MIRROR_EDGE_LIMIT];
+    let points = &mut points[..local.len()];
+    for (out, &p) in points.iter_mut().zip(local) {
+        let clip = matrix * (origin + rotation * p).extend(1.);
+        if !clip.is_finite() || clip.w <= 0. { return cull; }
+        *out = clip.truncate().truncate() / clip.w;
+        if !out.is_finite() { return cull; }
+    }
+    let rows = matrix.transpose();
+    for tri in indices.chunks_exact(3) {
+        for (u, v) in [(0, 1), (1, 2), (2, 0)] {
+            let a = points[tri[u] as usize];
+            let b = points[tri[v] as usize];
+            let edge = b - a;
+            if edge.length_squared() < 1e-8 { continue; }
+            let mut n = vec2(-edge.y, edge.x).normalize();
+            let (mut lo, mut hi) = (0_f32, 0_f32);
+            for &p in points.iter() {
+                let d = n.dot(p - a);
+                lo = lo.min(d);
+                hi = hi.max(d);
+            }
+            if lo < -1e-5 && hi > 1e-5 { continue; }
+            let remainder = if hi > -lo { -lo } else { n = -n; hi };
+            let w = -n.dot(a) + remainder + n.abs().dot(guard) + 1e-5;
+            cull.edges[cull.edge_count] = n.x * rows.x_axis + n.y * rows.y_axis + w * rows.w_axis;
+            cull.edge_count += 1;
+            if cull.edge_count == cull.edges.len() { return cull; }
+        }
+    }
+    cull
+}
+
+impl MirrorCull {
+    pub(crate) fn excludes(&self, lo: Vec3, hi: Vec3) -> bool {
+        if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() { return false; }
+        // Explicit physical half-space, independent of the oblique projection
+        // and of the retained path's horizontal flip at read-back.
+        let excludes = |plane: Vec4| {
+            let n = plane.truncate();
+            let support = Vec3::select(n.cmpge(Vec3::ZERO), hi, lo);
+            let distance = n.dot(support) + plane.w;
+            let slack = 128. * f32::EPSILON * (n.abs().dot(support.abs()) + plane.w.abs() + 1.);
+            distance < -slack
+        };
+        excludes(self.plane) || super::aabb_outside_matrix(self.matrix, lo, hi)
+            || self.edges[..self.edge_count].iter().copied().any(excludes)
+    }
+}
+
 struct View {
     matrix: Mat4,
     target: RenderTarget,
@@ -650,29 +722,34 @@ impl Scene {
                 cat.atmosphere(&default_atmosphere,eye);
                 cat.draw_dissolving("sit_talk1",actor.time,true,actor.pose,1.,fullbright,1.-actor.alpha);
             }
+            let mut admitted = false;
             if let Some(alice) = alice.as_mut().filter(|_| add_alice) {
                 let atmosphere = if budget { &self.atmosphere } else { &default_atmosphere };
                 let (origin, rotation) = portal.transform(transforms).expect("planned aperture transform");
-                let culling = aperture_culling_matrix(view.matrix,
-                    portal.local.iter().map(|p| origin + rotation * *p));
-                crate::render_fx::set_projection(culling);
-                let draw = || {
-                    alice.actor.atmosphere(atmosphere, eye);
-                    alice.actor.draw_mirror(alice.feet, fullbright, alice.ghost,
-                        alice.frame.get_or_insert_with(crate::character::MirrorAliceFrame::new));
-                };
-                // The legacy model pipelines are double sided, so the host's
-                // flipped projection needs no index or normal rewrite. DR-18
-                // never flips the draw winding; it mirrors U at aperture read.
-                crate::render_fx::draw_mirror_alice(atmosphere, measure && frame_id.is_some(), draw);
-                crate::render_fx::set_projection(view.matrix);
+                let size = view.target.texture.size();
+                let culling = mirror_cull(view.matrix, planned.plane, &portal.local, &portal.mesh.indices,
+                    origin, rotation, Vec2::splat(2.) / size);
+                admitted = alice.actor.admit_mirror(alice.feet, alice.frame, &culling);
+                if admitted {
+                    crate::render_fx::set_projection(culling.matrix);
+                    // The legacy model pipelines are double sided. The retained
+                    // target keeps ordinary winding and reflects U at read-back.
+                    crate::render_fx::draw_mirror_alice(atmosphere, measure && frame_id.is_some(), || {
+                        crate::weapons::with_mirror_cull(culling, || {
+                            alice.actor.draw_mirror(alice.feet, fullbright, alice.ghost,
+                                alice.frame.as_mut().expect("admitted mirror actor"), eye);
+                        });
+                    });
+                    crate::render_fx::set_projection(view.matrix);
+                }
             }
             crate::render_fx::finish();
             if measure && planned.mirror {
                 if let Some(frame) = frame_id {
                     let cost = crate::render_fx::take_mirror_alice_submissions();
-                    println!("[lg/portal] mirror_alice frame={frame} surface={} refreshed=true draws={} vertices={}",
-                        portal.surface, cost.draws, cost.vertices);
+                    println!("[lg/portal] mirror_alice frame={frame} surface={} refreshed=true admitted={admitted} draws={} vertices={} skin_jobs={} skin_vertices={} prop_updates={} uniforms={} upload_bytes={}",
+                        portal.surface, cost.draws, cost.vertices, cost.skin_jobs, cost.skin_vertices,
+                        cost.prop_updates, cost.uniform_writes, cost.upload_bytes);
                 }
             }
             gl_use_default_material();
@@ -1012,6 +1089,31 @@ mod tests {
     }
 
     #[test]
+    fn mirror_volume_keeps_edge_straddlers_and_rejects_outside_the_glass() {
+        let aperture = [vec3(-0.8, -0.8, 0.), vec3(0.8, -0.8, 0.), vec3(0., 0.8, 0.)];
+        let cull = mirror_cull(Mat4::IDENTITY, Vec3::Z.extend(0.), &aperture, &[0, 1, 2],
+            Vec3::ZERO, Quat::IDENTITY, Vec2::splat(0.01));
+        let excludes = |p: Vec3| cull.excludes(p - Vec3::splat(0.01), p + Vec3::splat(0.01));
+        assert!(!excludes(vec3(0., 0., 0.3)));
+        assert!(excludes(vec3(0.45, 0.5, 0.3)), "inside the rectangle but outside the glass");
+        assert!(excludes(vec3(0., 0., -0.2)), "behind the mirror plane even in the raw frustum");
+        assert!(!excludes(vec3(0., 0., 0.)), "a box crossing the plane must stay");
+        assert!(!excludes(vec3(0., 0.805, 0.3)), "sample footprint can reach the edge");
+        assert!(!cull.excludes(Vec3::splat(f32::NAN), Vec3::ZERO));
+    }
+
+    #[test]
+    fn mirror_hull_falls_back_when_aperture_crosses_the_virtual_eye() {
+        let projection = Mat4::perspective_rh_gl(1.0, 1.0, 0.1, 100.);
+        let aperture = [vec3(-0.8, -0.8, -1.), vec3(0.8, -0.8, 0.5), vec3(0., 0.8, -1.)];
+        let cull = mirror_cull(projection, Vec3::NEG_Z.extend(0.), &aperture, &[0, 1, 2],
+            Vec3::ZERO, Quat::IDENTITY, Vec2::splat(0.01));
+        assert_eq!(cull.matrix, projection);
+        assert_eq!(cull.edge_count, 0);
+        assert!(!cull.excludes(vec3(-0.1, -0.1, -1.1), vec3(0.1, 0.1, -0.9)));
+    }
+
+    #[test]
     fn reflected_actor_winding_and_aperture_cull_match_the_two_read_paths() {
         let eye = vec3(0., -200., 40.);
         let view = Mat4::look_at_rh(eye, vec3(0., 0., 40.), Vec3::Z);
@@ -1035,7 +1137,7 @@ mod tests {
         let outside = |m, center| crate::render::outside_matrix(m,
             center - Vec3::splat(4.), center + Vec3::splat(4.));
         for m in [host, retained] {
-            let cropped = aperture_culling_matrix(m, aperture.into_iter());
+            let cropped = aperture_culling_matrix(m, aperture.into_iter(), Vec2::ZERO);
             assert!(!outside(cropped, vec3(0., 50., 42.)));
             assert!(!outside(m, vec3(100., 50., 42.)));
             assert!(outside(cropped, vec3(100., 50., 42.)));

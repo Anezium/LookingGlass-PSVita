@@ -151,6 +151,9 @@ impl Art {
             prop.reset_render_cache();
         }
     }
+    pub(super) fn wand_may_reflect(&self, pose: Transform, scale: f32, cull: &crate::render::MirrorCull) -> bool {
+        self.wand.may_reflect(pose, scale, cull)
+    }
     pub fn wand(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.wand.draw_frame(pose, scale, fullbright, time, true);
     }
