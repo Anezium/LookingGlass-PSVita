@@ -1510,7 +1510,7 @@ pub async fn run(
     eprintln!("[lg/startup] route options ready; save store begin");
     let save_store_start = std::time::Instant::now();
     let store_start = std::time::Instant::now();
-    let store = Store::for_assets(options.save_dir.clone(), assets)?;
+    let store = Store::for_assets(options.save_dir.clone(), &mut assets)?;
     // A tape session (src/replay) picks the start and, for a replay, the control settings.
     let mut replay = crate::replay::Session::open(&mut options, &store, std::sync::Arc::make_mut(&mut preferences))?;
     #[cfg(feature="vita_renderer")]
