@@ -119,6 +119,34 @@ mod tests {
     }
 
     #[test]
+    fn s8_fix_placement_uses_visit_occupancy_without_a_movement_or_damage_target() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        let feet = vec3(-64., 0., 0.);
+        let eye = feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
+        let muzzle = vec3(0., 0., 55.);
+        let pawn = BodyObstacle { id: 7, min: vec3(54., 20., 0.), max: vec3(74., 40., 80.) };
+        let occupied = |_| vec![BodyObstacle::alice(feet), pawn];
+        let place = |world: &World, state: &mut State, stats: &mut crate::inventory::Stats| {
+            state.place_funded(
+                &Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats),
+                Some((&occupied, None)),
+            )
+        };
+
+        // Feature off still allows the prior shot. With S8 on there is no body
+        // in either of the older publications, only in the visit's fit query.
+        world.set_body_rule(BodyRule { solid: false, tops: true });
+        assert!(place(&world, &mut State::default(), &mut crate::inventory::Stats::weapon_preview()).is_some());
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let mut state = State::default();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        assert!(place(&world, &mut state, &mut stats).is_none());
+        assert_eq!(state.next_id, 0);
+        assert_eq!(stats.will(), 100.);
+    }
+
+    #[test]
     fn dry_ice_sweep_can_hit_the_terminal_wall_entity_not_alice() {
         let mut world = World::fixture(&[]);
         let ice = Target { id: WALL_BASE, center: Vec3::X * 100., half: Vec3::splat(8.) };

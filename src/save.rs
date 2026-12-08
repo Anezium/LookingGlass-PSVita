@@ -1710,7 +1710,12 @@ mod continuity {
                     feet, level.npcs.ice_wall_occupants(&mut assets, name, None), None,
                 );
                 assert_eq!(live, saved, "{name}");
-                assert!(live.len() > 1, "{name} did not exercise an actor body");
+                if name == "tower1" {
+                    // The initial tower cast is controller scenery and gated actors.
+                    assert_eq!(live.len(), 1, "inactive cast must not block placement");
+                } else {
+                    assert!(live.len() > 1, "{name} did not exercise an actor body");
+                }
                 println!("PASS {name} occupied bodies including Alice: {}", live.len());
             }
             macroquad::miniquad::window::quit();
