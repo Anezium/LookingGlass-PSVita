@@ -95,6 +95,7 @@ const CELL: u32 = 48;
 const GUTTER: u32 = 1;
 const STRIDE: u32 = CELL + 2 * GUTTER;
 const SIDE: u32 = CELL - 4;
+const MAX_ICON_DIMENSION: u32 = 256;
 
 pub(crate) struct Atlas(Texture2D);
 
@@ -163,12 +164,67 @@ fn pixels(mut local: impl FnMut(Button) -> Option<RgbaImage>) -> (RgbaImage, usi
     (atlas, supplied)
 }
 
+/// Bound the decoded pixel stream before handing it to the TGA decoder. In
+/// image 0.24, a short repeated-pixel packet can be cycled as if it were intact.
+fn checked_tga(bytes: &[u8]) -> Option<&[u8]> {
+    let header = bytes.get(..18)?;
+    let image_type = header[2];
+    let mapped = matches!(image_type, 1 | 9);
+    if !matches!(image_type, 1..=3 | 9..=11) || header[1] != u8::from(mapped) {
+        return None;
+    }
+    let word = |offset| u16::from_le_bytes([header[offset], header[offset + 1]]) as usize;
+    let (width, height) = (word(12), word(14));
+    if !(1..=MAX_ICON_DIMENSION as usize).contains(&width)
+        || !(1..=MAX_ICON_DIMENSION as usize).contains(&height)
+        || !matches!(header[16], 8 | 16 | 24 | 32)
+    {
+        return None;
+    }
+    let bytes_per_pixel = usize::from(header[16]) / 8;
+    let palette_size = if mapped {
+        word(5) * usize::from(header[7]).div_ceil(8)
+    } else {
+        0
+    };
+    let start = header.len() + usize::from(header[0]) + palette_size;
+    let mut limit = bytes.len();
+    if bytes.ends_with(b"TRUEVISION-XFILE.\0") {
+        // A v2 footer (and any declared metadata before it) is not pixel data.
+        let footer = bytes.get(bytes.len().checked_sub(26)?..)?;
+        limit -= footer.len();
+        for field in [0..4, 4..8] {
+            let offset = u32::from_le_bytes(footer[field].try_into().ok()?) as usize;
+            if offset != 0 {
+                if offset < start || offset >= bytes.len() - footer.len() {
+                    return None;
+                }
+                limit = limit.min(offset);
+            }
+        }
+    }
+    let mut data = bytes.get(start..limit)?;
+    let mut remaining = width * height;
+    if image_type < 9 {
+        let end = start + remaining * bytes_per_pixel;
+        return (end <= limit).then(|| &bytes[..end]);
+    }
+    while remaining != 0 {
+        let (&packet, rest) = data.split_first()?;
+        let count = usize::from(packet & 0x7f) + 1;
+        remaining = remaining.checked_sub(count)?;
+        let payload = if packet & 0x80 != 0 { 1 } else { count } * bytes_per_pixel;
+        data = rest.get(payload..)?;
+    }
+    Some(&bytes[..limit - data.len()])
+}
+
 fn decode_icon(bytes: &[u8]) -> Option<RgbaImage> {
     let mut reader =
-        image::io::Reader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Tga);
+        image::io::Reader::with_format(std::io::Cursor::new(checked_tga(bytes)?), image::ImageFormat::Tga);
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(256);
-    limits.max_image_height = Some(256);
+    limits.max_image_width = Some(MAX_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_ICON_DIMENSION);
     limits.max_alloc = Some(1024 * 1024);
     reader.limits(limits);
     let mut image = reader.decode().ok()?.to_rgba8();
@@ -287,6 +343,32 @@ mod tests {
             assert!(glyph.pixels().any(|p| p.0[3] == 255));
             assert!(!glyphs.contains(&glyph));
             glyphs.push(glyph);
+        }
+    }
+
+    #[test]
+    fn s7_truncated_and_overlong_rle_packets_use_generated_glyphs() {
+        let mut tga = vec![0; 18];
+        tga[2] = 10; // RLE true color
+        tga[12] = 2;
+        tga[14] = 1;
+        tga[16] = 32;
+        tga[17] = 8; // Eight alpha bits
+        tga.extend([0x81, 255, 7, 9, 255]); // Two copies of one BGRA pixel.
+        assert!(decode_icon(&tga).is_some());
+        let footer = b"\0\0\0\0\0\0\0\0TRUEVISION-XFILE.\0";
+        assert!(decode_icon(&[tga.as_slice(), footer].concat()).is_some());
+
+        let (fallback, _) = pixels(|_| None);
+        for bad in [
+            tga[..tga.len() - 1].to_vec(), // A short pixel is cycled by the pinned decoder.
+            [&tga[..tga.len() - 1], footer].concat(), // The footer is not part of a pixel.
+            [tga[..18].to_vec(), vec![0x82, 255, 7, 9, 255]].concat(), // Three copies in a 2px image.
+            [tga[..18].to_vec(), vec![0x01, 255, 7, 9, 255, 16, 5]].concat(), // Short raw packet.
+        ] {
+            let (atlas, supplied) = pixels(|_| decode_icon(&bad));
+            assert_eq!(supplied, 0);
+            assert_eq!(atlas, fallback);
         }
     }
 
