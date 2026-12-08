@@ -733,7 +733,10 @@ impl Pandemonium {
                 if player.knockback_time <= 0. {
                     player.velocity = grip.velocity;
                 }
-                player.finish_rope_release(self.rope_ids[grip.index], jump_off && !player.grip_impaired);
+                player.release_rope_with_controls(
+                    self.rope_ids[grip.index], self.ropes[grip.index].2,
+                    jump_off && !player.grip_impaired, input,
+                );
                 return false;
             }
         }

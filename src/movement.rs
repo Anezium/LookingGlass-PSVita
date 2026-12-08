@@ -592,9 +592,9 @@ impl Player {
     }
     pub fn release_rope(&mut self) {
         if let Some(grip) = self.rope.take() {
-            self.finish_rope_release(grip.id, false);
+            self.finish_rope_release(grip.id, None);
         } else if let Some(id) = self.swings.owner() {
-            self.finish_rope_release(id, false);
+            self.finish_rope_release(id, None);
         } else if self.script_motion == 1 {
             self.script_motion = 0;
         }
@@ -616,16 +616,27 @@ impl Player {
         }
     }
 
-    pub(crate) fn finish_rope_release(&mut self, id: crate::entity::Id, jump_off: bool) {
+    pub(crate) fn release_rope_with_controls(
+        &mut self, id: crate::entity::Id, length: f32, jump_off: bool, input: Controls,
+    ) {
+        let launch = (jump_off && !self.grounded).then(|| (self.facing_vector(input.wish), length));
+        self.finish_rope_release(id, launch);
+    }
+
+    fn finish_rope_release(&mut self, id: crate::entity::Id, launch: Option<(Vec2, f32)>) {
         self.rope_lockouts.release(id);
-        self.swings.release(id, (jump_off && !self.grounded).then(|| Vec2::from_angle(self.script_facing)));
+        let angular_launch = self.swings.release(id, launch);
         if self.script_motion == 1 {
             self.script_motion = 0;
         }
         self.script_rope_length = None;
         self.script_rope_rise = 0.;
-        if jump_off && !self.grounded {
-            crate::rope::jump_off(&mut self.velocity, self.script_facing);
+        if launch.is_some() {
+            if let Some(velocity) = angular_launch {
+                self.velocity = velocity;
+            } else {
+                crate::rope::jump_off(&mut self.velocity, self.script_facing);
+            }
             // Suppress competing movement on the release slice.
             self.knockback_time = self.knockback_time.max(FIXED_DT);
         }
@@ -706,7 +717,8 @@ impl Player {
         let jump_off = (input.jump && input.rise <= 0.) || (input.use_pressed && input.rise > 0.);
         if input.use_pressed || jump_off || self.grip_impaired {
             if let Some(grip) = self.rope.take() {
-                self.finish_rope_release(grip.id, jump_off && !self.grip_impaired);
+                let length = world.traversal.rope(grip.id).map_or(grip.length, |r| r.length);
+                self.release_rope_with_controls(grip.id, length, jump_off && !self.grip_impaired, *input);
                 input.jump = false;
                 input.use_pressed = false;
                 return false;
