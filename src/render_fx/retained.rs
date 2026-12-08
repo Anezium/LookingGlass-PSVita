@@ -2891,6 +2891,51 @@ mod tests {
     }
 
     #[test]
+    fn mixed_budget_blunderbuss_and_blood_keep_original_ranges_and_routes_on_overflow() {
+        let c = crate::render::vita_renderer::Config {
+            blunderbuss_packed_stream: true,
+            hit_blood_optimize: true,
+            blunderbuss_full_density: false,
+            fx_alpha_lean: false,
+            ..Default::default()
+        };
+        let mut groups = [fixture_group(), fixture_group()];
+        for (i, group) in groups.iter_mut().enumerate() {
+            let p = &mut group.passes[0];
+            p.effect = true;
+            p.blunderbuss = i == 0;
+            p.blood = i == 1;
+            assert!(add_program::alpha(p.blend_index));
+            p.mesh.vertices[0].position.x = i as f32;
+        }
+        let mut stream = ParticleStream::default();
+        for limit in [None, Some((60_000, 3)), Some((3, 180_000))] {
+            let mesh = &mut groups[1].passes[0].mesh;
+            let (vertices, indices) = limit.unwrap_or((3, 3));
+            let tail = mesh.vertices[2];
+            mesh.vertices.resize(vertices, tail);
+            mesh.indices.resize(indices, 2);
+            let original = groups.each_ref().map(|g| super::super::copy_mesh(g.passes[0].geometry()));
+            stream.clear();
+            stream.pack(&groups, c.blunderbuss_packed_stream, c.hit_blood_optimize);
+            if limit.is_none() {
+                assert_eq!(stream.ranges, [(0, 0, 0), (1, 0, 3)]);
+                assert_eq!(stream.mesh.indices, [0, 1, 2, 3, 4, 5]);
+            } else {
+                assert!(stream.ranges.is_empty() && stream.mesh.vertices.is_empty() && stream.mesh.indices.is_empty());
+            }
+            for (i, group) in groups.iter().enumerate() {
+                let p = &group.passes[0];
+                assert!(vertices_equal(&p.geometry().vertices, &original[i].vertices));
+                assert_eq!(p.geometry().indices, original[i].indices);
+                let additive = add_route(p, &c, [true; 2], || add_program::fog_free(p, &[0.; UNIFORM_FLOATS]));
+                assert_eq!(additive.unwrap_or_else(|| route(p, false, Some(Specialized::UnlitExact))),
+                    if i == 0 { Route::Lite } else { Route::AddFogFree });
+            }
+        }
+    }
+
+    #[test]
     fn actor_ranges_reject_truncated_and_out_of_bounds_indices() {
         let mut m = Mesh::new(crate::mesh::MeshData { upload_identity: None, surface: None,
             vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 3],
