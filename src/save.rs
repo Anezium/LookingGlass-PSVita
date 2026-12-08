@@ -1718,6 +1718,50 @@ mod continuity {
                 }
                 println!("PASS {name} occupied bodies including Alice: {}", live.len());
             }
+            // Run the real Boulder3 trigger and release clock, then roundtrip the
+            // visit and a living Dice summon together as a late-state control.
+            let name = "potears1";
+            let map = Bsp::parse(&assets.read("maps/potears1.bsp").unwrap()).unwrap();
+            for (case, released) in [("pool-boulder-three-wait", false), ("pool-boulder-three-live", true)] {
+                let mut interactions = Interactions::load(&map).unwrap();
+                let mut world = World::from_bsp(&map).unwrap();
+                let mut player = Player::new(Vec3::ZERO);
+                let story = crate::pool::boulder_check::stage(
+                    case, &mut assets, &map, &mut interactions, &mut world, &mut player,
+                ).unwrap();
+                let mut dice = serde_json::to_value(crate::dice::State::default()).unwrap();
+                if released {
+                    dice["demon"] = json!({
+                        "kind": 0, "feet": player.feet + Vec3::X * 100., "yaw": 0.,
+                        "health": 50., "phase": "Idle", "time": 0.25, "life": 0.25,
+                        "idle": 0., "cooldown": 0., "target": null, "hostile": false, "fired": 0,
+                    });
+                }
+                let state: crate::dice::State = serde_json::from_value(dice.clone()).unwrap();
+                state.validate().unwrap();
+                let mut game = game(name);
+                let mut character = serde_json::to_value(&game.character).unwrap();
+                character["projectiles"]["dice"] = dice;
+                game.character = serde_json::from_value(character).unwrap();
+                let level = game.campaign.levels.get_mut(&game.current).unwrap();
+                level.interactions = interactions.snapshot();
+                level.story = story.snapshot();
+                let live = interactions.ice_wall_occupants(player.feet, std::iter::empty(), state.target());
+                let game: Game = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+                let (restored, _, _) = game.level().unwrap().restore_logic(&mut assets, &map).unwrap();
+                let saved = restored.ice_wall_occupants(
+                    player.feet, std::iter::empty(), game.character.saved_summon_target(),
+                );
+                assert_eq!(live, saved, "{case}");
+                let ants = interactions.pool.as_ref().unwrap().targets();
+                assert_eq!(ants.len(), if released { 2 } else { 0 });
+                assert_eq!(live.len(), 1 + ants.len() + usize::from(released));
+                for ant in ants {
+                    assert!(live.contains(&crate::collision::BodyObstacle::from_target(ant)));
+                }
+                assert_eq!(live.iter().any(|body| body.id == crate::dice::SUMMON), released);
+                println!("PASS {case} occupied bodies including Alice: {}", live.len());
+            }
             macroquad::miniquad::window::quit();
         });
     }
