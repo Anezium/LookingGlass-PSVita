@@ -29,14 +29,14 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
     let legs = [
         Leg {
             entity: 482, grab_z: -350., goal: vec3(-2410., -360., -5.),
-            rise: 1., climb_ticks: 920, pump_ticks: 4240,
+            rise: 1., climb_ticks: 917, pump_ticks: 4242,
             pump_turns: &[164, 328, 493, 658, 824, 990, 1157, 1325, 1493, 1662, 1832, 2002,
                          2172, 2343, 2514, 2686, 2858, 3030, 3202, 3375, 3548, 3721, 3894, 4067],
             pump_yaw_offset: 0.,
         },
         Leg {
             entity: 614, grab_z: 670., goal: vec3(-1300., -330., 672.),
-            rise: 1., climb_ticks: 484, pump_ticks: 3277,
+            rise: 1., climb_ticks: 478, pump_ticks: 3283,
             pump_turns: &[0, 160, 320, 480, 641, 802, 964, 1126, 1289, 1452, 1616, 1781,
                          1946, 2111, 2277, 2443, 2609, 2776, 2943, 3110],
             pump_yaw_offset: 0.,
@@ -49,7 +49,7 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
         },
         Leg {
             entity: 353, grab_z: -680., goal: vec3(1944., -1736., -704.),
-            rise: 1., climb_ticks: 43, pump_ticks: 915,
+            rise: 1., climb_ticks: 43, pump_ticks: 916,
             pump_turns: &[307, 616],
             pump_yaw_offset: 0.,
         },
@@ -61,7 +61,7 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
         },
         Leg {
             entity: 123, grab_z: -480., goal: vec3(2795., -3175., -144.),
-            rise: 1., climb_ticks: 964, pump_ticks: 2646,
+            rise: 1., climb_ticks: 976, pump_ticks: 2647,
             pump_turns: &[218, 437, 656, 876, 1097, 1287, 1496, 1676, 1879, 2058, 2261, 2440],
             pump_yaw_offset: -0.32,
         },

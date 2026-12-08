@@ -806,6 +806,34 @@ mod tests {
     }
 
     #[test]
+    fn fd301402_rope_save_just_before_the_clamp_releases_and_resumes() -> anyhow::Result<()> {
+        use crate::movement::{Controls, Player};
+        let id = crate::entity::Id(1);
+        let mut world = World::fixture(&[]);
+        world.traversal.ropes.push(Rope {
+            id, model: 1, enabled: true, origin: Vec3::ZERO, anchor: Vec3::Z * 900., length: 900.,
+        });
+        // The last 120-Hz held tick before first saturation in the base.
+        let mut resumed: Player = serde_json::from_str(include_str!("testdata/s15-fd301402-near-rope.json"))?;
+        resumed.validate_save()?;
+        resumed.validate_world(&world)?;
+        let swing = &resumed.swings.ropes[&id];
+        assert_eq!((swing.angle.x, swing.rate.x, swing.span), (-1.4753013, -0.21029848, 500.));
+
+        let mut released = resumed.clone();
+        released.tick(&world, Controls { jump: true, wish: Vec2::Y, ..Default::default() });
+        assert!(released.rope_locked(id) && released.rope.is_none());
+        assert!(released.velocity.abs_diff_eq(vec3(-164.52, 100., 300. - 800. / 120.), 0.02),
+            "{:?}", released.velocity);
+        for _ in 0..120 {
+            resumed.tick(&world, Controls::default());
+            resumed.validate_world(&world)?;
+        }
+        assert!(resumed.swings.held(id) && resumed.swings.ropes[&id].angle.x > -1.5);
+        Ok(())
+    }
+
+    #[test]
     fn stock_ordinary_rope_inventory_mounts_and_restores_each_grip() -> anyhow::Result<()> {
         use crate::movement::{Controls, Player};
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
