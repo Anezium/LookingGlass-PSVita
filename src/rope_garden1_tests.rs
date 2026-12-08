@@ -10,6 +10,7 @@ struct Leg {
     rise: f32,
     climb_ticks: usize,
     pump_ticks: usize,
+    pump_turns: &'static [usize],
     pump_yaw_offset: f32,
 }
 
@@ -26,14 +27,56 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
     // Ordered as in the Garden1 route. *33 receives Alice in an active launch
     // pad; the other targets are first foot contact on playable surfaces.
     let legs = [
-        Leg { entity: 482, grab_z: -350., goal: vec3(-2410., -360., -5.), rise: 1., climb_ticks: 920, pump_ticks: 1788, pump_yaw_offset: 0. },
-        Leg { entity: 614, grab_z: 670., goal: vec3(-1300., -330., 672.), rise: 1., climb_ticks: 584, pump_ticks: 1356, pump_yaw_offset: 0. },
-        Leg { entity: 334, grab_z: 350., goal: vec3(312., -640., 88.), rise: -1., climb_ticks: 664, pump_ticks: 486, pump_yaw_offset: 0. },
-        Leg { entity: 353, grab_z: -680., goal: vec3(1944., -1736., -704.), rise: 1., climb_ticks: 43, pump_ticks: 756, pump_yaw_offset: 0. },
-        Leg { entity: 354, grab_z: -550., goal: vec3(2056., -2392., -704.), rise: -1., climb_ticks: 31, pump_ticks: 666, pump_yaw_offset: 0. },
-        Leg { entity: 123, grab_z: -480., goal: vec3(2795., -3175., -144.), rise: 1., climb_ticks: 764, pump_ticks: 918, pump_yaw_offset: -0.32 },
-        Leg { entity: 351, grab_z: 320., goal: vec3(424., 488., 336.), rise: 1., climb_ticks: 313, pump_ticks: 828, pump_yaw_offset: 0. },
-        Leg { entity: 352, grab_z: 300., goal: vec3(-96., 976., 800.), rise: 1., climb_ticks: 1555, pump_ticks: 300, pump_yaw_offset: 0. },
+        Leg {
+            entity: 482, grab_z: -350., goal: vec3(-2410., -360., -5.),
+            rise: 1., climb_ticks: 920, pump_ticks: 4239,
+            pump_turns: &[164, 328, 493, 658, 824, 990, 1157, 1325, 1493, 1662, 1832, 2002,
+                         2172, 2343, 2514, 2686, 2858, 3030, 3202, 3375, 3548, 3721, 3894, 4067],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 614, grab_z: 670., goal: vec3(-1300., -330., 672.),
+            rise: 1., climb_ticks: 484, pump_ticks: 3276,
+            pump_turns: &[0, 160, 320, 480, 641, 802, 964, 1126, 1289, 1452, 1616, 1781,
+                         1946, 2111, 2277, 2443, 2609, 2776, 2943, 3110],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 334, grab_z: 350., goal: vec3(312., -640., 88.),
+            rise: -1., climb_ticks: 664, pump_ticks: 526,
+            pump_turns: &[0, 268],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 353, grab_z: -680., goal: vec3(1944., -1736., -704.),
+            rise: 1., climb_ticks: 43, pump_ticks: 915,
+            pump_turns: &[307, 616],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 354, grab_z: -550., goal: vec3(2056., -2392., -704.),
+            rise: -1., climb_ticks: 31, pump_ticks: 805,
+            pump_turns: &[270, 541],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 123, grab_z: -480., goal: vec3(2795., -3175., -144.),
+            rise: 1., climb_ticks: 964, pump_ticks: 2640,
+            pump_turns: &[218, 437, 656, 876, 1097, 1287, 1496, 1676, 1879, 2058, 2261, 2440],
+            pump_yaw_offset: -0.32,
+        },
+        Leg {
+            entity: 351, grab_z: 320., goal: vec3(424., 488., 336.),
+            rise: 1., climb_ticks: 313, pump_ticks: 949,
+            pump_turns: &[0, 237, 475, 714],
+            pump_yaw_offset: 0.,
+        },
+        Leg {
+            entity: 352, grab_z: 300., goal: vec3(-96., 976., 800.),
+            rise: 1., climb_ticks: 1555, pump_ticks: 409,
+            pump_turns: &[0, 207],
+            pump_yaw_offset: 0.,
+        },
     ];
     for leg in legs {
         let id = crate::entity::Id(leg.entity);
@@ -49,15 +92,25 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
             player.tick(world, Controls { rise: leg.rise, ..Default::default() });
         }
         let pump = Vec2::from_angle(bearing.to_angle() + leg.pump_yaw_offset);
-        for _ in 0..leg.pump_ticks {
-            let rate = player.swings.ropes[&id].rate.dot(pump);
-            let wish = if rate < 0. { -pump } else { pump };
+        // Use the recorded reversal times, rather than asking the controller
+        // for its current rate to decide which input to feed it next.
+        let mut turns = leg.pump_turns.iter().copied().peekable();
+        let mut wish = pump;
+        for tick in 0..leg.pump_ticks {
+            if turns.peek() == Some(&tick) {
+                turns.next();
+                wish = -wish;
+            }
             player.tick(world, Controls { wish, ..Default::default() });
         }
+        let swing = &player.swings.ropes[&id];
+        assert!(swing.rate.dot(pump).abs() <= 0.0025 && swing.angle.dot(pump) > 0.075,
+            "vine {id:?}: release missed the turn: {swing:?}");
         assert_eq!(player.rope.as_ref().map(|g| g.id), Some(id));
         player.validate_world(world)?;
         let release = player.feet;
-        player.tick(world, Controls { wish: pump, jump: true, ..Default::default() });
+        let aim = (leg.goal - release).truncate().normalize();
+        player.tick(world, Controls { wish: aim, jump: true, ..Default::default() });
         assert!(player.rope.is_none() && player.rope_locked(id));
         assert!(player.velocity.z > 285., "lost rope takeoff on {:?}", id);
         let launch_pad = leg.entity == 123;
@@ -78,7 +131,7 @@ fn garden1_rope_transfers_to_the_next_surfaces() -> anyhow::Result<()> {
             if player.feet.z < floor_z - 60. || player.rope.is_some() {
                 break;
             }
-            player.tick(world, Controls { wish: pump, ..Default::default() });
+            player.tick(world, Controls { wish: aim, ..Default::default() });
         }
         assert!(landed && world.body_clear(player.feet), "vine {id:?}: {release:?} -> {:?}, wanted {:?}", player.feet, leg.goal);
         println!("Garden1 vine *{} {id:?}: launch {release:?}, contact {:?}", rope.model, player.feet);
