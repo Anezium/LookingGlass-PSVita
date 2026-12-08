@@ -636,6 +636,23 @@ impl State {
             .map(Wall::target)
             .collect()
     }
+
+    pub(super) fn remove_saved_overlaps(&mut self, bodies: &[crate::collision::BodyObstacle]) {
+        use crate::collision::BodyObstacle;
+        // A melting wall is only a visual. Leave it and all nonintersecting walls untouched.
+        self.walls.retain(|wall| {
+            if wall.melt_at.is_some() {
+                return true;
+            }
+            let bounds = BodyObstacle::from_target(wall.target());
+            if let Some(body) = bodies.iter().find(|body| bounds.penetrates(**body)) {
+                eprintln!("[lg/save] removed overlapping Ice Wand wall {} (occupant {})", bounds.id, body.id);
+                false
+            } else {
+                true
+            }
+        });
+    }
     #[cfg(test)]
     pub fn advance(&mut self, dt: f32, frozen: bool, data: &Data) -> Vec<(&'static str, Vec3)> {
         self.advance_clocks(dt, if frozen { 0. } else { dt }, data)

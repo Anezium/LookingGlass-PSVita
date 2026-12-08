@@ -1303,6 +1303,8 @@ impl Config {
     fn validate(&self) -> Result<()> {
         ensure!(!self.solid_actor_bodies || self.actor_query_masks,
             "solid_actor_bodies requires actor_query_masks for scripted monster fences");
+        ensure!(!self.solid_actor_bodies || self.retail_npc_nav,
+            "solid_actor_bodies requires retail_npc_nav for blocked actor moves");
         ensure!(self.spike_log_last_frame == 0 || self.spike_log_last_frame >= self.spike_log_first_frame, "invalid spike frame window");
         ensure!(!self.phase_census_window || (!self.phase_census && !self.replay_play.is_empty()
             && self.spike_log_first_frame > 0 && self.spike_log_last_frame >= self.spike_log_first_frame),
@@ -5666,8 +5668,10 @@ mod tests {
         for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav", "actor_query_masks", "solid_actor_bodies"] {
             assert!(off.get(key).is_none());
             let mut on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
-            // The master is still a strict boolean, but needs the actor masks to take effect.
-            if key == "solid_actor_bodies" { on.actor_query_masks = true; }
+            if key == "solid_actor_bodies" {
+                on.actor_query_masks = true;
+                on.retail_npc_nav = true;
+            }
             on.validate().unwrap();
             assert_eq!(serde_json::to_value(&on).unwrap()[key], true);
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());
@@ -5690,11 +5694,26 @@ mod tests {
         assert!(serde_json::from_str::<Config>(r#"{"solid_actor_tops":1}"#).is_err());
     }
     #[test]
-    fn s8_fix_solid_actor_config_requires_ec03() {
-        let mut c = Config { solid_actor_bodies: true, ..Config::default() };
-        assert!(c.validate().unwrap_err().to_string().contains("actor_query_masks"));
-        c.actor_query_masks = true;
-        c.validate().unwrap();
+    fn s8_fix_solid_actor_config_requires_ec03_and_retail_navigation() {
+        let overlay = |masks, nav| format!(
+            r#"{{"solid_actor_bodies":true,"actor_query_masks":{masks},"retail_npc_nav":{nav}}}"#,
+        );
+        for (masks, nav, key) in [(false, true, "actor_query_masks"), (true, false, "retail_npc_nav")] {
+            let error = parse_runtime_config(overlay(masks, nav).as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+        parse_runtime_config(overlay(true, true).as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn s8_fix_vita_overlay_pins_a_club_in_idle() {
+        let profile = std::env::var_os("LOOKING_GLASS_S8_TEST_OVERLAY").map_or_else(
+            || include_bytes!("../../configs/PL-v12-w4-bodies.json").to_vec(),
+            |profile| std::fs::read(profile).expect("read the S8 candidate overlay"),
+        );
+        let (config, rejected) = parse_runtime_config(&profile).unwrap();
+        assert!(rejected.is_none());
+        crate::combat::walk_tests::assert_club_uses_idle_with_vita_overlay(&config);
     }
 
     #[test]

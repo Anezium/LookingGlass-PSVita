@@ -4988,6 +4988,53 @@ pub struct Snapshot {
     greetings: u64,
 }
 impl Snapshot {
+    /// Bounds of the saved live cast, not just actors that can take a shot. The
+    /// protected pupils, for example, have authored contact bounds but no combat target.
+    pub(crate) fn ice_wall_occupants<'a>(
+        &'a self, assets: &'a mut Assets, map: &'a str, entry: Option<&'a str>,
+    ) -> impl Iterator<Item = crate::collision::BodyObstacle> + 'a {
+        let mut bounds = BTreeMap::new();
+        let owners: Vec<_> = crate::levels::serving(map, entry).collect();
+        self.actors.iter().enumerate().filter_map(move |(id, actor)| {
+            use crate::collision::BodyObstacle;
+            let name = actor.spawn.name.as_str();
+            let model = actor.spawn.model.as_str();
+            let owned = owners.iter().any(|r| (r.owns_npc)(name, model)) || match map {
+                "gvillage" => matches!(name, "rabbit_actor1" | "cat_hole1" | "knife_cat" | "cat_shrink1" | "essence_cat" | "bridge_cat"),
+                "potears1" => model == "c_ladybug" || crate::pool::cinema::owns(name),
+                "potears3" => matches!(name, "billthelizard" | "mockturtle" | "walkyrocks"),
+                "pandemonium" => model.starts_with("cardguard_")
+                    || matches!(name, "airship_gnome" | "elder_gnome1" | "leave_gnome" | "minecart_torchgnome1" | "minecart_torchgnome2" | "minecart_torchgnome3"),
+                "skool1" => entry != Some("skool1_start2") && crate::school::cinema::owns(name),
+                "skool2" => model == "cardguard_diamond" || name == "dice_cat",
+                _ => false,
+            };
+            let hidden = actor.spawn.hidden
+                || (map == "pandemonium" && matches!(name, "rope_cat" | "cards_cat"));
+            if owned || (hidden && !actor.story_visible)
+                || actor.guide.as_ref().is_some_and(|g| !g.visible())
+                || actor.ant.as_ref().is_some_and(|a| !a.enabled || a.health <= 0.)
+                || actor.chess.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+                || actor.clock.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+                || actor.imp.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+                || actor.guard.as_ref().is_some_and(|a| a.health <= 0.)
+                || actor.resident.as_ref().is_some_and(|a| !a.active || a.health() <= 0.)
+            {
+                return None;
+            }
+            if let Some(target) = actor_target(id, actor) {
+                return Some(BodyObstacle::from_target(target));
+            }
+            let (min, max) = (*bounds.entry(model).or_insert_with(|| {
+                let tiki = assets.read(&format!("models/{model}.tik")).ok()?;
+                metadata(&String::from_utf8_lossy(&tiki)).ok()?.bounds
+            }))?;
+            let feet = actor.position();
+            let scale = actor.spawn.scale;
+            Some(BodyObstacle { id, min: feet + min * scale, max: feet + max * scale })
+        })
+    }
+
     /// The cast-identity half of `Npcs::restore` without loading any model: every saved actor
     /// must still be an authored placement of this visit (the identity old saves rely on), keep
     /// valid timers, and every current placement must be saved unless it is a difficulty

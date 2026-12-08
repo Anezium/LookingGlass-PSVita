@@ -1296,11 +1296,39 @@ fn resume(
         world,
         migrate,
     )?;
+    repair_ice_on_restore(assets, game, level, &interactions)?;
     Ok(Logic {
         interactions,
         story,
         hints,
     })
+}
+
+/// Old Ice Wand placement used an eye-relative Alice box. A wall from that
+/// writer can overlap her actual movement hull (or overlap another live actor).
+/// Repair the restored snapshot before either a fresh or reused Alice publishes it.
+fn repair_ice_on_restore(
+    assets: &mut Assets,
+    game: &mut Game,
+    level: &Level,
+    interactions: &Interactions,
+) -> Result<()> {
+    use crate::collision::BodyObstacle;
+    if game.character.saved_ice_targets()?.is_empty() {
+        return Ok(());
+    }
+    let owned_actors = interactions.duchess.iter().filter_map(|d| d.target())
+        .chain(interactions.encounters.iter().flat_map(|owner| owner.targets()))
+        .chain(interactions.school2.iter().flat_map(|owner| owner.targets()))
+        .chain(interactions.levels.iter().filter(|level| level.ctl.id() != "wforest-return")
+            .flat_map(|level| level.ctl.targets()));
+    // The Wforest return wall and Pool boulders are damageable props, not actors.
+    let bodies = std::iter::once(BodyObstacle::alice(game.player.feet))
+        .chain(owned_actors.map(BodyObstacle::from_target))
+        .chain(level.npcs.ice_wall_occupants(assets, &level.map, level.entry.as_deref()))
+        .collect();
+    game.character.remove_saved_ice_overlaps(bodies);
+    Ok(())
 }
 /// Put Alice back in a restored visit: sync the world, validate her, move her to the entrance
 /// where a migration or an upgrade says so, and refuse a position that cannot stand.
@@ -1371,6 +1399,7 @@ pub fn rebuild_headless(assets: &mut Assets, mut game: Game) -> Result<Headless>
     let mut world = World::from_bsp(&map)?;
     map.difficulty = game.stats.difficulty;
     let logic = resume(assets, &mut game, &level, &map, &mut world, migrate, false)?;
+    world.set_weapon_obstacles(game.character.saved_ice_targets()?);
     Ok(Headless {
         game,
         level,
@@ -1530,6 +1559,74 @@ mod continuity {
 
     fn game(map: &str) -> Game {
         format12::game(vec![format12::level(map, None, Value::Null)])
+    }
+
+    #[test]
+    fn s8_fix_restore_legacy_ice_overlaps_without_touching_clear_walls() -> Result<()> {
+        let dir = format12::Scratch::new("s8-f5ebc3c4-ice-overlap");
+        let mut archive = zip::ZipWriter::new(File::create(dir.0.join("fixture.pk3"))?);
+        archive.start_file("models/c_insanechild_fixture.tik", zip::write::FileOptions::default())?;
+        archive.write_all(br#"init { server { setsize "-12 -12 0" "12 12 48" } }"#)?;
+        archive.finish()?;
+        let mut assets = Assets::open(&dir.0)?;
+        // The native Store envelope was written at f5ebc3c4 after placing both
+        // walls with that revision's Ice Wand, not manufactured by this reader.
+        let loaded = dir.store().decode(include_bytes!("save/fixtures/s8-f5ebc3c4-ice-overlap.json"))?;
+        let old = loaded.game;
+        let feet = old.player.feet;
+        let walls = old.character.saved_ice_targets()?;
+        assert_eq!(walls.len(), 2);
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        let stride = feet + Vec3::X * 2.;
+        world.set_weapon_obstacles(walls.clone());
+        assert!(world.body_trace(feet, stride).all_solid, "the baseline slot traps Alice");
+
+        let char_before = serde_json::to_value(&old.character)?;
+        let snapshot = |game: &Game| serde_json::to_value(&game.character).unwrap();
+        let interactions = Interactions::empty();
+        let level = old.level()?.clone();
+        let mut restored = old.clone();
+        repair_ice_on_restore(&mut assets, &mut restored, &level, &interactions)?;
+        world.set_weapon_obstacles(restored.character.saved_ice_targets()?);
+        assert_eq!(restored.player.feet, feet);
+        assert_eq!(restored.stats.will(), old.stats.will());
+        assert!(!world.body_trace(feet, stride).start_solid);
+        let mut expected = char_before.clone();
+        expected["projectiles"]["ice"]["walls"].as_array_mut().unwrap().remove(0);
+        assert_eq!(snapshot(&restored), expected);
+
+        // The same old walls are both valid with Alice standing on the first one.
+        let mut standing = old.clone();
+        standing.player.feet.z = walls[0].center.z + walls[0].half.z;
+        repair_ice_on_restore(&mut assets, &mut standing, &level, &interactions)?;
+        assert_eq!(snapshot(&standing), char_before, "surface contact is not penetration");
+
+        // A protected pupil has no combat target. Its saved position and authored
+        // contact bounds still remove an intersecting wall, keeping the other one.
+        let mut pupil_visit = level.clone();
+        pupil_visit.npcs = serde_json::from_value(json!({
+            "actors": [{
+                "model": 0, "spawn": {
+                    "name": "pupil", "model": "c_insanechild_fixture", "origin": [-64., 0., 0.1],
+                    "hidden": false, "yaw": 0., "scale": 1.
+                },
+                "story_visible": false, "speaking": false, "yaw": 0., "time": 0.,
+                "greeting": 0., "cooldown": 0.
+            }],
+            "greetings": 0
+        }))?;
+        repair_ice_on_restore(&mut assets, &mut standing, &pupil_visit, &interactions)?;
+        let mut expected = char_before.clone();
+        expected["projectiles"]["ice"]["walls"].as_array_mut().unwrap().remove(1);
+        assert_eq!(snapshot(&standing), expected);
+
+        let mut melting = old;
+        let mut expected = char_before;
+        expected["projectiles"]["ice"]["walls"][0]["melt_at"] = json!(0.);
+        melting.character = serde_json::from_value(expected.clone())?;
+        repair_ice_on_restore(&mut assets, &mut melting, &level, &interactions)?;
+        assert_eq!(snapshot(&melting), expected, "melt visuals are not colliders");
+        Ok(())
     }
 
     #[test]

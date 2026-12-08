@@ -439,6 +439,34 @@ fn s8_overlap_world(boxes: &[(Vec3, Vec3)], ground: NpcGround) -> World {
     world
 }
 
+#[cfg(feature = "vita_renderer")]
+pub(crate) fn assert_club_uses_idle_with_vita_overlay(config: &crate::render::vita_renderer::Config) {
+    let mut world = World::fixture(&[(vec3(-300., -300., -40.), vec3(300., 300., 0.))]);
+    world.set_body_rule(crate::collision::BodyRule::from_config(config));
+    world.set_actor_query_masks(config.actor_query_masks);
+    world.set_npc_ground(NpcGround::from_retail_nav(config.retail_npc_nav));
+    let start = vec3(-32., 0., 0.1);
+    let alice_feet = vec3(200., 0., 0.1);
+    let alice_eye = alice_feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
+    let mut club = Guard::new(start, 0., 1.);
+    club.placed = true;
+    club.state = State::Chase;
+    assert_eq!(club.clip(), "walk");
+
+    assert!(world.solid_actor_bodies());
+    world.set_actor_fences(vec![s8_fence(vec3(-16., -20., 0.), vec3(8., 20., 160.))]);
+    assert_eq!(step(&world, start, Vec3::X, vec3(32., 32., 40.), 0).outcome, MoveOutcome::Stuck);
+    for _ in 0..8 {
+        world.with_cast_queries(|| club.advance_aimed(1. / 120., &world, alice_eye, alice_feet, timing()));
+        assert_eq!((club.feet, club.state, club.clip()), (start, State::Chase, "idle"));
+    }
+
+    world.set_actor_fences(vec![]);
+    club.advance_aimed(1. / 120., &world, alice_eye, alice_feet, timing());
+    assert!(club.feet.x > start.x);
+    assert_eq!(club.clip(), "walk");
+}
+
 fn s8_fence(min: Vec3, max: Vec3) -> crate::collision::Collider {
     crate::collision::Collider::box_bounds(min, max)
 }

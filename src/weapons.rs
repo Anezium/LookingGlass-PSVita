@@ -3307,6 +3307,16 @@ pub struct ProjectileSave {
     impacts: u64,
 }
 impl ProjectileSave {
+    pub(crate) fn saved_ice_targets(&self) -> Result<Vec<combat::Target>> {
+        self.ice.validate()?;
+        Ok(self.ice.targets())
+    }
+
+    pub(crate) fn remove_saved_ice_overlaps(&mut self, mut bodies: Vec<crate::collision::BodyObstacle>) {
+        bodies.extend(self.dice.target().map(crate::collision::BodyObstacle::from_target));
+        self.ice.remove_saved_overlaps(&bodies);
+    }
+
     /// The bounds `Visuals::restore` enforces before it accepts a saved block.
     pub fn validate(&self) -> Result<()> {
         self.heavy.validate()?;

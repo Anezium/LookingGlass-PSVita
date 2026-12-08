@@ -1271,7 +1271,7 @@ fn retail_bottom(
 }
 
 #[cfg(test)]
-mod walk_tests;
+pub(crate) mod walk_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

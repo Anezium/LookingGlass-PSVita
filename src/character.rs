@@ -2175,6 +2175,14 @@ pub fn power_form(stats: &crate::inventory::Stats) -> Option<crate::power_pose::
     }
 }
 impl Snapshot {
+    pub(crate) fn saved_ice_targets(&self) -> Result<Vec<crate::combat::Target>> {
+        self.projectiles.saved_ice_targets()
+    }
+
+    pub(crate) fn remove_saved_ice_overlaps(&mut self, bodies: Vec<crate::collision::BodyObstacle>) {
+        self.projectiles.remove_saved_ice_overlaps(bodies);
+    }
+
     /// The shape checks `Character::restore` applies before it accepts a saved block; they
     /// depend only on the rig's bone count.
     pub fn validate(&self, bones: usize) -> Result<()> {

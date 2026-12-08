@@ -75,6 +75,10 @@ pub(crate) enum NpcGround {
     Retail,
 }
 impl NpcGround {
+    pub(crate) fn from_retail_nav(on: bool) -> Self {
+        if on { Self::Retail } else { Self::Legacy }
+    }
+
     /// The rule a map world starts with. The Vita reads `retail_npc_nav` from its runtime
     /// config, default off until the Wave 3 console gate passes. Host builds use the retail
     /// rule unless `LOOKING_GLASS_RETAIL_NPC_NAV=0`: the whole host suite, route and replay
@@ -85,7 +89,7 @@ impl NpcGround {
         let on = crate::render::vita_renderer::config().retail_npc_nav;
         #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
         let on = std::env::var_os("LOOKING_GLASS_RETAIL_NPC_NAV").is_none_or(|v| v != "0");
-        if on { Self::Retail } else { Self::Legacy }
+        Self::from_retail_nav(on)
     }
 }
 #[cfg(test)]
@@ -1087,6 +1091,11 @@ impl BodyObstacle {
     }
     fn bounds(self) -> Bounds { Bounds { min: self.min, max: self.max } }
 
+    /// Strict volume intersection. Resting on top is contact, not overlap.
+    pub(crate) fn penetrates(self, other: Self) -> bool {
+        self.min.cmplt(other.max).all() && self.max.cmpgt(other.min).all()
+    }
+
     /// The six planes of box_hulls, in the same order. Initial overlap is not a
     /// hit: either mover can walk out of overlaps from spawns, restores or leaps.
     fn clip(self, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace) -> bool {
@@ -1156,11 +1165,15 @@ impl Default for BodyRule {
     fn default() -> Self { Self { solid: false, tops: true } }
 }
 impl BodyRule {
+    #[cfg(all(feature = "vita_renderer", any(target_os = "vita", test)))]
+    pub(crate) fn from_config(config: &crate::render::vita_renderer::Config) -> Self {
+        Self { solid: config.solid_actor_bodies, tops: config.solid_actor_tops }
+    }
+
     pub(crate) fn configured() -> Self {
         #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
         {
-            let config = crate::render::vita_renderer::config();
-            Self { solid: config.solid_actor_bodies, tops: config.solid_actor_tops }
+            Self::from_config(crate::render::vita_renderer::config())
         }
         #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
         {
@@ -2867,13 +2880,11 @@ impl World {
 
         // Movement slabs allow initial overlap. Placement needs a strict
         // stationary intersection, independent of mover scope and jump support.
-        let min = center - half;
-        let max = center + half;
-        let overlaps = |body: BodyObstacle| min.cmplt(body.max).all() && max.cmpgt(body.min).all();
+        let wall = BodyObstacle { id: 0, min: center - half, max: center + half };
         let alice_feet = alice_eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
-        !overlaps(BodyObstacle::alice(alice_feet))
+        !wall.penetrates(BodyObstacle::alice(alice_feet))
             && !self.actor_bodies.borrow().list.iter().copied()
-                .any(|body| body.id != crate::dice::ALICE && overlaps(body))
+                .any(|body| body.id != crate::dice::ALICE && wall.penetrates(body))
     }
 
     /// Visible scenery can block the view without changing player or weapon collision.
