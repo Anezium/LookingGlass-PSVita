@@ -64,7 +64,9 @@ pub struct Assets {
     reopen: bool,
     entries: PackIndex,
     pub base: PathBuf,
-    content_fingerprint: Option<String>,
+    content_fingerprint: String,
+    /// Read-only compatibility with saves made before optional PK3 isolation.
+    legacy_save_fingerprint: Option<String>,
     /// The language pack index and its legacy code page, when it is not Windows-1252.
     legacy_pack: Option<(usize, LegacyTextEncoding)>,
     art_read_cache: Option<ArtReadCache>,
@@ -227,30 +229,35 @@ fn split_base_packs(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
         p.file_name().unwrap_or_default().to_ascii_lowercase(),
         p.file_name().unwrap_or_default().to_owned(),
     ));
-    let mut retail: [Option<(usize, bool)>; RETAIL_PACKS.len()] = [None; RETAIL_PACKS.len()];
-    for (i, path) in paths.iter().enumerate() {
-        let name = path.file_name().unwrap_or_default().to_ascii_lowercase();
-        let canonical = RETAIL_PACKS.iter().position(|name_on_disk| name == *name_on_disk);
-        let short = match name.to_str() {
-            Some("pak1.pk3") => Some(1),
-            Some("pak4.pk3") => Some(4),
-            Some("pak5.pk3") => Some(5),
-            _ => None,
-        };
-        if let Some(slot) = canonical.or(short) {
-            // A short name is a fallback for a missing retail archive, not a
-            // seventh override pack when the canonical file is present.
-            if retail[slot].is_none_or(|(_, is_canonical)| !is_canonical && canonical.is_some()) {
-                retail[slot] = Some((i, canonical.is_some()));
+    let mut ignored = vec![false; paths.len()];
+    let mut candidate = |spelling: &str| {
+        let matches = paths.iter().enumerate()
+            .filter(|(_, path)| path.file_name().unwrap_or_default().eq_ignore_ascii_case(spelling))
+            .collect::<Vec<_>>();
+        let chosen = matches.iter()
+            .find(|(_, path)| path.file_name().unwrap_or_default() == spelling)
+            .or_else(|| if matches.len() == 1 { matches.first() } else { None })
+            .map(|&(i, _)| i);
+        for (i, path) in matches {
+            if Some(i) != chosen {
+                ignored[i] = true;
+                eprintln!("[lg/pk3] skipped file={} reason=retail-name-case-conflict expected={spelling}", path.display());
             }
         }
+        chosen
+    };
+    let mut retail = RETAIL_PACKS.map(&mut candidate);
+    for (slot, alias) in [(1, "pak1.pk3"), (4, "pak4.pk3"), (5, "pak5.pk3")] {
+        // A short name is a fallback for the slot. If the canonical archive is
+        // present, a distinct short name can only add entries as an optional pack.
+        retail[slot] = retail[slot].or(candidate(alias));
     }
     let mut required = Vec::new();
     let mut extra = Vec::new();
     for (i, path) in paths.into_iter().enumerate() {
-        if retail.iter().flatten().any(|&(chosen, _)| chosen == i) {
+        if retail.contains(&Some(i)) {
             required.push(path);
-        } else {
+        } else if !ignored[i] {
             extra.push(path);
         }
     }
@@ -258,6 +265,15 @@ fn split_base_packs(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
+
+fn optional_definition(name: &str) -> bool {
+    // Not all definitions have a dedicated suffix (e.g. global/sound0.txt).
+    // Separators and case have already been normalized at this point.
+    name.split('/').any(|part| matches!(part, "scripts" | "materials" | "global"))
+        || name.rsplit_once('.').is_some_and(|(_, ext)| matches!(
+            ext, "shader" | "scr" | "script" | "cfg" | "def" | "tik" | "tiki" | "urc" | "mat" | "material" | "mtr"
+        ))
+}
 
 fn corpus_fingerprint(entries: &PackIndex) -> String {
     // Central-directory CRC/size metadata avoids decoding every asset at startup.
@@ -278,7 +294,11 @@ fn corpus_fingerprint(entries: &PackIndex) -> String {
 impl Assets {
     /// Save identity of the override-resolved base corpus, before any language overlay.
     pub fn fingerprint(&mut self) -> Result<String> {
-        Ok(self.content_fingerprint.get_or_insert_with(|| corpus_fingerprint(&self.entries)).clone())
+        Ok(self.content_fingerprint.clone())
+    }
+
+    pub(crate) fn legacy_save_fingerprint(&self) -> Option<&str> {
+        self.legacy_save_fingerprint.as_deref()
     }
 
     pub fn available_languages(base: &Path) -> Vec<PackLanguage> {
@@ -323,7 +343,7 @@ impl Assets {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
         let mount_start=std::time::Instant::now();
         eprintln!("[lg/startup] pk3_mount begin data={}",base.display());
-        let paths = fs::read_dir(base)
+        let mut paths = fs::read_dir(base)
             .with_context(|| {
                 format!(
                     "Cannot read game data at {}. Pass --data <base folder>.",
@@ -337,7 +357,16 @@ impl Assets {
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
-        let (mut required, extra) = split_base_packs(paths);
+        // The pre-S7 mount sorted all top-level PK3s together, with the last
+        // member for each name winning. Capture that precedence for save reads
+        // only, without giving optional members any override rights today.
+        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        let (mut required, extra) = split_base_packs(paths.clone());
+        let legacy_order = (!extra.is_empty()).then(|| {
+            paths.into_iter().enumerate().map(|(i, path)| (path, i)).collect::<BTreeMap<_, _>>()
+        });
+        let mut legacy_entries = PackIndex::new();
+        let mut mounted_optional = false;
         let base_count = required.len();
         let legacy_pack = language.as_ref()
             .map(PackLanguage::legacy_encoding)
@@ -374,6 +403,7 @@ impl Assets {
                 }
                 Err(error) => return Err(error),
             };
+            let legacy_rank = legacy_order.as_ref().and_then(|order| order.get(&path)).copied();
             eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
             let p = packs.len();
             let total=pack.len();
@@ -383,8 +413,17 @@ impl Assets {
                 if !entry.name.ends_with(['/', '\\']) {
                     let name = normalize(&entry.name);
                     let location = (p, i, entry.size, entry.crc);
+                    if let Some(rank) = legacy_rank {
+                        if legacy_entries.get(&name).is_none_or(|existing| existing.0 <= rank) {
+                            legacy_entries.insert(name.clone(), (rank, i, entry.size, entry.crc));
+                        }
+                    }
                     if optional {
-                        entries.entry(name).or_insert(location);
+                        if optional_definition(&name) {
+                            eprintln!("[lg/pk3] optional ignored file={} entry={name:?} reason=definition", path.display());
+                        } else {
+                            entries.entry(name).or_insert(location);
+                        }
                     } else {
                         entries.insert(name, location);
                     }
@@ -395,6 +434,7 @@ impl Assets {
             }
             eprintln!("[lg/startup] pk3_index done entries={total} elapsed_ms={:.3}", index_start.elapsed().as_secs_f64()*1000.);
             if optional {
+                mounted_optional = true;
                 eprintln!("[lg/pk3] optional mounted file={} added={}", path.display(), entries.len() - before);
             }
             packs.push(pack);
@@ -403,6 +443,9 @@ impl Assets {
         if packs.is_empty() {
             bail!("No usable PK3 archives found in {}", base.display());
         }
+        let content_fingerprint = content_fingerprint.unwrap_or_else(|| corpus_fingerprint(&entries));
+        let legacy_save_fingerprint = mounted_optional.then(|| corpus_fingerprint(&legacy_entries))
+            .filter(|legacy| legacy != &content_fingerprint);
         eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
         Ok(Self {
             packs,
@@ -411,6 +454,7 @@ impl Assets {
             entries,
             base: base.to_path_buf(),
             content_fingerprint,
+            legacy_save_fingerprint,
             legacy_pack,
             art_read_cache: None,
             parsed_load: None,
@@ -440,20 +484,21 @@ impl Assets {
     }
     /// Stream an override-resolved entry through a bounded ZIP reader.
     pub fn open_stream(&mut self, name: &str) -> Result<EntryReader> {
-        let &(p, i, _, _) = self
+        let &(p, i, size, crc) = self
             .entries
             .get(&normalize(name))
             .with_context(|| format!("Asset not found: {name}"))?;
-        // The lookup is normalized, but by_name needs the archive's original spelling.
-        let original = self.packs[p].by_index(i)?.name().to_owned();
-        let entry = self.packs[p].by_name(&original)?;
+        let entry = self.packs[p].by_index(i)?;
         if entry.size() > MAX_ENTRY {
             bail!("Asset exceeds 128 MiB limit: {name}");
         }
         Ok(EntryReader {
             pack: self.paths[p].clone(),
             reopen: self.reopen,
-            name: original,
+            entry_index: i,
+            name: entry.name().to_owned(),
+            size,
+            crc,
             stream: None,
             usage: Arc::new(StreamUse {
                 live: AtomicUsize::new(0),
@@ -596,7 +641,10 @@ impl Drop for EntryStream {
 pub(crate) struct EntryReader {
     pack: PathBuf,
     reopen: bool,
+    entry_index: usize,
     name: String,
+    size: u64,
+    crc: u32,
     stream: Option<EntryStream>,
     usage: Arc<StreamUse>,
 }
@@ -613,7 +661,9 @@ impl EntryReader {
         let (sender, receiver) = mpsc::sync_channel(1);
         let pack = self.pack.clone();
         let reopen = self.reopen;
+        let entry_index = self.entry_index;
         let name = self.name.clone();
+        let (size, crc) = (self.size, self.crc);
         let usage = Arc::clone(&self.usage);
         // std's default thread stack on Vita is not a settled size: one port
         // reports 64 KiB, the std we read reserves 2 MiB. Pin 256 KiB so ZIP
@@ -624,8 +674,13 @@ impl EntryReader {
             .spawn(move || {
                 let run = || -> Result<()> {
                     let mut archive = ZipArchive::new(pk3::PackReader::open(&pack, reopen)?)?;
-                    let mut entry = archive.by_name(&name)?;
-                    anyhow::ensure!(entry.size() <= MAX_ENTRY, "Asset exceeds 128 MiB limit");
+                    // ZIPs may contain the same spelling twice. Use the same
+                    // central-directory member as the in-memory asset lookup.
+                    let mut entry = archive.by_index(entry_index)?;
+                    anyhow::ensure!(
+                        entry.name() == name && entry.size() == size && entry.crc32() == crc,
+                        "PK3 member changed since mount: {name}"
+                    );
                     loop {
                         let mut bytes = vec![0; STREAM_CHUNK];
                         let count = entry.read(&mut bytes)?;
@@ -693,17 +748,90 @@ fn normalize(s: &str) -> String {
 mod tests {
     use super::*;
     use std::{fs::File, io::Write};
+    fn pack(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+        let mut archive = zip::ZipWriter::new(File::create(path)?);
+        for &(name, bytes) in entries {
+            archive.start_file(name, zip::write::FileOptions::default())?;
+            archive.write_all(bytes)?;
+        }
+        archive.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn s7_exact_retail_name_wins_over_case_only_duplicate() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("retail-case");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[("retail", b"original")])?;
+        let duplicate = base.join("PAK0.PK3");
+        match File::options().write(true).create_new(true).open(&duplicate) {
+            Ok(mut file) => file.write_all(b"corrupt duplicate")?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut assets = Assets::open(base)?;
+        assert_eq!(assets.pack_count(), 1);
+        assert_eq!(assets.read("retail")?, b"original");
+        // A valid impostor must not contribute even otherwise new names.
+        pack(&duplicate, &[("retail", b"impostor"), ("bonus", b"ignored")])?;
+        let mut assets = Assets::open(base)?;
+        assert_eq!(assets.pack_count(), 1);
+        assert_eq!(assets.read("retail")?, b"original");
+        assert!(!assets.contains("bonus"));
+        Ok(())
+    }
+
+    #[test]
+    fn s7_ambiguous_case_variants_do_not_become_optional() {
+        let paths = ["PAK0.PK3", "Pak0.pk3", "PAK2.PK3", "pak6.pk3"].map(PathBuf::from);
+        let (retail, optional) = split_base_packs(paths.to_vec());
+        assert_eq!(retail, [PathBuf::from("PAK2.PK3")]);
+        assert_eq!(optional, [PathBuf::from("pak6.pk3")]);
+    }
+
+    #[test]
+    fn s7_optional_definitions_cannot_shadow_retail_materials() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("optional-definitions");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[(
+            "scripts/z-retail.shader", b"textures/wall\n{\n {\n map textures/retail.tga\n }\n}\n",
+        )])?;
+        pack(&base.join("pak6.pk3"), &[
+            ("scripts/A-extra.SHADER", b"textures/wall\n{\n {\n map textures/optional.tga\n }\n}\n"),
+            ("maps/extra.SCR", b"script"),
+            ("GLOBAL\\startup.txt", b"script"),
+            ("models/extra.tik", b"model definition"),
+            ("textures/extra.material", b"material definition"),
+            ("materials/extra.mtr", b"material definition"),
+            ("cross_button_ps3.tga", b"new art"),
+        ])?;
+        let mut assets = Assets::open(base)?;
+        let materials = crate::texture::read_materials(&mut assets)?;
+        assert_eq!(materials["textures/wall"].stages[0].images, ["textures/retail.tga"]);
+        assert_eq!(assets.read("cross_button_ps3.tga")?, b"new art");
+        assert_eq!(assets.names().collect::<Vec<_>>(), ["cross_button_ps3.tga", "scripts/z-retail.shader"]);
+        Ok(())
+    }
+
+    #[test]
+    fn s7_optional_duplicate_members_stream_the_selected_entry() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("optional-duplicate-member");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[("retail", b"original")])?;
+        pack(&base.join("pak6.pk3"), &[
+            ("bonus/new", b"first member"),
+            ("bonus/new", b"duplicate member"),
+        ])?;
+        let mut assets = Assets::open(base)?;
+        assert_eq!(assets.read("BONUS\\NEW")?, b"first member");
+        let mut streamed = Vec::new();
+        assets.open_stream("BONUS\\NEW")?.read_to_end(&mut streamed)?;
+        assert_eq!(streamed, b"first member");
+        Ok(())
+    }
+
     #[test]
     fn optional_packs_add_only_new_names_and_preserve_the_retail_save_identity() -> Result<()> {
-        fn pack(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
-            let mut archive = zip::ZipWriter::new(File::create(path)?);
-            for &(name, bytes) in entries {
-                archive.start_file(name, zip::write::FileOptions::default())?;
-                archive.write_all(bytes)?;
-            }
-            archive.finish()?;
-            Ok(())
-        }
 
         let scratch = crate::config_input::TestDir::new("optional-packs");
         let base = &scratch.0;
