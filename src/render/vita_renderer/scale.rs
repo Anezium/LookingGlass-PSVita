@@ -358,6 +358,13 @@ pub(super) fn check_silhouette_stencil(mut draw_fallback: impl FnMut() -> anyhow
     Ok(())
 }
 
+// A Vita resolve target already owns an auxiliary FBO that the pinned
+// backend cannot retire. Do not allocate an extra resolve pair for a stencil
+// trial. Native scale and direct scaled targets still probe normally.
+fn scaled_stencil_allowed(direct: bool, vita: bool) -> bool {
+    direct || !vita
+}
+
 /// Allocate the reusable target and upscale material before rendering a scene.
 pub(super) fn prewarm() {
     let scale = effective();
@@ -375,7 +382,11 @@ pub(super) fn prewarm() {
             // `resolve` keeps the historical one-sample target and its resolve copy.
             // Sample count 0 builds no resolve target, so ending a pass never blits.
             let direct = config().scaled_target != "resolve";
-            let probe = requested_stencil && !SCALED_STENCIL_REFUSED.get();
+            let stencil_allowed = scaled_stencil_allowed(direct, cfg!(target_os = "vita"));
+            if requested_stencil && !stencil_allowed {
+                eprintln!("[lg/silhouette] scaled resolve stencil unsupported; keeping contact blobs");
+            }
+            let probe = requested_stencil && stencil_allowed && !SCALED_STENCIL_REFUSED.get();
             let surface = make_surface(w, h, direct, probe, crate::render_fx::silhouette::probe_stencil);
             surface.rt.texture.set_filter(macroquad::texture::FilterMode::Linear);
             if probe {
@@ -668,4 +679,13 @@ mod tests {
         // Alignment never exceeds the native panel.
         assert_eq!(aligned_target(1.0, 1920., 1080.), (1920, 1080));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn vita_resolve_does_not_allocate_an_extra_stencil_trial() {
+    assert!(!scaled_stencil_allowed(false, true));
+    assert!(scaled_stencil_allowed(true, true));
+    assert!(scaled_stencil_allowed(false, false));
+    assert!(scaled_stencil_allowed(true, false));
 }
