@@ -1313,21 +1313,14 @@ fn repair_ice_on_restore(
     level: &Level,
     interactions: &Interactions,
 ) -> Result<()> {
-    use crate::collision::BodyObstacle;
     if game.character.saved_ice_targets()?.is_empty() {
         return Ok(());
     }
-    let owned_actors = interactions.duchess.iter().filter_map(|d| d.target())
-        .chain(interactions.encounters.iter().flat_map(|owner| owner.targets()))
-        .chain(interactions.school2.iter().flat_map(|owner| owner.targets()))
-        .chain(interactions.pool.iter().flat_map(|owner| owner.targets()))
-        .chain(interactions.levels.iter().filter(|level| level.ctl.id() != "wforest-return")
-            .flat_map(|level| level.ctl.targets()));
-    // The Wforest return wall is a damageable prop. Pool exposes its ants here, not boulders.
-    let bodies = std::iter::once(BodyObstacle::alice(game.player.feet))
-        .chain(owned_actors.map(BodyObstacle::from_target))
-        .chain(level.npcs.ice_wall_occupants(assets, &level.map, level.entry.as_deref()))
-        .collect();
+    let bodies = interactions.ice_wall_occupants(
+        game.player.feet,
+        level.npcs.ice_wall_occupants(assets, &level.map, level.entry.as_deref()),
+        game.character.saved_summon_target(),
+    );
     game.character.remove_saved_ice_overlaps(bodies);
     Ok(())
 }
@@ -1628,6 +1621,100 @@ mod continuity {
         repair_ice_on_restore(&mut assets, &mut melting, &level, &interactions)?;
         assert_eq!(snapshot(&melting), expected, "melt visuals are not colliders");
         Ok(())
+    }
+
+    #[test]
+    fn s8_fix_restore_ice_rejects_a_protected_white_pawn() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = Assets::open(Path::new(&base))?;
+        let name = "wchess1";
+        let map = Bsp::parse(&assets.read("maps/wchess1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let mut interactions = Interactions::load(&map)?;
+        interactions.set_entry(&mut assets, &map, name, None)?;
+        let owner = &interactions.levels[0].ctl;
+        assert_eq!(owner.id(), name);
+        let mut game = game(name);
+        let (eye, _) = map.spawn();
+        game.player = Player::spawn(&world, eye).context("Obstructed chess entrance")?;
+        let mut level = game.level()?.clone();
+        level.interactions = interactions.snapshot();
+
+        // Find an actual stock white pawn and a wall intersecting only that pawn.
+        use crate::collision::BodyObstacle;
+        let occupied = interactions.ice_wall_occupants(game.player.feet, std::iter::empty(), None);
+        let (pawn, origin) = occupied.iter().find_map(|pawn| {
+            if owner.blood_model(pawn.id) != Some("c_chess_pawn")
+                || owner.targets().iter().any(|target| target.id == pawn.id)
+                || owner.bodies().iter().any(|target| target.id == pawn.id)
+            {
+                return None;
+            }
+            let center = (pawn.min + pawn.max) * 0.5;
+            let origin = vec3(center.x, center.y, pawn.min.z);
+            let wall = BodyObstacle {
+                id: 800_000_000,
+                min: origin - vec3(24., 24., 0.),
+                max: origin + vec3(24., 24., 118.),
+            };
+            (wall.penetrates(*pawn)
+                && occupied.iter().all(|other| other.id == pawn.id || !wall.penetrates(*other)))
+                .then_some((*pawn, origin))
+        }).context("No isolated live protected white pawn in the stock cast")?;
+
+        let mut character = serde_json::to_value(&game.character)?;
+        let ice = &mut character["projectiles"]["ice"];
+        ice["walls"] = json!([
+            {"id": 0, "origin": origin, "yaw": 0., "age": 1., "health": 100., "melt_at": null},
+            {"id": 1, "origin": origin + Vec3::X * 10000., "yaw": 0., "age": 1., "health": 100., "melt_at": null}
+        ]);
+        ice["next_id"] = json!(2);
+        game.character = serde_json::from_value(character)?;
+        assert_eq!(game.character.saved_ice_targets()?.len(), 2);
+
+        // Call the shared resume entry point, not just the wall-filtering helper.
+        let restored = resume(&mut assets, &mut game, &level, &map, &mut world, Migrations {
+            pool: false, beyond: false, fortress: false, duchess: false, levels: false,
+        }, false)?;
+        let saved_walls = game.character.saved_ice_targets()?;
+        assert_eq!(saved_walls.len(), 1);
+        assert_eq!(saved_walls[0].id, 800_000_001);
+        assert!(restored.interactions.ice_wall_occupants(game.player.feet, std::iter::empty(), None)
+            .contains(&pawn));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Xvfb and ALICE_BASE_DIR with the local game archives"]
+    fn s8_fix_live_and_restored_ice_occupancy_sets_match() {
+        let base = std::env::var_os("ALICE_BASE_DIR").expect("game archive directory");
+        macroquad::Window::new("Ice wall occupancy fixtures", async move {
+            let mut assets = Assets::open(Path::new(&base)).unwrap();
+            for name in ["gvillage", "potears1", "skool1", "skool2", "grounds2", "wchess1", "wchess2", "tower1"] {
+                let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp")).unwrap()).unwrap();
+                let mut interactions = Interactions::load(&map).unwrap();
+                interactions.set_entry(&mut assets, &map, name, None).unwrap();
+                let npcs = Npcs::load(&mut assets, &map, name, None, false, false).unwrap();
+                let snapshot = npcs.snapshot();
+                let (sim, _art) = npcs.into_parts();
+                let feet = map.spawn().0 - Vec3::Z * crate::movement::EYE_HEIGHT;
+                let live = interactions.ice_wall_occupants(feet, sim.ice_wall_occupants(name, None), None);
+
+                let mut level = game(name).level().unwrap().clone();
+                level.npcs = snapshot;
+                level.interactions = interactions.snapshot();
+                let level: Level = serde_json::from_slice(&serde_json::to_vec(&level).unwrap()).unwrap();
+                let (restored, _, _) = level.restore_logic(&mut assets, &map).unwrap();
+                let saved = restored.ice_wall_occupants(
+                    feet, level.npcs.ice_wall_occupants(&mut assets, name, None), None,
+                );
+                assert_eq!(live, saved, "{name}");
+                assert!(live.len() > 1, "{name} did not exercise an actor body");
+                println!("PASS {name} occupied bodies including Alice: {}", live.len());
+            }
+            macroquad::miniquad::window::quit();
+        });
     }
 
     #[test]

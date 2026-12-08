@@ -381,6 +381,12 @@ pub trait LevelController: Any + Send {
         Vec::new()
     }
 
+    /// Bodies that forbid placing an ice wall. Unlike locomotion bodies, these
+    /// can include protected actors that are not attack targets.
+    fn ice_wall_occupants(&self) -> Vec<Target> {
+        self.targets()
+    }
+
     /// Targets can take friendly fire without being enemies for an automated combat driver.
     fn hostile_target(&self, _id: usize) -> bool { true }
     fn melee_target(&self, _id: usize) -> bool { false }

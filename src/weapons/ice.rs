@@ -8,6 +8,8 @@ use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) type Occupants<'a> = dyn Fn(Option<Target>) -> Vec<crate::collision::BodyObstacle> + 'a;
+
 pub(crate) const WALL_BASE: usize = 800_000_000;
 pub(super) const FIRE: &str = "sound/weapon/icewand/icewand_fire.wav";
 pub(super) const WALL_FIRE: &str = "sound/weapon/icewand/icewand_fire2.wav";
@@ -99,7 +101,7 @@ mod tests {
         // Leave the damage target list empty to exercise actual published bodies.
         world.set_actor_bodies([full_hull_only]);
         let try_place = |world: &World, state: &mut State, eye, stats: &mut crate::inventory::Stats| {
-            state.place_funded(&Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats))
+            state.place_funded(&Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats), None)
         };
         assert!(try_place(&world, &mut state, away, &mut stats).is_none());
         world.sync_actor_body(full_hull_only.id, None);
@@ -269,6 +271,7 @@ mod tests {
                     vec3(30., 0., 35.),
                     vec3(pitch.cos(), 0., pitch.sin()),
                     Some(&mut stats),
+                    None,
                 );
             if pitch >= -0.35 {
                 let origin = origin.unwrap();
@@ -552,24 +555,32 @@ impl State {
         muzzle: Vec3,
         aim: Vec3,
         wallet: Option<&mut crate::inventory::Stats>,
+        occupants: Option<(&Occupants<'_>, Option<Target>)>,
     ) -> Option<Vec3> {
         if wallet.as_ref().is_some_and(|s| !s.alive() || (!s.god && s.will() < 10.)) {
             return None;
         }
-        let origin = self.place(ctx, eye, muzzle, aim)?;
+        let origin = self.place_checked(ctx, eye, muzzle, aim, occupants)?;
         if let Some(wallet) = wallet {
             let paid = wallet.spend_will(10.);
             debug_assert!(paid);
         }
         Some(origin)
     }
-    pub fn place(
+    #[cfg(test)]
+    fn place(&mut self, ctx: &Context<'_>, eye: Vec3, muzzle: Vec3, aim: Vec3) -> Option<Vec3> {
+        self.place_checked(ctx, eye, muzzle, aim, None)
+    }
+
+    fn place_checked(
         &mut self,
         ctx: &Context<'_>,
         eye: Vec3,
         muzzle: Vec3,
         aim: Vec3,
+        occupants: Option<(&Occupants<'_>, Option<Target>)>,
     ) -> Option<Vec3> {
+        use crate::collision::BodyObstacle;
         if self.walls.len() >= 32 {
             return None;
         }
@@ -596,12 +607,25 @@ impl State {
             melt_at: None,
         };
         let t = wall.target();
-        // Check the final wall hull, not the narrow aim probe. Damage targets
-        // are also checked because not all of them publish movement bodies.
-        if !ctx.world.ice_wall_clear(t.center, t.half, eye)
-            || ctx.targets.iter()
-                .any(|a| (a.center - t.center).abs().cmplt(a.half + t.half).all())
-        {
+        // Check the final wall hull, not the narrow aim probe.
+        if !ctx.world.ice_wall_clear(t.center, t.half, eye) {
+            return None;
+        }
+        let wall_bounds = BodyObstacle::from_target(t);
+        let occupied = match occupants.filter(|_| ctx.world.solid_actor_bodies()) {
+            Some((visit, summon)) => visit(summon).into_iter().any(|body| wall_bounds.penetrates(body)),
+            None => {
+                // Preserve key-off behavior. A standalone S8 weapon preview
+                // can also exercise movement bodies without an installed visit.
+                ctx.targets.iter()
+                    .any(|a| (a.center - t.center).abs().cmplt(a.half + t.half).all())
+                    || (ctx.world.solid_actor_bodies()
+                        && (wall_bounds.penetrates(BodyObstacle::alice(
+                            eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT,
+                        )) || ctx.world.published_body_overlaps(wall_bounds)))
+            }
+        };
+        if occupied {
             return None;
         }
         self.next_id = self.next_id.wrapping_add(1);

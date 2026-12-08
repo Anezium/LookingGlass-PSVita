@@ -2878,13 +2878,13 @@ impl World {
             return !(alice_eye - Vec3::Z * 20. - center).abs().cmplt(half + Vec3::new(15., 15., 28.)).all();
         }
 
-        // Movement slabs allow initial overlap. Placement needs a strict
-        // stationary intersection, independent of mover scope and jump support.
-        let wall = BodyObstacle { id: 0, min: center - half, max: center + half };
-        let alice_feet = alice_eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
-        !wall.penetrates(BodyObstacle::alice(alice_feet))
-            && !self.actor_bodies.borrow().list.iter().copied()
-                .any(|body| body.id != crate::dice::ALICE && wall.penetrates(body))
+        true
+    }
+
+    /// Standalone weapon fixtures and previews have no visit actor owners.
+    pub(crate) fn published_body_overlaps(&self, wall: BodyObstacle) -> bool {
+        self.actor_bodies.borrow().list.iter().copied()
+            .any(|body| body.id != crate::dice::ALICE && wall.penetrates(body))
     }
 
     /// Visible scenery can block the view without changing player or weapon collision.

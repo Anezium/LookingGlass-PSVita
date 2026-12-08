@@ -438,6 +438,10 @@ impl LevelController for Forest {
         }
         out
     }
+    fn ice_wall_occupants(&self) -> Vec<Target> {
+        // This controller's damage target is a wall, not an actor.
+        Vec::new()
+    }
     fn targets(&self) -> Vec<Target> {
         if !self.saved.returning || self.saved.wall_health <= 0. {
             return vec![];

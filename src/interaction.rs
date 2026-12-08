@@ -2028,6 +2028,25 @@ impl Interactions {
             }
         }
     }
+    /// Shared Ice Wand actor occupancy. This set is not capped by the movement
+    /// body publication budget and is never published into locomotion.
+    pub(crate) fn ice_wall_occupants(
+        &self, feet: Vec3, npcs: impl Iterator<Item = crate::collision::BodyObstacle>,
+        summon: Option<crate::combat::Target>,
+    ) -> Vec<crate::collision::BodyObstacle> {
+        use crate::collision::BodyObstacle;
+        let owned = self.duchess.iter().filter_map(|owner| owner.target())
+            .chain(self.encounters.iter().flat_map(|owner| owner.targets()))
+            .chain(self.school2.iter().flat_map(|owner| owner.targets()))
+            .chain(self.pool.iter().flat_map(|owner| owner.targets()))
+            .chain(self.levels.iter().flat_map(|slot| slot.ctl.ice_wall_occupants()))
+            .chain(summon);
+        std::iter::once(BodyObstacle::alice(feet))
+            .chain(owned.map(BodyObstacle::from_target))
+            .chain(npcs)
+            .collect()
+    }
+
     pub fn shot_targets(&self) -> Vec<crate::combat::Target> {
         self.triggers
             .iter()

@@ -1596,7 +1596,12 @@ pub(super) fn step_b_in_place(
         sim.alice.world_time(dt, world_dt);
         sim.alice.notarget(sim.stats.ignores_alice());
         sync_water(sim, art_ops);
-        let weapon_sounds = sim.alice.update_funded(
+        let ice_occupants = |summon| sim.interactions.ice_wall_occupants(
+            sim.player.feet,
+            sim.npcs.ice_wall_occupants(map_name, sim.entry_spawn.as_deref()),
+            summon,
+        );
+        let weapon_sounds = sim.alice.update_with_ice_occupants(
             if (active && !pand_cinematic) || death_animation {
                 dt
             } else {
@@ -1616,6 +1621,7 @@ pub(super) fn step_b_in_place(
                 targets: &targets,
             },
             Some(sim.stats),
+            Some(&ice_occupants),
         );
         let recoil = sim.alice.take_blunderbuss_recoil();
         if recoil != Vec3::ZERO {

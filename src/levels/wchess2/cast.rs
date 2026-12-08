@@ -41,6 +41,9 @@ pub(super) struct Actor {
     pub piece: CombatPiece,
 }
 impl Actor {
+    pub(super) fn ice_wall_occupant(&self) -> Option<Target> {
+        (self.piece.active && self.piece.health > 0.).then(|| self.piece.target(self.id()))
+    }
     fn body_target(&self) -> Option<Target> {
         (!self.white && self.damageable && self.floor == 0. && self.piece.active && self.piece.health > 0.)
             .then(|| self.piece.target(self.id()))
