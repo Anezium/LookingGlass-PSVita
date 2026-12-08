@@ -1902,6 +1902,90 @@ pub(crate) mod tests {
         root.join("finale-checkpoint").join("auto.json")
     }
     #[test]
+    fn quicksave_keeps_accepted_rope_pain_between_movement_steps() -> Result<()> {
+        use crate::movement::{Controls, FixedClock, RopeGrip};
+
+        const STEP: f64 = 1. / 120.;
+        let scratch = format12::Scratch::new("rope-pain-quicksave");
+        let store = scratch.store();
+        let mut world = World::fixture(&[]);
+        let id = crate::entity::Id(1);
+        world.traversal.ropes.push(crate::traversal::Rope {
+            id, model: 1, enabled: true, origin: Vec3::Z * 150.,
+            anchor: Vec3::Z * 300., length: 300.,
+        });
+        let mut game = format12::game(vec![format12::level("garden1", None, serde_json::Value::Null)]);
+        let rope = &world.traversal.ropes[0];
+        let mut player = Player::retail(rope.anchor - Vec3::Z * 150.);
+        let length = player.swings.mount(&world, rope, &mut player.feet, Vec3::X * 50.).unwrap();
+        player.rope = Some(RopeGrip { id, length, rise: 0. });
+        player.script_motion = 1;
+        let impulse = vec3(-37., 14., 11.);
+        player.knockback(impulse);
+        game.view.position = player.eye();
+        game.player = player;
+        game.stats = Stats::default();
+
+        let input = Controls { wish: Vec2::X, ..Default::default() };
+        let pain_seed = |g: &Game| -> Result<u64> {
+            serde_json::to_value(&g.stats.pain)?["seed"].as_u64().context("missing pain seed")
+        };
+        let saved_payload = || -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice::<Envelope>(&fs::read(scratch.file(Slot::Quick))?)?.payload)
+        };
+
+        // A missed draw leaves a queued clip, but the quicksave has the old shape.
+        let mut missed = game.clone();
+        assert!(missed.stats.pain.rope_release_draw() < 0.1);
+        missed.stats.damage(10.);
+        missed.player.prepare_rope_damage(&mut missed.stats);
+        assert!(missed.stats.pain.current.is_some() && !missed.player.angular_pain_release());
+        store.write(Slot::Quick, &missed)?;
+        assert!(saved_payload()?["player"].get("grip_pain_release").is_none());
+        let mut restored_miss = store.read(Slot::Quick)?.game;
+        restored_miss.player.validate_world(&world)?;
+        restored_miss.player.prepare_rope_damage(&mut restored_miss.stats);
+        FixedClock::default().advance(STEP, &world, &mut restored_miss.player, input);
+        assert!(restored_miss.player.swings.held(id));
+        assert_eq!(pain_seed(&restored_miss)?, pain_seed(&missed)?);
+
+        // Seed zero passes before a frame that runs no movement steps.
+        game.stats.damage(10.);
+        game.player.prepare_rope_damage(&mut game.stats);
+        let mut clock = FixedClock::default();
+        clock.advance(STEP / 2., &world, &mut game.player, input);
+        assert_eq!(clock.ticks, 0);
+        assert!(game.player.swings.held(id) && game.player.angular_pain_release());
+        assert_eq!(pain_seed(&game)?, 2_531_011);
+        store.write(Slot::Quick, &game)?;
+        let payload = saved_payload()?;
+        assert_eq!(payload["player"]["grip_pain_release"], true);
+        assert!(payload["stats"]["pain"].get("damage_pending").is_none());
+
+        let mut restored = store.read(Slot::Quick)?.game;
+        restored.player.validate_world(&world)?;
+        assert!(restored.player.swings.held(id) && restored.player.angular_pain_release());
+        assert_eq!(pain_seed(&restored)?, pain_seed(&game)?);
+        // The would-be next draw misses. A fresh hit before movement must
+        // neither cancel the accepted release nor spend another RNG draw.
+        let mut next = restored.stats.pain.clone();
+        assert!(next.rope_release_draw() >= 0.1);
+        restored.stats.damage(10.);
+        restored.player.prepare_rope_damage(&mut restored.stats);
+        assert_eq!(pain_seed(&restored)?, pain_seed(&game)?);
+
+        clock.advance(STEP / 2., &world, &mut game.player, input);
+        let mut resumed_clock = FixedClock::default();
+        resumed_clock.advance(STEP, &world, &mut restored.player, input);
+        assert_eq!((clock.ticks, resumed_clock.ticks), (1, 1));
+        assert!(restored.player.rope.is_none() && restored.player.rope_locked(id));
+        assert!(!restored.player.angular_pain_release());
+        let expected = impulse + vec3(110., 0., 300. - 800. / 120.);
+        assert!(restored.player.velocity.abs_diff_eq(expected, 1e-4), "{:?} != {expected:?}", restored.player.velocity);
+        assert_eq!(serde_json::to_value(&restored.player)?, serde_json::to_value(&game.player)?);
+        Ok(())
+    }
+    #[test]
     fn integrity_checked_decode_rejects_a_missing_current_level() {
         let scratch = format12::Scratch::new("missing-current-load");
         let store = scratch.store();

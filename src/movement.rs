@@ -305,7 +305,8 @@ pub struct Player {
     pub(crate) swings: crate::rope::Swings,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) grip_impaired: bool,
-    #[serde(skip)]
+    /// An accepted state transition waits for movement, even across a quicksave.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     grip_pain_release: bool,
     #[serde(skip)]
     grip_dead: bool,
@@ -382,6 +383,10 @@ impl Player {
         );
         self.rope_lockouts.validate()?;
         self.swings.validate()?;
+        anyhow::ensure!(
+            !self.grip_pain_release || self.swings.owner().is_some(),
+            "Saved pain release has no angular rope grip"
+        );
         anyhow::ensure!((0. ..FIXED_DT).contains(&self.managed_rope_clock), "Invalid managed rope clock");
         anyhow::ensure!(
             (0.0..=0.1).contains(&self.updraft_time)
@@ -630,7 +635,9 @@ impl Player {
         // evaluator clears it at 0x100afe37 even if CHANCE misses (or Alice
         // isn't on a rope). The queued pain animation is independent.
         let hit = stats.pain.take_damage_signal();
-        if hit && !self.grip_dead && self.swings.owner().is_some() {
+        // Retail has already left the held state once CHANCE succeeds. Don't
+        // reroll while our fixed clock is still waiting to apply that release.
+        if hit && !self.grip_dead && !self.grip_pain_release && self.swings.owner().is_some() {
             let draw = stats.pain.rope_release_draw();
             self.grip_pain_release = draw < 0.1;
             crate::route::trace(|| format!(
