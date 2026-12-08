@@ -1320,9 +1320,10 @@ fn repair_ice_on_restore(
     let owned_actors = interactions.duchess.iter().filter_map(|d| d.target())
         .chain(interactions.encounters.iter().flat_map(|owner| owner.targets()))
         .chain(interactions.school2.iter().flat_map(|owner| owner.targets()))
+        .chain(interactions.pool.iter().flat_map(|owner| owner.targets()))
         .chain(interactions.levels.iter().filter(|level| level.ctl.id() != "wforest-return")
             .flat_map(|level| level.ctl.targets()));
-    // The Wforest return wall and Pool boulders are damageable props, not actors.
+    // The Wforest return wall is a damageable prop. Pool exposes its ants here, not boulders.
     let bodies = std::iter::once(BodyObstacle::alice(game.player.feet))
         .chain(owned_actors.map(BodyObstacle::from_target))
         .chain(level.npcs.ice_wall_occupants(assets, &level.map, level.entry.as_deref()))
