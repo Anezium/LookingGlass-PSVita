@@ -46,13 +46,10 @@ mod tests {
             clock.advance(1. / 120., &world, &mut p, Controls::default());
             assert!(p.grounded);
         }
-        // A restored Alice can leave, but only through locomotion. A general query
-        // at the same endpoints still sees occupancy (e.g. Ice Wand placement).
-        let from = Vec3::Z * crate::collision::SKIN;
-        let to = from + Vec3::X * 80.;
-        assert!(world.body_trace(from, to).start_solid);
-        assert_eq!(world.locomotion_body_trace(from, to).fraction, 1.);
-        assert!(world.locomotion_body_trace(to, from).fraction < 1.);
+        let inside = Vec3::Z * crate::collision::SKIN;
+        let outside = inside + Vec3::X * 80.;
+        assert!(world.body_trace(inside, outside).start_solid);
+        assert!(world.body_trace(outside, inside).fraction < 1.);
         clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
         assert!(p.feet.z > feet.z && !p.grounded);
         p = Player::legacy(feet);
@@ -83,6 +80,40 @@ mod tests {
         let floor = world.sweep(to, to - Vec3::Z * 96., Vec3::splat(8.));
         assert!(floor.start_solid, "the placement floor probe starts inside ice");
         assert!(place(&world, from, -Vec3::X).is_none());
+    }
+
+    #[test]
+    fn s8_fix_wall_fit_checks_published_actor_and_alice_before_spawning() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let muzzle = vec3(0., 0., 55.);
+        let away = vec3(-64., 0., crate::movement::STANDING_EYE_HEIGHT);
+        let full_hull_only = BodyObstacle {
+            id: 7, min: vec3(54., 20., 0.), max: vec3(74., 40., 80.),
+        };
+        // Its feet overlap the wall top; the old eye-derived box started 10u higher.
+        let above_wall = vec3(64., 0., 113. + crate::movement::STANDING_EYE_HEIGHT);
+        let mut state = State::default();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        // Leave the damage target list empty to exercise actual published bodies.
+        world.set_actor_bodies([full_hull_only]);
+        let try_place = |world, state: &mut State, eye, stats: &mut crate::inventory::Stats| {
+            state.place_funded(&Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats))
+        };
+        assert!(try_place(&world, &mut state, away, &mut stats).is_none());
+        world.sync_actor_body(full_hull_only.id, None);
+        assert!(try_place(&world, &mut state, above_wall, &mut stats).is_none());
+        let fence = crate::collision::Collider::box_bounds(vec3(54., 20., 0.), vec3(74., 40., 80.));
+        world.set_actor_fences(vec![fence]);
+        assert!(try_place(&world, &mut state, away, &mut stats).is_none(), "retail placement includes monster clips");
+        assert!(state.walls.is_empty());
+        assert_eq!(state.next_id, 0);
+        assert_eq!(stats.will(), 100.);
+        world.set_actor_fences(vec![]);
+        assert!(try_place(&world, &mut state, away, &mut stats).is_some());
+        assert_eq!(state.walls.len(), 1);
+        assert_eq!(stats.will(), 90.);
     }
 
     #[test]
@@ -565,17 +596,11 @@ impl State {
             melt_at: None,
         };
         let t = wall.target();
-        // A wall may not grow through the ceiling, Alice, an enemy or another wall.
-        let clear = ctx.world.sweep(t.center, t.center, t.half);
-        if clear.start_solid
-            || ctx
-                .targets
-                .iter()
+        // Check the final wall hull, not the narrow aim probe. Damage targets
+        // are also checked because not all of them publish movement bodies.
+        if !ctx.world.ice_wall_clear(t.center, t.half, eye)
+            || ctx.targets.iter()
                 .any(|a| (a.center - t.center).abs().cmplt(a.half + t.half).all())
-            || (eye - Vec3::Z * 20. - t.center)
-                .abs()
-                .cmplt(t.half + vec3(15., 15., 28.))
-                .all()
         {
             return None;
         }

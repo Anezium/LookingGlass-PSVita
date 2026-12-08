@@ -1,5 +1,5 @@
 //! Bounded card-guard encounters and swept weapon contacts; no original AI executes.
-use crate::collision::{NpcGround, WalkQueries, World};
+use crate::collision::{NpcGround, World};
 use macroquad::prelude::*;
 pub(crate) mod navigation;
 pub(crate) mod pain;
@@ -1099,20 +1099,12 @@ pub(crate) mod retail_walk {
 /// `allowed` holds the liquid bits the body is immune to (Magma passes lava).
 pub(crate) fn walk_body_result(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
-    mut nav: Option<&mut crate::collision::NavSweepCache>, ground: NpcGround,
+    nav: Option<&mut crate::collision::NavSweepCache>, ground: NpcGround,
 ) -> Walk {
     let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
-    let offset = Vec3::Z * (half.z + 0.1);
-    let center = feet + offset;
-    let walk = world.walking_queries(center, half);
-    let next = match ground {
-        NpcGround::Legacy => walk_legacy(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
-        NpcGround::Retail => walk_retail(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
-    };
-    if next.moved() && walk.deepens_overlap(next.feet + offset) {
-        Walk::stay(feet, MoveOutcome::Stuck)
-    } else {
-        next
+    match ground {
+        NpcGround::Legacy => walk_legacy(world, feet, delta, half, allowed, nav),
+        NpcGround::Retail => walk_retail(world, feet, delta, half, allowed, nav),
     }
 }
 
@@ -1120,25 +1112,25 @@ pub(crate) fn walk_body_result(
 /// normal 0.65, support within 16 under all four outer corners, no liquid outside `allowed`.
 /// Ramps steeper than 8 to 28 degrees (hull dependent) fail under it (AUDIT-02 NAV-01).
 fn walk_legacy(
-    world: &World, walk: &WalkQueries<'_>, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Walk {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
+    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
     world.clip_mover_bodies(center, center + lift, half, &mut up);
     let raised = center.lerp(center + lift, up.fraction);
-    if walk.blocked(raised, raised + delta, half, nav.as_deref_mut()) {
+    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
         return Walk::stay(feet, MoveOutcome::Blocked);
     }
     if world.clip_mover_bodies(raised, raised + delta, half, &mut Default::default()) {
         return Walk::stay(feet, MoveOutcome::BlockedBody);
     }
     let (from, to) = (raised + delta, raised + delta - Vec3::Z * 34.);
-    let down = walk.sweep(from, to, half, nav.as_deref_mut());
+    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
@@ -1151,8 +1143,8 @@ fn walk_legacy(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = walk.support(
-                next + Vec3::Z * (half.z + 0.1), p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
+            let support = world.actor_sweep_with_navigation(
+                p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
             );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
                 return Walk::stay(feet, MoveOutcome::BlockedFall);
@@ -1170,25 +1162,42 @@ fn walk_legacy(
 /// change), a down sweep that lets the feet drop at most 31 below the start, a floor normal z
 /// strictly above 0.7, the liquid rule, then the bottom check.
 fn walk_retail(
-    world: &World, walk: &WalkQueries<'_>, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Walk {
     use retail_walk::*;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let lift = Vec3::Z * STEP;
-    let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
-    if up.start_solid {
-        return Walk::stay(feet, MoveOutcome::Stuck);
-    }
-    world.clip_mover_bodies(center, center + lift, half, &mut up);
-    let mut raised = center.lerp(center + lift, up.fraction);
-    if walk.blocked(raised, raised + delta, half, nav.as_deref_mut()) {
-        // Retail moves from the unlifted origin when the lifted start is solid (AUDIT-02 §1.2
-        // step 1). A partial lift under a low ceiling is that case: something hanging lower
-        // ahead (a lintel, an arch) stops the raised box where the unlifted one passes.
-        if up.fraction >= 1.
-            || walk.blocked(center, center + delta, half, nav.as_deref_mut())
+    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let strict = world.solid_actor_bodies();
+    let mut raised = if up.start_solid {
+        if !strict {
+            return Walk::stay(feet, MoveOutcome::Stuck);
+        }
+        // Retail starts the walk trace above the unlifted origin. No collider
+        // is exempted from this trace, the unlifted retry or the drop.
+        center + lift
+    } else {
+        world.clip_mover_bodies(center, center + lift, half, &mut up);
+        center.lerp(center + lift, up.fraction)
+    };
+    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
+        let lifted_start_solid = strict
+            && world.actor_sweep_with_navigation(raised, raised, half, nav.as_deref_mut()).start_solid;
+        if lifted_start_solid {
+            let retry = world.actor_sweep_with_navigation(center, center + delta, half, nav.as_deref_mut());
+            // Actor::TryMove returns 9 when the unlifted trace also starts
+            // solid. Stuck feeds the normal blocked-move AI, not body steering.
+            if retry.start_solid {
+                return Walk::stay(feet, MoveOutcome::Stuck);
+            }
+            if retry.fraction < 1. {
+                return Walk::stay(feet, MoveOutcome::Blocked);
+            }
+        } else if up.start_solid || up.fraction >= 1.
+            || world.actor_sweep_blocked_with_navigation(center, center + delta, half, nav.as_deref_mut())
         {
+            // Keep the existing partial-lift retry under a low lintel.
             return Walk::stay(feet, MoveOutcome::Blocked);
         }
         raised = center;
@@ -1201,7 +1210,7 @@ fn walk_retail(
         return Walk::stay(feet, MoveOutcome::BlockedBody);
     }
     let (from, to) = (raised + delta, raised + delta - drop);
-    let down = walk.sweep(from, to, half, nav.as_deref_mut());
+    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
     if down.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
@@ -1219,7 +1228,7 @@ fn walk_retail(
     {
         return Walk::stay(feet, MoveOutcome::Liquid);
     }
-    if !retail_bottom(walk, next, half, nav) {
+    if !retail_bottom(world, next, half, nav) {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
     Walk { feet: next, outcome: MoveOutcome::Moved }
@@ -1230,7 +1239,7 @@ fn walk_retail(
 /// probe and no more than one step below the floor under the centre. A hull may overhang an
 /// edge by up to half its half-width; a real drop-off under any probe refuses the step.
 fn retail_bottom(
-    walk: &crate::collision::WalkQueries<'_>, feet: Vec3, half: Vec3, mut nav: Option<&mut crate::collision::NavSweepCache>,
+    world: &World, feet: Vec3, half: Vec3, mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> bool {
     use retail_walk::*;
     let probes = [
@@ -1240,10 +1249,9 @@ fn retail_bottom(
         vec3(0.5 * half.x, 0.5 * half.y, 0.),
     ];
     let probe = vec3(PROBE_HALF, PROBE_HALF, 0.);
-    let center = feet + Vec3::Z * (half.z + 0.1);
     if probes.iter().all(|o| {
         let p = feet + *o - Vec3::Z;
-        walk.support(center, p, p, probe, nav.as_deref_mut()).start_solid
+        world.actor_sweep_with_navigation(p, p, probe, nav.as_deref_mut()).start_solid
     }) {
         return true;
     }
@@ -1251,7 +1259,7 @@ fn retail_bottom(
     // that point.
     let mut floor = |o: Vec3| {
         let p = feet + o;
-        let t = walk.support(center, p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
+        let t = world.actor_sweep_with_navigation(p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
         if t.start_solid {
             Some(p.z)
         } else {

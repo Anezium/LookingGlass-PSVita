@@ -740,7 +740,7 @@ pub struct Config {
     /// the legacy rule. Default off until the Wave 3 console gate passes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retail_npc_nav: bool,
-    /// Opt in to retail solid hostiles, actor-only scripted fences and overlap escape for ice walls.
+    /// Opt in to retail solid hostiles, actor-only scripted fences and strict Ice Wand placement.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub solid_actor_bodies: bool,
     /// Let Alice use the top face of living hostiles when their collision is enabled.

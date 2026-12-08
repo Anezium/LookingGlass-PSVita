@@ -430,120 +430,6 @@ fn timing() -> Timing {
     Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. }
 }
 
-#[test]
-fn s8_fix_activated_fence_allows_egress_but_denies_reentry() {
-    for ground in [NpcGround::Legacy, NpcGround::Retail] {
-        let mut world = with(World::plane_fixture(Vec3::Z), ground);
-        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
-        world.set_actor_query_masks(true);
-        let fence = crate::collision::Collider::box_bounds(vec3(-8., -80., 0.), vec3(8., 80., 128.));
-        let half = vec3(12., 12., 20.);
-        let mut feet = vec3(2., 0., 0.1);
-        let across = feet - Vec3::X * 50.;
-        assert!(step(&world, feet, across - feet, half, 0).moved());
-        world.set_actor_fences(vec![fence]);
-        let inside = feet + Vec3::Z * half.z;
-        assert!(!world.sweep(inside, inside, Vec3::ZERO).start_solid);
-        world.with_cast_queries(|| assert!(!world.shot_sweep(inside, inside, Vec3::ZERO).start_solid));
-        assert!(!step(&world, feet, -Vec3::X, half, 0).moved(), "cannot move deeper ({ground:?})");
-        for _ in 0..24 {
-            let walk = step(&world, feet, Vec3::X, half, 0);
-            assert!(walk.moved(), "outward step from {feet:?} under {ground:?}: {walk:?}");
-            feet = walk.feet;
-        }
-        assert!(!step(&world, feet, across - feet, half, 0).moved(), "cannot re-enter ({ground:?})");
-        world.set_actor_fences(vec![]);
-        assert!(step(&world, feet, across - feet, half, 0).moved(), "can cross after notsolid ({ground:?})");
-    }
-}
-
-#[test]
-fn s8_fix_small_walker_escapes_ice_with_both_ground_rules() {
-    for ground in [NpcGround::Legacy, NpcGround::Retail] {
-        let mut world = with(World::plane_fixture(Vec3::Z), ground);
-        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
-        world.set_weapon_obstacles(vec![Target {
-            id: 800_000_000, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
-        }]);
-        let half = vec3(10., 10., 20.);
-        let mut feet = vec3(0., 0., 0.1);
-        for _ in 0..38 {
-            let walk = step(&world, feet, Vec3::X, half, 0);
-            assert!(walk.moved(), "short egress from {feet:?} under {ground:?}: {walk:?}");
-            assert!(walk.feet.z < 1., "overlap cannot be counted as floor support");
-            feet = walk.feet;
-        }
-        assert!(!step(&world, feet, -Vec3::X * 16., half, 0).moved(), "ice still blocks entry ({ground:?})");
-    }
-}
-
-#[test]
-fn s8_fix_two_overlapping_ice_walls_allow_a_shared_side_exit() {
-    for ground in [NpcGround::Legacy, NpcGround::Retail] {
-        let mut world = with(World::plane_fixture(Vec3::Z), ground);
-        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
-        world.set_weapon_obstacles([-30., 30.].into_iter().enumerate().map(|(i, x)| Target {
-            id: 800_000_000 + i, center: vec3(x, 0., 59.), half: vec3(24., 24., 59.),
-        }).collect());
-        let half = vec3(10., 10., 20.);
-        let mut feet = vec3(0., 0., 0.1);
-        let inside = |feet| world.sweep(feet + Vec3::Z * half.z, feet + Vec3::Z * half.z, half).start_solid;
-        assert!(inside(feet));
-        assert_eq!(step(&world, feet, Vec3::X, half, 0), Walk::stay(feet, MoveOutcome::Stuck));
-        for _ in 0..36 {
-            let walk = step(&world, feet, Vec3::Y, half, 0);
-            assert!(walk.moved(), "no shared side exit from {feet:?} under {ground:?}: {walk:?}");
-            assert!((walk.feet - feet).truncate().length() <= 1.001, "egress must not teleport");
-            feet = walk.feet;
-            if !inside(feet) { break; }
-        }
-        assert!(feet.y.abs() >= 34. && feet.x.abs() < 0.001 && !inside(feet));
-        assert!(!step(&world, feet, -Vec3::Y * feet.y.signum(), half, 0).moved(),
-            "cannot re-enter either wall ({ground:?})");
-    }
-}
-
-#[test]
-fn s8_fix_single_fence_uses_far_exit_when_nearest_side_faces_wall() {
-    for ground in [NpcGround::Legacy, NpcGround::Retail] {
-        let mut world = with(World::fixture(&[
-            (vec3(-300., -300., -32.), vec3(300., 300., 0.)),
-            (vec3(19., -150., 0.), vec3(24., 150., 128.)),
-        ]), ground);
-        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
-        world.set_actor_query_masks(true);
-        world.set_actor_fences(vec![crate::collision::Collider::box_bounds(
-            vec3(-8., -80., 0.), vec3(8., 80., 128.),
-        )]);
-        let half = vec3(10., 10., 20.);
-        let mut feet = vec3(6., 0., 0.1);
-        let inside = |feet| world.with_cast_queries(|| {
-            let center = feet + Vec3::Z * half.z;
-            world.sweep(center, center, half).start_solid
-        });
-        assert!(inside(feet));
-        // The near face is blocked. The locomotion primitive does not turn or
-        // cross the deeper middle to invent an exit, but can walk tangentially.
-        for _ in 0..10 {
-            let walk = step(&world, feet, Vec3::X, half, 0);
-            if !walk.moved() { break; }
-            assert_eq!(walk.feet.truncate(), feet.truncate() + Vec2::X);
-            feet = walk.feet;
-        }
-        assert!(feet.x < 9. && inside(feet));
-        assert!(!step(&world, feet, Vec3::X, half, 0).moved());
-        for _ in 0..91 {
-            let walk = step(&world, feet, Vec3::Y, half, 0);
-            assert!(walk.moved(), "{feet:?} {ground:?}: {walk:?}");
-            assert_eq!(walk.feet.truncate(), feet.truncate() + Vec2::Y);
-            feet = walk.feet;
-            if !inside(feet) { break; }
-        }
-        assert!(feet.y >= 90. && !inside(feet));
-        assert!(!step(&world, feet, -Vec3::Y * 2., half, 0).moved(), "cannot re-enter fence ({ground:?})");
-    }
-}
-
 const OVERLAP_WALKER: Vec3 = Vec3::new(10., 10., 20.);
 
 fn s8_overlap_world(boxes: &[(Vec3, Vec3)], ground: NpcGround) -> World {
@@ -557,15 +443,84 @@ fn s8_fence(min: Vec3, max: Vec3) -> crate::collision::Collider {
     crate::collision::Collider::box_bounds(min, max)
 }
 
-fn s8_take_step(world: &World, feet: Vec3, delta: Vec3) -> Vec3 {
-    let walk = step(world, feet, delta, OVERLAP_WALKER, 0);
-    assert!(walk.moved(), "{feet:?} + {delta:?} under {:?}: {walk:?}", world.npc_ground());
-    assert!((walk.feet.truncate() - feet.truncate() - delta.truncate()).length() < 1e-4);
-    walk.feet
+fn s8_assert_pinned(world: &World, feet: Vec3, half: Vec3, strides: &[Vec3]) {
+    let center = feet + Vec3::Z * (half.z + 0.1);
+    let lift = if world.npc_ground() == NpcGround::Retail { retail_walk::STEP } else { 16. };
+    for &stride in strides {
+        for from in [center, center + Vec3::Z * lift] {
+            let trace = world.actor_sweep_with_navigation(from, from + stride, half, None);
+            assert!(trace.start_solid, "{from:?} + {stride:?}: {trace:?}");
+        }
+        let walk = step(world, feet, stride, half, 0);
+        assert_eq!(walk, Walk::stay(feet, MoveOutcome::Stuck), "{stride:?} under {:?}", world.npc_ground());
+    }
 }
 
 #[test]
-fn s8_fix_rereview2_oblique_exit_does_not_need_a_sampled_direction() {
+fn s8_fix_activated_fence_pins_until_notsolid() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_actor_query_masks(true);
+        let fence = s8_fence(vec3(-8., -80., 0.), vec3(8., 80., 128.));
+        let half = vec3(12., 12., 20.);
+        let feet = vec3(2., 0., 0.1);
+        let stride = -Vec3::X * 50.;
+        assert!(step(&world, feet, stride, half, 0).moved());
+        world.set_actor_fences(vec![fence]);
+        let inside = feet + Vec3::Z * half.z;
+        assert!(!world.sweep(inside, inside, Vec3::ZERO).start_solid);
+        world.with_cast_queries(|| assert!(!world.shot_sweep(inside, inside, Vec3::ZERO).start_solid));
+        s8_assert_pinned(&world, feet, half, &[-Vec3::X, Vec3::X, Vec3::X * 30.]);
+        let outside = feet + Vec3::X * 30.;
+        assert_eq!(step(&world, outside, stride, half, 0).outcome, MoveOutcome::Blocked);
+        world.set_actor_fences(vec![]);
+        assert!(step(&world, feet, stride, half, 0).moved(), "can cross after notsolid ({ground:?})");
+    }
+}
+
+#[test]
+fn s8_fix_small_walker_pinned_by_ice_under_both_ground_rules() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_weapon_obstacles(vec![Target {
+            id: 800_000_000, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
+        }]);
+        let feet = Vec3::Z * 0.1;
+        s8_assert_pinned(&world, feet, OVERLAP_WALKER, &[Vec3::X, Vec3::X * 38.]);
+        assert!(!step(&world, feet + Vec3::X * 38., -Vec3::X * 16., OVERLAP_WALKER, 0).moved());
+    }
+}
+
+#[test]
+fn s8_fix_two_overlapping_ice_walls_block_the_shared_side_exit() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_weapon_obstacles([-30., 30.].into_iter().enumerate().map(|(i, x)| Target {
+            id: 800_000_000 + i, center: vec3(x, 0., 59.), half: vec3(24., 24., 59.),
+        }).collect());
+        s8_assert_pinned(&world, Vec3::Z * 0.1, OVERLAP_WALKER,
+            &[Vec3::X, -Vec3::X, Vec3::Y, Vec3::Y * 36., -Vec3::Y * 36.]);
+    }
+}
+
+#[test]
+fn s8_fix_single_fence_pins_even_with_a_far_exit() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = s8_overlap_world(&[
+            (vec3(-300., -300., -32.), vec3(300., 300., 0.)),
+            (vec3(19., -150., 0.), vec3(24., 150., 128.)),
+        ], ground);
+        world.set_actor_fences(vec![s8_fence(vec3(-8., -80., 0.), vec3(8., 80., 128.))]);
+        s8_assert_pinned(&world, vec3(6., 0., 0.1), OVERLAP_WALKER,
+            &[Vec3::X, -Vec3::X * 25., Vec3::Y, Vec3::Y * 91.]);
+    }
+}
+
+#[test]
+fn s8_fix_rereview2_oblique_exit_is_still_stuck() {
     let boxes = [
         (vec3(-160., -160., -64.), vec3(160., 160., 0.)),
         (vec3(-160., -40., 0.), vec3(-30., 40., 180.)),
@@ -582,27 +537,13 @@ fn s8_fix_rereview2_oblique_exit_does_not_need_a_sampled_direction() {
             let mut world = s8_overlap_world(&geometry, rule);
             world.set_actor_fences(vec![s8_fence(vec3(-30., -30., 0.), vec3(30., 30., 160.))]);
             if moving { world.set_dynamic(vec![s8_fence(short.0, short.1)]); }
-
-            let mut direct = start;
-            for _ in 0..24 {
-                let w = step(&world, direct, Vec3::X, OVERLAP_WALKER, 0);
-                if !w.moved() { break; }
-                assert_eq!(w.feet.truncate(), direct.truncate() + Vec2::X);
-                direct = w.feet;
-            }
-            assert!((18. ..20.).contains(&direct.x), "{rule:?} {moving}: {direct:?}");
-            assert!(!step(&world, direct, Vec3::X, OVERLAP_WALKER, 0).moved());
-
-            let mut feet = start;
-            for _ in 0..48 { feet = s8_take_step(&world, feet, heading); }
-            assert!(feet.x > 40. && (10. ..30.).contains(&feet.y));
-            assert!(!step(&world, feet, -heading * 4., OVERLAP_WALKER, 0).moved());
+            s8_assert_pinned(&world, start, OVERLAP_WALKER, &[Vec3::X, heading, heading * 48.]);
         }
     }
 }
 
 #[test]
-fn s8_fix_rereview2_three_small_drops_do_not_make_one_large_drop() {
+fn s8_fix_rereview2_three_small_drops_do_not_unpin_a_walker() {
     let boxes = [
         (vec3(-200., -160., -100.), vec3(16., 160., 0.)),
         (vec3(16., -160., -100.), vec3(40., 160., -12.)),
@@ -617,111 +558,94 @@ fn s8_fix_rereview2_three_small_drops_do_not_make_one_large_drop() {
         let start = vec3(0.125, 0., 0.1);
         assert_eq!(step(&world, start, Vec3::X * 104., OVERLAP_WALKER, 0).outcome,
             MoveOutcome::BlockedFall, "{rule:?}");
+        assert!(step(&world, start, Vec3::X, OVERLAP_WALKER, 0).moved());
         world.set_actor_fences(vec![s8_fence(vec3(-100., -120., -90.), vec3(92., 120., 160.))]);
-        let mut feet = start;
-        let mut drops = 0;
-        for _ in 0..104 {
-            let next = s8_take_step(&world, feet, Vec3::X);
-            let drop = feet.z - next.z;
-            if drop > 1. {
-                assert!((11.9..12.1).contains(&drop), "{next:?} {drop}");
-                drops += 1;
-            }
-            feet = next;
-        }
-        assert_eq!(drops, 3, "{rule:?}");
-        assert!(feet.x > 102. && feet.z < -35.);
-        assert!(!step(&world, feet, -Vec3::X * 4., OVERLAP_WALKER, 0).moved());
+        s8_assert_pinned(&world, start, OVERLAP_WALKER, &[Vec3::X, Vec3::X * 104.]);
     }
 }
 
 #[test]
-fn s8_fix_overlap_depth_at_corners_and_across_a_whole_wall() {
-    let floor = [(vec3(-160., -160., -40.), vec3(160., 160., 0.))];
-    for rule in [NpcGround::Legacy, NpcGround::Retail] {
-        let mut world = s8_overlap_world(&floor, rule);
-        world.set_actor_fences(vec![s8_fence(vec3(-8., -8., 0.), vec3(8., 8., 160.))]);
-        let start = vec3(6., 6., 0.1);
-        assert!(!step(&world, start, vec3(-1., -1., 0.), OVERLAP_WALKER, 0).moved());
-        let next = s8_take_step(&world, start, vec3(-1., 1., 0.));
-        assert_eq!(next.truncate(), vec2(5., 7.));
-        assert!(s8_take_step(&world, next, Vec3::Y * 12.).y > 18.);
-        // Same initial and final depth (or an entirely clear endpoint) is not
-        // enough when the middle of the stride penetrates deeper.
-        let start = vec3(6., 0., 0.1);
-        for distance in [12., 36.] {
-            assert_eq!(step(&world, start, -Vec3::X * distance, OVERLAP_WALKER, 0),
-                Walk::stay(start, MoveOutcome::Stuck));
+fn s8_fix_rereview3_three_fences_pin_the_production_club() {
+    let floor = [(vec3(-300., -300., -40.), vec3(300., 300., 0.))];
+    let start = vec3(-32., 0., 0.1);
+    let alice_feet = vec3(200., 0., 0.1);
+    let alice_eye = alice_feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = s8_overlap_world(&floor, ground);
+        let mut guard = Guard::new(start, 0., 1.);
+        guard.placed = true;
+        guard.state = State::Chase;
+        let mut clear = guard.clone();
+        clear.advance_aimed(1. / 120., &world, alice_eye, alice_feet, timing());
+        assert!(clear.feet.x > start.x, "open-floor chase control ({ground:?})");
+        world.set_actor_fences([-8., -12., -16.].into_iter().map(|min_x| {
+            s8_fence(vec3(min_x, -20., 0.), vec3(8., 20., 160.))
+        }).collect());
+        s8_assert_pinned(&world, start, vec3(32., 32., 40.), &[Vec3::X, Vec3::Y, Vec3::Y * 53.]);
+        for _ in 0..8 {
+            world.with_cast_queries(|| guard.advance_aimed(1. / 120., &world, alice_eye, alice_feet, timing()));
+            assert_eq!(guard.feet, start);
+            assert_eq!(guard.state, State::Chase);
+            assert_eq!(guard.held, ground == NpcGround::Retail);
         }
+        world.set_actor_fences(vec![]);
+        guard.advance_aimed(1. / 120., &world, alice_eye, alice_feet, timing());
+        assert!(guard.feet.x > start.x && !guard.held, "chase resumes ({ground:?})");
     }
 }
 
 #[test]
-fn s8_fix_a_mover_overlap_is_scoped_to_the_npc_stride_not_alice() {
+fn s8_fix_initial_mover_and_ice_overlaps_stay_solid_for_alice() {
     let floor = [(vec3(-160., -160., -40.), vec3(160., 160., 0.))];
-    let obstacle = |x: f32| s8_fence(vec3(x - 8., -80., 0.), vec3(x + 8., 80., 160.));
+    let obstacle = || s8_fence(vec3(-8., -80., 0.), vec3(8., 80., 160.));
     for rule in [NpcGround::Legacy, NpcGround::Retail] {
         let mut world = s8_overlap_world(&floor, rule);
         let start = vec3(6., 0., 0.1);
-        world.set_dynamic(vec![obstacle(40.)]);
-        assert!(!step(&world, start, Vec3::X * 22., OVERLAP_WALKER, 0).moved());
-        world.set_dynamic(vec![obstacle(0.), obstacle(40.)]);
-        assert!(!step(&world, start, -Vec3::X, OVERLAP_WALKER, 0).moved());
-        assert!(!step(&world, start, Vec3::X * 22., OVERLAP_WALKER, 0).moved());
-        let next = s8_take_step(&world, start, Vec3::X * 14.);
-        assert!(!step(&world, next, -Vec3::X * 4., OVERLAP_WALKER, 0).moved());
-        assert!(world.locomotion_body_trace(start, next).start_solid);
-        assert!(world.body_trace(start, next).start_solid);
+        let stride = Vec3::X * 46.;
+        world.set_dynamic(vec![obstacle()]);
+        s8_assert_pinned(&world, start, OVERLAP_WALKER, &[stride]);
+        assert!(world.body_trace(start, start + stride).start_solid);
 
         world.set_dynamic(vec![]);
-        world.set_actor_fences(vec![obstacle(0.)]);
-        assert!(!world.locomotion_body_trace(start, next).start_solid);
+        world.set_actor_fences(vec![obstacle()]);
+        assert!(!world.body_trace(start, start + stride).start_solid, "fences are actor-only");
         world.set_weapon_obstacles(vec![Target {
             id: 800_000_000, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
         }]);
-        assert!(!step(&world, start, -Vec3::X, OVERLAP_WALKER, 0).moved());
-        assert!(!world.locomotion_body_trace(start, start - Vec3::X).start_solid,
-            "Alice keeps her original ice-only locomotion exception");
-        assert!(world.body_trace(start, start - Vec3::X).start_solid,
-            "Alice's generic body trace stays strict");
+        s8_assert_pinned(&world, start, OVERLAP_WALKER, &[stride]);
+        assert!(world.body_trace(start, start + stride).start_solid, "no ice egress exemption for Alice");
     }
 }
 
 #[test]
-fn s8_fix_mid_overlap_save_rebuilds_stride_exclusions() {
+fn s8_fix_mid_overlap_save_stays_pinned_after_fence_republication() {
     let floor = [(vec3(-160., -160., -40.), vec3(160., 160., 0.))];
     let fence = || s8_fence(vec3(-8., -80., 0.), vec3(8., 80., 160.));
     for rule in [NpcGround::Legacy, NpcGround::Retail] {
         let mut world = s8_overlap_world(&floor, rule);
         world.set_actor_fences(vec![fence()]);
-        let mut guard = Guard::new(vec3(6., 0., 0.1), 0., 1.);
-        for _ in 0..3 {
-            guard.feet = s8_take_step(&world, guard.feet, Vec3::X);
-        }
+        let guard = Guard::new(vec3(6., 0., 0.1), 0., 1.);
         let bytes = serde_json::to_vec(&guard).unwrap();
-        let mut loaded: Guard = serde_json::from_slice(&bytes).unwrap();
+        let loaded: Guard = serde_json::from_slice(&bytes).unwrap();
         let mut rebuilt = s8_overlap_world(&floor, rule);
         rebuilt.set_actor_fences(vec![fence()]);
-        for _ in 0..10 {
-            guard.feet = s8_take_step(&world, guard.feet, Vec3::X);
-            loaded.feet = s8_take_step(&rebuilt, loaded.feet, Vec3::X);
-            assert_eq!(guard.feet.to_array().map(f32::to_bits), loaded.feet.to_array().map(f32::to_bits));
+        for delta in [Vec3::X, Vec3::X * 70., Vec3::Y * 94.] {
+            let a = step(&world, guard.feet, delta, OVERLAP_WALKER, 0);
+            let b = step(&rebuilt, loaded.feet, delta, OVERLAP_WALKER, 0);
+            assert_eq!(a, Walk::stay(guard.feet, MoveOutcome::Stuck));
+            assert_eq!(a.outcome, b.outcome);
+            assert_eq!(a.feet.to_array().map(f32::to_bits), b.feet.to_array().map(f32::to_bits));
         }
-        assert!(!step(&rebuilt, loaded.feet, -Vec3::X * 3., OVERLAP_WALKER, 0).moved());
     }
 }
 
 #[test]
-fn s8_fix_overlapped_stride_has_the_normal_trace_budget() {
+fn s8_fix_pinned_stride_has_fixed_trace_budget() {
     use crate::collision::TEST_SWEEPS;
     let floor = [(vec3(-1500., -1500., -40.), vec3(1500., 1500., 0.))];
     let start = Vec3::Z * 0.1;
     for rule in [NpcGround::Legacy, NpcGround::Retail] {
         let mut world = s8_overlap_world(&floor, rule);
-        TEST_SWEEPS.set(0);
-        s8_take_step(&world, start, Vec3::Y);
-        let baseline = TEST_SWEEPS.get();
-        assert!((7..=12).contains(&baseline), "{rule:?}: {baseline}");
         for (n, extent) in [(1, 24.), (3, 240.), (16, 1200.)] {
             world.set_weapon_obstacles((0..n).map(|id| Target {
                 id: 800_000_000 + id,
@@ -729,8 +653,10 @@ fn s8_fix_overlapped_stride_has_the_normal_trace_budget() {
                 half: vec3(24., extent + id as f32, 59.),
             }).collect());
             TEST_SWEEPS.set(0);
-            s8_take_step(&world, start, Vec3::Y);
-            assert_eq!(TEST_SWEEPS.get(), baseline, "{rule:?}, {n} ice hulls, {extent}u exit");
+            assert_eq!(step(&world, start, Vec3::Y, OVERLAP_WALKER, 0),
+                Walk::stay(start, MoveOutcome::Stuck));
+            assert_eq!(TEST_SWEEPS.get(), if rule == NpcGround::Retail { 4 } else { 1 },
+                "{rule:?}, {n} ice hulls of extent {extent}");
         }
     }
 }
