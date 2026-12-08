@@ -229,7 +229,9 @@ mod tests {
         let path = temp.0.join("optional.pk3");
         let mut writer = zip::ZipWriter::new(fs::File::create(&path)?);
         for (name, payload) in [("repeat.txt", b'a'), ("repeat.txt", b'b'), ("caf\u{e9}.txt", b'c')] {
-            writer.start_file(name, zip::write::FileOptions::default())?;
+            // Keep each local header outside the footer cache, even for repetitive data.
+            writer.start_file(name, zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored))?;
             writer.write_all(&vec![payload; 70_000])?;
         }
         writer.finish()?;
