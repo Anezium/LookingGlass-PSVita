@@ -3,6 +3,8 @@
 use anyhow::{ensure, Result};
 use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}, time::SystemTime};
 use zip::ZipArchive;
+#[path = "pk3_optional.rs"]
+mod optional;
 
 const TAIL: u64 = 22 + u16::MAX as u64;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
@@ -29,8 +31,7 @@ impl Handle {
             fault: fault.map(|plan| { let generation = plan.generation(); (plan, generation) }),
         })
     }
-    #[cfg(test)]
-    fn plain(file: File) -> Self {
+    pub(super) fn plain(file: File) -> Self {
         Self { file, #[cfg(test)] fault: None }
     }
     fn seek(&mut self, pos: u64) -> io::Result<()> {
@@ -373,6 +374,29 @@ pub(super) fn open_counted(file: File) -> Result<(ZipArchive<PackReader>, Vec<Me
     let (pack, entries) = open_reader(reader)?;
     Ok((pack, entries, reads.load(std::sync::atomic::Ordering::Relaxed)))
 }
+pub(super) fn open_optional(file: Handle) -> Result<ZipArchive<PackReader>> {
+    optional::open(PackReader::with(file, None)?)
+}
+
+/// A save catalog needs central CRC/size and ZIP's original name decoding,
+/// never a crypto reader or decompressed payload.
+pub(super) fn optional_metadata(file: Handle) -> Result<Vec<Metadata>> {
+    let mut pack = open_optional(file)?;
+    (0..pack.len()).map(|i| {
+        let e = pack.by_index_raw(i)?;
+        Ok(entry_metadata(&e))
+    }).collect()
+}
+
+fn entry_metadata(e: &zip::read::ZipFile<'_>) -> Metadata {
+    Metadata {
+        name: e.name().to_owned(), size: e.size(), crc: e.crc32(),
+        #[cfg(test)] compressed_size: e.compressed_size(),
+        #[cfg(test)] header_start: e.header_start(),
+        #[cfg(test)] central_start: e.central_header_start(),
+    }
+}
+
 fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
     let cached = metadata(&reader);
     let mut pack = ZipArchive::new(reader)?;
@@ -385,12 +409,7 @@ fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metada
     } else {
         (0..pack.len()).map(|i| {
             let e = pack.by_index(i)?;
-            Ok(Metadata {
-                name: e.name().to_owned(), size: e.size(), crc: e.crc32(),
-                #[cfg(test)] compressed_size: e.compressed_size(),
-                #[cfg(test)] header_start: e.header_start(),
-                #[cfg(test)] central_start: e.central_header_start(),
-            })
+            Ok(entry_metadata(&e))
         }).collect::<Result<Vec<_>>>()?
     };
     ensure!(entries.len() == pack.len(), "PK3 metadata count mismatch");

@@ -289,15 +289,16 @@ impl Skip {
         }
         false
     }
-    pub fn draw(&self, ui: &crate::ui::Ui, key: &str) {
+    pub fn draw(&self, ui: &crate::ui::Ui, key: &str, icons: bool) {
         if self.scene.is_none() {
             return;
         }
         let label = format!("Hold {key} to skip scene");
-        let w = ui.font.width(&label, 18.);
+        let prompt = ui.prompt(icons);
+        let w = prompt.width(&label, 18.);
         let x = screen_width() - w - 34.;
         ui.dialog(Rect::new(x - 18., 18., w + 36., 36.));
-        ui.label(&label, x, 41., 18., WHITE);
+        prompt.label(&label, x, 41., 18., WHITE);
         draw_rectangle(x, 48., w * (self.held / 0.65).min(1.), 2., WHITE);
     }
 }

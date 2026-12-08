@@ -55,7 +55,7 @@ impl ArtReadCache {
     }
 }
 
-/// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
+/// Read-only game filesystem containing retail packs and the active language pack.
 pub struct Assets {
     packs: Vec<ZipArchive<pk3::PackReader>>,
     paths: Vec<PathBuf>,
@@ -63,7 +63,7 @@ pub struct Assets {
     reopen: bool,
     entries: PackIndex,
     pub base: PathBuf,
-    content_fingerprint: Option<String>,
+    content_fingerprint: String,
     /// The language pack index and its legacy code page, when it is not Windows-1252.
     legacy_pack: Option<(usize, LegacyTextEncoding)>,
     art_read_cache: Option<ArtReadCache>,
@@ -217,6 +217,35 @@ pub(crate) enum LegacyTextEncoding {
     Windows1251,
 }
 
+const RETAIL_PACKS: [&str; 6] = [
+    "pak0.pk3", "pak1_large.pk3", "pak2.pk3", "pak3.pk3", "pak4_english.pk3", "pak5_mod.pk3",
+];
+
+fn retail_pack_mask(paths: &[PathBuf]) -> Vec<bool> {
+    let candidate = |spelling: &str| {
+        let mut matches = paths.iter().enumerate()
+            .filter(|(_, path)| path.file_name().unwrap_or_default().eq_ignore_ascii_case(spelling));
+        let (first, file) = matches.next()?;
+        let second = matches.next();
+        if file.file_name().unwrap_or_default() == spelling || second.is_none() {
+            Some(first)
+        } else {
+            second.into_iter().chain(matches)
+                .find(|(_, path)| path.file_name().unwrap_or_default() == spelling)
+                .map(|(i, _)| i)
+        }
+    };
+    let mut retail = RETAIL_PACKS.map(candidate);
+    for (slot, alias) in [(1, "pak1.pk3"), (4, "pak4.pk3"), (5, "pak5.pk3")] {
+        retail[slot] = retail[slot].or_else(|| candidate(alias));
+    }
+    let mut mask = vec![false; paths.len()];
+    for i in retail.into_iter().flatten() {
+        mask[i] = true;
+    }
+    mask
+}
+
 type PackIndex = BTreeMap<String, (usize, usize, u64, u32)>;
 
 fn corpus_fingerprint(entries: &PackIndex) -> String {
@@ -235,10 +264,15 @@ fn corpus_fingerprint(entries: &PackIndex) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Reuse the optional-pack validation for the exact-name prompt icon loader.
+pub(crate) fn open_prompt_pk3(file: fs::File) -> Result<ZipArchive<impl Read + io::Seek>> {
+    pk3::open_optional(pk3::Handle::plain(file))
+}
+
 impl Assets {
-    /// Save identity of the override-resolved base corpus, before any language overlay.
+    /// Pre-S7 save identity of all top-level PK3s, before any language overlay.
     pub fn fingerprint(&mut self) -> Result<String> {
-        Ok(self.content_fingerprint.get_or_insert_with(|| corpus_fingerprint(&self.entries)).clone())
+        Ok(self.content_fingerprint.clone())
     }
 
     pub fn available_languages(base: &Path) -> Vec<PackLanguage> {
@@ -293,51 +327,90 @@ impl Assets {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")))
             .collect::<Vec<_>>();
-        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
         eprintln!("[lg/startup] pk3_directory done packs={} elapsed_ms={:.3}",paths.len(),mount_start.elapsed().as_secs_f64()*1000.);
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
+        // Match the pre-S7 stable sort exactly, including directory order for
+        // equal (case-only variant) names. Last normalized member wins below.
+        paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        let mut retail = retail_pack_mask(&paths);
+        let mut save_entries = retail.contains(&false).then(PackIndex::new);
         let base_count = paths.len();
         let legacy_pack = language.as_ref()
             .map(PackLanguage::legacy_encoding)
             .filter(|&encoding| encoding != LegacyTextEncoding::Windows1252)
-            .map(|encoding| (base_count, encoding));
+            .map(|encoding| (retail.iter().filter(|&&mount| mount).count(), encoding));
         if let Some(language) = language {
             paths.push(base.join("loc").join(language.filename()));
+            retail.push(true);
         }
-        let mut entries = BTreeMap::new();
+        let mut entries = PackIndex::new();
         let mut packs = Vec::new();
+        let mut mounted_paths = Vec::new();
         let mut content_fingerprint = None;
-        for (index, path) in paths.iter().enumerate() {
+        for (index, (path, mount)) in paths.into_iter().zip(retail).enumerate() {
             if index == base_count {
-                content_fingerprint = Some(corpus_fingerprint(&entries));
+                content_fingerprint = Some(corpus_fingerprint(save_entries.as_ref().unwrap_or(&entries)));
+                save_entries = None;
             }
             let start=std::time::Instant::now();
             eprintln!("[lg/startup] pk3_open begin file={}",path.display());
-            let file=pk3::Handle::open(path)?;
-            eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
-            let (pack, metadata) = pk3::open_mounted_configured(file, path, reopen, buffered)
-                .with_context(|| format!("Invalid PK3: {}", path.display()))?;
-            eprintln!("[lg/startup] pk3_central_directory done entries={} elapsed_ms={:.3}; index begin",pack.len(),start.elapsed().as_secs_f64()*1000.);
+            let opened = (|| {
+                let file = pk3::Handle::open(&path)?;
+                eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
+                if mount {
+                    pk3::open_mounted_configured(file, &path, reopen, buffered)
+                        .map(|(pack, metadata)| (Some(pack), metadata))
+                } else {
+                    pk3::optional_metadata(file).map(|metadata| (None, metadata))
+                }.with_context(|| format!("Invalid PK3: {}", path.display()))
+            })();
+            let (pack, metadata) = match opened {
+                Ok(archive) => archive,
+                // An unreadable extra could never produce a pre-S7 save. It
+                // must not prevent startup or the icon loader's glyph fallback.
+                Err(error) if !mount => {
+                    eprintln!("[lg/pk3] save metadata skipped file={} error={error:#}", path.display());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let p = packs.len();
-            let total=pack.len();
+            let total = metadata.len();
+            eprintln!("[lg/startup] pk3_central_directory done entries={total} elapsed_ms={:.3}; index begin",start.elapsed().as_secs_f64()*1000.);
             let index_start = std::time::Instant::now();
             for (i, entry) in metadata.into_iter().enumerate() {
                 if !entry.name.ends_with(['/', '\\']) {
-                    entries.insert(normalize(&entry.name), (p, i, entry.size, entry.crc));
+                    let name = normalize(&entry.name);
+                    if let Some(catalog) = &mut save_entries {
+                        catalog.insert(name.clone(), (index, i, entry.size, entry.crc));
+                    }
+                    if mount {
+                        entries.insert(name, (p, i, entry.size, entry.crc));
+                    }
                 }
                 if (i+1)%1024==0 || i+1==total {
                     eprintln!("[lg/startup] pk3_index progress={}/{} elapsed_ms={:.3}",i+1,total,start.elapsed().as_secs_f64()*1000.);
                 }
             }
             eprintln!("[lg/startup] pk3_index done entries={total} elapsed_ms={:.3}", index_start.elapsed().as_secs_f64()*1000.);
-            packs.push(pack);
+            if let Some(pack) = pack {
+                packs.push(pack);
+                mounted_paths.push(path);
+            } else {
+                eprintln!("[lg/pk3] save metadata only file={}", path.display());
+            }
         }
+        if packs.is_empty() {
+            bail!("No usable PK3 archives found in {}", base.display());
+        }
+        let content_fingerprint = content_fingerprint
+            .unwrap_or_else(|| corpus_fingerprint(save_entries.as_ref().unwrap_or(&entries)));
         eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
         Ok(Self {
             packs,
-            paths,
+            paths: mounted_paths,
             reopen,
             entries,
             base: base.to_path_buf(),
@@ -371,20 +444,21 @@ impl Assets {
     }
     /// Stream an override-resolved entry through a bounded ZIP reader.
     pub fn open_stream(&mut self, name: &str) -> Result<EntryReader> {
-        let &(p, i, _, _) = self
+        let &(p, i, size, crc) = self
             .entries
             .get(&normalize(name))
             .with_context(|| format!("Asset not found: {name}"))?;
-        // The lookup is normalized, but by_name needs the archive's original spelling.
-        let original = self.packs[p].by_index(i)?.name().to_owned();
-        let entry = self.packs[p].by_name(&original)?;
+        let entry = self.packs[p].by_index(i)?;
         if entry.size() > MAX_ENTRY {
             bail!("Asset exceeds 128 MiB limit: {name}");
         }
         Ok(EntryReader {
             pack: self.paths[p].clone(),
             reopen: self.reopen,
-            name: original,
+            entry_index: i,
+            name: entry.name().to_owned(),
+            size,
+            crc,
             stream: None,
             usage: Arc::new(StreamUse {
                 live: AtomicUsize::new(0),
@@ -527,7 +601,10 @@ impl Drop for EntryStream {
 pub(crate) struct EntryReader {
     pack: PathBuf,
     reopen: bool,
+    entry_index: usize,
     name: String,
+    size: u64,
+    crc: u32,
     stream: Option<EntryStream>,
     usage: Arc<StreamUse>,
 }
@@ -544,7 +621,9 @@ impl EntryReader {
         let (sender, receiver) = mpsc::sync_channel(1);
         let pack = self.pack.clone();
         let reopen = self.reopen;
+        let entry_index = self.entry_index;
         let name = self.name.clone();
+        let (size, crc) = (self.size, self.crc);
         let usage = Arc::clone(&self.usage);
         // std's default thread stack on Vita is not a settled size: one port
         // reports 64 KiB, the std we read reserves 2 MiB. Pin 256 KiB so ZIP
@@ -555,8 +634,13 @@ impl EntryReader {
             .spawn(move || {
                 let run = || -> Result<()> {
                     let mut archive = ZipArchive::new(pk3::PackReader::open(&pack, reopen)?)?;
-                    let mut entry = archive.by_name(&name)?;
-                    anyhow::ensure!(entry.size() <= MAX_ENTRY, "Asset exceeds 128 MiB limit");
+                    // ZIPs may contain the same spelling twice. Use the same
+                    // central-directory member as the in-memory asset lookup.
+                    let mut entry = archive.by_index(entry_index)?;
+                    anyhow::ensure!(
+                        entry.name() == name && entry.size() == size && entry.crc32() == crc,
+                        "PK3 member changed since mount: {name}"
+                    );
                     loop {
                         let mut bytes = vec![0; STREAM_CHUNK];
                         let count = entry.read(&mut bytes)?;
@@ -624,6 +708,98 @@ fn normalize(s: &str) -> String {
 mod tests {
     use super::*;
     use std::{fs::File, io::Write};
+    fn pack(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+        let mut archive = zip::ZipWriter::new(File::create(path)?);
+        for &(name, bytes) in entries {
+            archive.start_file(name, zip::write::FileOptions::default())?;
+            archive.write_all(bytes)?;
+        }
+        archive.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn s7_exact_retail_name_wins_over_case_only_duplicate() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("retail-case");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[("retail", b"original")])?;
+        let duplicate = base.join("PAK0.PK3");
+        match File::options().write(true).create_new(true).open(&duplicate) {
+            Ok(mut file) => file.write_all(b"corrupt duplicate")?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut assets = Assets::open(base)?;
+        assert_eq!(assets.pack_count(), 1);
+        assert_eq!(assets.read("retail")?, b"original");
+        // A valid impostor must not contribute even otherwise new names.
+        pack(&duplicate, &[("retail", b"impostor"), ("bonus", b"ignored")])?;
+        let mut assets = Assets::open(base)?;
+        assert_eq!(assets.pack_count(), 1);
+        assert_eq!(assets.read("retail")?, b"original");
+        assert!(!assets.contains("bonus"));
+        Ok(())
+    }
+
+    #[test]
+    fn s7_ambiguous_case_variants_do_not_mount() {
+        let paths = ["PAK0.PK3", "Pak0.pk3", "PAK2.PK3", "pak6.pk3"].map(PathBuf::from);
+        assert_eq!(retail_pack_mask(&paths), [false, false, true, false]);
+    }
+
+    #[test]
+    fn s7_optional_payloads_never_enter_asset_lookups() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("optional-isolation");
+        let base = &scratch.0;
+        pack(&base.join("pak0.pk3"), &[
+            ("scripts/z-retail.shader", b"textures/wall\n{\n {\n map textures/wall.tga\n }\n}\n"),
+            ("textures/wall.tga", b"retail art"),
+            ("shared", b"retail"),
+        ])?;
+        let stock_identity = Assets::open(base)?.fingerprint()?;
+        fs::create_dir(base.join("loc"))?;
+        pack(&base.join("loc/base_f.pk3"), &[("shared", b"locale")])?;
+        fs::write(base.join("00-corrupt.pk3"), b"invalid archive")?;
+        for filename in ["pak6_ps3_buttons.pk3", "pak6_VorpalFix.pk3", "pak5.pk3", "zzz.pk3"] {
+            // pak5 is an alias only when the canonical retail slot is empty.
+            pack(&base.join(filename), &[
+                ("scripts/A-extra.SHADER", b"textures/wall\n{\n {\n map textures/optional.tga\n }\n}\n"),
+                ("textures/wall.ftx", b"same-stem precedence candidate"),
+                ("maps/gvillage.snd", b"audio definition"),
+                ("maps/gvillage.mus", b"music definition"),
+                ("maps/extra.scr", b"script"),
+                ("cross_button_ps3.tga", b"icon payload"),
+                ("SHARED", b"not retail or locale"),
+            ])?;
+        }
+        pack(&base.join("pak5_mod.pk3"), &[])?;
+        let mut assets = Assets::open_configured(base, false, false, Some(PackLanguage::French))?;
+        assert_eq!(assets.pack_count(), 3);
+        assert_eq!(assets.names().collect::<Vec<_>>(), ["scripts/z-retail.shader", "shared", "textures/wall.tga"]);
+        assert_eq!(assets.read("shared")?, b"locale");
+        assert!(assets.open_stream("textures/wall.ftx").is_err());
+        let materials = crate::texture::read_materials(&mut assets)?;
+        assert_eq!(materials["textures/wall"].stages[0].images, ["textures/wall.tga"]);
+        assert_ne!(assets.fingerprint()?, stock_identity);
+        assert_eq!(assets.fingerprint()?, Assets::open(base)?.fingerprint()?);
+        Ok(())
+    }
+
+    #[test]
+    fn s7_retail_duplicate_members_stream_the_selected_entry() -> Result<()> {
+        let scratch = crate::config_input::TestDir::new("retail-duplicate-member");
+        pack(&scratch.0.join("pak0.pk3"), &[
+            ("bonus/new", b"first member"),
+            ("bonus/new", b"duplicate member"),
+        ])?;
+        let mut assets = Assets::open(&scratch.0)?;
+        assert_eq!(assets.read("BONUS\\NEW")?, b"duplicate member");
+        let mut streamed = Vec::new();
+        assets.open_stream("BONUS\\NEW")?.read_to_end(&mut streamed)?;
+        assert_eq!(streamed, b"duplicate member");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires user-supplied PK3s; set LG_PK3_TEST_DATA"]
     fn real_pk3_metadata_identity_and_phase_timings() -> Result<()> {
@@ -634,7 +810,8 @@ mod tests {
             .collect::<io::Result<Vec<_>>>()?;
         paths.retain(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pk3")));
         paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
-        assert!(!paths.is_empty());
+        assert!(!paths.is_empty() && retail_pack_mask(&paths).into_iter().all(|mount| mount),
+            "Set LG_PK3_TEST_DATA to a retail-only base for this mount benchmark");
         let mut reference_identity = String::new();
         let mut reference_names = Vec::new();
         for run in 0..5 {
@@ -695,7 +872,10 @@ mod tests {
             assert_eq!(old_entries.iter().map(|(n, &(p, i))| (n, p, i)).collect::<Vec<_>>(),
                 new_entries.iter().map(|(n, &(p, i, _, _))| (n, p, i)).collect::<Vec<_>>());
             let mut assets = Assets::open(&base)?;
-            assert_eq!(assets.entries, new_entries);
+            assert_eq!(
+                assets.entries.iter().filter(|(_, location)| location.0 < paths.len()).collect::<Vec<_>>(),
+                new_entries.iter().collect::<Vec<_>>(),
+            );
             let start = Instant::now();
             assert_eq!(assets.fingerprint()?, expected);
             let identity_ms = start.elapsed().as_secs_f64() * 1000.;

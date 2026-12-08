@@ -1,5 +1,5 @@
 //! Original archive lettering and artwork shared by menus and gameplay overlays.
-use crate::{assets::Assets, bsp, texture};
+use crate::{assets::Assets, bsp, prompts::icons, texture};
 use anyhow::{ensure, Context, Result};
 use macroquad::prelude::*;
 use crate::replay::input::{mouse_position};
@@ -318,31 +318,152 @@ impl BitmapFont {
             };
             (texture, glyph, font_scale)
         };
-        let width: f32 = text.chars().map(|c| {
-            let (_, glyph, font_scale) = glyph_for(c);
-            glyph.w * font_scale
-        }).sum();
-        let scale = (size / self.metrics.height).min(r.w / width.max(1.));
-        let mut x = if world_map { r.x } else { r.x + (r.w - width * scale) * 0.5 };
-        let y = r.y + (r.h - self.metrics.height * scale) * 0.5;
-        for c in text.chars() {
+        let glyphs = text.chars().map(|c| {
             let (texture, glyph, font_scale) = glyph_for(c);
-            if glyph.w > 0. && glyph.h > 0. {
-                let dest = canvas.rect(Rect::new(x, y, glyph.w * font_scale * scale, glyph.h * font_scale * scale));
+            LineGlyph::letter(texture, glyph, font_scale, color)
+        });
+        draw_line(canvas, r, size, self.metrics.height, world_map, glyphs);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineGlyph<'a> {
+    texture: &'a Texture2D,
+    source: Rect,
+    size: Vec2,
+    inset: Vec2,
+    advance: f32,
+    color: Color,
+    icon: bool,
+}
+
+impl<'a> LineGlyph<'a> {
+    fn letter(texture: &'a Texture2D, source: Rect, scale: f32, color: Color) -> Self {
+        Self {
+            texture, source, size: source.size() * scale, inset: Vec2::ZERO,
+            advance: source.w * scale, color, icon: false,
+        }
+    }
+
+    fn icon(atlas: &'a icons::Atlas, button: icons::Button, height: f32) -> Self {
+        let (texture, source) = atlas.glyph(button);
+        let side = height * 0.94;
+        let advance = height * 0.98;
+        Self {
+            texture, source, size: Vec2::splat(side),
+            inset: vec2((advance - side) * 0.5, (height - side) * 0.5),
+            advance, color: WHITE, icon: true,
+        }
+    }
+}
+
+fn draw_line<'a>(
+    canvas: Canvas, r: Rect, size: f32, height: f32, left: bool,
+    glyphs: impl Iterator<Item = LineGlyph<'a>> + Clone,
+) {
+    let (width, has_icons) = glyphs.clone().fold((0., false), |(w, icons), glyph| {
+        (w + glyph.advance, icons || (glyph.icon && glyph.size.x > 0.))
+    });
+    let scale = (size / height).min(r.w / width.max(1.));
+    let x = if left { r.x } else { r.x + (r.w - width * scale) * 0.5 };
+    let y = r.y + (r.h - height * scale) * 0.5;
+    let draw_layer = |glyphs, icons: bool| {
+        let mut x = x;
+        for glyph in glyphs {
+            let glyph: LineGlyph<'_> = glyph;
+            if glyph.icon == icons && glyph.size.x > 0. && glyph.size.y > 0. {
+                let position = vec2(x, y) + glyph.inset * scale;
+                let dest = canvas.rect(Rect::new(position.x, position.y, glyph.size.x * scale, glyph.size.y * scale));
                 draw_texture_ex(
-                    texture,
+                    glyph.texture,
                     dest.x,
                     dest.y,
-                    color,
+                    glyph.color,
                     DrawTextureParams {
                         dest_size: Some(dest.size()),
-                        source: Some(glyph),
+                        source: Some(glyph.source),
                         ..Default::default()
                     },
                 );
             }
-            x += glyph.w * font_scale * scale;
+            x += glyph.advance * scale;
         }
+    };
+    if has_icons {
+        // The cells don't overlap. Submit all icons from one atlas together,
+        // rather than switching texture at every text/icon boundary.
+        draw_layer(glyphs.clone(), false);
+        draw_layer(glyphs, true);
+    } else {
+        draw_layer(glyphs, false);
+    }
+}
+
+/// A font view for actual control hints. Ordinary labels, subtitle prose and
+/// keyboard/mouse strings keep the unmodified font path.
+pub(crate) struct PromptFont<'a> {
+    font: &'a BitmapFont,
+    atlas: Option<&'a icons::Atlas>,
+}
+
+impl PromptFont<'_> {
+    pub(crate) fn width(&self, text: &str, size: f32) -> f32 {
+        if self.atlas.is_none() {
+            return self.font.width(text, size);
+        }
+        icons::segments(text).map(|segment| match segment {
+            icons::Segment::Text(text) => self.font.width(text, size),
+            icons::Segment::Icon(_) => size * 0.98,
+        }).sum()
+    }
+
+    pub(crate) fn draw(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color) {
+        self.draw_prompt(canvas, text, r, size, color, false);
+    }
+
+    fn draw_prompt(&self, canvas: Canvas, text: &str, r: Rect, size: f32, color: Color, shadow: bool) {
+        let Some(atlas) = self.atlas else {
+            self.font.draw(canvas, text, r, size, color);
+            return;
+        };
+        let height = self.font.height();
+        let glyphs = icons::segments(text).flat_map(|segment| {
+            let (text, icon) = match segment {
+                icons::Segment::Text(text) => (text, None),
+                icons::Segment::Icon(button) => {
+                    let mut icon = LineGlyph::icon(atlas, button, height);
+                    if shadow {
+                        // Icon art already has its own edge. Leave its space in the text shadow.
+                        icon.size = Vec2::ZERO;
+                    }
+                    ("", Some(icon))
+                }
+            };
+            text.chars().map(|c| {
+                let (texture, glyph, scale) = self.font.glyph(c);
+                LineGlyph::letter(texture, glyph, scale, color)
+            }).chain(icon)
+        });
+        draw_line(canvas, r, size, height, false, glyphs);
+    }
+
+    pub(crate) fn draw_left(&self, canvas: Canvas, text: &str, mut r: Rect, size: f32, color: Color) {
+        r.w = r.w.min(self.width(text, size));
+        self.draw(canvas, text, r, size, color);
+    }
+
+    pub(crate) fn center(&self, text: &str, r: Rect, size: f32, color: Color) {
+        self.draw(Canvas { scale: 1., offset: Vec2::ZERO }, text, r, size, color);
+    }
+
+    pub(crate) fn left(&self, text: &str, x: f32, y: f32, size: f32, color: Color) {
+        self.center(text, Rect::new(x, y - size, self.width(text, size), size), size, color);
+    }
+
+    pub(crate) fn label(&self, text: &str, x: f32, y: f32, size: f32, color: Color) {
+        let r = Rect::new(x + 1., y + 1. - size, self.width(text, size), size);
+        self.draw_prompt(Canvas { scale: 1., offset: Vec2::ZERO }, text, r, size, BLACK, true);
+        self.left(text, x, y, size, color);
     }
 }
 
@@ -358,6 +479,7 @@ pub struct Ui {
     pub font: BitmapFont,
     pub body: BitmapFont,
     pub courier: Rc<BitmapFont>,
+    prompt_atlas: Option<icons::Atlas>,
     left: Texture2D,
     right: Texture2D,
     talk: Texture2D,
@@ -386,6 +508,7 @@ impl Ui {
             font,
             body,
             courier,
+            prompt_atlas: crate::preferences::Preferences::vita_emulation().then(|| icons::Atlas::load(&assets.base)),
             left: load_texture(assets, "ui/dialog/leftframe.tga")?,
             right: load_texture(assets, "ui/dialog/rightframe.tga")?,
             talk: load_texture(assets, "gfx/2d/talkmenu.tga")?,
@@ -465,16 +588,26 @@ impl Ui {
             color,
         );
     }
+    pub(crate) fn prompt(&self, enabled: bool) -> PromptFont<'_> {
+        PromptFont { font: &self.font, atlas: self.prompt_atlas.as_ref().filter(|_| enabled) }
+    }
+    pub(crate) fn prompt_body(&self, enabled: bool) -> PromptFont<'_> {
+        PromptFont { font: &self.body, atlas: self.prompt_atlas.as_ref().filter(|_| enabled) }
+    }
     pub fn toast(&self, text: &str, y: f32) {
+        self.toast_prompt(text, y, false);
+    }
+    pub(crate) fn toast_prompt(&self, text: &str, y: f32, icons: bool) {
+        let font = self.prompt(icons);
         let s = overlay_scale();
         let size = 22. * s;
-        let w = (self.font.width(text, size) + 56. * s)
+        let w = (font.width(text, size) + 56. * s)
             .min(760. * s).min(screen_width() - 32. * s);
-        let mut rows = crate::story::wrap(text, w - 44. * s, |t| self.font.width(t, size));
+        let mut rows = crate::story::wrap(text, w - 44. * s, |t| font.width(t, size));
         if rows.len() > 4 {
             rows.truncate(4);
             let last = rows.last_mut().unwrap();
-            while self.font.width(&format!("{last}..."), size) > w - 44. * s && !last.is_empty() {
+            while font.width(&format!("{last}..."), size) > w - 44. * s && !last.is_empty() {
                 last.pop();
             }
             last.push_str("...");
@@ -484,11 +617,11 @@ impl Ui {
         let r = Rect::new((screen_width() - w) * 0.5, y, w, height);
         self.dialog(r);
         for (i, row) in rows.iter().enumerate() {
-            self.center(row, Rect::new(r.x + 22. * s, r.y + (8. + i as f32 * 26.) * s,
+            font.center(row, Rect::new(r.x + 22. * s, r.y + (8. + i as f32 * 26.) * s,
                 r.w - 44. * s, 26. * s), size, WHITE);
         }
     }
-    pub fn paused(&self, prompt: &str) {
+    pub fn paused(&self, prompt: &str, icons: bool) {
         let s = (screen_height() / 600.).clamp(0.7, 1.5 * overlay_scale());
         draw_texture_ex(
             &self.pause,
@@ -506,7 +639,7 @@ impl Ui {
             26. * s,
             PAPER_TEXT,
         );
-        self.center(
+        self.prompt(icons).center(
             prompt,
             Rect::new(screen_width() * 0.5 - 180. * s, 158. * s, 360. * s, 24. * s),
             20. * s,

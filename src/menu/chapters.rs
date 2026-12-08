@@ -59,6 +59,7 @@ impl Menu {
                 *difficulty,
                 focused,
                 input.using_pad,
+                prefs,
             );
             if focused {
                 self.ui.cursor();

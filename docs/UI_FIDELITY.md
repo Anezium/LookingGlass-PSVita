@@ -48,3 +48,16 @@ The opt-in native layout fixture runs with `--frames 1` and
 dialogue, pause and death layouts at 640×480, 1200×680, 1920×1080 and 3840×2160.
 It requires a sufficiently large test desktop and does not load preferences or
 touch saves. Gameplay rules, dialogue clocks and save fields are unchanged.
+
+## Vita button prompts
+
+In Settings → Game, **Button Prompts** switches between **Icons** (default)
+and **Text**. Icons replace Cross, Circle, Square, Triangle and D-pad in
+Vita control hints, while keyboard and mouse prompts on desktop stay as text.
+The port draws its own colored symbols if there is no compatible local button
+art. The prompt loader looks only for exact icon names in `base/pak6_ps3_buttons.pk3`
+then `base/pak6_VorpalFix.pk3`. Those packs never supply gameplay assets. Only
+24-bit or 32-bit truecolor TGA art (raw or RLE, up to 512 pixels per side) is
+accepted. Saves use the pre-S7 data identity, which includes top-level PK3
+directory metadata, so keep the same pack set when loading an existing save.
+No controller artwork is distributed.

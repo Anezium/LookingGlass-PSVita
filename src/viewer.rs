@@ -250,7 +250,11 @@ async fn rebuild_outgoing(
                 loop {
                     escape_menu.backdrop();
                     ui.toast("Could not restore the current map", screen_height() - 110.);
-                    ui.toast(&crate::prompts::shown("Enter / Cross: retry    Escape / Circle: quit", &HudView::capture(&recovery_input), preferences), screen_height() - 70.);
+                    let view = HudView::capture(&recovery_input);
+                    ui.toast_prompt(
+                        &crate::prompts::shown("Enter / Cross: retry    Escape / Circle: quit", &view, preferences),
+                        screen_height() - 70., view.prompt_icons(preferences),
+                    );
                     #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
                     crate::transition_memory::host_recovery_capture(attempts, screen_frame + 1);
                     next_frame().await;
@@ -5694,7 +5698,7 @@ interactions
                 crate::phase_census::count_under(crate::phase_census::Region::Hud,crate::phase_census::Counter::HudDraw,1);
                 if let Some(prompt) = prompt {
                     let prompt = crate::prompts::world_prompt(&prompt, &hud_view, &preferences);
-                    ui.toast(&prompt, screen_height() - 112.);
+                    ui.toast_prompt(&prompt, screen_height() - 112., hud_view.prompt_icons(&preferences));
                 }
             }
             let help = hud_snapshot.as_ref().map_or_else(|| get_time() < help_until, |s| s.help);
@@ -5717,7 +5721,7 @@ interactions
                     "A or Start to resume".into()
                 } else {
                     format!("{} or click to resume", hud_view.label(&preferences, "P"))
-                });
+                }, hud_view.prompt_icons(&preferences));
             }
             if help && !menu && !inventory_menu && !console_input {
                 let canvas = crate::ui::Canvas::new(screen_width(), screen_height());
@@ -5731,9 +5735,11 @@ interactions
                 );
                 if let Some(objective) = &objective {
                     let objective = crate::prompts::shown(objective, &hud_view, &preferences);
-                    let rows = crate::story::wrap(&objective, 548., |t| ui.body.width(t, 14.));
+                    let font = ui.prompt_body(hud_view.prompt_icons(&preferences)
+                        && matches!(&objective, std::borrow::Cow::Owned(_)));
+                    let rows = crate::story::wrap(&objective, 548., |t| font.width(t, 14.));
                     for (i, line) in rows.iter().take(3).enumerate() {
-                        ui.body.draw_left(
+                        font.draw_left(
                             canvas,
                             line,
                             Rect::new(46., 174. + i as f32 * 18., 548., 18.),
@@ -5797,8 +5803,9 @@ interactions
                         hud_view.label(&preferences, "H")
                     ),
                 ];
+                let hint = ui.prompt(hud_view.prompt_icons(&preferences));
                 for (i, line) in lines.iter().enumerate() {
-                    ui.font.draw_left(
+                    hint.draw_left(
                         canvas,
                         line,
                         Rect::new(46., 239. + i as f32 * 27., 548., 24.),
@@ -5817,6 +5824,7 @@ interactions
                     options.difficulty,
                     focused && !console_input,
                     hud_view.desktop_pad(),
+                    &preferences,
                 );
             }
             if (!show_details || inventory_menu) && !hud_scripted {
@@ -5900,9 +5908,9 @@ interactions
                 if preferences.subtitles {
                     if let Some(snapshot) = &hud_snapshot {
                         if let Some(subtitle) = &snapshot.subtitle {
-                            subtitle.draw(&hud_view.label(&preferences, "E"), preferences.subtitle_font, &ui);
+                            subtitle.draw(&hud_view.label(&preferences, "E"), hud_view.prompt_icons(&preferences), preferences.subtitle_font, &ui);
                         }
-                    } else { story.draw(&hud_view.label(&preferences, "E"), preferences.subtitle_font, &ui); }
+                    } else { story.draw(&hud_view.label(&preferences, "E"), hud_view.prompt_icons(&preferences), preferences.subtitle_font, &ui); }
                 }
                 if let Some(snapshot) = &hud_snapshot {
                     for command in &snapshot.level { command.draw(); }
@@ -5917,6 +5925,7 @@ interactions
                     skip_scene.draw(
                         &ui,
                         &hud_view.film_skip_label(&preferences),
+                        hud_view.prompt_icons(&preferences),
                     );
                 }
             }

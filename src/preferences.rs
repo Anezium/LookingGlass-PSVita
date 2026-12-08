@@ -254,6 +254,30 @@ impl SubtitleFont {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PromptIcons {
+    Text,
+    #[default]
+    Icons,
+}
+
+impl PromptIcons {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Icons => "Icons",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Text => Self::Icons,
+            Self::Icons => Self::Text,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -267,6 +291,7 @@ pub struct Preferences {
     pub always_run: bool,
     pub subtitles: bool,
     pub subtitle_font: SubtitleFont,
+    pub(crate) prompt_icons: PromptIcons,
     pub language: LanguageChoice,
     /// Unset keeps the built-in profile or an existing diagnostic override.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +314,7 @@ impl Default for Preferences {
             always_run: false,
             subtitles: true,
             subtitle_font: SubtitleFont::default(),
+            prompt_icons: PromptIcons::default(),
             language: LanguageChoice::Auto,
             vita_cap_30: None,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
@@ -302,6 +328,10 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
+    pub(crate) fn show_prompt_icons(&self, handheld: bool) -> bool {
+        handheld && self.prompt_icons == PromptIcons::Icons
+    }
+
     /// Physical handheld keys emitted by the pinned miniquad Vita backend.
     /// Also available on the host for functional emulation of the same layout.
     pub fn apply_vita_preset(&mut self) {
@@ -482,6 +512,23 @@ mod tests {
             let saved = Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
             assert_eq!(saved.bindings[row], "H");
             assert_eq!(saved.run(true), !always_run);
+        }
+    }
+
+    #[test]
+    fn prompt_icons_default_for_old_files_and_both_choices_roundtrip() {
+        let old = Preferences::parse(b"{}").unwrap();
+        assert_eq!(old.prompt_icons, PromptIcons::Icons);
+        assert!(old.show_prompt_icons(true));
+        assert!(!old.show_prompt_icons(false));
+        for (prompt_icons, value) in [(PromptIcons::Text, "text"), (PromptIcons::Icons, "icons")] {
+            let prefs = Preferences { prompt_icons, ..Preferences::default() };
+            let json = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(json["prompt_icons"], value);
+            let restored = Preferences::parse(&serde_json::to_vec_pretty(&prefs).unwrap()).unwrap();
+            assert_eq!(restored, prefs);
+            assert_eq!(restored.show_prompt_icons(true), prompt_icons == PromptIcons::Icons);
+            assert!(!restored.show_prompt_icons(false));
         }
     }
 

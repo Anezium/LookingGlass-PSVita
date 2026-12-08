@@ -19,6 +19,10 @@ impl HudView {
         }
     }
 
+    pub(crate) fn prompt_icons(&self, prefs: &Preferences) -> bool {
+        prefs.show_prompt_icons(self.handheld)
+    }
+
     pub(crate) fn desktop_pad(&self) -> bool {
         self.using_pad && !self.handheld
     }
