@@ -1464,8 +1464,7 @@ impl AliceArt {
             }
         }
         #[cfg(feature = "vita_renderer")]
-        let shadow_body = crate::render_fx::silhouette::Body::begin(
-            crate::render_fx::silhouette::Owner::Alice, alive && !reflected);
+        let shadow_body = crate::render_fx::silhouette::Body::alice(alive && !reflected);
         let skin_visible = if let Some(frame) = shared.filter(|frame| reflected || frame.skinned) {
             #[cfg(feature = "vita_renderer")]
             let main_culls = !reflected && skinning::visual_options(

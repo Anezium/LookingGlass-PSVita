@@ -453,6 +453,7 @@ pub async fn check() -> Result<()> {
 
 /// Exercise scaled depth, transparent interop, opaque upscale and native HUD.
 pub async fn scale_check()->Result<()> {
+    super::scale::check_silhouette_stencil()?;
     let camera=Camera3D{position:Vec3::Z*10.,target:Vec3::ZERO,up:Vec3::Y,projection:Projection::Orthographics,fovy:4.,z_near:0.1,z_far:50.,..Default::default()};
     let mut gpu=render_fx::retained::Gpu::new()?;
     crate::lighting::fixture_lights(vec![]);

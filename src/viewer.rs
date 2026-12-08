@@ -5392,14 +5392,9 @@ interactions
                 fullbright,
                 snapshot_world_free,
             );
-            if draw_world { npcs.draw_shadows(&world, camera); }
+            if draw_world && !silhouette { npcs.draw_shadows(&world, camera); }
             #[cfg(feature = "vita_renderer")]
-            if silhouette && draw_alice_shadow
-                && !crate::render_fx::silhouette::replaces(crate::render_fx::silhouette::Owner::Alice)
-            {
-                if let Some(input) = &shadow_input { crate::lighting::draw_shadow_input(input); }
-                else { crate::lighting::shadow(&world, player.feet, 22.); }
-            }
+            if silhouette { npcs.prepare_silhouettes(&world); }
             alice.drain_marks(&mut pending_marks);
             world_marks.frame(&scene.map, &mut pending_marks, dt, draw_world);
             alice.drain_bursts(&mut pending_bursts);
@@ -5555,7 +5550,23 @@ interactions
             crate::lighting::flares(camera, (target - camera).normalize_or_zero());
         }
         let direct_fx = crate::render_fx::retained_active();
-        if !world_only || !scene.retained_active() { scene.finish_fx(true); }
+        if !world_only || !scene.retained_active() {
+            #[cfg(feature = "vita_renderer")]
+            if silhouette {
+                use crate::render_fx::silhouette::{Admitted, Owner};
+                scene.finish_retained_fx(true, Some(&mut |admitted: &Admitted| {
+                    npcs.draw_shadow_fallbacks(&world, camera, admitted);
+                    if draw_alice_shadow && !admitted.replaces(Owner::Alice) {
+                        if let Some(input) = &shadow_input { crate::lighting::draw_shadow_input(input); }
+                        else { crate::lighting::shadow(&world, player.feet, 22.); }
+                    }
+                }));
+            } else {
+                scene.finish_fx(true);
+            }
+            #[cfg(not(feature = "vita_renderer"))]
+            scene.finish_fx(true);
+        }
         drop(census_block); census_block = crate::phase_census::span(crate::phase_census::Region::FirstPerson);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         { drop(host_block); host_block = crate::frame_profile::span("frame_first_person"); }

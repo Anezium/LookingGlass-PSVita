@@ -4488,7 +4488,7 @@ impl Renderer {
             Box::new(crate::render_fx::retained::Gpu::prewarm(gpu_skin_actors).expect("retained actor shader"))
         });
     }
-    pub(super) fn finish_fx(&mut self, interop_flush: bool) -> (usize, usize) {
+    pub(super) fn finish_fx(&mut self, interop_flush: bool, fallback: crate::render_fx::silhouette::Fallback<'_>) -> (usize, usize) {
         let probe_finish = water_probe::tick();
         let _pass_clock = crate::pass_clock::scope(crate::pass_clock::FX_FINISH);
         let mut gpu = self.fx_gpu.take().unwrap_or_else(|| {
@@ -4720,7 +4720,7 @@ impl Renderer {
                 );
             }
             water_probe::add(|f| &mut f.world_submit_time, probe_world);
-        }, Some(&totals));
+        }, Some(&totals), fallback);
         self.prepared.clear();
         world.clear();
         self.alpha_order = world;

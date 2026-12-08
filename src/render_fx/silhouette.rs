@@ -18,7 +18,7 @@ const BIAS: f32 = 0.25;
 const RAY: Vec3 = vec3(0.55, 0.22, -1.);
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Owner { Alice, Npc(Vec3) }
+pub(crate) enum Owner { Alice, Npc(crate::character::skinning::identity::ActorId) }
 
 #[derive(Clone, Copy)]
 pub(super) struct Receiver {
@@ -115,35 +115,37 @@ pub(crate) fn arm(alice: Option<Vec3>) -> bool {
             super::retained_active(), HAS_STENCIL.get(), c.actor_single_prepare_active()));
         return false;
     }
-    let ok = PROGRAMS.with_borrow_mut(|programs| {
-        programs.get_or_insert_with(|| std::mem::ManuallyDrop::new(Programs::new())).cpu.is_some()
+    FRAME.with_borrow_mut(|f| {
+        f.silhouette.armed = true;
+        f.silhouette.alive = alice;
     });
-    if ok {
-        FRAME.with_borrow_mut(|f| {
-            f.silhouette.armed = true;
-            f.silhouette.alive = alice;
-        });
-    }
-    ok
+    true
 }
 
-pub(crate) struct Body(Option<(Owner, usize)>);
+pub(crate) struct Body(Option<(Owner, Vec3, usize)>);
 impl Body {
-    pub(crate) fn begin(owner: Owner, eligible: bool) -> Self {
-        Self(if eligible && HAS_STENCIL.get() {
-            FRAME.with_borrow(|f| (f.silhouette.armed
-                && (owner != Owner::Alice || f.silhouette.alive.is_some()))
-                .then_some((owner, f.groups.len())))
-        } else { None })
+    pub(crate) fn alice(eligible: bool) -> Self {
+        if !eligible || !HAS_STENCIL.get() { return Self(None); }
+        Self(FRAME.with_borrow(|f| {
+            let feet = f.silhouette.alive?;
+            f.silhouette.armed.then_some((Owner::Alice, feet, f.groups.len()))
+        }))
+    }
+
+    pub(crate) fn npc(feet: Vec3, eligible: bool) -> Self {
+        if !eligible || !HAS_STENCIL.get() { return Self(None); }
+        Self(FRAME.with_borrow(|f| {
+            let owner = Owner::Npc(crate::character::skinning::identity::current()?);
+            f.silhouette.armed.then_some((owner, feet, f.groups.len()))
+        }))
     }
 }
 impl Drop for Body {
     fn drop(&mut self) {
-        let Some((owner, start)) = self.0 else { return; };
+        let Some((owner, feet, start)) = self.0 else { return; };
         FRAME.with_borrow_mut(|f| {
             let end = f.groups.len();
             if end == start || end - start > MAX_DRAWS { return; }
-            let feet = match owner { Owner::Alice => f.silhouette.alive.unwrap(), Owner::Npc(feet) => feet };
             let distance = feet.distance(f.camera);
             if !(distance < DISTANCE) || f.silhouette.candidates.iter().any(|c| c.owner == owner) {
                 return;
@@ -170,11 +172,7 @@ pub(crate) fn prepare(world: &World, npcs: &[Caster]) {
             npcs.len(), view.alive.is_some()));
         for c in &view.candidates {
             if count == MAX_CASTERS { break; }
-            let feet = match c.owner {
-                Owner::Alice => view.alive.unwrap(),
-                Owner::Npc(feet) if npcs.iter().any(|n| n.feet == feet) => feet,
-                Owner::Npc(_) => continue,
-            };
+            let Some(feet) = eligible_feet(c.owner, view.alive, npcs) else { continue; };
             // Alpha-only materials (hair, effects and translucent pieces)
             // are not solid mask geometry. Opaque body packets are authoritative.
             let groups = c.groups.clone().filter(|&id| body_pass(&f.groups[id], gpu));
@@ -193,10 +191,6 @@ pub(crate) fn prepare(world: &World, npcs: &[Caster]) {
             view.selected.extend(groups.map(|group| (c.owner, Draw { group, receiver })));
             triangles += tri;
             count += 1;
-        }
-        if count > 0 {
-            super::retained::count("silhouette_casters", count as u64);
-            super::retained::count("silhouette_triangles", triangles as u64);
         }
     });
 }
@@ -218,9 +212,38 @@ fn body_pass(g: &Group, gpu: bool) -> bool {
         && (p.gpu_skin.is_none() || gpu))
 }
 
-pub(crate) fn replaces(owner: Owner) -> bool {
-    FRAME.with_borrow(|f| f.silhouette.selected.iter().any(|(o, _)| *o == owner))
+fn eligible_feet(owner: Owner, alice: Option<Vec3>, npcs: &[Caster]) -> Option<Vec3> {
+    match owner {
+        Owner::Alice => alice,
+        Owner::Npc(id) => npcs.iter().find(|npc| npc.owner == id).map(|npc| npc.feet),
+    }
 }
+
+/// The selected silhouette is only a proposal. Commit replacement for a caster
+/// atomically once every selected base packet has a usable stream in this view.
+#[derive(Default)]
+pub(crate) struct Admitted([Option<Owner>; MAX_CASTERS]);
+impl Admitted {
+    pub(crate) fn replaces(&self, owner: Owner) -> bool { self.0.contains(&Some(owner)) }
+}
+
+pub(super) fn admit(draws: &mut Vec<(Owner, Draw)>, mut uploaded: impl FnMut(usize) -> bool) -> Admitted {
+    let mut admitted = Admitted::default();
+    let mut count = 0;
+    for caster in draws.chunk_by(|a, b| a.0 == b.0) {
+        if caster.iter().all(|(_, draw)| uploaded(draw.group)) {
+            admitted.0[count] = Some(caster[0].0);
+            count += 1;
+        }
+    }
+    draws.retain(|(owner, _)| admitted.replaces(*owner));
+    if count > 0 { super::retained::count("silhouette_casters", count as u64); }
+    admitted
+}
+
+/// Publish at most two legacy batches after silhouette upload is known. The
+/// borrowed world stays in the viewer, never in the thread-local frame.
+pub(crate) type Fallback<'a> = Option<&'a mut dyn FnMut(&Admitted)>;
 
 impl View {
     pub(super) fn take(&mut self) -> Vec<(Owner, Draw)> { std::mem::take(&mut self.selected) }
@@ -250,17 +273,13 @@ void main() {
     gl_Position = Project * p;
 }";
 
-struct Programs { cpu: Option<mq::Pipeline>, skin: Option<mq::Pipeline> }
-impl Programs {
-    fn new() -> Self {
-        let ctx = unsafe { get_internal_gl() }.quad_context;
-        let cpu = pipeline(ctx, CPU_VERTEX, false);
-        let skin = cpu.and_then(|_| pipeline(ctx, &super::retained::gpu_skin::shadow_vertex(), true));
-        Self { cpu, skin }
-    }
-}
+#[derive(Clone, Copy)]
+struct CpuPrograms { project: mq::Pipeline, reset_faces: mq::Pipeline, probe_base: mq::Pipeline }
+#[derive(Default)]
+struct Programs { cpu: Option<CpuPrograms>, skin: Option<mq::Pipeline>, skin_attempted: bool }
 
-fn pipeline(ctx: &mut dyn RenderingBackend, vertex: &str, skin: bool) -> Option<mq::Pipeline> {
+fn programs(vertex: &str, skin: bool) -> Option<CpuPrograms> {
+    let ctx = unsafe { get_internal_gl() }.quad_context;
     use mq::*;
     let _name = crate::shader_cache::Name::new(if skin { "silhouette-skin" } else { "silhouette-body" });
     crate::frame_profile::shader_creation();
@@ -288,33 +307,134 @@ fn pipeline(ctx: &mut dyn RenderingBackend, vertex: &str, skin: bool) -> Option<
         fail_op: StencilOp::Keep, depth_fail_op: StencilOp::Keep, pass_op: StencilOp::IncrementClamp,
     };
     let stride = if skin { super::retained::gpu_skin::shadow_stride() } else { std::mem::size_of::<Vertex>() as i32 };
-    Some(ctx.new_pipeline(&[BufferLayout { stride, ..Default::default() }], &attrs, shader,
-        PipelineParams {
-            depth_test: Comparison::LessOrEqual,
-            // Miniquad's GL pipeline uses this flag to enable the depth test.
-            // Both submission routes apply a read-only depth mask afterwards.
-            depth_write: true,
-            stencil_test: Some(StencilState { front: face, back: face }),
-            color_blend: crate::render::blend(1),
-            ..Default::default()
-        }))
+    let mut make = |params| {
+        crate::frame_profile::pipeline_creation();
+        ctx.new_pipeline(&[BufferLayout { stride, ..Default::default() }], &attrs, shader, params)
+    };
+    let project = make(PipelineParams {
+        depth_test: Comparison::LessOrEqual,
+        // Miniquad enables testing from this flag; the draw makes depth read-only.
+        depth_write: true,
+        stencil_test: Some(StencilState { front: face, back: face }),
+        color_blend: crate::render::blend(1),
+        ..Default::default()
+    });
+    let neutral = StencilFaceState {
+        test_func: CompareFunc::Always, test_ref: 0, test_mask: !0, write_mask: !0,
+        fail_op: StencilOp::Keep, depth_fail_op: StencilOp::Keep, pass_op: StencilOp::Keep,
+    };
+    // The port has no other stencil user. Restore the GL defaults for both
+    // faces *through* Miniquad, then reapply the previous non-stencil pipeline.
+    let reset_faces = if skin { project } else { make(PipelineParams {
+        stencil_test: Some(StencilState { front: neutral, back: neutral }),
+        ..Default::default()
+    }) };
+    let probe_base = if skin { project } else { make(PipelineParams::default()) };
+    Some(CpuPrograms { project, reset_faces, probe_base })
 }
 
 pub(super) fn pipeline_for(skin: bool) -> mq::Pipeline {
     PROGRAMS.with_borrow(|p| {
         let p = p.as_ref().expect("prepared shadow");
-        (if skin { p.skin } else { p.cpu }).expect("validated shadow program")
+        (if skin { p.skin } else { p.cpu.map(|cpu| cpu.project) }).expect("validated shadow program")
     })
 }
 
+/// Last opaque command. Uniform payloads are per program, so replaying the
+/// pipeline, depth mask and bindings restores it without touching its uniforms.
+#[derive(Clone, Copy)]
+pub(super) struct Resume {
+    pub pipeline: mq::Pipeline,
+    pub vertex: mq::BufferId,
+    pub index: mq::BufferId,
+    pub images: [mq::TextureId; 3],
+    pub depth_write: bool,
+}
+
+fn restore(ctx: &mut dyn RenderingBackend, cpu: CpuPrograms, resume: Resume, image_count: usize) {
+    ctx.apply_pipeline(&cpu.reset_faces);
+    ctx.apply_pipeline(&resume.pipeline);
+    unsafe { gl::glDepthMask(u8::from(resume.depth_write)); }
+    ctx.apply_bindings_from_slice(&[resume.vertex], resume.index, &resume.images[..image_count]);
+}
+
+pub(super) struct PassState(Resume);
+impl PassState {
+    pub(super) fn begin(resume: Resume) -> Self { Self(resume) }
+}
+impl Drop for PassState {
+    fn drop(&mut self) {
+        let cpu = PROGRAMS.with_borrow(|p| p.as_ref().and_then(|p| p.cpu)).expect("probed stencil program");
+        restore(unsafe { get_internal_gl() }.quad_context, cpu, self.0, self.0.images.len());
+    }
+}
+
 pub(super) fn draw_cpu(vertex: mq::BufferId, index: mq::BufferId, indices: i32, uniforms: &[f32; DRAW_WORDS]) {
+    draw_cpu_with(pipeline_for(false), vertex, index, indices, uniforms, true);
+}
+
+fn draw_cpu_with(pipeline: mq::Pipeline, vertex: mq::BufferId, index: mq::BufferId, indices: i32,
+    uniforms: &[f32; DRAW_WORDS], census: bool) {
     let ctx = unsafe { get_internal_gl() }.quad_context;
-    ctx.apply_pipeline(&pipeline_for(false));
+    ctx.apply_pipeline(&pipeline);
     unsafe { gl::glDepthMask(0); }
     ctx.apply_bindings_from_slice(&[vertex], index, &[]);
     ctx.apply_uniforms(mq::UniformsSource::table(uniforms));
-    mark("silhouette_body");
+    if census { mark("silhouette_body"); }
     ctx.draw(0, indices, 1);
+}
+
+/// Test the actual bound framebuffer once at initialization. VitaGL's stencil
+/// bit query is global, and framebuffer completeness only describes color.
+/// Two half-alpha black draws on white must produce one darkening, not two.
+/// A non-functional attachment (including a failed clear) fails closed.
+pub(crate) fn probe_stencil(width: u32, height: u32) -> bool {
+    let cpu = PROGRAMS.with_borrow_mut(|p| {
+        p.get_or_insert_with(|| std::mem::ManuallyDrop::new(Programs::default())).cpu
+    }).or_else(|| {
+        let cpu = programs(CPU_VERTEX, false)?;
+        PROGRAMS.with_borrow_mut(|p| p.as_mut().unwrap().cpu = Some(cpu));
+        Some(cpu)
+    });
+    let Some(cpu) = cpu else { return false; };
+    use mq::*;
+    let ctx = unsafe { get_internal_gl() }.quad_context;
+    let vertices = [vec3(-1., -1., 0.), vec3(3., -1., 0.), vec3(-1., 3., 0.)].map(|p|
+        Vertex { position: p, uv: Vec2::ZERO, normal: Vec4::ZERO, color: [255; 4] });
+    let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
+    let index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0u16, 1, 2]));
+    let resume = Resume { pipeline: cpu.probe_base, vertex, index, images: [TextureId::from_raw_id(RawId::OpenGl(0)); 3], depth_write: true };
+    // Both clears and raster use the current target (including VitaGL's lazy
+    // attachment allocation), before any real scene content has been drawn.
+    restore(ctx, cpu, resume, 0);
+    unsafe {
+        gl::glClearColor(1., 1., 1., 1.);
+        gl::glClearDepthf(1.);
+        gl::glClearStencil(0);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT | gl::GL_STENCIL_BUFFER_BIT);
+    }
+    let draw = Draw { group: 0, receiver: Receiver { flatten: Mat4::IDENTITY, square: vec4(0., 0., 4., 0.5) } };
+    let data = draw.uniforms(Mat4::IDENTITY);
+    for _ in 0..2 { draw_cpu_with(cpu.project, vertex, index, 3, &data, false); }
+    let ctx = unsafe { get_internal_gl() }.quad_context;
+    restore(ctx, cpu, resume, 0);
+    let mut rgba = [0u8; 4];
+    let good = unsafe {
+        gl::glReadPixels(width as i32 / 2, height as i32 / 2, 1, 1,
+            gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, rgba.as_mut_ptr().cast());
+        gl::glGetError() == 0 && rgba[..3].iter().all(|v| (124..=131).contains(v))
+    };
+    ctx.delete_buffer(vertex);
+    ctx.delete_buffer(index);
+    good
+}
+
+pub(crate) fn prewarm_skin() {
+    if PROGRAMS.with_borrow_mut(|p| {
+        std::mem::replace(&mut p.as_mut().expect("probed stencil").skin_attempted, true)
+    }) { return; }
+    let skin = programs(&super::retained::gpu_skin::shadow_vertex(), true).map(|p| p.project);
+    PROGRAMS.with_borrow_mut(|p| p.as_mut().expect("probed stencil").skin = skin);
 }
 
 pub(super) fn mark(class: &'static str) {
@@ -323,6 +443,67 @@ pub(super) fn mark(class: &'static str) {
     crate::sim_maps::probe::draw_query::mark("shadow", class, 1, None, 0, None);
     #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
     let _ = class;
+}
+
+/// Headless OpenGL regression: inspect state immediately after the production
+/// guard, before the next alpha, HUD, or portal command can hide any leak.
+#[cfg(not(target_os = "vita"))]
+pub(crate) fn check_pass_restore() -> anyhow::Result<()> {
+    use mq::*;
+    fn snapshot() -> Vec<i32> {
+        // Both faces, enable flags, depth compare/mask, raster and blend
+        // factors, program and the index binding. Named by their GL enums.
+        let fields = [0x0B90, 0x0B92, 0x0B93, 0x0B94, 0x0B95, 0x0B96, 0x0B97, 0x0B98,
+            0x8800, 0x8801, 0x8802, 0x8803, 0x8CA3, 0x8CA4, 0x8CA5,
+            0x0B71, 0x0B72, 0x0B74, 0x0B44, 0x0B46, 0x0C11, 0x0BE2, 0x80C8, 0x80C9,
+            0x80CA, 0x80CB, 0x8009, 0x883D, 0x8B8D, 0x8895];
+        let mut state = Vec::new();
+        for field in fields {
+            let mut value = 0;
+            unsafe { gl::glGetIntegerv(field, &mut value); }
+            state.push(value);
+        }
+        let mut mask = [0i32; 4];
+        unsafe { gl::glGetIntegerv(0x0C23, mask.as_mut_ptr()); }
+        state.extend(mask);
+        state
+    }
+    let cpu = PROGRAMS.with_borrow(|p| p.as_ref().and_then(|p| p.cpu)).expect("probed stencil program");
+    let ctx = unsafe { get_internal_gl() }.quad_context;
+    let vertices = [vec3(-1., -1., 0.), vec3(3., -1., 0.), vec3(-1., 3., 0.)].map(|p|
+        Vertex { position: p, uv: Vec2::ZERO, normal: Vec4::ZERO, color: [255; 4] });
+    let vertex = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
+    let index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0u16, 1, 2]));
+    let other_index = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&[2u16, 0, 1]));
+    let incoming = ctx.new_shader(ShaderSource::Glsl {
+        vertex: "#version 100\nattribute vec3 position; void main() { gl_Position = vec4(position, 1.0); }",
+        fragment: "#version 100\nprecision mediump float; void main() { gl_FragColor = vec4(1.0); }",
+    }, ShaderMeta { images: vec![], uniforms: UniformBlockLayout { uniforms: vec![] } })?;
+    let pipeline = ctx.new_pipeline(&[BufferLayout { stride: std::mem::size_of::<Vertex>() as i32, ..Default::default() }],
+        &[VertexAttribute::new("position", VertexFormat::Float3)], incoming, PipelineParams {
+            depth_write: true, depth_test: Comparison::Greater, cull_face: CullFace::Back,
+            color_write: (true, false, true, false), ..Default::default()
+        });
+    let resume = Resume { pipeline, vertex, index, images: [TextureId::from_raw_id(RawId::OpenGl(0)); 3], depth_write: true };
+    restore(ctx, cpu, resume, 0);
+    let expected = snapshot();
+    anyhow::ensure!(expected[0] == 0 && expected[16] == 1, "invalid stencil/depth control");
+    let draw = Draw { group: 0, receiver: Receiver { flatten: Mat4::IDENTITY, square: vec4(0., 0., 4., 0.5) } };
+    for _ in 0..2 {
+        let result = {
+            let _guard = PassState::begin(resume);
+            draw_cpu(vertex, other_index, 3, &draw.uniforms(Mat4::IDENTITY));
+            snapshot()
+        };
+        anyhow::ensure!(result[0] == 1 && result[16] == 0, "stencil or read-only depth missing inside pass");
+        anyhow::ensure!(snapshot() == expected, "silhouette leaked pipeline/buffer/depth/stencil state");
+        anyhow::ensure!(unsafe { gl::glGetError() } == 0, "GL error in silhouette state check");
+    }
+    let ctx = unsafe { get_internal_gl() }.quad_context;
+    for id in [vertex, index, other_index] { ctx.delete_buffer(id); }
+    ctx.delete_pipeline(pipeline);
+    ctx.delete_shader(incoming);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -339,6 +520,52 @@ mod tests {
             assert!(normal.dot(projected - point).abs() < 1e-5);
             assert!(matrix.transform_point3(original + RAY * 14.).abs_diff_eq(projected, 1e-5));
         }
+    }
+
+    fn draw_for(group: usize) -> Draw {
+        Draw { group, receiver: Receiver { flatten: Mat4::IDENTITY, square: Vec4::ZERO } }
+    }
+
+    #[test]
+    fn culled_or_rejected_base_packets_do_not_replace_a_blob() {
+        use super::super::retained::shadow_stream;
+        // Group 0 was culled. Group 1's base upload was rejected but its
+        // second pass succeeded. Group 2 has a usable base stream at slot 0.
+        let ranges = [0..0, 0..1, 1..2];
+        let packets = [(1, 1, 7, (), false), (2, 0, 0, (), false)];
+        let streams = |id| shadow_stream(&ranges, &packets, id).is_some();
+        let npc = Owner::Npc(Default::default());
+        let mut draws = vec![(Owner::Alice, draw_for(0)), (npc, draw_for(1)), (npc, draw_for(2))];
+        let missing = admit(&mut draws, streams);
+        assert!(!missing.replaces(Owner::Alice), "body-space cull must leave a blob");
+        assert!(!missing.replaces(npc), "only a complete base silhouette can replace a blob");
+        assert!(draws.is_empty());
+        draws.push((npc, draw_for(2)));
+        let uploaded = admit(&mut draws, streams);
+        assert!(uploaded.replaces(npc));
+        assert_eq!(draws.len(), 1);
+        draws.clear();
+        assert!(!admit(&mut draws, streams).replaces(npc), "no previous-frame suppression");
+    }
+
+    #[test]
+    fn co_located_entities_cannot_claim_each_others_blob() {
+        let origin = vec3(5., 8., 13.);
+        let a = Caster { owner: Default::default(), feet: origin, radius: 16. };
+        let b = Caster { owner: Default::default(), ..a };
+        let a_id = Owner::Npc(a.owner);
+        let b_id = Owner::Npc(b.owner);
+        let other_id = Owner::Npc(Default::default());
+        assert_eq!(eligible_feet(a_id, None, &[a,b]), Some(origin));
+        assert_eq!(eligible_feet(b_id, None, &[a,b]), Some(origin));
+        assert_eq!(eligible_feet(b_id, None, &[a]), None);
+        assert_eq!(eligible_feet(other_id, None, &[a,b]), None);
+        let mut draws = vec![(a_id, draw_for(0)), (b_id, draw_for(1))];
+        let admitted = admit(&mut draws, |group| group == 0);
+        assert!(admitted.replaces(a_id));
+        assert!(!admitted.replaces(b_id));
+        assert!(!admitted.replaces(other_id));
+        assert_eq!(draws.len(), 1);
     }
 
     #[test]

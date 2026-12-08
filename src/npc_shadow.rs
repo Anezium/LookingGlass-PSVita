@@ -31,6 +31,7 @@ const TRIANGLES: usize = FAN - 2;
 /// One living, drawn NPC: its feet and its shadow radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Caster {
+    pub owner: crate::character::skinning::identity::ActorId,
     pub feet: Vec3,
     pub radius: f32,
 }
@@ -172,7 +173,7 @@ mod tests {
     fn ground(top: f32) -> World {
         World::fixture(&[(vec3(-4000., -4000., top - 10.), vec3(4000., 4000., top))])
     }
-    fn caster(x: f32, y: f32) -> Caster { Caster { feet: vec3(x, y, 0.), radius: 16. } }
+    fn caster(x: f32, y: f32) -> Caster { Caster { owner: Default::default(), feet: vec3(x, y, 0.), radius: 16. } }
 
     #[test]
     fn npc_shadows_merge_into_one_mesh_and_cull_by_distance() {
@@ -191,7 +192,7 @@ mod tests {
         assert_eq!(batch.prepare(&world, Vec3::ZERO, &[caster(RANGE, 0.)]), 1);
         assert_eq!(batch.prepare(&world, Vec3::ZERO, &[caster(RANGE + 1., 0.)]), 0);
         // Dead or degenerate inputs never draw.
-        let bad = [Caster { feet: vec3(f32::NAN, 0., 0.), radius: 16. }, Caster { feet: Vec3::ZERO, radius: 0. }];
+        let bad = [Caster { feet: vec3(f32::NAN, 0., 0.), ..caster(0., 0.) }, Caster { radius: 0., ..caster(0., 0.) }];
         assert_eq!(batch.prepare(&world, Vec3::ZERO, &bad), 0);
     }
 

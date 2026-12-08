@@ -876,7 +876,7 @@ impl Gpu {
     fn draw(&mut self, p: &Pass, slot: usize, u: &[f32; UNIFORM_FLOATS], depth_write: bool,
         ant_dead: Option<bool>, zero_glow: bool, culled_to_zero: bool,
         previous_lean: Option<Route>, subset: Option<&zero_glow::Subset>,
-        fog: Option<actor_lean::FogEnvironment>) -> Option<Route> {
+        fog: Option<actor_lean::FogEnvironment>, resume: Option<&mut Option<silhouette::Resume>>) -> Option<Route> {
         let _owner = crate::render_tail::owner(if p.effect { crate::light_profile::RenderPhase::Fx } else { crate::light_profile::RenderPhase::Actors });
         let started = crate::render::vita_renderer::config().render_draw_timing
             .then(MetricInstant::now);
@@ -983,7 +983,7 @@ impl Gpu {
         if let Some(skin)=&p.gpu_skin {
             // Only the vertex program changes: keep the fragment route of the CPU twin.
             self.skin.as_mut().expect("accepted skin program").draw(
-                p, skin, variant, u, depth_write, &self.white, c.actor_frontface_cull, zero_glow, subset);
+                p, skin, variant, u, depth_write, &self.white, c.actor_frontface_cull, zero_glow, subset, resume);
             // The skin program, pipeline and bindings replaced the CPU programs' state. Their
             // uniform values are per program in GL and stay valid: keep the field caches.
             if !c.actor_cpu_fast || !self.last_draw_was_skin {
@@ -1037,6 +1037,10 @@ impl Gpu {
         let b = &self.buffers[slot].bindings;
         let (index, index_count) = subset.map_or((b.index_buffer, p.geometry().indices.len() as i32),
             |subset| subset.draw_count(b.index_buffer));
+        if let Some(resume) = resume {
+            *resume = Some(silhouette::Resume { pipeline, vertex: b.vertex_buffers[0], index,
+                images: [b.images[0], b.images[1], b.images[2]], depth_write });
+        }
         let apply = if c.fx_submit_state_cache {
             // The lean program's pipelines are other state: offset its key past every blend.
             self.submit_cache.observe(submit_key(key, drawn, depth_write),
@@ -1755,7 +1759,7 @@ pub(crate) fn finish(
     flush: bool,
     mut draw_world: impl FnMut(usize),
 ) -> (usize, usize) {
-    finish_world(gpu, world, flush, |event| if let WorldEvent::Draw(id, _) = event { draw_world(id) }, None)
+    finish_world(gpu, world, flush, |event| if let WorldEvent::Draw(id, _) = event { draw_world(id) }, None, None)
 }
 /// Host probe: what reaches the joint list, and how many quads cannot touch the view.
 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
@@ -1782,10 +1786,16 @@ fn funnel_before_bank(groups: &[super::Group], puffs: &[world_puffs::Puff]) {
 /// draw, so a world submitter can plan runs of list entries; `Draw` is one world draw and says
 /// whether no actor or puff sits between it and the previous world draw.
 pub(crate) enum WorldEvent<'a> { Plan(&'a [(f32, Source)]), Draw(usize, bool) }
+pub(super) fn shadow_stream<U>(ranges: &[std::ops::Range<usize>], packets: &[(usize, usize, usize, U, bool)], group: usize) -> Option<usize> {
+    let (owner, pass, slot, _, _) = packets.get(ranges.get(group)?.clone())?.first()?;
+    (*owner == group && *pass == 0).then_some(*slot)
+}
+
 pub(crate) fn finish_world(
     gpu: &mut Gpu, world: &[(f32, usize)], flush: bool,
     mut world_event: impl for<'a> FnMut(WorldEvent<'a>),
     world_totals: Option<&std::cell::RefCell<crate::frame_profile::Totals<3>>>,
+    fallback: silhouette::Fallback<'_>,
 ) -> (usize, usize) {
     crate::game_thread::assert_current();
     let _census = crate::phase_census::span(crate::phase_census::Region::JointFinish);
@@ -1812,7 +1822,7 @@ pub(crate) fn finish_world(
     if let Some(l) = &mut gpu.lite { l.fields.interrupt(); l.uniforms.interrupt(); }
     if let Some(l) = &mut gpu.corpse_opaque { l.fields.interrupt(); l.uniforms.interrupt(); }
     for l in gpu.actor_lean.iter_mut().flatten() { l.fields.interrupt(); l.uniforms.interrupt(); }
-    let (mut groups, mut puffs, camera, direction, dropped, actor_glow_subset, shadows) = FRAME.with(|f| {
+    let (mut groups, mut puffs, camera, direction, dropped, actor_glow_subset, mut shadows) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         (
             std::mem::take(&mut f.groups),
@@ -2010,6 +2020,46 @@ pub(crate) fn finish_world(
         crate::light_profile::fx_add(crate::light_profile::FxMetric::UploadBytes, gpu.stats.upload_bytes);
         count("vita_fx_upload_cpu_us", cpu_us);
     }
+    let proposed = shadows.len();
+    let admitted = silhouette::admit(&mut shadows, |id| shadow_stream(&ranges, &packets, id).is_some());
+    if proposed != shadows.len() { count("silhouette_fallback_draws", (proposed - shadows.len()) as u64); }
+    if proposed != 0 {
+        count("silhouette_triangles", shadows.iter().map(|(_, draw)| groups[draw.group].passes[0].geometry().indices.len() as u64 / 3).sum());
+    }
+    if let Some(publish) = fallback {
+        let original_groups = groups.len();
+        publish(&admitted);
+        // These are ordinary alpha blobs, never part of a caster's opaque upload.
+        // Keep the NPC fans batched and place both batches in the joint alpha list.
+        FRAME.with_borrow_mut(|f| groups.append(&mut f.groups));
+        if let Some(matrix) = FRAME.with_borrow(|f| f.projection).filter(|_| cuts.active()) {
+            packet_cull::cull(&mut gpu.bounds, &mut groups[original_groups..], &mut Vec::new(),
+                matrix, cuts, c.actor_layer_reuse || c.actor_single_prepare);
+        }
+        let mut leaves = crate::phase_census::FinishLeaves::new();
+        for (id, group) in groups.iter().enumerate().skip(original_groups) {
+            let start = packets.len();
+            if let Some(p) = group.passes.first().filter(|p| !p.geometry().indices.is_empty()) {
+                match gpu.upload(start, p, &mut leaves) {
+                    Ok(buffer) => {
+                        let data = FRAME.with_borrow(|f| uniforms(p, f));
+                        packets.push((id, 0, buffer, data, false));
+                        let depth = (center(p.geometry()) - camera).dot(direction);
+                        let at = if c.sort_alpha {
+                            list.partition_point(|(other, _)| other.total_cmp(&depth).is_ge())
+                        } else { list.len() };
+                        list.insert(at, (depth, Source::Actor(id)));
+                    }
+                    Err(error) => {
+                        eprintln!("[lg/vita-renderer] rejected shadow fallback packet: {error:#}");
+                        invalid += 1;
+                    }
+                }
+            }
+            ranges.push(start..packets.len());
+        }
+        leaves.publish();
+    }
     // All retained packets get the same eye and fog terms from Frame. Only
     // FogMode and Gain are per pass, and light culling only edits Lights.
     let fog = if c.actor_fogfree_route && gpu_gate::open() {
@@ -2031,7 +2081,7 @@ pub(crate) fn finish_world(
     count("vita_fx_dropped_groups", dropped as u64);
     count("vita_fx_sorted_triangles", 0);
     count("vita_fx_compacted_vertices", 0);
-    let draw_group = |gpu: &mut Gpu, id: usize| {
+    let draw_group = |gpu: &mut Gpu, id: usize, mut resume: Option<&mut Option<silhouette::Resume>>| {
         let _census = crate::phase_census::span(if groups[id].passes.iter().all(|p| p.effect) {crate::phase_census::Region::FxSubmit} else {crate::phase_census::Region::ActorSubmit});
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         let census_start=crate::character::skinning::census::active().then(std::time::Instant::now);
@@ -2075,7 +2125,7 @@ pub(crate) fn finish_world(
                     base_slot == b, groups[id].glow_cpu_bounded, previous.is_lean_lit())
             });
             previous_lean = gpu.draw(p, *b, u, !groups[id].transparent, groups[id].ant_dead,
-                zero_glow, *culled_to_zero, previous_lean, subset, fog);
+                zero_glow, *culled_to_zero, previous_lean, subset, fog, resume.as_deref_mut());
         }
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if crate::character::skinning::census::active() && groups[id].passes.iter().any(|p|!p.effect) {
@@ -2091,19 +2141,21 @@ pub(crate) fn finish_world(
     }
     if let Some(s) = &mut gpu.skin { s.interrupt_state(); }
     drop(pass_leaf);
+    let mut resume = None;
     {
         let _span = crate::frame_profile::span("vita_fx_opaque_submit");
         for (id, g) in groups.iter().enumerate().filter(|(_, g)| !g.transparent) {
             let _ = g;
-            draw_group(gpu, id);
+            draw_group(gpu, id, (!shadows.is_empty()).then_some(&mut resume));
         }
     }
     if !shadows.is_empty() {
+        let _state = silhouette::PassState::begin(resume.expect("uploaded opaque base pass"));
         let _span = crate::frame_profile::span("silhouette_submit");
         let camera = FRAME.with_borrow(|f| f.projection.expect("retained view projection"));
         for (_, draw) in &shadows {
-            let Some(&(group, pass, buffer, _, _)) = packets.get(ranges[draw.group].clone()).and_then(|p| p.first()) else { continue; };
-            let p = &groups[group].passes[pass];
+            let buffer = shadow_stream(&ranges, &packets, draw.group).expect("admitted shadow stream");
+            let p = &groups[draw.group].passes[0];
             let data = draw.uniforms(camera);
             if let Some(skin) = &p.gpu_skin {
                 gpu.skin.as_ref().expect("uploaded skin stream").draw_shadow(&skin.occurrence, &data);
@@ -2112,10 +2164,10 @@ pub(crate) fn finish_world(
                 silhouette::draw_cpu(b.vertex_buffers[0], b.index_buffer, p.geometry().indices.len() as i32, &data);
             }
         }
-        // The following actor/world programs own no stencil state.
-        unsafe { gl::glDisable(0x0B90); } // GL_STENCIL_TEST
-        FRAME.with_borrow_mut(|f| f.silhouette.recycle(shadows));
+        // Restore the opaque command and both stencil faces before alpha, not
+        // as a side effect of the next pipeline application.
     }
+    FRAME.with_borrow_mut(|f| f.silhouette.recycle(shadows));
     let pass_leaf=crate::phase_census::span(crate::phase_census::Region::FinishPass);
     count("vita_joint_alpha_groups", list.len() as u64);
     gpu.field_uniforms.interrupt();
@@ -2161,7 +2213,7 @@ pub(crate) fn finish_world(
                         crate::sim_maps::count("fx_funnel_submit_quads", groups[id].passes.iter()
                             .map(|p| p.geometry().indices.len() as u64 / 6).sum());
                     }
-                    draw_group(gpu, id)
+                    draw_group(gpu, id, None)
                 }
                 Source::Puff(_) => unreachable!("unpublished world puff"),
             }

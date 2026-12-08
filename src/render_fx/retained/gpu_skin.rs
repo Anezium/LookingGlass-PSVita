@@ -359,7 +359,8 @@ impl Gpu {
     /// One GPU-skinned packet. `variant` is the fragment program the CPU twin would use.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(&mut self,p:&Pass,skin:&Skin,variant:usize,u:&[f32;UNIFORM_FLOATS],depth_write:bool,
-        white:&Texture2D,cull:bool,zero_glow:bool,subset:Option<&zero_glow::Subset>) {
+        white:&Texture2D,cull:bool,zero_glow:bool,subset:Option<&zero_glow::Subset>,
+        resume: Option<&mut Option<super::silhouette::Resume>>) {
         let _span=crate::frame_profile::span("gpu_skin_upload_draw");
         let _clock=Clock::new(1);
         let variant=if self.shaders[variant].is_some() {variant} else {count("vita_gpu_skin_variant_fallbacks",1);0};
@@ -395,6 +396,10 @@ impl Gpu {
             ))
         } else { b.vertex };
         bindings.vertex_buffers[0] = vertex;
+        if let Some(resume) = resume {
+            *resume = Some(super::silhouette::Resume { pipeline: *pipeline, vertex, index,
+                images: [texture, white, white], depth_write });
+        }
         // `fx_submit_state_cache`: the CPU programs' rule. A pipeline change reapplies the
         // bindings (vertex layout); otherwise only a changed stream or texture does.
         let key=(variant,p.blend_index,p.depth_equal,depth_write);

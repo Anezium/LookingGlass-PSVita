@@ -123,7 +123,10 @@ struct Target {
 // already gone when main-thread TLS destructors run, so the final target must
 // share that process lifetime. Replacing **slot below still drops an old target
 // during a live frame (including its separately owned host depth attachment).
-thread_local! {static TARGET:RefCell<ManuallyDrop<Option<Target>>>=const{RefCell::new(ManuallyDrop::new(None))};}
+thread_local! {
+    static TARGET: RefCell<ManuallyDrop<Option<Target>>> = const { RefCell::new(ManuallyDrop::new(None)) };
+    static NATIVE_STENCIL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 // DR-18: while a camera aperture renders its remote view through the retained
 // world renderer, the 3D pass binds the aperture's target instead of this one.
 thread_local! {static REDIRECT:std::cell::Cell<Option<macroquad::miniquad::RenderPass>>=const{std::cell::Cell::new(None)};}
@@ -164,29 +167,41 @@ pub(super) fn prepare(bg: Color) {
     if !native { prewarm(); }
     let want_stencil = config().actor_silhouette_shadows && !config().actor_single_prepare_active();
     let mut have_stencil = false;
+    let mut initialized_native = false;
     if want_stencil {
-        // On Vita glGetIntegerv reports a global capability, not the current
-        // FBO's attachments, so a scaled target must explicitly own S8.
         if native {
-            begin(PassAction::Nothing);
-            let mut bits = 0;
-            unsafe { macroquad::miniquad::gl::glGetIntegerv(0x0D57, &mut bits); }
-            have_stencil = bits > 0;
+            have_stencil = NATIVE_STENCIL.with(|cached| {
+                if let Some(good) = cached.get() { return good; }
+                initialized_native = true;
+                let ctx = unsafe { get_internal_gl() }.quad_context;
+                ctx.begin_default_pass(PassAction::Nothing);
+                let good = crate::render_fx::silhouette::probe_stencil(screen_width() as u32, screen_height() as u32);
+                unsafe { get_internal_gl().quad_context.end_render_pass(); }
+                cached.set(Some(good));
+                stencil_result("native", good);
+                good
+            });
         } else {
             have_stencil = TARGET.with_borrow(|t| t.as_ref().is_some_and(|t| t.stencil.is_some()));
         }
     }
     crate::render_fx::silhouette::set_stencil_available(have_stencil);
-    if have_stencil {
-        unsafe { macroquad::miniquad::gl::glStencilMask(0xff); }
-    }
     // Miniquad's clear obeys the previous HUD's depth write mask.
     begin(PassAction::Clear {
-        color: (!native).then_some((bg.r, bg.g, bg.b, 1.)),
+        color: (!native || initialized_native).then_some((bg.r, bg.g, bg.b, 1.)),
         depth: Some(1.),
         stencil: have_stencil.then_some(0),
     });
     unsafe { get_internal_gl().quad_context.end_render_pass(); }
+}
+
+fn stencil_result(target: &str, good: bool) {
+    if good {
+        println!("[lg/silhouette] {target} stencil verified");
+        crate::render_fx::silhouette::prewarm_skin();
+    } else {
+        eprintln!("[lg/silhouette] {target} stencil unavailable; keeping contact blobs");
+    }
 }
 
 fn attach_stencil(pass: macroquad::miniquad::RenderPass, width: u32, height: u32) -> Option<u32> {
@@ -208,16 +223,42 @@ fn attach_stencil(pass: macroquad::miniquad::RenderPass, width: u32, height: u32
         glBindRenderbuffer(RENDERBUFFER, buffer);
         glRenderbufferStorage(RENDERBUFFER, DEPTH_STENCIL_FORMAT, width as i32, height as i32);
         glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL, RENDERBUFFER, buffer);
-        let valid = buffer != 0 && glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5 && glGetError() == 0;
+        let error = glGetError();
+        let valid = buffer != 0 && glCheckFramebufferStatus(FRAMEBUFFER) == 0x8CD5 && error == 0
+            && crate::render_fx::silhouette::probe_stencil(width, height);
         if !valid {
             glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL, RENDERBUFFER, 0);
             glDeleteRenderbuffers(1, &buffer);
-            eprintln!("[lg/silhouette] packed depth/stencil unavailable; keeping contact blobs");
         }
         glBindRenderbuffer(RENDERBUFFER, 0);
-        ctx.end_render_pass();
+        get_internal_gl().quad_context.end_render_pass();
+        stencil_result("scaled", valid);
         valid.then_some(buffer)
     }
+}
+
+#[cfg(not(target_os = "vita"))]
+pub(super) fn check_silhouette_stencil() -> anyhow::Result<()> {
+    // A perfectly complete color FBO is not evidence that S8 exists.
+    let rt = render_target_ex(16, 16, RenderTargetParams { sample_count: 0, depth: false });
+    let pass = rt.render_pass.raw_miniquad_id();
+    unsafe { get_internal_gl().quad_context.begin_pass(Some(pass), PassAction::Nothing); }
+    let missing = !crate::render_fx::silhouette::probe_stencil(16, 16);
+    unsafe { get_internal_gl().quad_context.end_render_pass(); }
+    anyhow::ensure!(missing, "color-only framebuffer passed the stencil probe");
+    println!("PASS complete color-only framebuffer refuses silhouette stencil");
+    let buffer = attach_stencil(pass, 16, 16).context("packed framebuffer failed actual stencil probe")?;
+    unsafe { get_internal_gl().quad_context.begin_pass(Some(pass), PassAction::Nothing); }
+    let repeated = crate::render_fx::silhouette::probe_stencil(16, 16);
+    let state = crate::render_fx::silhouette::check_pass_restore();
+    unsafe {
+        get_internal_gl().quad_context.end_render_pass();
+        macroquad::miniquad::gl::glDeleteRenderbuffers(1, &buffer);
+    }
+    anyhow::ensure!(repeated, "packed stencil failed repeated clear and draw");
+    state?;
+    println!("PASS projected pass restores depth mask, both stencil faces, pipeline and bindings before the next draw");
+    Ok(())
 }
 
 /// Allocate the reusable target and upscale material before rendering a scene.
