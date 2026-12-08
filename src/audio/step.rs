@@ -293,7 +293,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("lg-pause-{name}-{}", std::process::id()));
             std::fs::create_dir(&root)?;
             let fixture = Self(root);
-            let mut pack = zip::ZipWriter::new(std::fs::File::create(fixture.0.join("test.pk3"))?);
+            // Non-retail PK3s contribute save identity but are not mounted.
+            let mut pack = zip::ZipWriter::new(std::fs::File::create(fixture.0.join("pak0.pk3"))?);
             pack.start_file("fixture.txt", zip::write::FileOptions::default())?;
             for &(path, bytes) in entries {
                 pack.start_file(path, zip::write::FileOptions::default())?;

@@ -1558,7 +1558,7 @@ mod continuity {
     #[test]
     fn s8_fix_restore_legacy_ice_overlaps_without_touching_clear_walls() -> Result<()> {
         let dir = format12::Scratch::new("s8-f5ebc3c4-ice-overlap");
-        let mut archive = zip::ZipWriter::new(File::create(dir.0.join("fixture.pk3"))?);
+        let mut archive = zip::ZipWriter::new(File::create(dir.0.join("pak0.pk3"))?);
         archive.start_file("models/c_insanechild_fixture.tik", zip::write::FileOptions::default())?;
         archive.write_all(br#"init { server { setsize "-12 -12 0" "12 12 48" } }"#)?;
         archive.finish()?;
