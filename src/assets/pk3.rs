@@ -381,11 +381,7 @@ pub(super) fn open_optional(file: Handle) -> Result<ZipArchive<PackReader>> {
 /// A save catalog needs central CRC/size and ZIP's original name decoding,
 /// never a crypto reader or decompressed payload.
 pub(super) fn optional_metadata(file: Handle) -> Result<Vec<Metadata>> {
-    let mut pack = open_optional(file)?;
-    (0..pack.len()).map(|i| {
-        let e = pack.by_index_raw(i)?;
-        Ok(entry_metadata(&e))
-    }).collect()
+    optional::metadata(PackReader::with(file, None)?)
 }
 
 fn entry_metadata(e: &zip::read::ZipFile<'_>) -> Metadata {

@@ -1,7 +1,7 @@
 //! Preflight unmounted PK3s before handing them to zip 0.6.6. In particular,
 //! a central AES extra field without the encrypted flag can make by_name and
 //! by_index unwrap an invalid-password result. A Vita panic aborts the process.
-use super::{u16_at, u32_at, PackReader};
+use super::{u16_at, u32_at, Metadata, PackReader};
 use anyhow::{ensure, Context, Result};
 use std::io::{Read, Seek, SeekFrom};
 use zip::ZipArchive;
@@ -117,7 +117,12 @@ fn check_extra(mut fields: &[u8], mut zip64: impl FnMut(&[u8]) -> Result<()>) ->
     Ok(())
 }
 
-fn validate(reader: &mut PackReader, dir: &Directory) -> Result<()> {
+fn validate(reader: &mut PackReader, dir: &Directory, catalog: bool) -> Result<Option<Vec<Metadata>>> {
+    // The terminal ZIP32 directory is already cached. Build its save catalog
+    // in the validation walk rather than having zip reopen every local header.
+    let mut entries = (catalog && dir.start == reader.directory_start
+        && dir.end - dir.start == reader.directory.len() as u64)
+        .then(|| Vec::with_capacity(dir.count));
     let mut pos = dir.start;
     let mut extra = Vec::new();
     for _ in 0..dir.count {
@@ -131,6 +136,7 @@ fn validate(reader: &mut PackReader, dir: &Directory) -> Result<()> {
         let extra_len = u16_at(&central, 30) as usize;
         let record_len = 46 + name_len + extra_len as u64 + u16_at(&central, 32) as u64;
         ensure!(record_len <= dir.end - pos, "invalid ZIP directory member lengths");
+        let central_at = pos;
         let extra_start = pos + 46 + name_len;
         pos += record_len;
         extra.resize(extra_len, 0);
@@ -167,13 +173,45 @@ fn validate(reader: &mut PackReader, dir: &Directory) -> Result<()> {
         extra.resize(extra_len, 0);
         read_at(reader, extra_start, &mut extra)?;
         check_extra(&extra, |_| Ok(()))?;
+
+        if let Some(entries_ref) = &mut entries {
+            let start = (central_at - dir.start) as usize + 46;
+            let raw = &reader.directory[start..start + name_len as usize];
+            // Legacy non-ASCII names must go through zip's CP437 decoding.
+            if u16_at(&central, 8) & (1 << 11) != 0 || raw.is_ascii() {
+                entries_ref.push(Metadata {
+                    name: String::from_utf8_lossy(raw).into_owned(), size, crc: u32_at(&central, 16),
+                    #[cfg(test)] compressed_size: compressed,
+                    #[cfg(test)] header_start: header_at,
+                    #[cfg(test)] central_start: central_at,
+                });
+            } else {
+                entries = None;
+            }
+        }
     }
-    Ok(())
+    Ok(entries)
 }
 
 pub(super) fn open(mut reader: PackReader) -> Result<ZipArchive<PackReader>> {
     let dir = Directory::locate(&mut reader)?;
-    validate(&mut reader, &dir)?;
+    validate(&mut reader, &dir, false)?;
+    checked_archive(reader, &dir)
+}
+
+pub(super) fn metadata(mut reader: PackReader) -> Result<Vec<Metadata>> {
+    let dir = Directory::locate(&mut reader)?;
+    if let Some(entries) = validate(&mut reader, &dir, true)? {
+        return Ok(entries);
+    }
+    let mut pack = checked_archive(reader, &dir)?;
+    (0..pack.len()).map(|i| {
+        let entry = pack.by_index_raw(i)?;
+        Ok(super::entry_metadata(&entry))
+    }).collect()
+}
+
+fn checked_archive(reader: PackReader, dir: &Directory) -> Result<ZipArchive<PackReader>> {
     let pack = ZipArchive::new(reader)?;
     ensure!(pack.len() == dir.count && pack.offset() == dir.prefix, "inconsistent ZIP directory");
     Ok(pack)
@@ -183,6 +221,33 @@ pub(super) fn open(mut reader: PackReader) -> Result<ZipArchive<PackReader>> {
 mod tests {
     use super::*;
     use std::{fs, io::{Cursor, Write}};
+
+    #[test]
+    fn s7_optional_catalog_visits_each_local_header_once() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let temp = crate::config_input::TestDir::new("optional-catalog-reads");
+        let path = temp.0.join("optional.pk3");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path)?);
+        for (name, payload) in [("repeat.txt", b'a'), ("repeat.txt", b'b'), ("caf\u{e9}.txt", b'c')] {
+            writer.start_file(name, zip::write::FileOptions::default())?;
+            writer.write_all(&vec![payload; 70_000])?;
+        }
+        writer.finish()?;
+        let reader = PackReader::new(fs::File::open(&path)?)?;
+        let reads = reader.reads.clone();
+        let before = reads.load(Ordering::Relaxed);
+        let entries = metadata(reader)?;
+        assert_eq!(reads.load(Ordering::Relaxed) - before, 3);
+        let mut legacy = super::super::open(fs::File::open(&path)?)?.0;
+        assert_eq!(entries.len(), 3);
+        for (i, entry) in entries.iter().enumerate() {
+            let expected = legacy.by_index(i)?;
+            assert_eq!((&entry.name[..], entry.size, entry.crc),
+                (expected.name(), expected.size(), expected.crc32()));
+        }
+        assert_ne!(entries[0].crc, entries[1].crc);
+        Ok(())
+    }
 
     #[test]
     fn s7_optional_zip_retains_zip64_cp437_and_prefix_metadata() -> Result<()> {
