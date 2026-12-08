@@ -617,13 +617,28 @@ impl Player {
     }
 
     pub(crate) fn release_rope_with_controls(
-        &mut self, id: crate::entity::Id, length: f32, jump_off: bool, input: Controls,
+        &mut self, world: &World, id: crate::entity::Id, length: f32, jump_off: bool, input: Controls,
     ) {
-        let launch = (jump_off && !self.grounded).then(|| (self.facing_vector(input.wish), length));
+        let angular = self.swings.held(id);
+        let supported = if angular {
+            self.swings.import_held_velocity(&mut self.velocity);
+            // Held motion deliberately clears `grounded`. Recheck the actual
+            // footing, using the dry walk predicate, at the exact release pose.
+            let end = self.feet - Vec3::Z * RETAIL_FOOTING_PROBE;
+            let hit = world.body_trace(self.feet, end);
+            walkable(hit, world.landing_surface_flags(self.feet, end, hit))
+                && !leaving_plane(self.velocity, hit.normal)
+        } else {
+            self.grounded
+        };
+        let launch = (jump_off && !supported).then(|| {
+            let (z, xy) = self.gait_yaw.map_or(0., |_| self.gait_pitch).sin_cos();
+            ((self.facing_vector(input.wish) * xy).extend(z), length)
+        });
         self.finish_rope_release(id, launch);
     }
 
-    fn finish_rope_release(&mut self, id: crate::entity::Id, launch: Option<(Vec2, f32)>) {
+    fn finish_rope_release(&mut self, id: crate::entity::Id, launch: Option<(Vec3, f32)>) {
         self.rope_lockouts.release(id);
         let angular_launch = self.swings.release(id, launch);
         if self.script_motion == 1 {
@@ -633,7 +648,7 @@ impl Player {
         self.script_rope_rise = 0.;
         if launch.is_some() {
             if let Some(velocity) = angular_launch {
-                self.velocity = velocity;
+                self.velocity += velocity;
             } else {
                 crate::rope::jump_off(&mut self.velocity, self.script_facing);
             }
@@ -711,6 +726,17 @@ impl Player {
         }
         Ok(())
     }
+    fn dry_wish(&self, input: Controls) -> Vec2 {
+        self.gait_yaw.map_or(input.wish.clamp_length_max(1.), |yaw| signed_wish(yaw, input.wish, input.rise))
+    }
+
+    pub(crate) fn step_angular_rope(
+        &mut self, world: &World, rope: &crate::traversal::Rope, span: &mut f32, input: Controls, dt: f32,
+    ) {
+        let wish = self.dry_wish(input);
+        self.swings.step(world, rope, &mut self.feet, span, &mut self.velocity, input.rise, wish, self.air_speed, dt);
+    }
+
     fn tick_rope(&mut self, world: &World, input: &mut Controls) -> bool {
         // Keep Space's existing climb binding. E while rising jumps off, as
         // does a jump-only edge from callers that expose a separate control.
@@ -718,7 +744,7 @@ impl Player {
         if input.use_pressed || jump_off || self.grip_impaired {
             if let Some(grip) = self.rope.take() {
                 let length = world.traversal.rope(grip.id).map_or(grip.length, |r| r.length);
-                self.release_rope_with_controls(grip.id, length, jump_off && !self.grip_impaired, *input);
+                self.release_rope_with_controls(world, grip.id, length, jump_off && !self.grip_impaired, *input);
                 input.jump = false;
                 input.use_pressed = false;
                 return false;
@@ -727,6 +753,7 @@ impl Player {
         if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none() {
             if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
                 if let Some(length) = self.swings.mount(world, r, &mut self.feet, self.velocity) {
+                    self.velocity = Vec3::ZERO;
                     self.rope = Some(RopeGrip { id: r.id, length, rise: 0. });
                 }
             }
@@ -756,16 +783,17 @@ impl Player {
                 }
             }
         }
-        let Some(g) = &mut self.rope else {
+        let Some(mut g) = self.rope.take() else {
             return false;
         };
         let Some(r) = world.traversal.rope(g.id) else {
+            self.rope = Some(g);
             self.release_rope();
             return false;
         };
         let before = g.length;
         if self.swings.held(g.id) {
-            self.swings.step(world, r, &mut self.feet, &mut g.length, &mut self.velocity, *input, FIXED_DT);
+            self.step_angular_rope(world, r, &mut g.length, *input, FIXED_DT);
         } else {
             crate::rope::step_grip(
                 world,
@@ -783,6 +811,7 @@ impl Player {
         } else {
             0.
         };
+        self.rope = Some(g);
         self.script_facing =
             crate::rope::grip_facing(r.anchor, self.feet, self.script_facing, FIXED_DT);
         self.script_motion = 1;
@@ -1120,7 +1149,7 @@ impl Player {
             input.wish.dot(Vec2::new(yaw.cos(), yaw.sin())) < -0.5 / 127.
         });
         let wish = if self.retail_motion {
-            self.gait_yaw.map_or(input.wish.clamp_length_max(1.), |yaw| signed_wish(yaw, input.wish, input.rise))
+            self.dry_wish(input)
         } else {
             input.wish.clamp_length_max(1.)
         };
@@ -1170,7 +1199,7 @@ impl Player {
                         }
                     }
                 } else {
-                    horizontal = accelerate(horizontal, wish, self.air_speed, AIR_ACCEL);
+                    horizontal = dry_air_accel(horizontal.extend(self.velocity.z), wish, self.air_speed, FIXED_DT).truncate();
                 }
             } else if dry {
                 if self.grounded && !jump {
@@ -1580,7 +1609,15 @@ fn ground_friction_with(velocity: Vec2, requested_speed: f32, coefficient: f32) 
     velocity * ((speed - drop).max(0.) / speed)
 }
 
+pub(crate) fn dry_air_accel(velocity: Vec3, wish: Vec2, air_speed: f32, dt: f32) -> Vec3 {
+    accelerate_dt(velocity.truncate(), wish, air_speed, AIR_ACCEL, dt).extend(velocity.z)
+}
+
 fn accelerate(velocity: Vec2, wish: Vec2, cap: f32, rate: f32) -> Vec2 {
+    accelerate_dt(velocity, wish, cap, rate, FIXED_DT)
+}
+
+fn accelerate_dt(velocity: Vec2, wish: Vec2, cap: f32, rate: f32, dt: f32) -> Vec2 {
     let magnitude = wish.length();
     if magnitude == 0. {
         return velocity;
@@ -1590,7 +1627,7 @@ fn accelerate(velocity: Vec2, wish: Vec2, cap: f32, rate: f32) -> Vec2 {
     // Cap only the component the input asks for. Don't brake an existing
     // launch or erase velocity perpendicular to the requested direction.
     let available = (speed - velocity.dot(direction)).max(0.);
-    velocity + direction * available.min(speed * rate * FIXED_DT)
+    velocity + direction * available.min(speed * rate * dt)
 }
 
 fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
@@ -1880,6 +1917,64 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn held_dry_air_uses_signed_wish_and_live_air_speed() {
+        // Binary 0x10048a40..0x10048b65, 50 ms, projected acceleration 2.
+        for (command, cap, start, expected) in [
+            (Vec2::X, 200., Vec3::ZERO, vec3(20., 0., 0.)),
+            (Vec2::Y, 400., vec3(30., 0., 27.), vec3(30., 40., 27.)),
+            (Vec2::X, 200., vec3(195., 40., -7.), vec3(200., 40., -7.)),
+            (Vec2::X, 200., vec3(250., 40., -7.), vec3(250., 40., -7.)),
+            (Vec2::ZERO, 200., vec3(13., -24., 41.), vec3(13., -24., 41.)),
+        ] {
+            let wish = signed_wish(0., command, 0.);
+            let mut v = start;
+            for _ in 0..6 { v = dry_air_accel(v, wish, cap, FIXED_DT); }
+            assert!(v.abs_diff_eq(expected, 1e-4), "{v:?} != {expected:?}");
+        }
+        let wish = signed_wish(0., Vec2::X * 0.5, 0.);
+        assert!((dry_air_accel(Vec3::ZERO, wish, 200., 0.05).x - 20. * 64. / 127.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn angular_rope_release_adds_flat_or_pitched_forward_and_skips_actual_support() {
+        let air = World::fixture(&[]);
+        let floor = World::fixture(&[(vec3(-100., -100., -32.), vec3(100., 100., 0.))]);
+        let id = crate::entity::Id(1);
+        let rope = crate::traversal::Rope {
+            id, model: 1, enabled: true, origin: Vec3::ZERO,
+            anchor: vec3(0., 0., 192.), length: 600.,
+        };
+        let held = |supported| {
+            let feet = if supported { Player::spawn_at_feet(&floor, SpawnFeet(Vec3::ZERO)).unwrap().feet }
+                else { Vec3::Z * 40. };
+            let mut p = Player::retail(feet);
+            let v_in = Vec3::X * 200.;
+            p.swings.mount(&air, &rope, &mut p.feet, v_in).unwrap();
+            p.velocity = vec3(9., 12., -5.);
+            p.grounded = false; // Both controllers clear this flag while held.
+            p.gait_yaw = Some(std::f32::consts::FRAC_PI_2);
+            p.script_motion = 1;
+            p.script_rope_length = Some(120.);
+            p
+        };
+        for (pitch, expected) in [(0., vec3(49., 112., 295.)),
+            (std::f32::consts::FRAC_PI_6, vec3(49., 98.60254, 345.)),
+            (-std::f32::consts::FRAC_PI_6, vec3(49., 98.60254, 245.))] {
+            let mut p = held(false);
+            p.gait_pitch = pitch;
+            p.release_rope_with_controls(&air, id, rope.length, true, Controls::default());
+            assert!(p.velocity.abs_diff_eq(expected, 1e-4), "{:?}", p.velocity);
+            assert!(p.rope_locked(id) && p.script_motion == 0 && p.script_rope_length.is_none());
+        }
+        let mut p = held(true);
+        // The hull trace skin is just above zero, like normal locomotion.
+        p.feet.z = 0.03125;
+        p.release_rope_with_controls(&floor, id, rope.length, true, Controls::default());
+        assert_eq!(p.velocity, vec3(9., 12., -5.));
+        assert!(p.rope_locked(id) && p.swings.owner().is_none());
     }
 
     #[test]
