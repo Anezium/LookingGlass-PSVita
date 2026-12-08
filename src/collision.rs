@@ -75,6 +75,10 @@ pub(crate) enum NpcGround {
     Retail,
 }
 impl NpcGround {
+    pub(crate) fn from_retail_nav(on: bool) -> Self {
+        if on { Self::Retail } else { Self::Legacy }
+    }
+
     /// The rule a map world starts with. The Vita reads `retail_npc_nav` from its runtime
     /// config, default off until the Wave 3 console gate passes. Host builds use the retail
     /// rule unless `LOOKING_GLASS_RETAIL_NPC_NAV=0`: the whole host suite, route and replay
@@ -85,7 +89,7 @@ impl NpcGround {
         let on = crate::render::vita_renderer::config().retail_npc_nav;
         #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
         let on = std::env::var_os("LOOKING_GLASS_RETAIL_NPC_NAV").is_none_or(|v| v != "0");
-        if on { Self::Retail } else { Self::Legacy }
+        Self::from_retail_nav(on)
     }
 }
 #[cfg(test)]
@@ -677,6 +681,24 @@ impl Collider {
         collider.model = Some(ModelTag { index: index as u32, solids_only });
         Ok(collider)
     }
+    /// Inline model brushes with only the actor clip mask, never player solids.
+    pub(crate) fn monster_fence(
+        map: &Bsp, index: usize, origin: Vec3, rotation: Quat,
+    ) -> Result<Option<Self>> {
+        let model = map.models.get(index)
+            .ok_or_else(|| anyhow::anyhow!("Invalid monster fence model {index}"))?;
+        let mut hulls = Vec::new();
+        for i in model.brushes.clone() {
+            let brush = &map.brushes[i];
+            let contents = map.shaders[brush.shader].contents;
+            if contents & 0x0002_0000 == 0 || contents & PLAYER_MASK != 0 { continue; }
+            let planes = map.side_planes[brush.sides.clone()].iter()
+                .map(|&p| map.planes[p]).collect::<Vec<_>>();
+            hulls.push(Hull::transformed(&planes, origin, rotation)?);
+        }
+        Ok((!hulls.is_empty()).then(|| Self::from_hulls(hulls)))
+    }
+
     /// `Collider::model` bit for bit, placed from `shape` (`mover_hull_cache`). An empty slot is
     /// filled with this model's shapes for this mask. A slot built for another model or mask,
     /// or a model that fails to build, takes `Collider::model`, which gives the same error.
@@ -1047,6 +1069,128 @@ pub(crate) enum SupportKey {
     Settled(usize),
     Dynamic(usize),
     Weapon(usize),
+    Body(usize),
+}
+
+pub(crate) const MAX_ACTOR_BODIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BodyObstacle {
+    pub id: usize,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+impl BodyObstacle {
+    pub(crate) fn from_target(t: crate::combat::Target) -> Self {
+        Self { id: t.id, min: t.center - t.half, max: t.center + t.half }
+    }
+    pub(crate) fn alice(feet: Vec3) -> Self {
+        Self::from_target(crate::combat::Target {
+            id: crate::dice::ALICE, center: feet + PLAYER_CENTER, half: PLAYER_HALF,
+        })
+    }
+    fn bounds(self) -> Bounds { Bounds { min: self.min, max: self.max } }
+
+    /// Strict volume intersection. Resting on top is contact, not overlap.
+    pub(crate) fn penetrates(self, other: Self) -> bool {
+        self.min.cmplt(other.max).all() && self.max.cmpgt(other.min).all()
+    }
+
+    /// The six planes of box_hulls, in the same order. Initial overlap is not a
+    /// hit: either mover can walk out of overlaps from spawns, restores or leaps.
+    fn clip(self, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace) -> bool {
+        let mut enter = f32::NEG_INFINITY;
+        let mut leave: f32 = 1.;
+        let mut axis_enter = 0;
+        let mut sign_enter = 1.;
+        let mut starts_out = false;
+        for axis in 0..3 {
+            for (sign, face) in [(1., self.max[axis]), (-1., -self.min[axis])] {
+                let expanded = face + half[axis];
+                let a = sign * start[axis] - expanded;
+                let b = sign * end[axis] - expanded;
+                starts_out |= a >= 0.;
+                if a >= 0. && b >= a { return false; }
+                if a < 0. && b < 0. { continue; }
+                if a > b {
+                    let fraction = (a - SKIN) / (a - b);
+                    if fraction > enter {
+                        enter = fraction;
+                        axis_enter = axis;
+                        sign_enter = sign;
+                    }
+                } else if b > a {
+                    leave = leave.min((a + SKIN) / (a - b));
+                }
+                if enter > leave { return false; }
+            }
+        }
+        if starts_out && enter.is_finite() && enter < leave && enter.max(0.) < result.fraction {
+            result.fraction = enter.max(0.);
+            let mut normal = Vec3::ZERO;
+            normal[axis_enter] = 1.;
+            // Match box_hulls, including the sign bits of the unused axes.
+            result.normal = if sign_enter < 0. { -normal } else { normal };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ActorBodies {
+    list: Vec<BodyObstacle>,
+    bounds: Option<Bounds>,
+}
+impl ActorBodies {
+    fn refresh_bounds(&mut self) {
+        self.bounds = self.list.iter().map(|b| b.bounds()).reduce(Bounds::union);
+    }
+    fn push(&mut self, body: BodyObstacle) {
+        if self.list.len() == MAX_ACTOR_BODIES {
+            crate::sim_maps::count("body_overflow", 1);
+            return;
+        }
+        self.list.push(body);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BodyRule {
+    pub solid: bool,
+    pub tops: bool,
+}
+impl Default for BodyRule {
+    fn default() -> Self { Self { solid: false, tops: true } }
+}
+impl BodyRule {
+    #[cfg(all(feature = "vita_renderer", any(target_os = "vita", test)))]
+    pub(crate) fn from_config(config: &crate::render::vita_renderer::Config) -> Self {
+        Self { solid: config.solid_actor_bodies, tops: config.solid_actor_tops }
+    }
+
+    pub(crate) fn configured() -> Self {
+        #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
+        {
+            Self::from_config(crate::render::vita_renderer::config())
+        }
+        #[cfg(not(all(feature = "vita_renderer", target_os = "vita")))]
+        {
+            static RULE: std::sync::OnceLock<BodyRule> = std::sync::OnceLock::new();
+            *RULE.get_or_init(|| Self {
+                solid: std::env::var_os("LOOKING_GLASS_SOLID_ACTOR_BODIES").is_some_and(|v| v == "1"),
+                tops: std::env::var_os("LOOKING_GLASS_SOLID_ACTOR_TOPS").is_none_or(|v| v != "0"),
+            })
+        }
+    }
+}
+
+pub(crate) struct BodyScope<'a, T: Copy>(Option<(&'a std::cell::Cell<T>, T)>);
+impl<T: Copy> Drop for BodyScope<'_, T> {
+    fn drop(&mut self) {
+        if let Some((cell, previous)) = self.0 { cell.set(previous); }
+    }
 }
 
 /// Spatially sorted groups of four AABBs. Query results are sorted back into
@@ -1297,6 +1441,11 @@ pub struct World {
     pub(crate) dynamic_publications: Option<Vec<Vec<Collider>>>,
     settled_supports: Vec<Collider>,
     weapon_obstacles: Vec<(usize, Collider)>,
+    actor_fences: Vec<Collider>,
+    actor_bodies: std::cell::RefCell<ActorBodies>,
+    body_mover: std::cell::Cell<Option<usize>>,
+    player_bodies: std::cell::Cell<bool>,
+    body_rule: BodyRule,
     camera_obstacles: Vec<Collider>,
     liquids: Vec<(i32, Hull)>,
     dynamic_liquids: Vec<Liquid>,
@@ -2043,6 +2192,11 @@ impl World {
             dynamic_publications: None,
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
+            actor_fences: Vec::new(),
+            actor_bodies: Default::default(),
+            body_mover: std::cell::Cell::new(None),
+            player_bodies: std::cell::Cell::new(false),
+            body_rule: BodyRule::default(),
             camera_obstacles: Vec::new(),
             liquids: Vec::new(),
             dynamic_liquids: Vec::new(),
@@ -2417,6 +2571,11 @@ impl World {
             dynamic_publications: None,
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
+            actor_fences: Vec::new(),
+            actor_bodies: Default::default(),
+            body_mover: std::cell::Cell::new(None),
+            player_bodies: std::cell::Cell::new(false),
+            body_rule: BodyRule::configured(),
             camera_obstacles: Vec::new(),
             liquids,
             dynamic_liquids: Vec::new(),
@@ -2613,7 +2772,7 @@ impl World {
             if (end-start).length_squared()<=160.*160. {counts[2]=counts[2].wrapping_add(1);}
             self.flight_counts.set(counts);
         }
-        let answer=blocked || self.blocked_mutable(start,end,half,&q);
+        let answer=blocked || self.blocked_mutable(start,end,half,&q,mask);
         lap!(4);
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if split {
@@ -2653,9 +2812,11 @@ impl World {
         crate::sim_maps::count("world_sweeps_blocked", 1);
         let query = SweepBounds::new(start, end, half);
         if self.static_geometry.blocked_mask(start, end, half, &query, mask) { return true; }
-        self.blocked_mutable(start, end, half, &query)
+        self.blocked_mutable(start, end, half, &query, mask)
     }
-    fn blocked_mutable(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> bool {
+    fn blocked_mutable(
+        &self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, mask: QueryMask,
+    ) -> bool {
         let full = |t: Trace| t.start_solid || t.fraction < 1.;
         let clips = |h: &Hull| { let mut t = Trace::default(); clip_hull(h, start, end, half, &mut t); full(t) };
         for c in &self.settled_supports {
@@ -2670,6 +2831,11 @@ impl World {
                 if collider.bounds.is_none_or(|b| !b.overlaps(query.bounds)) { continue; }
                 if full(collider.trace_query(start, end, half, &query)) { return true; }
             }
+        }
+        if mask == QueryMask::Actor && self.actor_fences.iter()
+            .any(|c| full(c.trace_query(start, end, half, query)))
+        {
+            return true;
         }
         self.weapon_obstacles.iter().any(|(_, c)| c.hulls().iter().any(clips))
     }
@@ -2698,6 +2864,29 @@ impl World {
         }
         result
     }
+
+    /// Final Ice Wand fit, before publication. Retail's position trace uses
+    /// solid, monster-clip and body contents (0x02020001).
+    pub(crate) fn ice_wall_clear(&self, center: Vec3, half: Vec3, alice_eye: Vec3) -> bool {
+        let mask = if self.body_rule.solid { QueryMask::Actor } else { self.query_mask.get() };
+        let hit = self.sweep_mask_with_navigation(center, center, half, None, mask);
+        if hit.start_solid || hit.all_solid || hit.fraction < 1. {
+            return false;
+        }
+        if !self.body_rule.solid {
+            // Keep the shipped key-off placement rule.
+            return !(alice_eye - Vec3::Z * 20. - center).abs().cmplt(half + Vec3::new(15., 15., 28.)).all();
+        }
+
+        true
+    }
+
+    /// Standalone weapon fixtures and previews have no visit actor owners.
+    pub(crate) fn published_body_overlaps(&self, wall: BodyObstacle) -> bool {
+        self.actor_bodies.borrow().list.iter().copied()
+            .any(|body| body.id != crate::dice::ALICE && wall.penetrates(body))
+    }
+
     /// Visible scenery can block the view without changing player or weapon collision.
     pub fn set_camera_obstacles(&mut self, obstacles: Vec<Collider>) {
         crate::phase_census::solid_publication();
@@ -2791,7 +2980,16 @@ impl World {
         {
             add_counter(Counter::SweepGeometryCalls, 1);
         }
-        self.sweep_dynamic_mask(self.ledge_trace_with_navigation(start, end, half, nav, mask), start, end, half, mask)
+        let mut result = self.sweep_dynamic_mask(
+            self.ledge_trace_with_navigation(start, end, half, nav, mask), start, end, half, mask,
+        );
+        if mask == QueryMask::Actor && !self.actor_fences.is_empty() {
+            let query = SweepBounds::new(start, end, half);
+            for fence in &self.actor_fences {
+                merge_separate_trace(&mut result, fence.trace_query(start, end, half, &query));
+            }
+        }
+        result
     }
     fn sweep_dynamic(&self, result: Trace, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.sweep_dynamic_mask(result, start, end, half, QueryMask::Player)
@@ -2922,6 +3120,15 @@ impl World {
         }
         (geometry, sweeps)
     }
+    /// Actor-only BSP movers are dynamic geometry, so a change must not leave
+    /// a cached sweep from the former solid state. Player/camera/audio never see them.
+    pub(crate) fn set_actor_fences(&mut self, fences: Vec<Collider>) {
+        if self.body_rule.solid && !(self.actor_fences.is_empty() && fences.is_empty()) {
+            self.invalidate_npc_sight();
+            self.actor_fences = fences;
+        }
+    }
+
     pub fn set_dynamic(&mut self, colliders: Vec<Collider>) {
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         {
@@ -3026,8 +3233,113 @@ impl World {
         trace
     }
 
+    pub(crate) fn solid_actor_bodies(&self) -> bool { self.body_rule.solid }
+
+    #[cfg(test)]
+    pub(crate) fn set_body_rule(&mut self, rule: BodyRule) { self.body_rule = rule; }
+
+    pub(crate) fn set_actor_bodies(&self, bodies: impl IntoIterator<Item = BodyObstacle>) {
+        if !self.body_rule.solid { return; }
+        let mut set = self.actor_bodies.borrow_mut();
+        set.list.clear();
+        for body in bodies { set.push(body); }
+        set.refresh_bounds();
+        crate::sim_maps::count("body_publications", 1);
+        crate::sim_maps::count("body_published_slots", set.list.len() as u64);
+    }
+
+    pub(crate) fn sync_actor_body(&self, id: usize, body: Option<BodyObstacle>) {
+        if !self.body_rule.solid { return; }
+        let mut set = self.actor_bodies.borrow_mut();
+        let slot = set.list.iter().position(|b| b.id == id);
+        match (slot, body) {
+            (Some(i), Some(body)) if set.list[i] == body => return,
+            (Some(i), Some(body)) => set.list[i] = body,
+            (Some(i), None) => { set.list.remove(i); }
+            (None, Some(body)) => set.push(body),
+            (None, None) => return,
+        }
+        set.refresh_bounds();
+    }
+
+    pub(crate) fn sync_target_body(
+        &self, id: usize, target: impl FnOnce() -> Option<crate::combat::Target>,
+    ) {
+        if self.body_rule.solid {
+            self.sync_actor_body(id, target().map(BodyObstacle::from_target));
+        }
+    }
+
+    pub(crate) fn body_mover_scope(&self, id: usize) -> BodyScope<'_, Option<usize>> {
+        BodyScope(self.body_rule.solid.then(|| (&self.body_mover, self.body_mover.replace(Some(id)))))
+    }
+
+    pub(crate) fn without_body_mover(&self) -> BodyScope<'_, Option<usize>> {
+        BodyScope(self.body_mover.get().map(|_| (&self.body_mover, self.body_mover.replace(None))))
+    }
+
+    pub(crate) fn player_body_scope(&self) -> BodyScope<'_, bool> {
+        BodyScope(self.body_rule.solid.then(|| (&self.player_bodies, self.player_bodies.replace(true))))
+    }
+
+    /// Bodies move between queries even inside one memo scope. Only clip them
+    /// after the world lookup so geometry and navigation caches stay body-free.
+    fn clip_bodies(
+        &self, start: Vec3, end: Vec3, half: Vec3, ignore: usize, result: &mut Trace,
+    ) -> Option<usize> {
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let _cost = crate::sim_maps::timer("body_clip");
+        if start == end || half == Vec3::ZERO { return None; }
+        let set = self.actor_bodies.borrow();
+        let bounds = set.bounds?;
+        let pad = half + Vec3::splat(SKIN);
+        let query = Bounds { min: start.min(end) - pad, max: start.max(end) + pad };
+        if !query.overlaps(bounds) { return None; }
+        let mut tests = 0;
+        let mut clips = 0;
+        let mut hit = None;
+        for &body in &set.list {
+            if body.id == ignore { continue; }
+            tests += 1;
+            if !query.overlaps(body.bounds()) { continue; }
+            if ignore == crate::dice::ALICE && !self.body_rule.tops
+                && start.z - half.z >= body.max.z - 1.
+            {
+                continue;
+            }
+            clips += 1;
+            if body.clip(start, end, half, result) { hit = Some(body.id); }
+        }
+        crate::sim_maps::count("body_sweeps", 1);
+        crate::sim_maps::count("body_box_tests", tests);
+        crate::sim_maps::count("body_clips", clips);
+        #[cfg(target_os = "vita")]
+        {
+            add_counter(Counter::BodyBoxTests, tests as u32);
+            add_counter(Counter::BodyClips, clips as u32);
+        }
+        hit
+    }
+
+    pub(crate) fn clip_mover_bodies(
+        &self, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace,
+    ) -> bool {
+        self.body_mover.get().is_some_and(|id| self.clip_bodies(start, end, half, id, result).is_some())
+    }
+
+    pub(crate) fn mover_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
+        let mut hit = self.sweep(start, end, half);
+        self.clip_mover_bodies(start, end, half, &mut hit);
+        hit
+    }
+
     pub fn body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
-        self.sweep(feet + PLAYER_CENTER, end + PLAYER_CENTER, PLAYER_HALF)
+        let (start, end) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
+        let mut hit = self.sweep(start, end, PLAYER_HALF);
+        if self.player_bodies.get() {
+            self.clip_bodies(start, end, PLAYER_HALF, crate::dice::ALICE, &mut hit);
+        }
+        hit
     }
     pub(crate) fn body_support(&self, feet: Vec3, end: Vec3, contact: Trace) -> Option<SupportKey> {
         if contact.start_solid || contact.fraction >= 1. {
@@ -3054,6 +3366,11 @@ impl World {
         }
         for (owner, c) in &self.weapon_obstacles {
             test(c, SupportKey::Weapon(*owner));
+        }
+        if self.player_bodies.get() {
+            if let Some(id) = self.clip_bodies(start, end, half, crate::dice::ALICE, &mut winner) {
+                key = SupportKey::Body(id);
+            }
         }
         // `sweep` and this direct re-trace can break a seam tie differently by a few ulps.
         ((winner.fraction - contact.fraction).abs() <= 1e-4 && winner.normal.dot(contact.normal) >= 0.999)
@@ -3284,6 +3601,11 @@ impl World {
             dynamic_publications: None,
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
+            actor_fences: Vec::new(),
+            actor_bodies: Default::default(),
+            body_mover: std::cell::Cell::new(None),
+            player_bodies: std::cell::Cell::new(false),
+            body_rule: BodyRule::default(),
             camera_obstacles: Vec::new(),
             liquids: Vec::new(),
             dynamic_liquids: Vec::new(),
@@ -3624,10 +3946,188 @@ mod dynamic_tests;
 mod mask_tests;
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn s8_fix_compound_mover_pins_walker_on_its_own_flat_or_sloped_deck() {
+        use crate::combat::{walk_body_result, MoveOutcome};
+        let wall = (vec3(-8., -80., 0.), vec3(8., 80., 160.));
+        let feet = vec3(6., 0., 0.1);
+        let half = vec3(10., 10., 20.);
+        for rule in [NpcGround::Legacy, NpcGround::Retail] {
+            for sloped in [false, true] {
+                let mut world = World::fixture(&[]);
+                world.set_body_rule(BodyRule { solid: true, tops: true });
+                let mut deck = World::box_hulls(&[(
+                    vec3(-100., -100., if sloped { -32. } else { -8. }),
+                    vec3(100., 100., if sloped { 12. } else { 0. }),
+                )]).pop().unwrap();
+                if sloped {
+                    let normal = vec3(-0.125, 0., 1.).normalize();
+                    let top = deck.planes.iter_mut().find(|p| p.normal == Vec3::Z).unwrap();
+                    *top = Plane { normal, distance: -2. * normal.z }; // z = (x - 16) / 8
+                }
+                world.set_dynamic(vec![Collider::from_hulls(vec![deck.clone()])]);
+                let walk = |world: &World| walk_body_result(world, feet, Vec3::X, half, 0, None, rule);
+                assert!(walk(&world).moved(), "deck alone supports step: {rule:?}, sloped={sloped}");
+                let mut hulls = World::box_hulls(&[wall]);
+                hulls.push(deck);
+                world.set_dynamic(vec![Collider::from_hulls(hulls)]);
+                let result = walk(&world);
+                assert_eq!((result.outcome, result.feet), (MoveOutcome::Stuck, feet), "{rule:?}, sloped={sloped}");
+            }
+        }
+    }
+
+    #[test]
+    fn s8_fix_compound_mover_cannot_be_reentered_even_with_a_raised_bridge() {
+        use crate::combat::{walk_body_result, MoveOutcome};
+        let floor = [(vec3(-160., -160., -40.), vec3(160., 160., 0.))];
+        let first = (vec3(-8., -80., 0.), vec3(8., 80., 160.));
+        let second = (vec3(28.25, -80., 0.), vec3(32., 80., 160.));
+        let beam = (vec3(12., -80., 46.), vec3(36., 80., 60.));
+        let feet = vec3(17.75, 0., 0.1);
+        let half = vec3(10., 10., 20.);
+        for rule in [NpcGround::Legacy, NpcGround::Retail] {
+            let mut world = World::fixture(&floor);
+            world.set_body_rule(BodyRule { solid: true, tops: true });
+            for overhead_bridge in [false, true] {
+                let mut boxes = vec![first, second];
+                if overhead_bridge { boxes.push(beam); }
+                world.set_dynamic(vec![Collider::from_hulls(World::box_hulls(&boxes))]);
+                let start = feet + Vec3::Z * (half.z + 0.1);
+                let gap = vec3(18.125, start.y, start.z);
+                assert!(!world.sweep(gap, gap, half).start_solid);
+                let lift = if rule == NpcGround::Retail { 31. } else { 16. };
+                let lifted = gap + Vec3::Z * lift;
+                assert_eq!(world.sweep(lifted, lifted, half).start_solid, overhead_bridge);
+                let result = walk_body_result(&world, feet, Vec3::X * 0.70, half, 0, None, rule);
+                assert_eq!((result.outcome, result.feet), (MoveOutcome::Stuck, feet), "{rule:?}, beam={overhead_bridge}");
+            }
+        }
+    }
+
     /// `mover_hull_cache` on the real movers: wchess1 lesson spikes (translation only) and the
     /// potears1 lily pads and branch (rotating every frame). `model_from` against
     /// `Collider::model` bit for bit over their motion, host ns per collider build split by phase,
     /// and allocator calls per build in steady state.
+    #[test]
+    fn solid_body_slabs_match_box_hulls_but_allow_initial_overlap() {
+        let min = vec3(-12., -8., -3.);
+        let max = vec3(24., 13., 27.);
+        let body = BodyObstacle { id: 4, min, max };
+        let hull = &World::box_hulls(&[(min, max)])[0];
+        let half = vec3(3., 7., 11.);
+        for x in [-42., -15., -11., 0., 26., 27., 40.] {
+            for y in [-22., -15., -2., 19., 20., 45.] {
+                for z in [-22., -14., 10., 38., 52.] {
+                    let start = vec3(x, y, z);
+                    for end in [Vec3::ZERO, start + vec3(19., 8., -36.), -start] {
+                        let mut want = Trace::default();
+                        clip_hull(hull, start, end, half, &mut want);
+                        let mut got = Trace::default();
+                        body.clip(start, end, half, &mut got);
+                        assert!(!got.start_solid && !got.all_solid);
+                        if !want.start_solid {
+                            assert_eq!(got.fraction.to_bits(), want.fraction.to_bits());
+                            assert_eq!(got.normal.to_array().map(f32::to_bits),
+                                want.normal.to_array().map(f32::to_bits));
+                        } else {
+                            assert_eq!(got.fraction, 1.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_body_scopes_see_serial_moves_and_same_frame_removal() {
+        let mut world = World::fixture(&[]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let body = BodyObstacle { id: 7, min: vec3(40., -20., 0.), max: vec3(70., 20., 80.) };
+        world.set_actor_bodies([body]);
+        let _memo = world.sweep_memo_scope();
+        let outside = Vec3::X * 100.;
+        assert_eq!(world.body_trace(Vec3::ZERO, outside).fraction, 1.);
+        {
+            let _player = world.player_body_scope();
+            let tr = world.body_trace(Vec3::ZERO, outside);
+            assert!(tr.fraction < 1. && tr.normal == Vec3::NEG_X);
+            assert_eq!(world.body_trace(Vec3::X * 52., outside).fraction, 1.);
+            let mut shifted = body;
+            shifted.min += Vec3::Y * 90.;
+            shifted.max += Vec3::Y * 90.;
+            world.sync_actor_body(body.id, Some(shifted));
+            assert_eq!(world.body_trace(Vec3::ZERO, outside).fraction, 1.);
+            world.sync_actor_body(body.id, Some(body));
+            assert!(world.body_trace(Vec3::ZERO, outside).fraction < 1.);
+            world.sync_actor_body(body.id, None);
+            assert_eq!(world.body_trace(Vec3::ZERO, outside).fraction, 1.);
+        }
+        world.set_actor_bodies([body]);
+        let _actor = world.body_mover_scope(body.id);
+        assert_eq!(world.mover_sweep(Vec3::Z * 32., outside + Vec3::Z * 32., PLAYER_HALF).fraction, 1.);
+    }
+
+    #[test]
+    fn monster_fence_solid_state_changes_only_actor_movement() {
+        let mut world = World::fixture(&[]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let fence = Collider::box_bounds(vec3(40., -64., 0.), vec3(42., 64., 128.));
+        let (start, end) = (Vec3::Z * 32., vec3(100., 0., 32.));
+        for solid in [false, true, false, true] {
+            world.set_actor_fences(if solid { vec![fence.clone()] } else { vec![] });
+            let _memo = world.sweep_memo_scope();
+            assert_eq!(world.sweep(start, end, PLAYER_HALF).fraction, 1.);
+            let _actor = world.cast_queries();
+            assert_eq!(world.sweep(start, end, PLAYER_HALF).fraction < 1., solid);
+            assert_eq!(world.actor_sweep_blocked_with_navigation(start, end, PLAYER_HALF, None), solid);
+            assert_eq!(world.shot_sweep(start, end, PLAYER_HALF).fraction, 1.);
+        }
+    }
+
+    #[test]
+    fn dense_solid_body_stress() {
+        // Four 120 Hz ticks per frame, 20 hostile movers × three walk sweeps
+        // plus eight player sweeps. The isolated timing excludes BSP and AI.
+        const FRAMES: usize = 2000;
+        let mut world = World::fixture(&[]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let make = |i: usize, dx: f32| {
+            let at = vec3((i % 5) as f32 * 67. + dx, (i / 5) as f32 * 67., 0.);
+            BodyObstacle { id: i, min: at - vec3(32., 32., 0.), max: at + vec3(32., 32., 80.) }
+        };
+        let bodies = (0..20).map(|i| make(i, 0.));
+        world.set_actor_bodies(bodies.chain([BodyObstacle::alice(vec3(134., 134., 80.))]));
+        let timer = std::time::Instant::now();
+        for f in 0..FRAMES {
+            for _ in 0..4 {
+                for i in 0..20 {
+                    let _mover = world.body_mover_scope(i);
+                    let body = make(i, (f & 1) as f32);
+                    let start = (body.max + body.min) * 0.5;
+                    let up = start + Vec3::Z * 31.;
+                    let forward = up + Vec3::X * 5.;
+                    let half = vec3(32., 32., 40.);
+                    for (a, b) in [(start, up), (up, forward), (forward, forward - Vec3::Z * 62.)] {
+                        let mut hit = Trace::default();
+                        std::hint::black_box(world.clip_mover_bodies(a, b, half, &mut hit));
+                    }
+                    world.sync_actor_body(i, Some(body));
+                }
+                let feet = vec3(134., 134., 80.);
+                for end in [Vec3::NEG_Z, Vec3::X, Vec3::Y, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Y, Vec3::NEG_Z, Vec3::Z] {
+                    let mut hit = Trace::default();
+                    std::hint::black_box(world.clip_bodies(
+                        feet + PLAYER_CENTER, feet + PLAYER_CENTER + end, PLAYER_HALF,
+                        crate::dice::ALICE, &mut hit,
+                    ));
+                }
+            }
+        }
+        println!("S8 dense-body fixture: {FRAMES} frames, 4x68 sweeps/frame, {:.3} us/frame",
+            timer.elapsed().as_secs_f64() * 1_000_000. / FRAMES as f64);
+    }
+
     #[test]
     #[ignore = "requires local assets (LOOKING_GLASS_TEST_DATA)"]
     fn mover_hull_cache_cost_on_wchess1_and_potears1() -> anyhow::Result<()> {

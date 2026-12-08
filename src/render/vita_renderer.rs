@@ -757,6 +757,12 @@ pub struct Config {
     /// the legacy rule. Default off until the Wave 3 console gate passes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retail_npc_nav: bool,
+    /// Opt in to retail solid hostiles, actor-only scripted fences and strict Ice Wand placement.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub solid_actor_bodies: bool,
+    /// Let Alice use the top face of living hostiles when their collision is enabled.
+    #[serde(skip_serializing_if = "solid_actor_tops_default")]
+    pub solid_actor_tops: bool,
     /// Vita: EC-03. The NPC cast and the level-owned enemies query the map world under the
     /// actor masks on every map: movement skips the player-only clips and stops on the
     /// monster-only clips, sight and shots cross both (V12 plan Wave 2b). Off, only the
@@ -964,6 +970,8 @@ fn deserialize_optional_map_list<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Vec<String>>, D::Error> {
     <Vec<String> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
+
+fn solid_actor_tops_default(on: &bool) -> bool { *on }
 
 impl Default for Config {
     fn default() -> Self {
@@ -1180,6 +1188,8 @@ impl Default for Config {
             post_game_credits_music: false,
             menu_thunder: false,
             retail_npc_nav: false,
+            solid_actor_bodies: false,
+            solid_actor_tops: true,
             actor_query_masks: false,
             audio_pcm_worker: false,
             audio_offmain: false,
@@ -1312,6 +1322,10 @@ impl Config {
         !self.sim_overlap
     }
     fn validate(&self) -> Result<()> {
+        ensure!(!self.solid_actor_bodies || self.actor_query_masks,
+            "solid_actor_bodies requires actor_query_masks for scripted monster fences");
+        ensure!(!self.solid_actor_bodies || self.retail_npc_nav,
+            "solid_actor_bodies requires retail_npc_nav for blocked actor moves");
         ensure!(self.spike_log_last_frame == 0 || self.spike_log_last_frame >= self.spike_log_first_frame, "invalid spike frame window");
         ensure!(!self.phase_census_window || (!self.phase_census && !self.replay_play.is_empty()
             && self.spike_log_first_frame > 0 && self.spike_log_last_frame >= self.spike_log_first_frame),
@@ -5679,23 +5693,57 @@ mod tests {
     #[test]
     fn frontend_music_keys_are_opt_in_strict_and_omitted_when_off() {
         let off = serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap();
-        for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav", "actor_query_masks"] {
+        for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav", "actor_query_masks", "solid_actor_bodies"] {
             assert!(off.get(key).is_none());
-            let on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
+            let mut on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
+            if key == "solid_actor_bodies" {
+                on.actor_query_masks = true;
+                on.retail_npc_nav = true;
+            }
             on.validate().unwrap();
             assert_eq!(serde_json::to_value(&on).unwrap()[key], true);
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());
         }
         let c = Config::default();
-        assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks);
+        assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks);
         for bytes in [&include_bytes!("../../configs/PL-release.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
-            assert!(!c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks, "shipped configs predate the keys");
+            assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks, "shipped configs predate the keys");
         }
     }
+    #[test]
+    fn solid_actor_tops_defaults_to_enabled_but_explicit_false_round_trips() {
+        let c: Config = serde_json::from_str(r#"{"solid_actor_bodies":true,"solid_actor_tops":false}"#).unwrap();
+        assert!(c.solid_actor_bodies && !c.solid_actor_tops);
+        assert_eq!(serde_json::to_value(&c).unwrap()["solid_actor_tops"], false);
+        assert!(serde_json::from_str::<Config>(r#"{"solid_actor_tops":1}"#).is_err());
+    }
+    #[test]
+    fn s8_fix_solid_actor_config_requires_ec03_and_retail_navigation() {
+        let overlay = |masks, nav| format!(
+            r#"{{"solid_actor_bodies":true,"actor_query_masks":{masks},"retail_npc_nav":{nav}}}"#,
+        );
+        for (masks, nav, key) in [(false, true, "actor_query_masks"), (true, false, "retail_npc_nav")] {
+            let error = parse_runtime_config(overlay(masks, nav).as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+        parse_runtime_config(overlay(true, true).as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn s8_fix_vita_overlay_pins_a_club_in_idle() {
+        let profile = std::env::var_os("LOOKING_GLASS_S8_TEST_OVERLAY").map_or_else(
+            || include_bytes!("../../configs/PL-v12-w4-bodies.json").to_vec(),
+            |profile| std::fs::read(profile).expect("read the S8 candidate overlay"),
+        );
+        let (config, rejected) = parse_runtime_config(&profile).unwrap();
+        assert!(rejected.is_none());
+        crate::combat::walk_tests::assert_club_uses_idle_with_vita_overlay(&config);
+    }
+
     #[test]
     fn hide_pc_video_options_is_opt_in_strict_and_omitted_when_off() {
         assert!(!Config::default().hide_pc_video_options);
@@ -6271,7 +6319,7 @@ mod tests {
     /// Keys added after every frozen era file. Those files stay valid unchanged; an
     /// omitted opt-in reads as an explicit off, and `audio_stats_log` keeps its
     /// default-on release behaviour until a config turns it off.
-    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "frontend_music" | "post_game_credits_music" | "menu_thunder" | "retail_npc_nav" | "actor_query_masks") }
+    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "frontend_music" | "post_game_credits_music" | "menu_thunder" | "retail_npc_nav" | "actor_query_masks" | "solid_actor_bodies" | "solid_actor_tops") }
     #[test]
     fn gpu_skin_keys_are_explicitly_default_off_and_strict_booleans() {
         let c=Config::default();assert!(!c.gpu_skin_ants && !c.gpu_skin_actors && !c.gpu_skin_capture);

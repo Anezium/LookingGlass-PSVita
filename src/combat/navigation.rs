@@ -60,9 +60,9 @@ impl Detour {
             self.path.remove(0);
         }
         let Some(&next) = self.path.first() else { return feet; };
-        let moved = walk_body(world, feet, (next - feet).with_z(0.).clamp_length_max(stride), half);
-        if moved == feet { self.path.clear(); }
-        moved
+        let step = steer_body(world, feet, (next - feet).with_z(0.).clamp_length_max(stride), half);
+        if step.outcome != MoveOutcome::BlockedBody && step.feet == feet { self.path.clear(); }
+        step.feet
     }
     pub fn clear(&mut self) {
         *self = Self::default();
@@ -76,12 +76,17 @@ impl Detour {
         distance: f32,
         dt: f32,
     ) -> Vec3 {
+        self.walk_result(world, feet, goal, half, distance, dt).feet
+    }
+    pub(crate) fn walk_result(
+        &mut self, world: &World, feet: Vec3, goal: Vec3, half: Vec3, distance: f32, dt: f32,
+    ) -> Walk {
         let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Navigation);
         crate::phase_census::path_count(crate::phase_census::Counter::NavigationWalks,1);
         crate::sim_maps::count("navigation_walk_calls", 1);
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         if dt <= 0. || distance <= 0. {
-            return feet;
+            return Walk::stay(feet, MoveOutcome::Blocked);
         }
         self.retry = (self.retry - dt).max(0.);
         if self.goal.is_some_and(|old| old.distance(goal) > 96.) {
@@ -98,24 +103,27 @@ impl Detour {
         let target = self.path.first().copied().unwrap_or(goal);
         let delta = (target - feet).with_z(0.).clamp_length_max(distance);
         if delta.length_squared() < 0.001 {
-            return feet;
+            return Walk::stay(feet, MoveOutcome::Blocked);
         }
-        let next = walk_body(world, feet, delta, half);
-        if next.truncate().distance_squared(feet.truncate()) > 0.0001 {
-            return next;
+        let step = steer_body(world, feet, delta, half);
+        if step.outcome == MoveOutcome::BlockedBody
+            || step.feet.truncate().distance_squared(feet.truncate()) > 0.0001
+        {
+            return step;
         }
         self.path.clear();
         if self.retry == 0. {
             self.path = plan(world, feet, goal, half);
             self.retry = 0.5;
         }
-        feet
+        Walk::stay(feet, step.outcome)
     }
 }
 
 fn edge(
     world: &World, from: Vec3, goal: Vec3, half: Vec3, mut nav: Option<&mut NavSweepCache>,
 ) -> Option<Vec3> {
+    let _no_bodies = world.without_body_mover();
     let delta = (goal - from).with_z(0.);
     let steps = (delta.length() / 12.).ceil().max(1.) as usize;
     let step = delta / steps as f32;
@@ -138,6 +146,7 @@ pub(crate) fn sweep_cache_enabled() -> bool {
     false
 }
 fn plan(world: &World, feet: Vec3, goal: Vec3, half: Vec3) -> Vec<Vec3> {
+    let _no_bodies = world.without_body_mover();
     let timer = crate::spike_log::on().then(std::time::Instant::now);
     let mut tests = 0u32;
     let mut nav = sweep_cache_enabled().then(NavSweepCache::default);
@@ -261,6 +270,27 @@ fn search(feet: Vec3, goal: Vec3, edge: &mut impl FnMut(Vec3, Vec3) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn living_obstructions_preserve_detour_waypoints_and_do_not_arm_retry() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-500., -500., -20.), vec3(500., 500., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        world.set_actor_bodies([BodyObstacle {
+            id: 2, min: vec3(32., -100., 0.), max: vec3(60., 100., 80.),
+        }]);
+        let feet = Vec3::Z * 0.1;
+        let goal = Vec3::X * 100.;
+        let half = vec3(30., 30., 40.);
+        let _scope = world.body_mover_scope(1);
+        let mut nav = Detour { path: vec![goal], goal: Some(goal), retry: 0. };
+        let step = nav.walk_result(&world, feet, goal, half, 10., 1. / 120.);
+        assert_eq!(step.outcome, MoveOutcome::BlockedBody);
+        assert_eq!(nav.path, [goal]);
+        assert_eq!(nav.retry, 0.);
+        world.sync_actor_body(2, None);
+        assert!(nav.walk_result(&world, feet, goal, half, 10., 1. / 120.).moved());
+    }
+
     #[test]
     fn cached_walks_match_recorded_detour_inputs_bit_for_bit() {
         use crate::collision::{set_sah_enabled_for_test, Collider};

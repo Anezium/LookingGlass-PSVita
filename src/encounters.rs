@@ -324,6 +324,12 @@ impl Encounters {
             })
             .collect()
     }
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = Target> + '_ {
+        self.actors.iter().enumerate().filter_map(|(i, a)| match &a.enemy {
+            Enemy::Guard(g) if a.active && a.enabled && g.health > 0. => Some(g.target(BASE + i)),
+            _ => None,
+        })
+    }
     /// The stock TIKI of the actor behind a target id.
     pub fn blood_model(&self, id: usize) -> Option<&'static str> {
         Some(match &self.actors.get(id.checked_sub(BASE)?)?.enemy {
@@ -368,14 +374,16 @@ impl Encounters {
         // The same actor scope as the NPC cast (EC-03).
         let _actor_queries = world.cast_queries();
         let mut out = combat::Feedback::default();
-        for a in self.actors.iter_mut().filter(|a| a.active && a.enabled) {
+        for (i, a) in self.actors.iter_mut().enumerate().filter(|(_, a)| a.active && a.enabled) {
             let f = match &mut a.enemy {
-                Enemy::Guard(g) => g.advance(
-                    dt,
-                    world,
-                    eye,
-                    if g.ranged { self.diamond } else { self.club },
-                ),
+                Enemy::Guard(g) => {
+                    let id = BASE + i;
+                    let mover = (g.health > 0.).then(|| world.body_mover_scope(id));
+                    let f = g.advance(dt, world, eye, if g.ranged { self.diamond } else { self.club });
+                    drop(mover);
+                    world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
+                    f
+                }
                 Enemy::Boojum(b) => b.advance(dt, world, eye, self.boojum),
                 Enemy::Ladybug(b) => b.advance(dt, world, eye, self.ladybug.unwrap()),
             };

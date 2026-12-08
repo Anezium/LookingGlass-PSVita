@@ -686,10 +686,14 @@ impl Guard {
                     let stride = rig.speed(self.kind.model(), self.clip()) * STEP * self.scale;
                     let half = self.target(0).half;
                     let dir = movement.with_z(0.).normalize_or_zero();
+                    let mut blocked_body = false;
                     if self.phase != Phase::Flee {
                         if let Some(paths) = paths {
-                            let direct = combat::walk_body(world, self.feet, dir * stride, half);
-                            if self.detour.has_waypoints() || direct == self.feet {
+                            let direct = combat::walk_body_result(
+                                world, self.feet, dir * stride, half, 0, None, world.npc_ground(),
+                            );
+                            blocked_body = direct.outcome == combat::MoveOutcome::BlockedBody;
+                            if !blocked_body && (self.detour.has_waypoints() || direct.feet == self.feet) {
                                 let approach = self.feet + movement;
                                 let goal = world.actor_footing(approach, Vec3::Z * half.z, half, 128.);
                                 if let Some(goal) = goal {
@@ -703,8 +707,8 @@ impl Guard {
                                     }
                                 }
                             }
-                            if direct != self.feet {
-                                self.feet = direct;
+                            if direct.feet != self.feet {
+                                self.feet = direct.feet;
                                 self.held = false;
                                 return;
                             }
@@ -714,12 +718,15 @@ impl Guard {
                     }
                     let mut moved = false;
                     for angle in [0., 0.65, -0.65, 1.1, -1.1] {
-                        let next = combat::walk_body_with_navigation(
+                        let step = combat::walk_body_result(
                             world, self.feet, Quat::from_rotation_z(angle) * dir * stride, half, 0,
-                            nav.as_deref_mut(),
+                            nav.as_deref_mut(), world.npc_ground(),
                         );
-                        if (next - self.feet).truncate().length_squared() > 0.0001 {
-                            self.feet = next;
+                        if angle == 0. {
+                            blocked_body |= step.outcome == combat::MoveOutcome::BlockedBody;
+                        }
+                        if (step.feet - self.feet).truncate().length_squared() > 0.0001 {
+                            self.feet = step.feet;
                             moved = true;
                             break;
                         }
@@ -730,7 +737,7 @@ impl Guard {
                     // A failed step while an authored route still has waypoints (its stagger
                     // wait, or the tick it found the route) is not `NO_PATH`.
                     self.held = !moved
-                        && !self.detour.has_waypoints()
+                        && (blocked_body || !self.detour.has_waypoints())
                         && world.npc_ground() == crate::collision::NpcGround::Retail;
                     if self.held
                         && self.kind == Kind::Spade

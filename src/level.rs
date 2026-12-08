@@ -295,6 +295,10 @@ pub trait LevelController: Any + Send {
     fn colliders(&self) -> Vec<Collider> {
         Vec::new()
     }
+    /// Script-enabled monster-only brush movers, never visible to Alice's traces.
+    fn actor_fences(&self) -> Vec<Collider> {
+        Vec::new()
+    }
     /// Optional visible, passable scenery that still occludes the follow camera.
     fn camera_colliders(&self) -> Vec<Collider> {
         Vec::new()
@@ -372,6 +376,17 @@ pub trait LevelController: Any + Send {
     fn targets(&self) -> Vec<Target> {
         Vec::new()
     }
+    /// Living hostile bodies owned by this controller, using its weapon target IDs.
+    fn bodies(&self) -> Vec<Target> {
+        Vec::new()
+    }
+
+    /// Bodies that forbid placing an ice wall. Unlike locomotion bodies, these
+    /// can include protected actors that are not attack targets.
+    fn ice_wall_occupants(&self) -> Vec<Target> {
+        self.targets()
+    }
+
     /// Targets can take friendly fire without being enemies for an automated combat driver.
     fn hostile_target(&self, _id: usize) -> bool { true }
     fn melee_target(&self, _id: usize) -> bool { false }

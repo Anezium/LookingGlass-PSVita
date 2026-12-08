@@ -2560,6 +2560,36 @@ impl ActorInputs {
                     + b.visual.payload_bytes())).sum::<usize>()
     }
 }
+
+fn actor_target(i: usize, a: &Actor) -> Option<combat::Target> {
+    if let Some(ant) = &a.ant {
+        return (ant.enabled && ant.health > 0.).then(|| ant.target(i));
+    }
+    if let Some(p) = &a.resident {
+        return p.vulnerable().then(|| p.target(i));
+    }
+    if let Some(p) = &a.clock {
+        return (p.active && p.health > 0.).then(|| p.target(i));
+    }
+    if let Some(p) = &a.imp {
+        return (p.active && p.health > 0.).then(|| p.target(i));
+    }
+    if let Some(p) = &a.chess {
+        return (p.active && p.health > 0.).then(|| p.target(i));
+    }
+    a.guard
+        .as_ref()
+        .filter(|g| g.health > 0.)
+        .map(|g| g.target(i))
+}
+
+fn hostile_body(id: usize, actor: &Actor, friendly: bool) -> Option<combat::Target> {
+    if friendly || actor.guide.is_some() || actor.chess.as_ref().is_some_and(|p| p.white) {
+        return None;
+    }
+    actor_target(id, actor)
+}
+
 pub struct Npcs {
     art: NpcArt,
     sim: NpcSim,
@@ -4319,97 +4349,107 @@ impl NpcSim {
             else if actor.guard.is_some() { profile::Kind::Guard }
             else { profile::Kind::Ambient };
             let _controller = profile::controller(kind, &world.npc_profile, true);
-            actor.ground(dt, world, &self.models[actor.model].meta);
-            if let Some(p) = &mut actor.resident {
-                p.update_with_paths(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].as_ref(),
-                    &mut feedback,
-                    self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
-                );
-                actor.yaw = p.yaw();
-                continue;
+            let friendly = self.models[actor.model].friendly;
+            let body_owned = world.solid_actor_bodies() && !self.owns_pandemonium;
+            let mover = (body_owned && hostile_body(actor_index, actor, friendly).is_some())
+                .then(|| world.body_mover_scope(actor_index));
+            'update: {
+                actor.ground(dt, world, &self.models[actor.model].meta);
+                if let Some(p) = &mut actor.resident {
+                    p.update_with_paths(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].as_ref(),
+                        &mut feedback,
+                        self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
+                    );
+                    actor.yaw = p.yaw();
+                    break 'update;
+                }
+                if let Some(p) = &mut actor.clock {
+                    p.update(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].as_ref(),
+                        &mut feedback,
+                    );
+                    actor.yaw = p.yaw;
+                    break 'update;
+                }
+                if let Some(p) = &mut actor.imp {
+                    p.update(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].as_ref(),
+                        &mut feedback,
+                    );
+                    actor.yaw = p.yaw;
+                    break 'update;
+                }
+                if let Some(piece) = &mut actor.chess {
+                    piece.update(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].as_ref(),
+                        &mut feedback,
+                    );
+                    actor.yaw = piece.yaw;
+                    break 'update;
+                }
+                if let Some(ant) = &mut actor.ant {
+                    ant.update(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].as_ref(),
+                        &mut feedback,
+                    );
+                    actor.yaw = ant.yaw;
+                    break 'update;
+                }
+                if let Some(guard) = &mut actor.guard {
+                    let events = guard.advance(
+                        dt,
+                        world,
+                        eye,
+                        self.models[actor.model].combat.unwrap(),
+                    );
+                    actor.yaw = guard.yaw;
+                    feedback.summon_hits.extend(events.summon_hits);
+                    feedback.player_hits.extend(events.player_hits);
+                    feedback.damage += events.damage;
+                    feedback.impulse += events.impulse;
+                    feedback.spatial_sounds.extend(
+                        events
+                            .sounds
+                            .into_iter()
+                            .map(|s| (s, guard.target(0).center)),
+                    );
+                    feedback.spatial_sounds.extend(events.spatial_sounds);
+                } else if actor.spawn.name == "return_insane2"
+                    && !self.pupil_path.is_empty()
+                    && actor.greeting <= 0.
+                    && !actor.speaking
+                {
+                    let clip = &self.models[actor.model].clips["walk"];
+                    ambient::advance(
+                        actor,
+                        dt,
+                        world,
+                        &self.pupil_path,
+                        clip.distance / clip.duration(),
+                    );
+                } else {
+                    actor.tick(dt, world, eye);
+                }
             }
-            if let Some(p) = &mut actor.clock {
-                p.update(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].as_ref(),
-                    &mut feedback,
-                );
-                actor.yaw = p.yaw;
-                continue;
-            }
-            if let Some(p) = &mut actor.imp {
-                p.update(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].as_ref(),
-                    &mut feedback,
-                );
-                actor.yaw = p.yaw;
-                continue;
-            }
-            if let Some(piece) = &mut actor.chess {
-                piece.update(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].as_ref(),
-                    &mut feedback,
-                );
-                actor.yaw = piece.yaw;
-                continue;
-            }
-            if let Some(ant) = &mut actor.ant {
-                ant.update(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].as_ref(),
-                    &mut feedback,
-                );
-                actor.yaw = ant.yaw;
-                continue;
-            }
-            if let Some(guard) = &mut actor.guard {
-                let events = guard.advance(
-                    dt,
-                    world,
-                    eye,
-                    self.models[actor.model].combat.unwrap(),
-                );
-                actor.yaw = guard.yaw;
-                feedback.summon_hits.extend(events.summon_hits);
-                feedback.player_hits.extend(events.player_hits);
-                feedback.damage += events.damage;
-                feedback.impulse += events.impulse;
-                feedback.spatial_sounds.extend(
-                    events
-                        .sounds
-                        .into_iter()
-                        .map(|s| (s, guard.target(0).center)),
-                );
-                feedback.spatial_sounds.extend(events.spatial_sounds);
-            } else if actor.spawn.name == "return_insane2"
-                && !self.pupil_path.is_empty()
-                && actor.greeting <= 0.
-                && !actor.speaking
-            {
-                let clip = &self.models[actor.model].clips["walk"];
-                ambient::advance(
-                    actor,
-                    dt,
-                    world,
-                    &self.pupil_path,
-                    clip.distance / clip.duration(),
-                );
-            } else {
-                actor.tick(dt, world, eye);
+            drop(mover);
+            if body_owned {
+                world.sync_target_body(actor_index, || hostile_body(actor_index, actor, friendly));
             }
         }
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -4737,35 +4777,25 @@ impl NpcSim {
             .collect()
     }
     pub fn targets(&self) -> Vec<combat::Target> {
-        self.actors
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| {
-                if self.owns_pandemonium || self.registry_owns(a) {
-                    return None;
-                }
-                if let Some(ant) = &a.ant {
-                    return (ant.enabled && ant.health > 0.).then(|| ant.target(i));
-                }
-                if let Some(p) = &a.resident {
-                    return p.vulnerable().then(|| p.target(i));
-                }
-                if let Some(p) = &a.clock {
-                    return (p.active && p.health > 0.).then(|| p.target(i));
-                }
-                if let Some(p) = &a.imp {
-                    return (p.active && p.health > 0.).then(|| p.target(i));
-                }
-                if let Some(p) = &a.chess {
-                    return (p.active && p.health > 0.).then(|| p.target(i));
-                }
-                a.guard
-                    .as_ref()
-                    .filter(|g| g.health > 0.)
-                    .map(|g| g.target(i))
-            })
-            .collect()
+        self.actors.iter().enumerate().filter_map(|(id, actor)| {
+            if self.owns_pandemonium || self.registry_owns(actor) { return None; }
+            actor_target(id, actor)
+        }).collect()
     }
+    pub(crate) fn hostile_body_targets(&self) -> impl Iterator<Item = combat::Target> + '_ {
+        self.actors.iter().enumerate().filter_map(|(id, actor)| {
+            if self.owns_pandemonium || self.registry_owns(actor) || self.legacy_owns(actor) {
+                return None;
+            }
+            hostile_body(id, actor, self.models[actor.model].friendly)
+        })
+    }
+    pub(crate) fn ice_wall_occupants<'a>(
+        &'a self, map: &'a str, entry: Option<&'a str>,
+    ) -> impl Iterator<Item = crate::collision::BodyObstacle> + 'a {
+        ice_wall_occupants(&self.actors, map, entry, |actor| self.models[actor.model].meta.bounds)
+    }
+
     /// Protected pupils are contact surfaces, never hostile/auto-aim targets.
     pub fn mallet_contacts(&self) -> Vec<combat::Target> {
         self.actors
@@ -4976,6 +5006,49 @@ impl NpcSim {
 
 }
 
+/// Use the same cast eligibility and bounds in the live visit and the saved visit.
+fn ice_wall_occupants<'a>(
+    actors: &'a [Actor], map: &'a str, entry: Option<&'a str>,
+    mut bounds: impl FnMut(&'a Actor) -> Option<(Vec3, Vec3)> + 'a,
+) -> impl Iterator<Item = crate::collision::BodyObstacle> + 'a {
+    let owners: Vec<_> = crate::levels::serving(map, entry).collect();
+    actors.iter().enumerate().filter_map(move |(id, actor)| {
+        use crate::collision::BodyObstacle;
+        let name = actor.spawn.name.as_str();
+        let model = actor.spawn.model.as_str();
+        let owned = owners.iter().any(|r| (r.owns_npc)(name, model)) || match map {
+            "gvillage" => matches!(name, "rabbit_actor1" | "cat_hole1" | "knife_cat" | "cat_shrink1" | "essence_cat" | "bridge_cat"),
+            "potears1" => model == "c_ladybug" || crate::pool::cinema::owns(name),
+            "potears3" => matches!(name, "billthelizard" | "mockturtle" | "walkyrocks"),
+            "pandemonium" => model.starts_with("cardguard_")
+                || matches!(name, "airship_gnome" | "elder_gnome1" | "leave_gnome" | "minecart_torchgnome1" | "minecart_torchgnome2" | "minecart_torchgnome3"),
+            "skool1" => entry != Some("skool1_start2") && crate::school::cinema::owns(name),
+            "skool2" => model == "cardguard_diamond" || name == "dice_cat",
+            _ => false,
+        };
+        let hidden = actor.spawn.hidden
+            || (map == "pandemonium" && matches!(name, "rope_cat" | "cards_cat"));
+        if owned || (hidden && !actor.story_visible)
+            || actor.guide.as_ref().is_some_and(|g| !g.visible())
+            || actor.ant.as_ref().is_some_and(|a| !a.enabled || a.health <= 0.)
+            || actor.chess.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+            || actor.clock.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+            || actor.imp.as_ref().is_some_and(|a| !a.active || a.health <= 0.)
+            || actor.guard.as_ref().is_some_and(|a| a.health <= 0.)
+            || actor.resident.as_ref().is_some_and(|a| !a.active || a.health() <= 0.)
+        {
+            return None;
+        }
+        if let Some(target) = actor_target(id, actor) {
+            return Some(BodyObstacle::from_target(target));
+        }
+        let (min, max) = bounds(actor)?;
+        let feet = actor.position();
+        let scale = actor.spawn.scale;
+        Some(BodyObstacle { id, min: feet + min * scale, max: feet + max * scale })
+    })
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if="Option::is_none")]
@@ -4986,6 +5059,19 @@ pub struct Snapshot {
     greetings: u64,
 }
 impl Snapshot {
+    pub(crate) fn ice_wall_occupants<'a>(
+        &'a self, assets: &'a mut Assets, map: &'a str, entry: Option<&'a str>,
+    ) -> impl Iterator<Item = crate::collision::BodyObstacle> + 'a {
+        let mut bounds = BTreeMap::new();
+        ice_wall_occupants(&self.actors, map, entry, move |actor| {
+            let model = actor.spawn.model.as_str();
+            *bounds.entry(model).or_insert_with(|| {
+                let tiki = assets.read(&format!("models/{model}.tik")).ok()?;
+                metadata(&String::from_utf8_lossy(&tiki)).ok()?.bounds
+            })
+        })
+    }
+
     /// The cast-identity half of `Npcs::restore` without loading any model: every saved actor
     /// must still be an authored placement of this visit (the identity old saves rely on), keep
     /// valid timers, and every current placement must be saved unless it is a difficulty
@@ -5921,6 +6007,19 @@ mod tests {
             falling: 0.,
         }
     }
+    #[test]
+    fn friendly_and_killed_actors_never_publish_body_contents() {
+        let mut actor = actor();
+        actor.guard = Some(Guard::new(Vec3::ZERO, 0., 1.));
+        assert_eq!(hostile_body(2, &actor, false).unwrap().id, actor_target(2, &actor).unwrap().id);
+        assert!(hostile_body(2, &actor, true).is_none());
+        actor.guard.as_mut().unwrap().hit(crate::combat::Hit {
+            id: 2, damage: 1000., kind: crate::combat::DamageKind::Other, knockback: Vec3::ZERO,
+        });
+        assert!(hostile_body(2, &actor, false).is_none());
+        assert!(actor_target(2, &actor).is_none());
+    }
+
     fn map(entities: Vec<Entity>) -> Bsp {
         Bsp {
             visibility: Default::default(),

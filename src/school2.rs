@@ -852,6 +852,15 @@ impl School2 {
         }
         result
     }
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = Target> + '_ {
+        let combat = !self.cinematic();
+        let rescue = combat && self.quest.stage == Stage::Rescue;
+        let dice = combat && self.dice_guards;
+        self.guards.iter().enumerate()
+            .filter_map(move |(i, g)| (rescue && g.health > 0.).then(|| g.target(ENEMY_BASE + 100 + i)))
+            .chain(self.reinforcements.iter().enumerate()
+                .filter_map(move |(i, g)| (dice && g.health > 0.).then(|| g.target(ENEMY_BASE + 200 + i))))
+    }
     pub fn hit(&mut self, id: usize, damage: f32) -> Option<&'static str> {
         self.hit_kind(id, damage, crate::combat::DamageKind::Other)
     }
@@ -986,7 +995,7 @@ impl School2 {
         // Otherwise the last rescued guard freezes upright across the exchange.
         for g in &mut self.guards {
             if g.health <= 0. {
-                g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
+                g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
             }
         }
         if paused || self.cinematic() {
@@ -1017,7 +1026,11 @@ impl School2 {
                 } else {
                     self.lab + Vec3::Z * 48.
                 };
-                let f = g.advance(dt, world, target, self.guard_timing);
+                let id = ENEMY_BASE + 100 + i;
+                let mover = world.body_mover_scope(id);
+                let f = g.advance_aimed(dt, world, target, feet, self.guard_timing);
+                drop(mover);
+                world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
                 feedback.player_hits.extend(f.player_hits);
                 if self.guard_angry[i] {
@@ -1030,8 +1043,12 @@ impl School2 {
             }
         }
         if self.dice_guards {
-            for g in &mut self.reinforcements {
-                let f = g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
+            for (i, g) in self.reinforcements.iter_mut().enumerate() {
+                let id = ENEMY_BASE + 200 + i;
+                let mover = (g.health > 0.).then(|| world.body_mover_scope(id));
+                let f = g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
+                drop(mover);
+                world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
                 feedback.player_hits.extend(f.player_hits);
                 feedback.damage += f.damage;
@@ -2018,4 +2035,42 @@ mod mover_tests {
         assert!(on_publications * 2 < off_publications, "{on_publications} against {off_publications}");
         println!("publications: {off_publications} off, {on_publications} on");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/skool2.bsp")?)?;
+    let initial = School2::load(&mut assets, &map)?;
+    for rescue_guard in [true, false] {
+        for (lower, expected) in [(20., 12.), (25., 0.)] {
+            let mut s = initial.clone();
+            let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+            world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+            s.placed = true;
+            s.boojums.iter_mut().for_each(|b| b.active = false);
+            let mut g = Guard::new(Vec3::Z, 0., 1.);
+            g.place(&world);
+            // Stage the stock contact cue, independent of the preceding alert clip.
+            g.state = crate::combat::State::Attack;
+            g.time = (s.guard_timing.hit - 0.5 / 120.).max(0.);
+            let alice = g.feet + vec3(60., 0., -lower);
+            if rescue_guard {
+                s.quest.enter(Stage::Rescue);
+                s.guard_angry = [true, false];
+                s.guards[0] = g;
+                s.guards[1].health = 0.;
+            } else {
+                s.reinforcements = vec![g];
+                s.dice_guards = true;
+            }
+            let damage = s.update(1. / 120., &world, alice, false).1.damage;
+            let guard = if rescue_guard { &s.guards[0] } else { &s.reinforcements[0] };
+            assert_eq!(serde_json::to_value(guard)?["hit"], true, "stock Club cue must run");
+            assert_eq!(damage, expected, "rescue guard {rescue_guard}, Alice {lower}u below");
+        }
+    }
+    Ok(())
 }

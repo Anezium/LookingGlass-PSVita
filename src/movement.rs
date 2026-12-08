@@ -101,9 +101,23 @@ fn default_air_speed() -> f32 {
 struct JumpRequest {
     remaining: u8,
     running: bool,
+    #[serde(serialize_with = "serialize_jump_support")]
     support: crate::collision::SupportKey,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     from_slide: bool,
+}
+
+// A pending jump on a live actor may be discarded after restore, but must
+// not introduce a support variant that older save readers cannot load.
+fn serialize_jump_support<S: serde::Serializer>(
+    support: &crate::collision::SupportKey, serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::collision::SupportKey;
+    use serde::Serialize as _;
+    match support {
+        SupportKey::Body(_) => SupportKey::World.serialize(serializer),
+        other => other.serialize(serializer),
+    }
 }
 
 fn jump_delay(run: bool) -> u8 {
@@ -1655,6 +1669,7 @@ pub struct FixedClock {
 }
 impl FixedClock {
     pub fn advance(&mut self, seconds: f64, world: &World, player: &mut Player, input: Controls) {
+        let _player_bodies = world.player_body_scope();
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
         let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
         let _sweep_memo = world.sweep_memo_scope();
@@ -1688,6 +1703,7 @@ impl FixedClock {
     /// Diagnostic replay resolves timestamped controls at each ordinary physics tick.
     #[cfg(feature="vita_renderer")]
     pub fn advance_route(&mut self,seconds:f64,world:&World,player:&mut Player,mut input:impl FnMut(&Player)->Controls) {
+        let _player_bodies = world.player_body_scope();
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Player);
         let _census = crate::phase_census::span(crate::phase_census::Region::FixedPhysics);
         #[cfg(target_os="vita")]
@@ -1782,6 +1798,104 @@ pub fn check_map(map: &crate::bsp::Bsp) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_support_tokens_other_than_live_bodies_are_unchanged() {
+        use crate::collision::SupportKey;
+        for (key, json) in [
+            (SupportKey::World, r#""World""#),
+            (SupportKey::Settled(3), r#"{"Settled":3}"#),
+            (SupportKey::Dynamic(3), r#"{"Dynamic":3}"#),
+            (SupportKey::Weapon(7), r#"{"Weapon":7}"#),
+        ] {
+            assert_eq!(serde_json::from_str::<SupportKey>(json).unwrap(), key);
+            let jump = JumpRequest { remaining: 3, running: false, support: key, from_slide: false };
+            assert_eq!(serde_json::to_string(&serde_json::to_value(jump).unwrap()["support"]).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn alice_stands_and_jumps_on_hostile_bodies_only_when_enabled() {
+        use crate::collision::{BodyObstacle, BodyRule, SupportKey};
+        let body = BodyObstacle { id: 4, min: vec3(-32., -32., 0.), max: vec3(32., 32., 80.) };
+        for tops in [false, true] {
+            let mut world = World::fixture(&[]);
+            world.set_body_rule(BodyRule { solid: true, tops });
+            world.set_actor_bodies([body]);
+            let feet = Vec3::Z * (body.max.z + crate::collision::SKIN);
+            let mut p = Player::new(feet);
+            p.retail_motion = true;
+            let mut clock = FixedClock::default();
+            let end = feet - Vec3::Z * 0.25;
+            {
+                let _scope = world.player_body_scope();
+                let t = world.body_trace(feet, end);
+                assert_eq!(world.body_support(feet, end, t), tops.then_some(SupportKey::Body(body.id)));
+            }
+            clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
+            assert_eq!(p.grounded, tops);
+            if tops {
+                let pending = p.jump_request.unwrap();
+                assert_eq!(serde_json::to_value(pending).unwrap()["support"], "World");
+                for _ in 0..42 { clock.advance(1. / 120., &world, &mut p, Controls::default()); }
+                assert!(p.feet.z > feet.z && !p.grounded);
+            } else {
+                assert!(p.feet.z <= feet.z);
+            }
+        }
+    }
+
+    #[test]
+    fn s8_fix_head_seam_restore_jump_and_killed_support() {
+        use crate::collision::{BodyObstacle, BodyRule, SupportKey};
+        use crate::combat::{DamageKind, Guard, Hit};
+        for approach in [-1., 1.] {
+            let mut guards = [Guard::new(-Vec3::X * 32., 0., 1.), Guard::new(Vec3::X * 32., 0., 1.)];
+            // Store a standing player and the two living owner records, not the derived body list.
+            let mut world = World::fixture(&[]);
+            let rule = BodyRule { solid: true, tops: true };
+            world.set_body_rule(rule);
+            let targets = |guards: &[Guard; 2]| guards.iter().enumerate().map(|(i, g)| {
+                // Raw hulls are published for this test independent of the host environment.
+                let mut t = g.target(i + 10);
+                t.half = vec3(32., 32., 40.);
+                t.center = g.feet + Vec3::Z * t.half.z;
+                BodyObstacle::from_target(t)
+            }).collect::<Vec<_>>();
+            world.set_actor_bodies(targets(&guards));
+            let mut p = Player::new(vec3(-approach * 2., 0., 81.));
+            p.retail_motion = true;
+            p.velocity = vec3(approach * 60., 0., -160.);
+            let mut clock = FixedClock::default();
+            clock.advance(1. / 120., &world, &mut p, Controls::default());
+            assert!(p.grounded);
+            assert!(p.feet.x.abs() < 15.);
+            let bytes = serde_json::to_vec(&(p, guards)).unwrap();
+            let (mut p, restored): (Player, [Guard; 2]) = serde_json::from_slice(&bytes).unwrap();
+            guards = restored;
+            let mut fresh_world = World::fixture(&[]);
+            fresh_world.set_body_rule(rule);
+            fresh_world.set_actor_bodies(targets(&guards));
+            let end = p.feet - Vec3::Z * 0.25;
+            {
+                let _scope = fresh_world.player_body_scope();
+                assert_eq!(fresh_world.body_support(p.feet, end, fresh_world.body_trace(p.feet, end)), Some(SupportKey::Body(10)));
+            }
+            clock.advance(1. / 120., &fresh_world, &mut p, Controls { jump: true, ..Default::default() });
+            let mut jumper = p.clone();
+            for _ in 0..jump_delay(false) { clock.advance(1. / 120., &fresh_world, &mut jumper, Controls::default()); }
+            assert!(jumper.feet.z > p.feet.z && !jumper.grounded);
+            // Dispatch lethal actor hits, then publish the same-frame roster removals.
+            for (i, g) in guards.iter_mut().enumerate() {
+                g.hit(Hit { id: i + 10, damage: 200., kind: DamageKind::Other, knockback: Vec3::ZERO });
+                assert_eq!(g.health, 0.);
+                fresh_world.sync_target_body(i + 10, || (g.health > 0.).then(|| g.target(i + 10)));
+            }
+            let z = p.feet.z;
+            for _ in 0..15 { clock.advance(1. / 120., &fresh_world, &mut p, Controls::default()); }
+            assert!(p.feet.z < z && !p.grounded && p.jump_request.is_none());
+        }
+    }
+
     #[test]
     fn stock_bsp_seven_reported_jump_pairs_and_standing_crossings() -> anyhow::Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };

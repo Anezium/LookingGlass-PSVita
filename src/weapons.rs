@@ -11,6 +11,7 @@ mod heavy_art;
 pub(crate) use heavy_art::EnemyBeam;
 pub mod heavy_check;
 mod ice;
+pub(crate) use ice::Occupants as IceOccupants;
 mod ice_jacks_art;
 pub mod ice_jacks_check;
 mod jacks;
@@ -2204,7 +2205,7 @@ impl Visuals {
         eye: Vec3,
         context: &CombatContext<'_>,
     ) -> Vec<&'static str> {
-        self.update_funded(dt, actions, events, anchors, eye, context, None)
+        self.update_funded(dt, actions, events, anchors, eye, context, None, None)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn update_funded(
@@ -2216,6 +2217,7 @@ impl Visuals {
         eye: Vec3,
         context: &CombatContext<'_>,
         mut stats: Option<&mut crate::inventory::Stats>,
+        ice_occupants: Option<&IceOccupants<'_>>,
     ) -> Vec<&'static str> {
         if !dt.is_finite() || dt <= 0. {
             return Vec::new();
@@ -2272,7 +2274,7 @@ impl Visuals {
         for (at, emission) in timeline {
             self.step((at - cursor).max(0.), clocks.world_between(cursor, at), context, stats.as_deref_mut());
             if let Some(emission) = emission {
-                self.emit(&emission, anchors, eye, context, &mut sounds, stats.as_deref_mut());
+                self.emit(&emission, anchors, eye, context, &mut sounds, stats.as_deref_mut(), ice_occupants);
             } else {
                 self.spatial_sounds.extend(self.heavy.release());
             }
@@ -2332,6 +2334,7 @@ impl Visuals {
         context: &CombatContext<'_>,
         sounds: &mut Vec<&'static str>,
         stats: Option<&mut crate::inventory::Stats>,
+        ice_occupants: Option<&IceOccupants<'_>>,
     ) {
         if matches!(emission.play.action, Action::Equip(_)) {
             if emission.sound {
@@ -2433,7 +2436,10 @@ impl Visuals {
                     return;
                 }
                 if p.alternate() {
-                    self.ice.place_funded(context, eye, raw, direction, stats.filter(|_| emission.charge_wall));
+                    self.ice.place_funded(
+                        context, eye, raw, direction, stats.filter(|_| emission.charge_wall),
+                        ice_occupants.map(|visit| (visit, self.dice.target())),
+                    );
                 } else {
                     self.ice.pulse(
                         Transform {
@@ -3343,6 +3349,19 @@ pub struct ProjectileSave {
     impacts: u64,
 }
 impl ProjectileSave {
+    pub(crate) fn saved_ice_targets(&self) -> Result<Vec<combat::Target>> {
+        self.ice.validate()?;
+        Ok(self.ice.targets())
+    }
+
+    pub(crate) fn saved_summon_target(&self) -> Option<combat::Target> {
+        self.dice.target()
+    }
+
+    pub(crate) fn remove_saved_ice_overlaps(&mut self, bodies: Vec<crate::collision::BodyObstacle>) {
+        self.ice.remove_saved_overlaps(&bodies);
+    }
+
     /// The bounds `Visuals::restore` enforces before it accepts a saved block.
     pub fn validate(&self) -> Result<()> {
         self.heavy.validate()?;

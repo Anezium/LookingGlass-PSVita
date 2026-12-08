@@ -235,6 +235,7 @@ impl Graph {
     pub(super) fn grounded_route(
         &self, world: &World, from: Vec3, goal: Vec3, half: Vec3, path: &mut Vec<Vec3>,
     ) {
+        let _no_bodies = world.without_body_mover();
         #[cfg(test)]
         let _route = burst::RouteCount::begin();
         path.clear();
@@ -452,6 +453,7 @@ mod tests {
                     MoveOutcome::Stuck => 2,
                     MoveOutcome::Liquid => 3,
                     MoveOutcome::Moved => 5,
+                    MoveOutcome::BlockedBody => unreachable!("path edges ignore bodies"),
                 });
             }
             p = w.feet;

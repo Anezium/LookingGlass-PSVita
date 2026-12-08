@@ -1103,6 +1103,11 @@ impl Interactions {
         }
     }
     pub fn sync(&self, world: &mut World) {
+        self.sync_geometry(world);
+        self.sync_actor_fences(world);
+    }
+
+    fn sync_geometry(&self, world: &mut World) {
         world.set_camera_obstacles(
             self.levels
                 .iter()
@@ -1140,6 +1145,12 @@ impl Interactions {
             world.set_dynamic_liquids(self.levels.iter().flat_map(|l| l.ctl.liquids()).collect());
         }
     }
+    fn sync_actor_fences(&self, world: &mut World) {
+        if world.solid_actor_bodies() {
+            world.set_actor_fences(self.levels.iter().flat_map(|l| l.ctl.actor_fences()).collect());
+        }
+    }
+
     pub fn transforms(&self) -> Vec<(usize, Vec3, Quat)> {
         self.doors
             .iter()
@@ -1615,7 +1626,8 @@ impl Interactions {
         }
         #[cfg(target_os = "vita")]
         drop(_doors_profile);
-        self.sync(world);
+        // The mover phase publishes its fence snapshot after advancing the owner.
+        self.sync_geometry(world);
         Ok(events)
     }
     pub fn triggers(&mut self, dt: f32, before: Vec3, after: Vec3) -> Events {
@@ -2016,6 +2028,25 @@ impl Interactions {
             }
         }
     }
+    /// Shared Ice Wand actor occupancy. This set is not capped by the movement
+    /// body publication budget and is never published into locomotion.
+    pub(crate) fn ice_wall_occupants(
+        &self, feet: Vec3, npcs: impl Iterator<Item = crate::collision::BodyObstacle>,
+        summon: Option<crate::combat::Target>,
+    ) -> Vec<crate::collision::BodyObstacle> {
+        use crate::collision::BodyObstacle;
+        let owned = self.duchess.iter().filter_map(|owner| owner.target())
+            .chain(self.encounters.iter().flat_map(|owner| owner.targets()))
+            .chain(self.school2.iter().flat_map(|owner| owner.targets()))
+            .chain(self.pool.iter().flat_map(|owner| owner.targets()))
+            .chain(self.levels.iter().flat_map(|slot| slot.ctl.ice_wall_occupants()))
+            .chain(summon);
+        std::iter::once(BodyObstacle::alice(feet))
+            .chain(owned.map(BodyObstacle::from_target))
+            .chain(npcs)
+            .collect()
+    }
+
     pub fn shot_targets(&self) -> Vec<crate::combat::Target> {
         self.triggers
             .iter()

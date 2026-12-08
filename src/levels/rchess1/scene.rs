@@ -93,7 +93,11 @@ impl Encounter {
                         }
                     }
                     "bridge_monster_clip" => {
-                        if !self.killed() {
+                        // rchess1.scr enables this when Alice reaches dest4,
+                        // one beat before the Pawn presentation.
+                        if !self.killed() || (crate::collision::BodyRule::configured().solid
+                            && s.time < self.pawn_time() - 1.)
+                        {
                             p.translation.z -= 100000.;
                         }
                     }
@@ -140,7 +144,13 @@ impl Encounter {
             return Ok(());
         }
         let mut shapes = vec![];
+        let mut fences = vec![];
         for (b, (_, p, q)) in self.data.brushes.iter().zip(&poses) {
+            if crate::collision::BodyRule::configured().solid && p.z >= -90000.
+                && matches!(b.name.as_str(), "king_clip" | "bridge_monster_clip")
+            {
+                fences.extend(Collider::monster_fence(map, b.index, *p, *q)?);
+            }
             if p.z < -90000.
                 || matches!(
                     b.name.as_str(),
@@ -153,6 +163,7 @@ impl Encounter {
         }
         self.poses = poses;
         self.shapes = shapes;
+        self.actor_fences = fences;
         Ok(())
     }
     pub(super) fn scene_camera(&self) -> Option<crate::cinematic::Camera> {

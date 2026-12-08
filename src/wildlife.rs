@@ -474,7 +474,7 @@ impl Creature {
     fn move_fly(&mut self, world: &World, delta: Vec3) {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         let b = self.target(0);
-        let tr = world.sweep(b.center, b.center + delta, b.half);
+        let tr = world.mover_sweep(b.center, b.center + delta, b.half);
         if !tr.start_solid {
             self.feet += delta * tr.fraction;
         }

@@ -8,6 +8,8 @@ use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) type Occupants<'a> = dyn Fn(Option<Target>) -> Vec<crate::collision::BodyObstacle> + 'a;
+
 pub(crate) const WALL_BASE: usize = 800_000_000;
 pub(super) const FIRE: &str = "sound/weapon/icewand/icewand_fire.wav";
 pub(super) const WALL_FIRE: &str = "sound/weapon/icewand/icewand_fire2.wav";
@@ -26,6 +28,124 @@ pub(super) struct Wall {
 mod tests {
     use super::*;
     use crate::collision::World;
+    #[test]
+    fn alice_stands_and_jumps_on_rising_wall_and_falls_at_melt() {
+        use crate::{collision::{BodyRule, SupportKey}, movement::{Controls, FixedClock, Player}};
+        let mut world = World::fixture(&[(vec3(-100., -100., -20.), vec3(100., 100., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let data = Data { idle: 0.25, rise: 1., death: 1. };
+        let mut s = State::default();
+        s.walls.push(Wall { id: 0, origin: Vec3::ZERO, yaw: 0., age: 0.5, health: 100., melt_at: None });
+        let feet = Vec3::Z * (118. + crate::collision::SKIN);
+        let mut p = Player::legacy(feet);
+        let mut clock = FixedClock::default();
+        for dt in [0., 1.] {
+            s.advance(dt, false, &data);
+            world.set_weapon_obstacles(s.targets());
+            let to = feet - Vec3::Z * 0.25;
+            let contact = world.body_trace(feet, to);
+            assert_eq!(world.body_support(feet, to, contact), Some(SupportKey::Weapon(WALL_BASE)));
+            clock.advance(1. / 120., &world, &mut p, Controls::default());
+            assert!(p.grounded);
+        }
+        let inside = Vec3::Z * crate::collision::SKIN;
+        let outside = inside + Vec3::X * 80.;
+        assert!(world.body_trace(inside, outside).start_solid);
+        assert!(world.body_trace(outside, inside).fraction < 1.);
+        clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
+        assert!(p.feet.z > feet.z && !p.grounded);
+        p = Player::legacy(feet);
+        s.advance(9.8, false, &data);
+        assert!(s.targets().is_empty() && s.walls.len() == 1, "melt animation is still present");
+        world.set_weapon_obstacles(s.targets());
+        clock.advance(1. / 30., &world, &mut p, Controls::default());
+        assert!(p.feet.z < feet.z && !p.grounded);
+    }
+
+    #[test]
+    fn s8_fix_placement_rejects_muzzle_and_down_probe_overlaps() {
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        let muzzle = vec3(0., 0., 55.);
+        // Clear placement otherwise succeeds 64 units ahead.
+        let place = |world: &World, from: Vec3, aim| {
+            State::default().place(&Context { world, targets: &[] }, vec3(-125., 0., 55.), from, aim)
+        };
+        assert!(place(&world, muzzle, Vec3::X).is_some());
+        world.set_weapon_obstacles(vec![Target {
+            id: WALL_BASE, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
+        }]);
+        assert!(place(&world, muzzle, Vec3::X).is_none(), "muzzle may not exit existing ice to place a wall");
+        // Approach from above and stop inside the top. The downward probe must still see start-solid.
+        let from = vec3(64., 0., 119.);
+        let to = vec3(0., 0., 119.);
+        let floor = world.sweep(to, to - Vec3::Z * 96., Vec3::splat(8.));
+        assert!(floor.start_solid, "the placement floor probe starts inside ice");
+        assert!(place(&world, from, -Vec3::X).is_none());
+    }
+
+    #[test]
+    fn s8_fix_wall_fit_checks_published_actor_and_alice_before_spawning() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let muzzle = vec3(0., 0., 55.);
+        let away = vec3(-64., 0., crate::movement::STANDING_EYE_HEIGHT);
+        let full_hull_only = BodyObstacle {
+            id: 7, min: vec3(54., 20., 0.), max: vec3(74., 40., 80.),
+        };
+        // Its feet overlap the wall top; the old eye-derived box started 10u higher.
+        let above_wall = vec3(64., 0., 113. + crate::movement::STANDING_EYE_HEIGHT);
+        let mut state = State::default();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        // Leave the damage target list empty to exercise actual published bodies.
+        world.set_actor_bodies([full_hull_only]);
+        let try_place = |world: &World, state: &mut State, eye, stats: &mut crate::inventory::Stats| {
+            state.place_funded(&Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats), None)
+        };
+        assert!(try_place(&world, &mut state, away, &mut stats).is_none());
+        world.sync_actor_body(full_hull_only.id, None);
+        assert!(try_place(&world, &mut state, above_wall, &mut stats).is_none());
+        let fence = crate::collision::Collider::box_bounds(vec3(54., 20., 0.), vec3(74., 40., 80.));
+        world.set_actor_fences(vec![fence]);
+        assert!(try_place(&world, &mut state, away, &mut stats).is_none(), "retail placement includes monster clips");
+        assert!(state.walls.is_empty());
+        assert_eq!(state.next_id, 0);
+        assert_eq!(stats.will(), 100.);
+        world.set_actor_fences(vec![]);
+        assert!(try_place(&world, &mut state, away, &mut stats).is_some());
+        assert_eq!(state.walls.len(), 1);
+        assert_eq!(stats.will(), 90.);
+    }
+
+    #[test]
+    fn s8_fix_placement_uses_visit_occupancy_without_a_movement_or_damage_target() {
+        use crate::collision::{BodyObstacle, BodyRule};
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        let feet = vec3(-64., 0., 0.);
+        let eye = feet + Vec3::Z * crate::movement::STANDING_EYE_HEIGHT;
+        let muzzle = vec3(0., 0., 55.);
+        let pawn = BodyObstacle { id: 7, min: vec3(54., 20., 0.), max: vec3(74., 40., 80.) };
+        let occupied = |_| vec![BodyObstacle::alice(feet), pawn];
+        let place = |world: &World, state: &mut State, stats: &mut crate::inventory::Stats| {
+            state.place_funded(
+                &Context { world, targets: &[] }, eye, muzzle, Vec3::X, Some(stats),
+                Some((&occupied, None)),
+            )
+        };
+
+        // Feature off still allows the prior shot. With S8 on there is no body
+        // in either of the older publications, only in the visit's fit query.
+        world.set_body_rule(BodyRule { solid: false, tops: true });
+        assert!(place(&world, &mut State::default(), &mut crate::inventory::Stats::weapon_preview()).is_some());
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        let mut state = State::default();
+        let mut stats = crate::inventory::Stats::weapon_preview();
+        assert!(place(&world, &mut state, &mut stats).is_none());
+        assert_eq!(state.next_id, 0);
+        assert_eq!(stats.will(), 100.);
+    }
+
     #[test]
     fn dry_ice_sweep_can_hit_the_terminal_wall_entity_not_alice() {
         let mut world = World::fixture(&[]);
@@ -179,6 +299,7 @@ mod tests {
                     vec3(30., 0., 35.),
                     vec3(pitch.cos(), 0., pitch.sin()),
                     Some(&mut stats),
+                    None,
                 );
             if pitch >= -0.35 {
                 let origin = origin.unwrap();
@@ -462,24 +583,32 @@ impl State {
         muzzle: Vec3,
         aim: Vec3,
         wallet: Option<&mut crate::inventory::Stats>,
+        occupants: Option<(&Occupants<'_>, Option<Target>)>,
     ) -> Option<Vec3> {
         if wallet.as_ref().is_some_and(|s| !s.alive() || (!s.god && s.will() < 10.)) {
             return None;
         }
-        let origin = self.place(ctx, eye, muzzle, aim)?;
+        let origin = self.place_checked(ctx, eye, muzzle, aim, occupants)?;
         if let Some(wallet) = wallet {
             let paid = wallet.spend_will(10.);
             debug_assert!(paid);
         }
         Some(origin)
     }
-    pub fn place(
+    #[cfg(test)]
+    fn place(&mut self, ctx: &Context<'_>, eye: Vec3, muzzle: Vec3, aim: Vec3) -> Option<Vec3> {
+        self.place_checked(ctx, eye, muzzle, aim, None)
+    }
+
+    fn place_checked(
         &mut self,
         ctx: &Context<'_>,
         eye: Vec3,
         muzzle: Vec3,
         aim: Vec3,
+        occupants: Option<(&Occupants<'_>, Option<Target>)>,
     ) -> Option<Vec3> {
+        use crate::collision::BodyObstacle;
         if self.walls.len() >= 32 {
             return None;
         }
@@ -506,18 +635,25 @@ impl State {
             melt_at: None,
         };
         let t = wall.target();
-        // A wall may not grow through the ceiling, Alice, an enemy or another wall.
-        let clear = ctx.world.sweep(t.center, t.center, t.half);
-        if clear.start_solid
-            || ctx
-                .targets
-                .iter()
-                .any(|a| (a.center - t.center).abs().cmplt(a.half + t.half).all())
-            || (eye - Vec3::Z * 20. - t.center)
-                .abs()
-                .cmplt(t.half + vec3(15., 15., 28.))
-                .all()
-        {
+        // Check the final wall hull, not the narrow aim probe.
+        if !ctx.world.ice_wall_clear(t.center, t.half, eye) {
+            return None;
+        }
+        let wall_bounds = BodyObstacle::from_target(t);
+        let occupied = match occupants.filter(|_| ctx.world.solid_actor_bodies()) {
+            Some((visit, summon)) => visit(summon).into_iter().any(|body| wall_bounds.penetrates(body)),
+            None => {
+                // Preserve key-off behavior. A standalone S8 weapon preview
+                // can also exercise movement bodies without an installed visit.
+                ctx.targets.iter()
+                    .any(|a| (a.center - t.center).abs().cmplt(a.half + t.half).all())
+                    || (ctx.world.solid_actor_bodies()
+                        && (wall_bounds.penetrates(BodyObstacle::alice(
+                            eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT,
+                        )) || ctx.world.published_body_overlaps(wall_bounds)))
+            }
+        };
+        if occupied {
             return None;
         }
         self.next_id = self.next_id.wrapping_add(1);
@@ -551,6 +687,23 @@ impl State {
             .filter(|w| w.melt_at.is_none())
             .map(Wall::target)
             .collect()
+    }
+
+    pub(super) fn remove_saved_overlaps(&mut self, bodies: &[crate::collision::BodyObstacle]) {
+        use crate::collision::BodyObstacle;
+        // A melting wall is only a visual. Leave it and all nonintersecting walls untouched.
+        self.walls.retain(|wall| {
+            if wall.melt_at.is_some() {
+                return true;
+            }
+            let bounds = BodyObstacle::from_target(wall.target());
+            if let Some(body) = bodies.iter().find(|body| bounds.penetrates(**body)) {
+                eprintln!("[lg/save] removed overlapping Ice Wand wall {} (occupant {})", bounds.id, body.id);
+                false
+            } else {
+                true
+            }
+        });
     }
     #[cfg(test)]
     pub fn advance(&mut self, dt: f32, frozen: bool, data: &Data) -> Vec<(&'static str, Vec3)> {

@@ -585,13 +585,14 @@ impl Ant {
     fn walk(&mut self, world: &World, delta: Vec3, step: f32) {
         let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         let before = self.feet;
-        self.feet = self.detour.walk(world, self.feet, self.feet + delta.with_z(0.),
+        let step = self.detour.walk_result(world, self.feet, self.feet + delta.with_z(0.),
             HALF * self.scale, step * self.scale, 1. / 120.);
+        self.feet = step.feet;
         // NAV-05 holds on `NO_PATH`, not on one failed step: `Detour::walk` returns the feet
         // unchanged on the tick it plans a route, and a route found then is not a hold.
         self.held = self.feet == before
             && delta.truncate().length_squared() >= 0.001
-            && !self.detour.has_waypoints()
+            && (step.outcome == crate::combat::MoveOutcome::BlockedBody || !self.detour.has_waypoints())
             && world.npc_ground() == crate::collision::NpcGround::Retail;
     }
     pub fn validate(&self) -> Result<()> {

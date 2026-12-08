@@ -61,6 +61,8 @@ impl Keep {
         // The same actor scope as the NPC cast (EC-03).
         let _actor_queries = c.world.cast_queries();
         for a in &mut self.saved.spawned {
+            let id = BASE + a.entity;
+            let mover = (a.guard.health() > 0.).then(|| c.world.body_mover_scope(id));
             a.electric = (a.electric - c.dt).max(0.);
             let mut f = crate::combat::Feedback::default();
             match &mut a.guard {
@@ -93,6 +95,8 @@ impl Keep {
                     }
                 }
             }
+            drop(mover);
+            c.world.sync_target_body(id, || (a.guard.health() > 0.).then(|| a.guard.target(id)));
             out.will_drain += f.will_drain;
             out.cue_sounds.extend(f.cue_sounds);
             out.damage += f.damage;

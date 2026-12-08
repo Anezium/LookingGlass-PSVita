@@ -954,9 +954,22 @@ impl AliceSim {
         dt: f32,
         player: &Player,
         running: bool,
+        weapon: WeaponInput,
+        context: &crate::combat::Context<'_>,
+        stats: Option<&mut crate::inventory::Stats>,
+    ) -> Vec<&'static str> {
+        self.update_with_ice_occupants(dt, player, running, weapon, context, stats, None)
+    }
+
+    pub(crate) fn update_with_ice_occupants(
+        &mut self,
+        dt: f32,
+        player: &Player,
+        running: bool,
         mut weapon: WeaponInput,
         context: &crate::combat::Context<'_>,
         mut stats: Option<&mut crate::inventory::Stats>,
+        ice_occupants: Option<&crate::weapons::IceOccupants<'_>>,
     ) -> Vec<&'static str> {
         if let Some(stats) = stats.as_deref() {
             self.power_appearance(stats);
@@ -1156,6 +1169,7 @@ impl AliceSim {
             player.eye(),
             context,
             stats.as_deref_mut(),
+            ice_occupants,
         );
         if let Some(stats) = stats {
             if self.visuals.ice_drain {
@@ -2259,6 +2273,18 @@ pub fn power_form(stats: &crate::inventory::Stats) -> Option<crate::power_pose::
     }
 }
 impl Snapshot {
+    pub(crate) fn saved_ice_targets(&self) -> Result<Vec<crate::combat::Target>> {
+        self.projectiles.saved_ice_targets()
+    }
+
+    pub(crate) fn saved_summon_target(&self) -> Option<crate::combat::Target> {
+        self.projectiles.saved_summon_target()
+    }
+
+    pub(crate) fn remove_saved_ice_overlaps(&mut self, bodies: Vec<crate::collision::BodyObstacle>) {
+        self.projectiles.remove_saved_ice_overlaps(bodies);
+    }
+
     /// The shape checks `Character::restore` applies before it accepts a saved block; they
     /// depend only on the rig's bone count.
     pub fn validate(&self, bones: usize) -> Result<()> {
