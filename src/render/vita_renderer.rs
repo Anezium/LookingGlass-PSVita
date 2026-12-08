@@ -1301,6 +1301,8 @@ impl Config {
         !self.sim_overlap
     }
     fn validate(&self) -> Result<()> {
+        ensure!(!self.solid_actor_bodies || self.actor_query_masks,
+            "solid_actor_bodies requires actor_query_masks for scripted monster fences");
         ensure!(self.spike_log_last_frame == 0 || self.spike_log_last_frame >= self.spike_log_first_frame, "invalid spike frame window");
         ensure!(!self.phase_census_window || (!self.phase_census && !self.replay_play.is_empty()
             && self.spike_log_first_frame > 0 && self.spike_log_last_frame >= self.spike_log_first_frame),
@@ -5685,6 +5687,14 @@ mod tests {
         assert_eq!(serde_json::to_value(&c).unwrap()["solid_actor_tops"], false);
         assert!(serde_json::from_str::<Config>(r#"{"solid_actor_tops":1}"#).is_err());
     }
+    #[test]
+    fn s8_fix_solid_actor_config_requires_ec03() {
+        let mut c = Config { solid_actor_bodies: true, ..Config::default() };
+        assert!(c.validate().unwrap_err().to_string().contains("actor_query_masks"));
+        c.actor_query_masks = true;
+        c.validate().unwrap();
+    }
+
     #[test]
     fn hide_pc_video_options_is_opt_in_strict_and_omitted_when_off() {
         assert!(!Config::default().hide_pc_video_options);

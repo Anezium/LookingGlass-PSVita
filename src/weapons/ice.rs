@@ -46,15 +46,13 @@ mod tests {
             clock.advance(1. / 120., &world, &mut p, Controls::default());
             assert!(p.grounded);
         }
-        // A restored overlap may leave; entering the same hull still hits.
-        let escape_from = vec3(0., 0., 48.);
-        let escape_to = escape_from + Vec3::X * 80.;
-        assert_eq!(world.sweep(escape_from, escape_to, Vec3::splat(15.)).fraction, 1.);
-        assert!(world.sweep(escape_to, escape_from, Vec3::splat(15.)).fraction < 1.);
-        {
-            let _actor = world.cast_queries();
-            assert_eq!(world.sweep(escape_from, escape_to, Vec3::splat(15.)).fraction, 1.);
-        }
+        // A restored Alice can leave, but only through locomotion. A general query
+        // at the same endpoints still sees occupancy (e.g. Ice Wand placement).
+        let from = Vec3::Z * crate::collision::SKIN;
+        let to = from + Vec3::X * 80.;
+        assert!(world.body_trace(from, to).start_solid);
+        assert_eq!(world.locomotion_body_trace(from, to).fraction, 1.);
+        assert!(world.locomotion_body_trace(to, from).fraction < 1.);
         clock.advance(1. / 120., &world, &mut p, Controls { jump: true, ..Default::default() });
         assert!(p.feet.z > feet.z && !p.grounded);
         p = Player::legacy(feet);
@@ -63,6 +61,28 @@ mod tests {
         world.set_weapon_obstacles(s.targets());
         clock.advance(1. / 30., &world, &mut p, Controls::default());
         assert!(p.feet.z < feet.z && !p.grounded);
+    }
+
+    #[test]
+    fn s8_fix_placement_rejects_muzzle_and_down_probe_overlaps() {
+        let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        let muzzle = vec3(0., 0., 55.);
+        // Clear placement otherwise succeeds 64 units ahead.
+        let place = |world: &World, from: Vec3, aim| {
+            State::default().place(&Context { world, targets: &[] }, vec3(-125., 0., 55.), from, aim)
+        };
+        assert!(place(&world, muzzle, Vec3::X).is_some());
+        world.set_weapon_obstacles(vec![Target {
+            id: WALL_BASE, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
+        }]);
+        assert!(place(&world, muzzle, Vec3::X).is_none(), "muzzle may not exit existing ice to place a wall");
+        // Approach from above and stop inside the top. The downward probe must still see start-solid.
+        let from = vec3(64., 0., 119.);
+        let to = vec3(0., 0., 119.);
+        let floor = world.sweep(to, to - Vec3::Z * 96., Vec3::splat(8.));
+        assert!(floor.start_solid, "the placement floor probe starts inside ice");
+        assert!(place(&world, from, -Vec3::X).is_none());
     }
 
     #[test]

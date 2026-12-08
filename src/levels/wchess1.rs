@@ -261,9 +261,6 @@ impl Realm {
         let Some(n) = b.piece.nodes()[b.node].next[d] else {
             return;
         };
-        if crate::collision::BodyRule::configured().solid {
-            self.saved.actor_fences_disabled |= motion::disabled_actor_fences(b.piece.nodes()[n].name);
-        }
         let mut from = p.feet;
         let mut path = Vec::new();
         for (&square, &heading) in b.piece.nodes()[n]
@@ -336,6 +333,10 @@ impl Realm {
                     m.elapsed = 0.;
                     m.duration = goal.distance(m.path[m.leg]).max(1.) / 260.;
                 } else {
+                    // Stock puzzle threads call notsolid only after the final move wait.
+                    if w.solid_actor_bodies() {
+                        self.saved.actor_fences_disabled |= motion::disabled_actor_fences(node.name);
+                    }
                     b.node = m.node;
                     b.moving = None;
                     match node.end {

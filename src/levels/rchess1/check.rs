@@ -474,3 +474,46 @@ fn drive_inner(r: &mut crate::route::Route, staged: bool) -> Result<()> {
     Ok(())
 }
 
+
+#[cfg(test)]
+#[test]
+fn s8_fix_red_bridge_fence_publishes_at_dest4_and_restores() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    if !crate::collision::BodyRule::configured().solid { return Ok(()); }
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/rchess1.bsp")?)?;
+    let mut r = Encounter::load(&mut assets, &map)?;
+    let bridge = r.data.brushes.iter().find(|b| b.name == "bridge_monster_clip").unwrap();
+    let c = Collider::monster_fence(&map, bridge.index, bridge.pose.translation, bridge.pose.rotation)?.unwrap();
+    let (lo, hi) = c.bounds_for_review().unwrap();
+    let at = (lo + hi) * 0.5;
+    assert!(c.trace(at, at, Vec3::ZERO).start_solid);
+    r.saved.phase = Phase::Killed;
+    r.saved.boss.hit(Hit { id: BASE, damage: 2000., kind: crate::combat::DamageKind::Ice, knockback: Vec3::ZERO });
+    r.saved.time = r.pawn_time() - 1. - 0.02;
+    r.rebuild(&map)?;
+    let mut owner = crate::interaction::Interactions::empty();
+    owner.levels.push(crate::level::Slot { reg: &REGISTRATION, ctl: Box::new(r) });
+    let mut w = World::fixture(&[]);
+    w.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+    w.set_actor_query_masks(true);
+    let blocked = |w: &World| w.with_cast_queries(|| w.sweep(at, at, Vec3::ZERO).start_solid);
+    owner.sync(&mut w);
+    assert!(!blocked(&w), "bridge armed before dest4");
+    let mut p = Player::new(Vec3::ZERO);
+    owner.advance_school(0.01, &map, &mut w, &mut p)?;
+    assert!(!blocked(&w), "bridge armed before dest4");
+    owner.advance_school(0.02, &map, &mut w, &mut p)?;
+    assert!(blocked(&w), "bridge missing from the world at dest4");
+    assert!(!w.sweep(at, at, Vec3::ZERO).start_solid);
+    let snap = serde_json::to_vec(&owner.snapshot())?;
+    let mut restored = crate::interaction::Interactions::empty();
+    restored.levels.push(crate::level::Slot { reg: &REGISTRATION, ctl: Box::new(Encounter::load(&mut assets, &map)?) });
+    restored.restore(&serde_json::from_slice(&snap)?, &map)?;
+    let mut fresh = World::fixture(&[]);
+    fresh.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+    fresh.set_actor_query_masks(true);
+    restored.sync(&mut fresh);
+    assert!(blocked(&fresh), "bridge fence missing after restore");
+    Ok(())
+}

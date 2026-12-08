@@ -211,7 +211,7 @@ fn kind_index(name: &str) -> usize {
         10
     }
 }
-// These commands execute before each named move in the stock puzzle scripts.
+// These commands follow the last move wait in the named stock puzzle thread.
 const PUZZLE_FENCES: [&str; 7] = [
     "bishop11_clip", "bishop17_clip", "bishop20_clip", "bishop21_clip",
     "bishop27_clip", "square5_clip", "square18_clip",

@@ -568,3 +568,144 @@ fn clock_hands(a: &mut Assets, map: &Bsp) -> Result<()> {
     println!("PASS clock hands: 193 real-mesh samples over 48s keep face depth and axle; pause/restore retain phase");
     Ok(())
 }
+
+#[test]
+fn s8_fix_chess_fences_publish_at_move_wait_and_lesson_exit() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/wchess1.bsp")?)?;
+    for (piece, origin, destination, fence, bit) in [
+        (Piece::Bishop, 5, "bishop_5_11_thread", "bishop11_clip", 1),
+        (Piece::Knight, 2, "knight_2_5_thread", "square5_clip", 32),
+    ] {
+        let mut r = Realm::load(&mut assets, &map)?;
+        let node = piece.nodes().iter().position(|n| n.square == origin && n.next.iter().flatten()
+            .any(|&i| piece.nodes()[i].name == destination)).unwrap();
+        let direction = piece.nodes()[node].next.iter().position(|n|
+            n.is_some_and(|i| piece.nodes()[i].name == destination)).unwrap();
+        r.saved.intro = true;
+        r.saved.pending = None;
+        r.saved.bishop_done = piece == Piece::Knight;
+        r.saved.knight_gate = piece == Piece::Knight;
+        r.saved.board = Some(Board { piece, node, moving: None });
+        // Use the stock mover and graph, but isolate its named collision output from the
+        // surrounding BSP. The stationary points sample interiors of the real brushes.
+        for o in &mut r.objects {
+            o.actor_fence = if o.name == fence {
+                Collider::monster_fence(&map, o.model, o.pose.translation, o.pose.rotation)?
+            } else { None };
+        }
+        r.rebuild(&map)?;
+        let o = r.objects.iter().find(|o| o.name == fence).unwrap();
+        let c = o.actor_fence.as_ref().unwrap();
+        let (lo, hi) = c.bounds_for_review().unwrap();
+        let sample = (lo + hi) * 0.5;
+        assert!(c.trace(sample, sample, Vec3::ZERO).start_solid, "{fence} sample not in brush");
+        let mut p = Player::new(r.data.square(piece, origin) + Vec3::Z * crate::collision::SKIN);
+        let mut w = World::fixture(&[]);
+        w.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        w.set_actor_query_masks(true);
+        let solid = |w: &World| w.with_cast_queries(|| w.sweep(sample, sample, Vec3::ZERO).start_solid);
+        let mut owner = Interactions::empty();
+        owner.levels.push(crate::level::Slot { reg: &REGISTRATION, ctl: Box::new(r) });
+        owner.sync(&mut w);
+        assert!(solid(&w), "{fence} missing at lesson start");
+        let r = owner.levels[0].ctl.as_any_mut().downcast_mut::<Realm>().unwrap();
+        r.direction(direction, &p);
+        assert_eq!(r.saved.actor_fences_disabled & bit, 0, "{fence} disabled before move wait");
+        owner.advance_school(FIXED_DT, &map, &mut w, &mut p)?;
+        assert!(solid(&w), "{fence} missing during movement");
+        for _ in 0..600 {
+            owner.advance_school(FIXED_DT, &map, &mut w, &mut p)?;
+            if !owner.levels[0].ctl.controlled() { break; }
+        }
+        let r = owner.levels[0].ctl.as_any().downcast_ref::<Realm>().unwrap();
+        assert!(!r.controlled() && r.saved.board.is_none(), "lesson did not exit for {destination}");
+        assert_eq!(r.saved.actor_fences_disabled & bit, bit, "arrival did not execute {fence} notsolid");
+        assert!(!solid(&w), "{fence} still published on lesson exit");
+    }
+    Ok(())
+}
+
+/// Logic tape with the retail bishop brush and a real red pawn's walk hull. The
+/// floor is isolated so the published fence is the only changing collision input.
+#[test]
+fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/wchess1.bsp")?)?;
+    let mut r = Realm::load(&mut assets, &map)?;
+    let (node, direction) = Piece::Bishop.nodes().iter().enumerate().find_map(|(i, n)| {
+        (n.square == 5).then(|| n.next.iter().position(|n| n.is_some_and(|j|
+            Piece::Bishop.nodes()[j].name == "bishop_5_11_thread"))).flatten().map(|d| (i, d))
+    }).unwrap();
+    r.saved.intro = true;
+    r.saved.pending = None;
+    r.saved.board = Some(Board { piece: Piece::Bishop, node, moving: None });
+    let load_probe = |r: &mut Realm| -> Result<Collider> {
+        let mut fence = None;
+        for o in &mut r.objects {
+            o.actor_fence = if o.name == "bishop11_clip" {
+                Collider::monster_fence(&map, o.model, o.pose.translation, o.pose.rotation)?
+            } else { None };
+            if o.actor_fence.is_some() { fence = o.actor_fence.clone(); }
+        }
+        fence.context("stock bishop11_clip missing")
+    };
+    let fence = load_probe(&mut r)?;
+    r.rebuild(&map)?;
+    let pawn = r.saved.cast.iter().find(|a| !a.white && a.piece.kind == crate::chess::Kind::Pawn)
+        .context("no red pawn in stock cast")?.clone();
+    let half = pawn.piece.target(pawn.id()).half;
+    let (lo, hi) = fence.bounds_for_review().unwrap();
+    let point = (lo + hi) * 0.5;
+    let axis = if hi.x - lo.x < hi.y - lo.y { Vec3::X } else { Vec3::Y };
+    let span = (hi - lo).dot(axis) * 0.5 + half.dot(axis) + 2.;
+    let from = point - axis * span - Vec3::Z * half.z;
+    let to = from + axis * (2. * span);
+    assert!(fence.trace(from + Vec3::Z * half.z, to + Vec3::Z * half.z, half).fraction < 1.);
+    let snap = serde_json::to_vec(&r.snapshot())?;
+    let mut samples = Vec::new();
+    for pass in 0..2 {
+        let mut owner = Interactions::empty();
+        let mut r = Realm::load(&mut assets, &map)?;
+        // Replay starts from serialized owner state. Use its registered wrapper
+        // for publication rather than feeding fence states into the sweep test.
+        r.restore(&serde_json::from_slice(&snap)?, &map)?;
+        load_probe(&mut r)?;
+        r.rebuild(&map)?;
+        let mut p = Player::new(r.data.square(Piece::Bishop, 5) + Vec3::Z * crate::collision::SKIN);
+        r.direction(direction, &p);
+        owner.levels.push(crate::level::Slot { reg: &REGISTRATION, ctl: Box::new(r) });
+        let mut w = World::fixture(&[(from.min(to) - vec3(400., 400., 40.), from.max(to) + vec3(400., 400., 0.))]);
+        w.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        w.set_actor_query_masks(true);
+        owner.sync(&mut w);
+        assert!(w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid), "restore missed active fence");
+        let mut actor = pawn.clone();
+        actor.piece.feet = from + Vec3::Z * crate::collision::SKIN;
+        let mut rows = Vec::new();
+        let (mut blocked_before, mut opened, mut crossed) = (0, None, None);
+        for tick in 0..1200 {
+            owner.advance_school(FIXED_DT, &map, &mut w, &mut p)?;
+            w.set_dynamic(vec![]); // Keep the walk corridor independent of other lesson props.
+            let solid = w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid);
+            let stride = axis * (to - actor.piece.feet).dot(axis).clamp(0., 2.);
+            let step = crate::combat::walk_body_result(&w, actor.piece.feet, stride, half, 0, None, w.npc_ground());
+            if solid && !step.moved() { blocked_before += 1; }
+            if !solid { opened.get_or_insert(tick); }
+            actor.piece.feet = step.feet;
+            rows.push((solid, step.outcome, actor.piece.feet.to_array().map(f32::to_bits)));
+            if (to - actor.piece.feet).dot(axis) < 0.01 {
+                crossed = Some(tick);
+                break;
+            }
+        }
+        assert!(blocked_before > 0, "pawn never touched the solid brush");
+        assert!(opened.zip(crossed).is_some_and(|(o, c)| c > o), "pawn never crossed after toggle");
+        println!("S8_FENCE_REPLAY pass={pass} pawn={} blocked_ticks={blocked_before} opened={opened:?} crossed={crossed:?} frames={}", pawn.id(), rows.len());
+        samples.push(rows);
+    }
+    assert_eq!(samples[0], samples[1]);
+    Ok(())
+}

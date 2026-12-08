@@ -273,6 +273,9 @@ impl Interactions {
         for s in &mut self.levels {
             s.ctl.advance(dt, map, world, player, &fixed)?;
         }
+        // Chess advance can finish a move or change encounter phase and rebuild the
+        // controller's brushes. Later queries in this same frame need that snapshot.
+        self.sync_actor_fences(world);
         for t in &mut self.triggers {
             let e = &map.entities[t.id.0];
             let Some(base) = e.get("origin").and_then(|s| super::vector(s)) else {

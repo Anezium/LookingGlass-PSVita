@@ -995,7 +995,7 @@ impl School2 {
         // Otherwise the last rescued guard freezes upright across the exchange.
         for g in &mut self.guards {
             if g.health <= 0. {
-                g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
+                g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
             }
         }
         if paused || self.cinematic() {
@@ -1028,7 +1028,7 @@ impl School2 {
                 };
                 let id = ENEMY_BASE + 100 + i;
                 let mover = world.body_mover_scope(id);
-                let f = g.advance(dt, world, target, self.guard_timing);
+                let f = g.advance_aimed(dt, world, target, feet, self.guard_timing);
                 drop(mover);
                 world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
@@ -1046,7 +1046,7 @@ impl School2 {
             for (i, g) in self.reinforcements.iter_mut().enumerate() {
                 let id = ENEMY_BASE + 200 + i;
                 let mover = (g.health > 0.).then(|| world.body_mover_scope(id));
-                let f = g.advance(dt, world, feet + Vec3::Z * 48., self.guard_timing);
+                let f = g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
                 drop(mover);
                 world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
@@ -2035,4 +2035,41 @@ mod mover_tests {
         assert!(on_publications * 2 < off_publications, "{on_publications} against {off_publications}");
         println!("publications: {off_publications} off, {on_publications} on");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let map = Bsp::parse(&assets.read("maps/skool2.bsp")?)?;
+    let initial = School2::load(&mut assets, &map)?;
+    for rescue_guard in [true, false] {
+        for (lower, expected) in [(20., 12.), (25., 0.)] {
+            let mut s = initial.clone();
+            let mut world = World::fixture(&[(vec3(-300., -100., -20.), vec3(300., 100., 0.))]);
+            world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+            s.placed = true;
+            s.boojums.iter_mut().for_each(|b| b.active = false);
+            let mut g = Guard::new(Vec3::Z, 0., 1.);
+            g.place(&world);
+            let alice = g.feet + vec3(60., 0., -lower);
+            if rescue_guard {
+                s.quest.enter(Stage::Rescue);
+                s.guard_angry = [true, false];
+                s.guards[0] = g;
+                s.guards[1].health = 0.;
+            } else {
+                s.reinforcements = vec![g];
+                s.dice_guards = true;
+            }
+            let mut damage = 0.;
+            for _ in 0..240 {
+                damage += s.update(1. / 120., &world, alice, false).1.damage;
+                if damage > 0. { break; }
+            }
+            assert_eq!(damage, expected, "rescue guard {rescue_guard}, Alice {lower}u below");
+        }
+    }
+    Ok(())
 }

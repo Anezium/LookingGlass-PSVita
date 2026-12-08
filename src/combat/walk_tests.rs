@@ -429,3 +429,65 @@ fn a_guard_saved_mid_ramp_resumes_exactly() {
 fn timing() -> Timing {
     Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. }
 }
+
+#[test]
+fn s8_fix_activated_fence_allows_egress_but_denies_reentry() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_actor_query_masks(true);
+        let fence = crate::collision::Collider::box_bounds(vec3(-8., -80., 0.), vec3(8., 80., 128.));
+        let half = vec3(12., 12., 20.);
+        let mut feet = vec3(2., 0., 0.1);
+        let across = feet - Vec3::X * 50.;
+        assert!(step(&world, feet, across - feet, half, 0).moved());
+        world.set_actor_fences(vec![fence]);
+        let inside = feet + Vec3::Z * half.z;
+        assert!(!world.sweep(inside, inside, Vec3::ZERO).start_solid);
+        world.with_cast_queries(|| assert!(!world.shot_sweep(inside, inside, Vec3::ZERO).start_solid));
+        assert!(!step(&world, feet, -Vec3::X, half, 0).moved(), "cannot move deeper ({ground:?})");
+        for _ in 0..24 {
+            let walk = step(&world, feet, Vec3::X, half, 0);
+            assert!(walk.moved(), "outward step from {feet:?} under {ground:?}: {walk:?}");
+            feet = walk.feet;
+        }
+        assert!(!step(&world, feet, across - feet, half, 0).moved(), "cannot re-enter ({ground:?})");
+        world.set_actor_fences(vec![]);
+        assert!(step(&world, feet, across - feet, half, 0).moved(), "can cross after notsolid ({ground:?})");
+    }
+}
+
+#[test]
+fn s8_fix_small_walker_escapes_ice_with_both_ground_rules() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_weapon_obstacles(vec![Target {
+            id: 800_000_000, center: Vec3::Z * 59., half: vec3(24., 24., 59.),
+        }]);
+        let half = vec3(10., 10., 20.);
+        let mut feet = vec3(0., 0., 0.1);
+        for _ in 0..38 {
+            let walk = step(&world, feet, Vec3::X, half, 0);
+            assert!(walk.moved(), "short egress from {feet:?} under {ground:?}: {walk:?}");
+            assert!(walk.feet.z < 1., "overlap cannot be counted as floor support");
+            feet = walk.feet;
+        }
+        assert!(!step(&world, feet, -Vec3::X * 16., half, 0).moved(), "ice still blocks entry ({ground:?})");
+    }
+}
+
+#[test]
+fn s8_fix_recoil_stops_at_nearer_wall_or_body() {
+    use crate::collision::{BodyObstacle, BodyRule, SKIN};
+    for (body_x, end_x) in [(35., 25.), (80., 45.)] {
+        let mut w = World::fixture(&[(vec3(55., -100., 0.), vec3(60., 100., 100.))]);
+        w.set_body_rule(BodyRule { solid: true, tops: true });
+        w.set_actor_bodies([BodyObstacle { id: 2, min: vec3(body_x, -16., 0.), max: vec3(body_x + 10., 16., 80.) }]);
+        let _mover = w.body_mover_scope(1);
+        let mut recoil = Recoil::default();
+        recoil.hit(Vec3::X * 1000., 500.);
+        let delta = recoil.step(0.1, &w, Target { id: 1, center: Vec3::Z * 40., half: Vec3::splat(10.) });
+        assert!((delta.x - (end_x - SKIN)).abs() < 1e-4, "nearer collider at body x {body_x}: {delta:?}");
+    }
+}

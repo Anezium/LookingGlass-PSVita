@@ -165,7 +165,69 @@ struct Hull {
     planes: Vec<Plane>,
     bounds: Bounds,
 }
+
+/// Only hulls that contained the mover when this locomotion step began.
+#[derive(Default)]
+struct Egress<'a>(Vec<&'a Hull>);
+impl Egress<'_> {
+    fn skips(&self, hull: &Hull) -> bool {
+        self.0.iter().any(|&h| std::ptr::eq(h, hull))
+    }
+}
+
+/// Share the egress decision across the lift, stride, drop and support probes.
+/// The exception never enters a geometry memo or escapes this walking step.
+pub(crate) struct WalkQueries<'a> {
+    world: &'a World,
+    egress: Egress<'a>,
+}
+impl WalkQueries<'_> {
+    pub(crate) fn sweep(&self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>) -> Trace {
+        if self.egress.0.is_empty() {
+            self.world.actor_sweep_with_navigation(start, end, half, nav)
+        } else {
+            self.world.sweep_with_egress(start, end, half, None, nav, self.world.walk_mask(), &self.egress)
+        }
+    }
+
+    pub(crate) fn blocked(&self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>) -> bool {
+        if self.egress.0.is_empty() {
+            self.world.actor_sweep_blocked_with_navigation(start, end, half, nav)
+        } else {
+            let trace = self.sweep(start, end, half, nav);
+            trace.start_solid || trace.fraction < 1.
+        }
+    }
+}
 impl Hull {
+    /// Strict Minkowski overlap, using the same plane distances as `clip_hull`.
+    /// A ground stride must reduce penetration toward a nearest horizontal escape face.
+    /// Ignore floor/ceiling faces when picking a way out of a floor-standing hull.
+    fn overlap_egress(&self, start: Vec3, half: Vec3, stride: Option<Vec3>) -> bool {
+        if start.cmple(self.bounds.min - half).any() || start.cmpge(self.bounds.max + half).any() {
+            return false;
+        }
+        let mut closest = f32::INFINITY;
+        let mut outward = false;
+        for p in &self.planes {
+            let depth = (p.distance + p.normal.abs().dot(half)) - p.normal.dot(start);
+            if depth <= 0. { return false; }
+            if let Some(stride) = stride {
+                let side = p.normal.truncate().length();
+                if side <= 1e-4 { continue; }
+                let distance = depth / side;
+                let improves = p.normal.dot(stride) > 0.;
+                if distance < closest {
+                    closest = distance;
+                    outward = improves;
+                } else if distance == closest {
+                    outward |= improves;
+                }
+            }
+        }
+        stride.is_none() || outward
+    }
+
     /// Exact convex-volume membership, the same test `World::liquid_at` applies to static liquids.
     fn contains(&self, point: Vec3) -> bool {
         point.cmpge(self.bounds.min).all()
@@ -734,6 +796,9 @@ impl Collider {
         for h in self.hulls() { visit(h); }
     }
     fn trace_query(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds) -> Trace {
+        self.trace_query_with_egress(start, end, half, query, &Egress::default())
+    }
+    fn trace_query_with_egress(&self, start: Vec3, end: Vec3, half: Vec3, query: &SweepBounds, egress: &Egress<'_>) -> Trace {
         #[cfg(target_os = "vita")]
         let (mut tested, mut clipped) = (0u32, 0u32);
         let mut out = Trace::default();
@@ -743,7 +808,7 @@ impl Collider {
                 {
                     tested += 1;
                 }
-                if query.overlaps(h.bounds) {
+                if query.overlaps(h.bounds) && !egress.skips(h) {
                     #[cfg(target_os = "vita")]
                     {
                         clipped += 1;
@@ -2824,9 +2889,7 @@ impl World {
         {
             return true;
         }
-        self.weapon_obstacles.iter().any(|(_, c)| c.hulls().iter().any(|h| {
-            !self.escapes_ice(h, start, end, half, mask) && clips(h)
-        }))
+        self.weapon_obstacles.iter().any(|(_, c)| c.hulls().iter().any(clips))
     }
     /// Damage traces may contact a destructible obstacle itself, but must still
     /// respect every other obstacle. Movement never supplies an exception.
@@ -2837,18 +2900,24 @@ impl World {
         &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
         nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
+        self.sweep_with_egress(start, end, half, ignore, nav, mask, &Egress::default())
+    }
+    fn sweep_with_egress(
+        &self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>,
+        nav: Option<&mut NavSweepCache>, mask: QueryMask, egress: &Egress<'_>,
+    ) -> Trace {
         let _census = crate::phase_census::query_sweep(self,start,end,half,1,ignore);
         #[cfg(target_os = "vita")]
         {
             add_counter(Counter::SweepExceptCalls, 1);
         }
-        let mut result = self.sweep_geometry_with_navigation(start, end, half, nav, mask);
+        let mut result = self.sweep_geometry_with_egress(start, end, half, nav, mask, egress);
         for (id, collider) in &self.weapon_obstacles {
             if Some(*id) == ignore {
                 continue;
             }
             for h in collider.hulls().iter() {
-                if !self.escapes_ice(h, start, end, half, mask) {
+                if !egress.skips(h) {
                     clip_hull(h, start, end, half, &mut result);
                 }
             }
@@ -2856,14 +2925,24 @@ impl World {
         result
     }
 
-    /// Keep a full-height wall throughout rise and stand. An already overlapping
-    /// movement hull (for example after restore) can leave it. Point and occupancy
-    /// probes still see the wall, so this does not relax wall placement checks.
-    fn escapes_ice(&self, hull: &Hull, start: Vec3, end: Vec3, half: Vec3, mask: QueryMask) -> bool {
-        self.body_rule.solid && mask != QueryMask::Shot && start != end
-            && half.cmpge(Vec3::splat(8.)).all()
-            && start.cmpgt(hull.bounds.min - half).all()
-            && start.cmplt(hull.bounds.max + half).all()
+    fn locomotion_egress(&self, start: Vec3, half: Vec3, mask: QueryMask, stride: Option<Vec3>) -> Egress<'_> {
+        let mut egress = Egress::default();
+        if self.body_rule.solid && (!self.weapon_obstacles.is_empty()
+            || (mask == QueryMask::Actor && stride.is_some() && !self.actor_fences.is_empty()))
+        {
+            let query = SweepBounds::new(start, start, half);
+            let fences = (mask == QueryMask::Actor && stride.is_some())
+                .then_some(self.actor_fences.as_slice()).unwrap_or_default();
+            for collider in fences.iter().chain(self.weapon_obstacles.iter().map(|(_, c)| c)) {
+                if collider.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
+                egress.0.extend(collider.hulls().iter().filter(|h| h.overlap_egress(start, half, stride)));
+            }
+        }
+        egress
+    }
+
+    pub(crate) fn walking_queries(&self, center: Vec3, half: Vec3, delta: Vec3) -> WalkQueries<'_> {
+        WalkQueries { world: self, egress: self.locomotion_egress(center, half, self.walk_mask(), Some(delta.truncate().extend(0.))) }
     }
     /// Visible scenery can block the view without changing player or weapon collision.
     pub fn set_camera_obstacles(&mut self, obstacles: Vec<Collider>) {
@@ -2945,6 +3024,12 @@ impl World {
     fn sweep_geometry_with_navigation(
         &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
     ) -> Trace {
+        self.sweep_geometry_with_egress(start, end, half, nav, mask, &Egress::default())
+    }
+    fn sweep_geometry_with_egress(
+        &self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>, mask: QueryMask,
+        egress: &Egress<'_>,
+    ) -> Trace {
         #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
         crate::viewer::sim_audit::sample_stack("sweep_geometry");
         let _census = crate::phase_census::query_sweep(self,start,end,half,2,None);
@@ -2964,7 +3049,7 @@ impl World {
         if mask == QueryMask::Actor && !self.actor_fences.is_empty() {
             let query = SweepBounds::new(start, end, half);
             for fence in &self.actor_fences {
-                merge_separate_trace(&mut result, fence.trace_query(start, end, half, &query));
+                merge_separate_trace(&mut result, fence.trace_query_with_egress(start, end, half, &query, egress));
             }
         }
         result
@@ -3312,8 +3397,23 @@ impl World {
     }
 
     pub fn body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
+        self.player_trace(feet, end, false)
+    }
+
+    pub(crate) fn locomotion_body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
+        self.player_trace(feet, end, true)
+    }
+
+    fn player_trace(&self, feet: Vec3, end: Vec3, locomotion: bool) -> Trace {
         let (start, end) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
-        let mut hit = self.sweep(start, end, PLAYER_HALF);
+        let egress = if locomotion && start != end && !self.weapon_obstacles.is_empty() {
+            self.locomotion_egress(start, PLAYER_HALF, QueryMask::Player, None)
+        } else { Egress::default() };
+        let mut hit = if egress.0.is_empty() {
+            self.sweep(start, end, PLAYER_HALF)
+        } else {
+            self.sweep_with_egress(start, end, PLAYER_HALF, None, None, self.query_mask.get(), &egress)
+        };
         if self.player_bodies.get() {
             self.clip_bodies(start, end, PLAYER_HALF, crate::dice::ALICE, &mut hit);
         }
@@ -3343,7 +3443,10 @@ impl World {
             test(c, SupportKey::Dynamic(i));
         }
         for (owner, c) in &self.weapon_obstacles {
-            test(c, SupportKey::Weapon(*owner));
+            // An overlapping wall ignored by locomotion isn't a support.
+            if !self.body_rule.solid || !c.trace(start, start, half).start_solid {
+                test(c, SupportKey::Weapon(*owner));
+            }
         }
         if self.player_bodies.get() {
             if let Some(id) = self.clip_bodies(start, end, half, crate::dice::ALICE, &mut winner) {

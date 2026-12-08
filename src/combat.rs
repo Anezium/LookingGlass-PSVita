@@ -714,6 +714,14 @@ impl Guard {
         }
     }
     pub fn advance(&mut self, dt: f32, world: &World, eye: Vec3, timing: Timing) -> Feedback {
+        self.advance_aimed(dt, world, eye, eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT, timing)
+    }
+
+    /// Some owners aim lower than Alice's eye, or at a scene marker. Keep that
+    /// aim for perception/steering, but test Club contact against the real victim.
+    pub(crate) fn advance_aimed(
+        &mut self, dt: f32, world: &World, aim: Vec3, alice_feet: Vec3, timing: Timing,
+    ) -> Feedback {
         self.place(world);
         let mut out = Feedback::default();
         if !dt.is_finite() || dt <= 0. {
@@ -722,7 +730,7 @@ impl Guard {
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(1. / 120., world, eye, timing, &mut out);
+            self.step(1. / 120., world, aim, alice_feet, timing, &mut out);
         }
         out
     }
@@ -744,7 +752,7 @@ impl Guard {
         }
         self.placed = true;
     }
-    fn step(&mut self, dt: f32, world: &World, eye: Vec3, timing: Timing, out: &mut Feedback) {
+    fn step(&mut self, dt: f32, world: &World, eye: Vec3, alice_feet: Vec3, timing: Timing, out: &mut Feedback) {
         self.electric = (self.electric - dt).max(0.);
         if let Some(burst) = &mut self.burst {
             burst.step(dt, world);
@@ -826,16 +834,14 @@ impl Guard {
         };
         let distance = delta.truncate().length();
         let retail_club = !self.ranged && world.solid_actor_bodies();
-        let victim_body = if retail_club {
-            bodies.iter().find(|t| t.id == victim).map(|t| {
-                if t.id == crate::dice::ALICE {
-                    Target { center: eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT
-                        + crate::collision::PLAYER_CENTER, ..*t }
-                } else {
-                    *t
-                }
-            })
-        } else { None };
+        let victim_body = if !retail_club {
+            None
+        } else if victim == crate::dice::ALICE {
+            Some(Target { id: victim, center: alice_feet + crate::collision::PLAYER_CENTER,
+                half: crate::collision::PLAYER_HALF })
+        } else {
+            self.opponents.summon.filter(|t| t.id == victim)
+        };
         let within_club_range = |target: Target| {
             self.target(0).center.distance_squared(target.center) < (100. * self.scale).powi(2)
         };
@@ -1111,20 +1117,21 @@ fn walk_legacy(
 ) -> Walk {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let walk = world.walking_queries(center, half, delta);
+    let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
     world.clip_mover_bodies(center, center + lift, half, &mut up);
     let raised = center.lerp(center + lift, up.fraction);
-    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
+    if walk.blocked(raised, raised + delta, half, nav.as_deref_mut()) {
         return Walk::stay(feet, MoveOutcome::Blocked);
     }
     if world.clip_mover_bodies(raised, raised + delta, half, &mut Default::default()) {
         return Walk::stay(feet, MoveOutcome::BlockedBody);
     }
     let (from, to) = (raised + delta, raised + delta - Vec3::Z * 34.);
-    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
+    let down = walk.sweep(from, to, half, nav.as_deref_mut());
     if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
@@ -1137,7 +1144,7 @@ fn walk_legacy(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = world.actor_sweep_with_navigation(
+            let support = walk.sweep(
                 p, p - Vec3::Z * 18., Vec3::ZERO, nav.as_deref_mut(),
             );
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
@@ -1162,18 +1169,19 @@ fn walk_retail(
     use retail_walk::*;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let lift = Vec3::Z * STEP;
-    let mut up = world.actor_sweep_with_navigation(center, center + lift, half, nav.as_deref_mut());
+    let walk = world.walking_queries(center, half, delta);
+    let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
     world.clip_mover_bodies(center, center + lift, half, &mut up);
     let mut raised = center.lerp(center + lift, up.fraction);
-    if world.actor_sweep_blocked_with_navigation(raised, raised + delta, half, nav.as_deref_mut()) {
+    if walk.blocked(raised, raised + delta, half, nav.as_deref_mut()) {
         // Retail moves from the unlifted origin when the lifted start is solid (AUDIT-02 §1.2
         // step 1). A partial lift under a low ceiling is that case: something hanging lower
         // ahead (a lintel, an arch) stops the raised box where the unlifted one passes.
         if up.fraction >= 1.
-            || world.actor_sweep_blocked_with_navigation(center, center + delta, half, nav.as_deref_mut())
+            || walk.blocked(center, center + delta, half, nav.as_deref_mut())
         {
             return Walk::stay(feet, MoveOutcome::Blocked);
         }
@@ -1187,7 +1195,7 @@ fn walk_retail(
         return Walk::stay(feet, MoveOutcome::BlockedBody);
     }
     let (from, to) = (raised + delta, raised + delta - drop);
-    let down = world.actor_sweep_with_navigation(from, to, half, nav.as_deref_mut());
+    let down = walk.sweep(from, to, half, nav.as_deref_mut());
     if down.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
     }
@@ -1205,7 +1213,7 @@ fn walk_retail(
     {
         return Walk::stay(feet, MoveOutcome::Liquid);
     }
-    if !retail_bottom(world, next, half, nav) {
+    if !retail_bottom(&walk, next, half, nav) {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
     Walk { feet: next, outcome: MoveOutcome::Moved }
@@ -1216,7 +1224,7 @@ fn walk_retail(
 /// probe and no more than one step below the floor under the centre. A hull may overhang an
 /// edge by up to half its half-width; a real drop-off under any probe refuses the step.
 fn retail_bottom(
-    world: &World, feet: Vec3, half: Vec3, mut nav: Option<&mut crate::collision::NavSweepCache>,
+    walk: &crate::collision::WalkQueries<'_>, feet: Vec3, half: Vec3, mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> bool {
     use retail_walk::*;
     let probes = [
@@ -1228,7 +1236,7 @@ fn retail_bottom(
     let probe = vec3(PROBE_HALF, PROBE_HALF, 0.);
     if probes.iter().all(|o| {
         let p = feet + *o - Vec3::Z;
-        world.actor_sweep_with_navigation(p, p, probe, nav.as_deref_mut()).start_solid
+        walk.sweep(p, p, probe, nav.as_deref_mut()).start_solid
     }) {
         return true;
     }
@@ -1236,7 +1244,7 @@ fn retail_bottom(
     // that point.
     let mut floor = |o: Vec3| {
         let p = feet + o;
-        let t = world.actor_sweep_with_navigation(p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
+        let t = walk.sweep(p, p - Vec3::Z * PROBE, probe, nav.as_deref_mut());
         if t.start_solid {
             Some(p.z)
         } else {

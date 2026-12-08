@@ -1103,6 +1103,11 @@ impl Interactions {
         }
     }
     pub fn sync(&self, world: &mut World) {
+        self.sync_geometry(world);
+        self.sync_actor_fences(world);
+    }
+
+    fn sync_geometry(&self, world: &mut World) {
         world.set_camera_obstacles(
             self.levels
                 .iter()
@@ -1136,13 +1141,16 @@ impl Interactions {
                 .chain(self.levels.iter().flat_map(|l| l.ctl.colliders()))
                 .collect(),
         );
-        if world.solid_actor_bodies() {
-            world.set_actor_fences(self.levels.iter().flat_map(|l| l.ctl.actor_fences()).collect());
-        }
         if !self.levels.is_empty() {
             world.set_dynamic_liquids(self.levels.iter().flat_map(|l| l.ctl.liquids()).collect());
         }
     }
+    fn sync_actor_fences(&self, world: &mut World) {
+        if world.solid_actor_bodies() {
+            world.set_actor_fences(self.levels.iter().flat_map(|l| l.ctl.actor_fences()).collect());
+        }
+    }
+
     pub fn transforms(&self) -> Vec<(usize, Vec3, Quat)> {
         self.doors
             .iter()
@@ -1618,7 +1626,8 @@ impl Interactions {
         }
         #[cfg(target_os = "vita")]
         drop(_doors_profile);
-        self.sync(world);
+        // The mover phase publishes its fence snapshot after advancing the owner.
+        self.sync_geometry(world);
         Ok(events)
     }
     pub fn triggers(&mut self, dt: f32, before: Vec3, after: Vec3) -> Events {

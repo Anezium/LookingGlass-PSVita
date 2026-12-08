@@ -745,7 +745,7 @@ impl Player {
                     let length = hand.distance(r.anchor).clamp(32., r.length);
                     let end =
                         r.anchor + (hand - r.anchor).normalize_or_zero() * length - Vec3::Z * 40.;
-                    let t = world.body_trace(self.feet, end);
+                    let t = world.locomotion_body_trace(self.feet, end);
                     if !t.start_solid && t.fraction >= 1. && world.body_clear(end) {
                         self.feet = end;
                         self.climb = None;
@@ -811,7 +811,7 @@ impl Player {
                 player.swimming = player.immersion.level >= 2;
                 // The first rendered pose must already reflect actual support.
                 // Elevated cinematic starts remain airborne until they land.
-                let support = world.body_trace(feet, feet - Vec3::Z * 2.);
+                let support = world.locomotion_body_trace(feet, feet - Vec3::Z * 2.);
                 player.grounded = !player.swimming
                     && !support.start_solid
                     && support.fraction < 1.
@@ -954,7 +954,7 @@ impl Player {
         let previous_ground = self.grounded;
         let footing_depth = if self.retail_motion { RETAIL_FOOTING_PROBE } else { FOOTING_PROBE };
         let ground_end = self.feet - Vec3::Z * footing_depth;
-        let ground = world.body_trace(self.feet, ground_end);
+        let ground = world.locomotion_body_trace(self.feet, ground_end);
         let ground_flags = if self.retail_motion {
             world.landing_surface_flags(self.feet, ground_end, ground)
         } else {
@@ -1067,7 +1067,7 @@ impl Player {
                 &mut self.velocity,
             );
             let (mut next, mut velocity) = slide(world, self.feet, self.velocity, FIXED_DT);
-            let bank = world.body_trace(next, next - Vec3::Z * 2.);
+            let bank = world.locomotion_body_trace(next, next - Vec3::Z * 2.);
             let supported = !bank.start_solid
                 && bank.fraction < 1.
                 && bank.normal.z >= GROUND_Z
@@ -1092,7 +1092,7 @@ impl Player {
                 let capped = vec3_z(next, (next.z + low - FLOAT_DEPTH).max(self.feet.z - 2.));
                 // Capping height changes the slide endpoint. Re-sweep: a sloping bank
                 // can occupy the lowered endpoint even though the original slide was clear.
-                let hit = world.body_trace(self.feet, capped);
+                let hit = world.locomotion_body_trace(self.feet, capped);
                 // Preserve the uncapped slide when it climbed a walkable bank.
                 if hit.fraction >= 1. || hit.normal.z < GROUND_Z {
                     next = self.feet.lerp(capped, hit.fraction);
@@ -1248,7 +1248,7 @@ impl Player {
         let (mut next, mut next_velocity) = slide(world, start, velocity, FIXED_DT);
         let intended = velocity.truncate() * FIXED_DT;
         if was_ground && (next - start).truncate().distance_squared(intended) > 0.0001 {
-            let up = world.body_trace(start, start + Vec3::Z * STEP_HEIGHT);
+            let up = world.locomotion_body_trace(start, start + Vec3::Z * STEP_HEIGHT);
             if !up.start_solid && !up.all_solid && up.fraction > 0. {
                 let height = STEP_HEIGHT * up.fraction;
                 let raised = start + Vec3::Z * height;
@@ -1256,7 +1256,7 @@ impl Player {
                 // Include the normal footing probe below the retry. A tangent
                 // sweep can finish just outside the supporting plane's skin.
                 let descent = height + 2.;
-                let down = world.body_trace(step, step - Vec3::Z * descent);
+                let down = world.locomotion_body_trace(step, step - Vec3::Z * descent);
                 if !down.start_solid && down.fraction < 1. && down.normal.z >= GROUND_Z {
                     let step = step - Vec3::Z * descent * down.fraction;
                     if (step - start).truncate().length_squared()
@@ -1297,7 +1297,7 @@ impl Player {
         }
         let mut from = self.feet;
         let mut to = from - Vec3::Z * footing_depth;
-        let mut down = world.body_trace(from, to);
+        let mut down = world.locomotion_body_trace(from, to);
         let is_support = |from: Vec3, to: Vec3, hit: Trace| {
             let flags = if self.retail_motion {
                 world.landing_surface_flags(from, to, hit)
@@ -1324,7 +1324,7 @@ impl Player {
             if let Some(feet) = downhill_snap(world, from) {
                 from = feet;
                 to = from - Vec3::Z * footing_depth;
-                down = world.body_trace(from, to);
+                down = world.locomotion_body_trace(from, to);
             }
         }
         self.feet = from;
@@ -1418,7 +1418,7 @@ impl Player {
         // At a corner, movement slides along the blocking face. Check that same
         // direction for a reachable bank rather than insisting on the tall wall.
         if self.swimming && wish.length_squared() > 0.1 {
-            let hit = world.body_trace(self.feet, self.feet + wish.normalize().extend(0.) * 42.);
+            let hit = world.locomotion_body_trace(self.feet, self.feet + wish.normalize().extend(0.) * 42.);
             let along = wish - hit.normal.truncate() * wish.dot(hit.normal.truncate());
             if hit.fraction < 1.
                 && along.length_squared() > 0.1
@@ -1435,7 +1435,7 @@ impl Player {
         }
         let forward = wish.normalize().extend(0.) * 42.;
         // There must be an actual low obstacle in front, not open water or a distant wall.
-        let wall = world.body_trace(self.feet, self.feet + forward);
+        let wall = world.locomotion_body_trace(self.feet, self.feet + forward);
         if wall.start_solid || wall.fraction >= 1. || wall.normal.z > GROUND_Z {
             return false;
         }
@@ -1443,15 +1443,15 @@ impl Player {
         // Preserve the same reach above the surface, with the same clearance tests.
         let reach = if self.swimming { 84. } else if self.retail_motion { 68. } else { 64. };
         let raised = self.feet + Vec3::Z * (reach + 2.);
-        let up = world.body_trace(self.feet, raised);
+        let up = world.locomotion_body_trace(self.feet, raised);
         if up.start_solid || up.fraction < 1. {
             return false;
         }
-        let over = world.body_trace(raised, raised + forward);
+        let over = world.locomotion_body_trace(raised, raised + forward);
         if over.start_solid || over.fraction < 1. {
             return false;
         }
-        let down = world.body_trace(raised + forward, self.feet + forward);
+        let down = world.locomotion_body_trace(raised + forward, self.feet + forward);
         if down.start_solid || down.fraction >= 1. || down.normal.z < GROUND_Z {
             return false;
         }
@@ -1496,7 +1496,7 @@ impl Player {
         } else {
             corner.lerp(climb.end, (t - 0.8) / 0.2)
         };
-        let hit = world.body_trace(self.feet, next);
+        let hit = world.locomotion_body_trace(self.feet, next);
         // Recheck every tick so a moving door cannot trap Alice mid-climb.
         if hit.start_solid || hit.fraction < 1. {
             self.climb = None;
@@ -1545,7 +1545,7 @@ fn walkable(trace: Trace, flags: i32) -> bool {
 
 fn downhill_snap(world: &World, feet: Vec3) -> Option<Vec3> {
     let end = feet - Vec3::Z * DOWNHILL_SNAP;
-    let trace = world.body_trace(feet, end);
+    let trace = world.locomotion_body_trace(feet, end);
     if trace.start_solid || trace.all_solid || trace.fraction >= 1. {
         return None;
     }
@@ -1603,7 +1603,7 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec
             break;
         }
         let end = position + velocity * remaining;
-        let hit = world.body_trace(position, end);
+        let hit = world.locomotion_body_trace(position, end);
         if hit.all_solid {
             return (position, Vec3::ZERO);
         }
@@ -1626,7 +1626,7 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec
         // when the entire tiny move and its endpoint are unobstructed.
         if tangent_stall && velocity.length_squared() > 0.0001 {
             let separated = position + hit.normal * crate::collision::SKIN;
-            let escape = world.body_trace(position, separated);
+            let escape = world.locomotion_body_trace(position, separated);
             if !escape.all_solid && escape.fraction >= 1. && world.body_clear(separated) {
                 position = separated;
             }
@@ -1841,6 +1841,58 @@ mod tests {
             } else {
                 assert!(p.feet.z <= feet.z);
             }
+        }
+    }
+
+    #[test]
+    fn s8_fix_head_seam_restore_jump_and_killed_support() {
+        use crate::collision::{BodyObstacle, BodyRule, SupportKey};
+        use crate::combat::{DamageKind, Guard, Hit};
+        for approach in [-1., 1.] {
+            let mut guards = [Guard::new(-Vec3::X * 32., 0., 1.), Guard::new(Vec3::X * 32., 0., 1.)];
+            // Store a standing player and the two living owner records, not the derived body list.
+            let mut world = World::fixture(&[]);
+            let rule = BodyRule { solid: true, tops: true };
+            world.set_body_rule(rule);
+            let targets = |guards: &[Guard; 2]| guards.iter().enumerate().map(|(i, g)| {
+                // Raw hulls are published for this test independent of the host environment.
+                let mut t = g.target(i + 10);
+                t.half = vec3(32., 32., 40.);
+                t.center = g.feet + Vec3::Z * t.half.z;
+                BodyObstacle::from_target(t)
+            }).collect::<Vec<_>>();
+            world.set_actor_bodies(targets(&guards));
+            let mut p = Player::new(vec3(-approach * 2., 0., 81.));
+            p.retail_motion = true;
+            p.velocity = vec3(approach * 60., 0., -160.);
+            let mut clock = FixedClock::default();
+            clock.advance(FIXED_DT, &world, &mut p, Controls::default());
+            assert!(p.grounded);
+            assert!(p.feet.x.abs() < 15.);
+            let bytes = serde_json::to_vec(&(p, guards)).unwrap();
+            let (mut p, restored): (Player, [Guard; 2]) = serde_json::from_slice(&bytes).unwrap();
+            guards = restored;
+            let mut fresh_world = World::fixture(&[]);
+            fresh_world.set_body_rule(rule);
+            fresh_world.set_actor_bodies(targets(&guards));
+            let end = p.feet - Vec3::Z * 0.25;
+            {
+                let _scope = fresh_world.player_body_scope();
+                assert_eq!(fresh_world.body_support(p.feet, end, fresh_world.body_trace(p.feet, end)), Some(SupportKey::Body(10)));
+            }
+            clock.advance(FIXED_DT, &fresh_world, &mut p, Controls { jump: true, ..Default::default() });
+            let mut jumper = p.clone();
+            for _ in 0..15 { clock.advance(FIXED_DT, &fresh_world, &mut jumper, Controls::default()); }
+            assert!(jumper.feet.z > p.feet.z && !jumper.grounded);
+            // Dispatch lethal actor hits, then publish the same-frame roster removals.
+            for (i, g) in guards.iter_mut().enumerate() {
+                g.hit(Hit { id: i + 10, damage: 200., kind: DamageKind::Other, knockback: Vec3::ZERO });
+                assert_eq!(g.health, 0.);
+                fresh_world.sync_target_body(i + 10, || (g.health > 0.).then(|| g.target(i + 10)));
+            }
+            let z = p.feet.z;
+            for _ in 0..15 { clock.advance(FIXED_DT, &fresh_world, &mut p, Controls::default()); }
+            assert!(p.feet.z < z && !p.grounded && p.jump_request.is_none());
         }
     }
 
