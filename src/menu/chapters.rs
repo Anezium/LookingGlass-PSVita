@@ -20,6 +20,7 @@ impl Menu {
         difficulty: &mut Difficulty,
         prefs: &Preferences,
         audio: &mut audio::Audio,
+        assets: &mut Assets,
         input: &mut crate::input::Input,
     ) -> ChapterChoice {
         let mut choices = campaign::level_choices(maps);
@@ -32,7 +33,7 @@ impl Menu {
         loop {
             let focused = crate::look::window_focused();
             input.update(prefs, focused);
-            update_menu_audio(audio, get_frame_time(), Vec3::ZERO, 0., !self.frontend && !self.post_game, focused);
+            update_menu_audio(audio, assets, get_frame_time(), Vec3::ZERO, 0., !self.frontend && !self.post_game, focused);
             let hit = chapters.update(input, choices.len(), difficulty);
             let result = if is_quit_requested() {
                 Some(ChapterChoice::Quit)

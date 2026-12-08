@@ -49,7 +49,7 @@ async fn choose_inner(
     loop {
         let probe = crate::transition_memory::host_start_chapter();
         let action = if probe.is_some() { Action::Chapters } else {
-            menu.run(preferences, audio, store, deletion_allowed, Vec3::ZERO, 0., input).await
+            menu.run(preferences, audio, assets, store, deletion_allowed, Vec3::ZERO, 0., input).await
         };
         match action {
             Action::Chapters => {
@@ -66,6 +66,7 @@ async fn choose_inner(
                         &mut options.difficulty,
                         preferences,
                         audio,
+                        assets,
                         input,
                     )
                     .await };
