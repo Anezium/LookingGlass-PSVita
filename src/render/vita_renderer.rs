@@ -8328,6 +8328,11 @@ mod tests {
         let cap30 = parse(include_bytes!("../../configs/PL-v12-ship-cap30.json"));
         let mut expected = release.clone();
         expected["drug_fade"] = false.into();
+        if !cfg!(target_os = "vita") {
+            // Explicit ship-off differs from the host default but serializes
+            // to the same omitted value as the older presets on Vita.
+            expected["mirror_alice"] = false.into();
+        }
         assert!(release.get("extra_layer_shaders").is_none());
         expected["extra_layer_shaders"] = extra["extra_layer_shaders"].clone();
         for key in ["play_log_buffer", "voice_wav_cap_1_25", "wav_direct_decode", "mover_hull_cache",
@@ -8336,7 +8341,7 @@ mod tests {
                     "actor_fogfree_route", "actor_fogfree_gpu_gate", "camera_start_visible",
                     "extra_layer_lite", "extra_layer_lite_fogfree", "autosprite_live", "fortress1_sky_fade", "sky_room_sky",
                     "save_delete", "save_pages", "gamma_option", "hide_pc_video_options",
-                    "fx_water_drop_true_size", "blunderbuss_packed_stream"] {
+                    "fx_water_drop_true_size", "blunderbuss_packed_stream", "hit_blood_optimize"] {
             assert!(release.get(key).is_none_or(|v| v == false), "the fallback leaves {key} off");
             expected[key] = true.into();
         }
