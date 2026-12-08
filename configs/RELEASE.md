@@ -174,7 +174,11 @@ both profiles. `Config::validate` imposes no additional constraints for this key
 The historical v1.1 fallback `PL-release.json` leaves it off. Both variants
 also enable `fx_water_drop_true_size` for authored waterfall drop sizing and
 `blunderbuss_packed_stream` for one upload of the existing weapon particle
-draws. `blunderbuss_full_density` stays off.
+draws. `blunderbuss_full_density` stays off. All four v1.2 and v1.3 ship
+profiles enable `hit_blood_optimize` without changing the existing spray or
+world marks. `mirror_alice` stays explicitly off. If manually enabled, the
+reflection path skips Alice when neither her body nor her attachments can
+contribute. `actor_silhouette_shadows` stays off by default, keeping blobs.
 
 The 20 renderer keys added after the played RC3 input are explicit neutral
 values: `world_adjacent_batch`, `exact_blends`, `sky_cube_finish`, `fog_sky`,

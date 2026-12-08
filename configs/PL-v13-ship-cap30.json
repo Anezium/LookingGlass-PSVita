@@ -201,6 +201,8 @@
   "fx_attached_sphere": true,
   "fx_bubble_true_size": true,
   "fx_water_drop_true_size": true,
+  "mirror_alice": false,
+  "hit_blood_optimize": true,
   "blunderbuss_packed_stream": true,
   "mover_advance_reuse": true,
   "world_pass_clock": false,

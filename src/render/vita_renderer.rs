@@ -5409,10 +5409,16 @@ mod tests {
             assert_eq!(serde_json::from_value::<Config>(serde_json::to_value(explicit).unwrap()).unwrap().mirror_alice, value);
         }
         assert!(parse_runtime_config(br#"{"mirror_alice":1}"#).is_err());
+        assert!(!default.hit_blood_optimize);
+        assert!(parse_runtime_config(br#"{"hit_blood_optimize":1}"#).is_err());
         for bytes in [include_bytes!("../../configs/PL-v12-ship.json").as_slice(),
-            include_bytes!("../../configs/PL-v12-ship-cap30.json"), RELEASE_RENDERER_PROFILE] {
+            include_bytes!("../../configs/PL-v12-ship-cap30.json"),
+            include_bytes!("../../configs/PL-v13-ship.json"),
+            include_bytes!("../../configs/PL-v13-ship-cap30.json")] {
             let ship = parse_runtime_config(bytes).unwrap().0;
-            assert_eq!(ship.mirror_alice, !cfg!(target_os = "vita"));
+            assert!(!ship.mirror_alice);
+            assert!(!ship.actor_silhouette_shadows);
+            assert!(ship.hit_blood_optimize);
         }
     }
 
