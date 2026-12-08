@@ -1063,3 +1063,7 @@ mod tests {
         assert_eq!(s.points[0], r.anchor);
     }
 }
+
+#[cfg(test)]
+#[path = "rope_garden1_tests.rs"]
+mod garden1_tests;
