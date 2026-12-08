@@ -614,12 +614,17 @@ mod tests {
 
     #[test]
     fn culled_or_rejected_base_packets_do_not_replace_a_blob() {
-        use super::super::retained::shadow_stream;
-        // Group 0 was culled. Group 1's base upload was rejected but its
-        // second pass succeeded. Group 2 has a usable base stream at slot 0.
-        let ranges = [0..0, 0..1, 1..2];
-        let packets = [(1, 1, 7, (), false), (2, 0, 0, (), false)];
+        use super::super::retained::{BufferRange, shadow_stream};
+        // Group 0 was culled. Group 1 lost its base upload, group 2 has a
+        // dedicated base stream at slot 0, and group 3 has an effect offset.
+        let ranges = [0..0, 0..1, 1..2, 2..3];
+        let packets = [
+            (1, 1, BufferRange { slot: 7, first: 0 }, (), false),
+            (2, 0, BufferRange { slot: 0, first: 0 }, (), false),
+            (3, 0, BufferRange { slot: 7, first: 9 }, (), false),
+        ];
         let streams = |id| shadow_stream(&ranges, &packets, id).is_some();
+        assert!(!streams(3), "an offset stream must not read indices from zero");
         let npc = Owner::Npc(Default::default());
         let mut draws = vec![(Owner::Alice, draw_for(0)), (npc, draw_for(1)), (npc, draw_for(2))];
         let missing = admit(&mut draws, streams);

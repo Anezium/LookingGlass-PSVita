@@ -582,7 +582,7 @@ fn program_choice(c: &crate::render::vita_renderer::Config) -> (Option<Specializ
      c.ant_corpse_opaque_shader || c.actor_opaque_shader || c.actor_discard_free_shader || c.actor_cutout_discard_free)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct BufferRange { slot: usize, first: i32 }
+pub(super) struct BufferRange { pub(super) slot: usize, pub(super) first: i32 }
 
 /// One VBO/IBO pair per view for selected particles, after joint sorting
 /// and material merging. Rebasing indices changes only addressing: no packet
@@ -1847,9 +1847,11 @@ fn funnel_before_bank(groups: &[super::Group], puffs: &[world_puffs::Puff]) {
 /// draw, so a world submitter can plan runs of list entries; `Draw` is one world draw and says
 /// whether no actor or puff sits between it and the previous world draw.
 pub(crate) enum WorldEvent<'a> { Plan(&'a [(f32, Source)]), Draw(usize, bool) }
-pub(super) fn shadow_stream<U>(ranges: &[std::ops::Range<usize>], packets: &[(usize, usize, usize, U, bool)], group: usize) -> Option<usize> {
-    let (owner, pass, slot, _, _) = packets.get(ranges.get(group)?.clone())?.first()?;
-    (*owner == group && *pass == 0).then_some(*slot)
+pub(super) fn shadow_stream<U>(ranges: &[std::ops::Range<usize>], packets: &[(usize, usize, BufferRange, U, bool)], group: usize) -> Option<usize> {
+    let (owner, pass, buffer, _, _) = packets.get(ranges.get(group)?.clone())?.first()?;
+    // Silhouettes redraw the actor's base indices from zero. Packed effect
+    // ranges aren't casters, and a nonzero offset is not a usable base stream.
+    (*owner == group && *pass == 0 && buffer.first == 0).then_some(buffer.slot)
 }
 
 pub(crate) fn finish_world(
@@ -2140,10 +2142,10 @@ pub(crate) fn finish_world(
         for (id, group) in groups.iter().enumerate().skip(original_groups) {
             let start = packets.len();
             if let Some(p) = group.passes.first().filter(|p| !p.geometry().indices.is_empty()) {
-                match gpu.upload(start, p, &mut leaves) {
+                match gpu.upload(start, p, None, &mut leaves) {
                     Ok(buffer) => {
                         let data = FRAME.with_borrow(|f| uniforms(p, f));
-                        packets.push((id, 0, buffer, data, false));
+                        packets.push((id, 0, BufferRange { slot: buffer, first: 0 }, data, false));
                         let depth = (center(p.geometry()) - camera).dot(direction);
                         let at = if c.sort_alpha {
                             list.partition_point(|(other, _)| other.total_cmp(&depth).is_ge())
