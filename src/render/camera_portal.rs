@@ -893,7 +893,95 @@ pub(crate) async fn check_mirror_alice(assets: &mut Assets, out: &std::path::Pat
             println!("PASS mirror Alice map={name} case={case} enabled={enabled} surface={surface} eye={:?} target={:?} feet={feet:?}",
                 camera.position, camera.target);
         }
+        if name == "hatter1" && std::env::var_os("LOOKING_GLASS_CHECK_MIRROR_INTEGRATION").is_some() {
+            let mut player = crate::movement::Player::new(feet);
+            player.grounded = true;
+            alice.reset(&player, aim.y.atan2(aim.x));
+            // Reuse the same world pose for both main-view admissions. The
+            // tight-camera case deliberately omits the body, as the viewer does.
+            let context = crate::combat::Context { world: &world, targets: &[] };
+            for _ in 0..96 {
+                alice.update(1. / 120., &player, false,
+                    crate::weapons::WeaponInput { selected: 1, aim, ..Default::default() }, &context);
+            }
+            let mut reference = None;
+            for draw_main in [false, true] {
+                clear_background(BLACK);
+                #[cfg(feature = "vita_renderer")]
+                vita_renderer::prepare_3d(BLACK);
+                let mut frame = None;
+                scene.prepare_camera_portals_with_alice(&world, &camera, 0., false, &transforms,
+                    Some(10 + u64::from(draw_main)),
+                    Some(MirrorAlice { actor: &mut alice, frame: &mut frame, feet, ghost: false }));
+                ensure!(frame.as_ref().is_some_and(|f| f.reflected_body_skinned()) == enabled,
+                    "main-view admission controlled the reflected body skin");
+                let mirror = scene.camera_portals.iter().find(|p| p.surface == surface && p.ready)
+                    .and_then(|p| p.target.as_ref()).context("integration mirror not ready")?;
+                let pixels = mirror.texture.get_texture_data().bytes;
+                if let Some(previous) = &reference {
+                    ensure!(previous == &pixels, "mirror pixels depended on main-view body admission");
+                } else {
+                    reference = Some(pixels);
+                }
+                crate::lighting::select(Vec::new(), camera.position, &world);
+                scene.begin_fx_view(&camera, 0., false, true);
+                #[cfg(feature = "vita_renderer")]
+                let silhouette = crate::render_fx::silhouette::arm(draw_main.then_some(feet));
+                scene.draw(camera.position, 0., false, false, &transforms);
+                if draw_main {
+                    alice.atmosphere(&scene.atmosphere, camera.position);
+                    alice.draw_ghost_in_frame(feet, false, false, frame.as_mut());
+                }
+                super::depth_read_only(|| scene.draw(camera.position, 0., false, true, &transforms));
+                #[cfg(feature = "vita_renderer")]
+                if silhouette {
+                    use crate::render_fx::silhouette::{Admitted, Owner};
+                    crate::render_fx::silhouette::prepare(&world, &[]);
+                    scene.finish_retained_fx(true, Some(&mut |admitted: &Admitted| {
+                        if !draw_main { assert!(!admitted.replaces(Owner::Alice)); }
+                    }));
+                } else {
+                    scene.finish_fx(true);
+                }
+                #[cfg(not(feature = "vita_renderer"))]
+                scene.finish_fx(true);
+                set_default_camera();
+                #[cfg(feature = "vita_renderer")]
+                vita_renderer::present_3d();
+                crate::viewer::save_capture(&out.join(format!("hatter1-main-{draw_main}.png")))?;
+                next_frame().await;
+            }
+            println!("PASS reflected body independent of main-camera admission (enabled={enabled})");
+            check_mirror_prop_edge(assets)?;
+        }
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "vita"))]
+fn check_mirror_prop_edge(assets: &mut Assets) -> Result<()> {
+    // The triangular test glass distinguishes its sloping edge from the
+    // broad rectangular scissor. Use actual held TAN bounds, not a point.
+    let glass = [vec3(-0.9, -0.9, 0.), vec3(0.9, -0.9, 0.), vec3(-0.9, 0.9, 0.)];
+    let guard = Vec2::splat(0.002);
+    let make = |indices: &[u16]| mirror_cull(Mat4::IDENTITY, Vec4::W, &glass, indices,
+        Vec3::ZERO, Quat::IDENTITY, guard);
+    let aperture = make(&[0, 1, 2]);
+    let rectangular = make(&[]);
+    let specs = texture::read_materials(assets)?;
+    let prop = Prop::load(assets, &format!("w_{}", crate::inventory::WEAPONS[0].0), &specs)?;
+    let pose = |x| Transform { translation: vec3(x, x, 0.), rotation: Quat::IDENTITY };
+    let scale = 0.004;
+    let admitted = |x| prop.may_reflect(pose(x), scale, &aperture);
+    ensure!(admitted(-0.2) && !admitted(0.2) && prop.may_reflect(pose(0.2), scale, &rectangular),
+        "sloping glass edge did not independently reject the held prop");
+    let (mut inside, mut outside) = (-0.2, 0.2);
+    for _ in 0..14 {
+        let x = (inside + outside) * 0.5;
+        if admitted(x) { inside = x; } else { outside = x; }
+    }
+    ensure!(admitted(inside) && !admitted(outside), "edge-straddling held prop was lost");
+    println!("PASS held prop straddles the aperture edge (inside={inside:.5}, outside={outside:.5})");
     Ok(())
 }
 

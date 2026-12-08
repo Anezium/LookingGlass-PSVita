@@ -667,6 +667,9 @@ struct MirrorVisibility {
 }
 
 impl MirrorAliceFrame {
+    #[cfg(not(target_os = "vita"))]
+    pub(crate) fn reflected_body_skinned(&self) -> bool { self.skinned }
+
     pub(crate) fn new() -> Self {
         thread_local! { static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
         let prop_frame = NEXT.with(|next| {
