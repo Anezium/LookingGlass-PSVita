@@ -36,7 +36,9 @@ impl Directory {
         let at = tail[..tail.len() - 18].windows(4).rposition(|b| b == EOCD)
             .context("missing ZIP footer")?;
         let footer = &tail[at..];
-        ensure!(footer.len() == 22 + u16_at(footer, 20) as usize, "invalid ZIP comment length");
+        // zip accepts bytes after the declared comment. Keep the same footer
+        // choice so harmless trailing data does not change legacy save IDs.
+        ensure!(footer.len() >= 22 + u16_at(footer, 20) as usize, "truncated ZIP comment");
         let end = reader.tail_start + at as u64;
         if let Some(locator_at) = end.checked_sub(20) {
             let mut locator = [0; 20];
@@ -207,6 +209,7 @@ mod tests {
         let prefix = vec![b'P'; 4097];
         let temp = crate::config_input::TestDir::new("optional-zip64");
         let path = temp.0.join("optional.pk3");
+        bytes.extend(b"trailing data");
         fs::write(&path, [prefix, bytes].concat())?;
         let file = std::fs::File::open(&path)?;
         let mut legacy = super::super::open(file)?;

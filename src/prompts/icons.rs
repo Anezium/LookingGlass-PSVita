@@ -506,6 +506,12 @@ mod tests {
                 bad[at] = mask;
                 assert_fallback(&bad)?;
             }
+            // Bounds are checked independently of flags and methods.
+            for at in [central + 20, central + 42, footer + 12, footer + 16] {
+                let mut bad = sample.clone();
+                bad[at..at + 4].copy_from_slice(&0xffff_fffe_u32.to_le_bytes());
+                assert_fallback(&bad)?;
+            }
             // The tag alone is rejected even when the flag and method claim
             // the member is plaintext. Exercise both central and local TLVs.
             let field = [0x01, 0x99, 7, 0, 2, 0, b'A', b'E', 3, 8, 0];
