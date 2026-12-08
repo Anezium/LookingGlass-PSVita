@@ -953,12 +953,14 @@ mod tests {
             wish: if s.rate.x < 0. { -Vec2::X } else { Vec2::X },
             ..Default::default()
         };
-        let (_, angles) = long_rope(pump, Vec3::ZERO, 12.);
+        // The live command integrates across each think. Reversing early in
+        // that window spends part of it braking the old input before pumping.
+        let (_, angles) = long_rope(pump, Vec3::ZERO, 18.);
         let half = angles.iter().position(|a| a.abs() >= 0.5).map(|i| i as f32 / 120.);
         let top = peak(&angles);
         println!("span 500 pumped: 0.5 rad after {half:?} s, peak {top}");
-        assert!(half.is_some_and(|t| (7. ..10.).contains(&t)), "{half:?}");
-        assert!((0.50..0.65).contains(&top), "pump peak {top}");
+        assert!(half.is_some_and(|t| (11.5..13.5).contains(&t)), "{half:?}");
+        assert!((0.55..0.70).contains(&top), "pump peak {top}");
     }
 
     #[test]
