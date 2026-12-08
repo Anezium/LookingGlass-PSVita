@@ -286,11 +286,15 @@ fn make_surface(w: u32, h: u32, direct: bool, want_stencil: bool, probe: impl Fn
         // Camera's public wrapper has no raw constructor. Keep the separately
         // owned Depth32 image attached and visible to Macroquad's camera.
         ctx.begin_pass(Some(surface.rt.render_pass.raw_miniquad_id()), PassAction::Nothing);
-        let RawId::OpenGl(id) = (unsafe { ctx.texture_raw_id(depth) }) else { panic!("scaled renderer requires OpenGL"); };
-        unsafe {
-            use macroquad::miniquad::gl::*;
-            glFramebufferTexture2D(0x8D40, 0x8D00, 0x0DE1, id, 0);
-            assert_eq!(glCheckFramebufferStatus(0x8D40), 0x8CD5, "incomplete scaled depth target");
+        let raw = unsafe { ctx.texture_raw_id(depth) };
+        if let RawId::OpenGl(id) = raw {
+            unsafe {
+                use macroquad::miniquad::gl::*;
+                glFramebufferTexture2D(0x8D40, 0x8D00, 0x0DE1, id, 0);
+                assert_eq!(glCheckFramebufferStatus(0x8D40), 0x8CD5, "incomplete scaled depth target");
+            }
+        } else {
+            panic!("scaled renderer requires OpenGL");
         }
         ctx.end_render_pass();
         surface.rt.render_pass.depth_texture = Some(Texture2D::from_miniquad_texture(depth));
