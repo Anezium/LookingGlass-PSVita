@@ -2862,7 +2862,7 @@ impl World {
         }
         if !self.body_rule.solid {
             // Keep the shipped key-off placement rule.
-            return !(alice_eye - Vec3::Z * 20. - center).abs().cmplt(half + vec3(15., 15., 28.)).all();
+            return !(alice_eye - Vec3::Z * 20. - center).abs().cmplt(half + Vec3::new(15., 15., 28.)).all();
         }
 
         // Movement slabs allow initial overlap. Placement needs a strict
@@ -3946,7 +3946,7 @@ mod tests {
                 let mut world = World::fixture(&[]);
                 world.set_body_rule(BodyRule { solid: true, tops: true });
                 let mut deck = World::box_hulls(&[(
-                    vec3(-100., -100., -32.),
+                    vec3(-100., -100., if sloped { -32. } else { -8. }),
                     vec3(100., 100., if sloped { 12. } else { 0. }),
                 )]).pop().unwrap();
                 if sloped {
