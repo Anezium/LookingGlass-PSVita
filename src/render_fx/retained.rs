@@ -455,8 +455,8 @@ fn fog_free_route(route: Route, programs: [bool; 2], certified: impl Fn() -> boo
 }
 /// `fx_add_lean` / `fx_add_fog_free`: the additive program for one effect packet, when its
 /// key is on, its program compiled and the packet admitted. `fog_free` runs only when asked.
-fn add_route(p: &Pass, programs: [bool; 2], fog_free: impl FnOnce() -> bool) -> Option<Route> {
-    if !programs[0] || !add_program::lean_pass(p) { return None; }
+fn add_route(p: &Pass, c: &crate::render::vita_renderer::Config, programs: [bool; 2], fog_free: impl FnOnce() -> bool) -> Option<Route> {
+    if !programs[0] || !add_program::lean_pass(p, c) { return None; }
     Some(if programs[1] && fog_free() { Route::AddFogFree } else { Route::AddLean })
 }
 /// `specialized` is the compiled lean program, if any. `FX_LITE_FRAGMENT` has no `Lit` term and
@@ -954,7 +954,7 @@ impl Gpu {
         }
 
         let full_blunderbuss = p.blunderbuss && c.blunderbuss_full_density;
-        let program = add_route(p, [self.fx_add[0].is_some() && (full_blunderbuss || c.fx_add_lean),
+        let program = add_route(p, c, [self.fx_add[0].is_some() && (full_blunderbuss || c.fx_add_lean),
             self.fx_add[1].is_some() && (full_blunderbuss || c.fx_add_fog_free)], || add_program::fog_free(p, u))
             .unwrap_or_else(|| route(p, opaque, self.lite.is_some()
                 .then(|| specialized_program(c.fx_lite, c.fx_unlit_exact)).flatten()));

@@ -82,8 +82,8 @@ pub(super) fn additive(blend_index: usize) -> bool { blend_index == 2 || blend_i
 pub(super) fn alpha(blend_index: usize) -> bool { blend_index == 1 }
 
 /// A packet for which every line `LEAN` leaves out of `render::FRAGMENT` is a no-op.
-pub(super) fn lean_pass(p: &Pass) -> bool {
-    lean_pass_with(p, p.blunderbuss || crate::render::vita_renderer::config().fx_alpha_lean)
+pub(super) fn lean_pass(p: &Pass, c: &crate::render::vita_renderer::Config) -> bool {
+    lean_pass_with(p, c.fx_alpha_lean || p.blunderbuss && c.blunderbuss_full_density)
 }
 /// `fx_alpha_lean` admits the plain alpha blend too. `FogMode` is 0 there, and both programs
 /// pass it to the unchanged `fogged` call as the full program does below 3.5.
@@ -180,7 +180,7 @@ mod tests {
     }
     #[test]
     fn only_plain_additive_effect_packets_are_admitted() {
-        assert!(lean_pass(&pass()));
+        assert!(lean_pass(&pass(), &Default::default()));
         for (name, adjust) in [
             ("alpha blend", (|p: &mut Pass| p.blend_index = 1) as fn(&mut Pass)),
             ("colour add", |p: &mut Pass| p.blend_index = 6),
@@ -200,11 +200,11 @@ mod tests {
         ] {
             let mut p = pass();
             adjust(&mut p);
-            assert!(!lean_pass(&p), "{name} was admitted");
+            assert!(!lean_pass(&p, &Default::default()), "{name} was admitted");
         }
         let mut add = pass();
         add.blend_index = 2;
-        assert!(lean_pass(&add), "Blend::Add is the other fx_add index");
+        assert!(lean_pass(&add, &Default::default()), "Blend::Add is the other fx_add index");
         // `fx_alpha_lean` adds the plain alpha blend with its own fog mode, and nothing else.
         let mut blended = pass();
         blended.blend_index = 1;
@@ -214,6 +214,24 @@ mod tests {
         blended.blend_index = 3;
         assert!(!lean_pass_with(&blended, true));
         assert!(lean_pass_with(&add, true));
+    }
+    #[test]
+    fn packing_budget_blunderbuss_does_not_admit_alpha_to_an_unbuilt_pipeline() {
+        let mut p = pass();
+        p.blend_index = 1;
+        p.fog = 0.;
+        p.blunderbuss = true;
+        let mut c = crate::render::vita_renderer::Config {
+            blunderbuss_packed_stream: true, fx_add_lean: true, fx_add_fog_free: true,
+            ..Default::default()
+        };
+        assert!(!lean_pass(&p, &c));
+        c.blunderbuss_full_density = true;
+        assert!(lean_pass(&p, &c));
+        p.blunderbuss = false;
+        assert!(!lean_pass(&p, &c));
+        c.fx_alpha_lean = true;
+        assert!(lean_pass(&p, &c));
     }
     #[test]
     fn the_lean_sources_keep_the_full_program_arithmetic_and_nothing_else() {
@@ -238,7 +256,7 @@ mod tests {
         }
         let mut cut = pass();
         cut.cutout = 0.5;
-        assert!(!lean_pass(&cut), "a packet that could reach the kept test is not admitted");
+        assert!(!lean_pass(&cut, &Default::default()), "a packet that could reach the kept test is not admitted");
         assert!(full.contains("rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;"));
         assert!(full.contains("if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;"));
         for source in [LEAN, FOG_FREE] {
