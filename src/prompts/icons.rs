@@ -103,9 +103,9 @@ fn load_local_icons(base: &Path) -> [Option<RgbaImage>; ICON_FILES.len()] {
     let mut icons = std::array::from_fn(|_| None);
     for filename in ICON_PACKS {
         let pack = match File::open(base.join(filename)) {
-            Ok(file) => zip::ZipArchive::new(file).map_err(std::io::Error::other),
+            Ok(file) => crate::assets::open_prompt_pk3(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         };
         let mut pack = match pack {
             Ok(pack) => pack,
@@ -448,6 +448,87 @@ mod tests {
         let mut local = load_local_icons(&base.0);
         let (_, supplied) = pixels(|button| local[button as usize].take());
         assert_eq!(supplied, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn s7_pk3_fuzz_skips_bad_optional_metadata_and_draws_fallback() -> anyhow::Result<()> {
+        use std::{fs, io::{Cursor, Write}};
+        let base = crate::config_input::TestDir::new("malformed-optional-pk3s");
+        let archive = |name: &str, data: &[u8]| -> anyhow::Result<Vec<u8>> {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            writer.start_file(name, zip::write::FileOptions::default())?;
+            writer.write_all(data)?;
+            Ok(writer.finish()?.into_inner())
+        };
+        fs::write(base.0.join("pak0.pk3"), archive("retail", b"retail data")?)?;
+        let stock_identity = crate::assets::Assets::open(&base.0)?.fingerprint()?;
+        let fallback = pixels(|_| None).0;
+        let first = base.0.join(ICON_PACKS[0]);
+        let second = base.0.join(ICON_PACKS[1]);
+        let icon = archive(ICON_FILES[0], &raw_tga([0, 0, 255]))?;
+        let assert_fallback = |bytes: &[u8]| -> anyhow::Result<()> {
+            fs::write(&first, bytes)?;
+            let mut assets = crate::assets::Assets::open(&base.0)?;
+            assert_eq!(assets.pack_count(), 1);
+            assert_eq!(assets.fingerprint()?, stock_identity);
+            assert_eq!(assets.read("retail")?, b"retail data");
+            let mut local = load_local_icons(&base.0);
+            let (atlas, supplied) = pixels(|button| local[button as usize].take());
+            assert_eq!(supplied, 0);
+            assert_eq!(atlas, fallback);
+            Ok(())
+        };
+
+        // Truncate at every byte, including local header, payload and directory.
+        for end in 0..icon.len() {
+            assert_fallback(&icon[..end])?;
+        }
+        let mut state = 0x1767_b5d3_u32;
+        let mut byte = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        for _ in 0..256 {
+            let noise = (0..byte()).map(|_| byte()).collect::<Vec<_>>();
+            assert_fallback(&noise)?;
+        }
+
+        // Exercise both the six-name icon query and non-icon save metadata.
+        for name in [ICON_FILES[0], "optional/metadata.bin"] {
+            let sample = archive(name, &raw_tga([0, 0, 255]))?;
+            let central = sample.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            let footer = sample.len() - 22;
+            for (at, mask) in [(6, 1), (central + 8, 1), (8, 99), (central + 10, 99)] {
+                let mut bad = sample.clone();
+                bad[at] = mask;
+                assert_fallback(&bad)?;
+            }
+            // The tag alone is rejected even when the flag and method claim
+            // the member is plaintext. Exercise both central and local TLVs.
+            let field = [0x01, 0x99, 7, 0, 2, 0, b'A', b'E', 3, 8, 0];
+            let mut bad = sample.clone();
+            bad[central + 30..central + 32].copy_from_slice(&11_u16.to_le_bytes());
+            bad[footer + 12..footer + 16]
+                .copy_from_slice(&((footer - central + field.len()) as u32).to_le_bytes());
+            bad.splice(footer..footer, field);
+            assert_fallback(&bad)?;
+
+            let mut local = sample;
+            local[28..30].copy_from_slice(&11_u16.to_le_bytes());
+            local[footer + 16..footer + 20]
+                .copy_from_slice(&((central + field.len()) as u32).to_le_bytes());
+            let name_end = 30 + name.len();
+            local.splice(name_end..name_end, field);
+            assert_fallback(&local)?;
+        }
+        // A bad primary archive must not hide a valid icon in the other pack.
+        fs::write(second, icon)?;
+        let mut local = load_local_icons(&base.0);
+        let (_, supplied) = pixels(|button| local[button as usize].take());
+        assert_eq!(supplied, 1);
         Ok(())
     }
 

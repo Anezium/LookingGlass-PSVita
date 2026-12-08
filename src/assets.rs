@@ -264,6 +264,11 @@ fn corpus_fingerprint(entries: &PackIndex) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Reuse the optional-pack validation for the exact-name prompt icon loader.
+pub(crate) fn open_prompt_pk3(file: fs::File) -> Result<ZipArchive<impl Read + io::Seek>> {
+    pk3::open_optional(pk3::Handle::plain(file))
+}
+
 impl Assets {
     /// Pre-S7 save identity of all top-level PK3s, before any language overlay.
     pub fn fingerprint(&mut self) -> Result<String> {
@@ -354,8 +359,12 @@ impl Assets {
             let opened = (|| {
                 let file = pk3::Handle::open(&path)?;
                 eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
-                pk3::open_mounted_configured(file, &path, mount && reopen, mount && buffered)
-                    .with_context(|| format!("Invalid PK3: {}", path.display()))
+                if mount {
+                    pk3::open_mounted_configured(file, &path, reopen, buffered)
+                        .map(|(pack, metadata)| (Some(pack), metadata))
+                } else {
+                    pk3::optional_metadata(file).map(|metadata| (None, metadata))
+                }.with_context(|| format!("Invalid PK3: {}", path.display()))
             })();
             let (pack, metadata) = match opened {
                 Ok(archive) => archive,
@@ -368,7 +377,7 @@ impl Assets {
                 Err(error) => return Err(error),
             };
             let p = packs.len();
-            let total = pack.len();
+            let total = metadata.len();
             eprintln!("[lg/startup] pk3_central_directory done entries={total} elapsed_ms={:.3}; index begin",start.elapsed().as_secs_f64()*1000.);
             let index_start = std::time::Instant::now();
             for (i, entry) in metadata.into_iter().enumerate() {
@@ -386,7 +395,7 @@ impl Assets {
                 }
             }
             eprintln!("[lg/startup] pk3_index done entries={total} elapsed_ms={:.3}", index_start.elapsed().as_secs_f64()*1000.);
-            if mount {
+            if let Some(pack) = pack {
                 packs.push(pack);
                 mounted_paths.push(path);
             } else {
