@@ -563,7 +563,7 @@ fn settings_saved(startup_language: &LanguageChoice, saved: &LanguageChoice, fra
 }
 
 fn slider_bar(inline: bool, row: Rect) -> Rect {
-    if inline { Rect::new(207., row.y + 9., 67., 8.) }
+    if inline { Rect::new(207., row.y + 7., 67., 8.) }
     else { Rect::new(88., row.y + 30., 200., 8.) }
 }
 
