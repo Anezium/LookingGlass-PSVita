@@ -287,6 +287,20 @@ mod tests {
     }
 
     #[test]
+    fn blood_ownership_survives_merging_without_splitting_the_material() {
+        let _frame = frame();
+        let plain = puff(1, Blend::Alpha);
+        let blood = Puff { blood: true, ..puff(2, Blend::Alpha) };
+        assert!(puff_key(&plain) == puff_key(&blood));
+        let mut groups = Vec::new();
+        let mut order = vec![(3., Source::Puff(0)), (2., Source::Puff(1))];
+        Bank::default().build(&mut groups, &[plain, blood], &mut order, true);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].passes[0].blood);
+        assert_eq!(groups[0].passes[0].geometry().indices, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+    }
+
+    #[test]
     fn direct_batches_match_legacy_material_order_barriers_equal_layers_and_u16_boundary() {
         let _frame = frame();
         for material in [false,true] { for large in [false,true] {

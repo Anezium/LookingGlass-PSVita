@@ -235,6 +235,24 @@ mod tests {
         assert!(lean_pass(&p, &c));
     }
     #[test]
+    fn optimized_hit_blood_uses_only_the_plain_alpha_route() {
+        let mut p = pass();
+        p.blend_index = 1;
+        p.fog = 0.;
+        p.blood = true;
+        let mut c = crate::render::vita_renderer::Config::default();
+        assert!(!lean_pass(&p, &c));
+        assert!(serde_json::from_value::<crate::render::vita_renderer::Config>(
+            serde_json::json!({"hit_blood_optimize": "true"})).is_err());
+        c.hit_blood_optimize = true;
+        assert!(lean_pass(&p, &c));
+        p.cutout = 1.;
+        assert!(!lean_pass(&p, &c));
+        p.cutout = 0.;
+        p.blood = false;
+        assert!(!lean_pass(&p, &c));
+    }
+    #[test]
     fn the_lean_sources_keep_the_full_program_arithmetic_and_nothing_else() {
         let full = crate::render::FRAGMENT;
         for kept in ["float alpha=diffuse.a*Gain.a*color.a;", "rgb=fogged(rgb,FogMode);", "gl_FragColor=vec4(rgb,alpha);"] {
