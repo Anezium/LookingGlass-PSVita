@@ -500,6 +500,7 @@ fn s8_fix_red_bridge_fence_publishes_at_dest4_and_restores() -> Result<()> {
     let blocked = |w: &World| w.with_cast_queries(|| w.sweep(at, at, Vec3::ZERO).start_solid);
     owner.sync(&mut w);
     assert!(!blocked(&w), "bridge armed before dest4");
+    let before_dest4 = owner.snapshot();
     let mut p = Player::new(Vec3::ZERO);
     owner.advance_school(0.01, &map, &mut w, &mut p)?;
     assert!(!blocked(&w), "bridge armed before dest4");
@@ -515,5 +516,12 @@ fn s8_fix_red_bridge_fence_publishes_at_dest4_and_restores() -> Result<()> {
     fresh.set_actor_query_masks(true);
     restored.sync(&mut fresh);
     assert!(blocked(&fresh), "bridge fence missing after restore");
+
+    restored.restore(&before_dest4, &map)?;
+    restored.sync(&mut fresh);
+    assert!(!blocked(&fresh), "skip control must start before dest4");
+    let mut story = Story::load(&mut assets, "rchess1");
+    assert!(restored.skip_cinematic(&map, &mut fresh, &mut p, &mut story)?);
+    assert!(blocked(&fresh), "early death-scene skip published the old bridge fence list");
     Ok(())
 }

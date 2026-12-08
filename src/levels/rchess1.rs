@@ -483,7 +483,10 @@ impl LevelController for Encounter {
         match self.saved.phase {
             Phase::Beheading => self.finish_beheading(m, w, p)?,
             Phase::Intro => self.start_fight(m, w, p)?,
-            Phase::Killed => self.finish_exit(),
+            Phase::Killed => {
+                self.finish_exit();
+                self.rebuild(m)?;
+            }
             _ => return Ok(false),
         }
         Ok(true)

@@ -1,5 +1,5 @@
 //! Bounded card-guard encounters and swept weapon contacts; no original AI executes.
-use crate::collision::{NpcGround, World};
+use crate::collision::{NpcGround, WalkQueries, World};
 use macroquad::prelude::*;
 pub(crate) mod navigation;
 pub(crate) mod pain;
@@ -1099,25 +1099,65 @@ pub(crate) mod retail_walk {
 /// `allowed` holds the liquid bits the body is immune to (Magma passes lava).
 pub(crate) fn walk_body_result(
     world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
-    nav: Option<&mut crate::collision::NavSweepCache>, ground: NpcGround,
+    mut nav: Option<&mut crate::collision::NavSweepCache>, ground: NpcGround,
 ) -> Walk {
     let _npc_work = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
-    match ground {
-        NpcGround::Legacy => walk_legacy(world, feet, delta, half, allowed, nav),
-        NpcGround::Retail => walk_retail(world, feet, delta, half, allowed, nav),
+    let offset = Vec3::Z * (half.z + 0.1);
+    let center = feet + offset;
+    let walk = world.walking_queries(center, half);
+    let mut attempt = |delta| match ground {
+        NpcGround::Legacy => walk_legacy(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
+        NpcGround::Retail => walk_retail(world, &walk, feet, delta, half, allowed, nav.as_deref_mut()),
+    };
+    if !walk.has_overlap() {
+        return attempt(delta);
     }
+
+    let requested = delta.truncate();
+    let wanted = requested.normalize_or_zero();
+    if wanted != Vec2::ZERO {
+        let stride = requested.length();
+        let clear = |end: Walk, direction| {
+            end.moved() && walk.escape_distances(end.feet + offset, half, direction).0 == 0.
+        };
+        for (dir, distance) in walk.escape_candidates(center, half, wanted) {
+            // Prove the whole exit using this ground rule, not just the first inch
+            // toward a wall. None of the probes can skip solids outside the initial set.
+            let end = attempt((dir * distance).extend(0.));
+            if !clear(end, dir) { continue; }
+            if walk.single_overlap() && dir.dot(wanted) <= 0. {
+                // Preserve the refusal to walk deeper into an isolated hull when
+                // nothing obstructs the requested route. An obstructed request may
+                // detour, even in the opposite direction if that is the only exit.
+                let (last, _) = walk.escape_distances(center, half, wanted);
+                if last.is_finite()
+                    && clear(attempt((wanted * (last + crate::collision::SKIN)).extend(0.)), wanted)
+                {
+                    break;
+                }
+            }
+            if distance <= stride { return end; }
+            let next = attempt((dir * stride).extend(0.));
+            if next.moved()
+                && walk.escape_distances(next.feet + offset, half, dir).1
+                    < walk.escape_distances(center, half, dir).1
+            {
+                return next;
+            }
+        }
+    }
+    Walk::stay(feet, MoveOutcome::Stuck)
 }
 
 /// The rule before Wave 3: lift 16, all-or-nothing sweep, down 34 (18 below the start), floor
 /// normal 0.65, support within 16 under all four outer corners, no liquid outside `allowed`.
 /// Ramps steeper than 8 to 28 degrees (hull dependent) fail under it (AUDIT-02 NAV-01).
 fn walk_legacy(
-    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    world: &World, walk: &WalkQueries<'_>, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Walk {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
-    let walk = world.walking_queries(center, half, delta);
     let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
@@ -1163,13 +1203,12 @@ fn walk_legacy(
 /// change), a down sweep that lets the feet drop at most 31 below the start, a floor normal z
 /// strictly above 0.7, the liquid rule, then the bottom check.
 fn walk_retail(
-    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
+    world: &World, walk: &WalkQueries<'_>, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32,
     mut nav: Option<&mut crate::collision::NavSweepCache>,
 ) -> Walk {
     use retail_walk::*;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let lift = Vec3::Z * STEP;
-    let walk = world.walking_queries(center, half, delta);
     let mut up = walk.sweep(center, center + lift, half, nav.as_deref_mut());
     if up.start_solid {
         return Walk::stay(feet, MoveOutcome::Stuck);
@@ -1213,7 +1252,7 @@ fn walk_retail(
     {
         return Walk::stay(feet, MoveOutcome::Liquid);
     }
-    if !retail_bottom(&walk, next, half, nav) {
+    if !retail_bottom(walk, next, half, nav) {
         return Walk::stay(feet, MoveOutcome::BlockedFall);
     }
     Walk { feet: next, outcome: MoveOutcome::Moved }

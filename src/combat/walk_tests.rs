@@ -478,6 +478,63 @@ fn s8_fix_small_walker_escapes_ice_with_both_ground_rules() {
 }
 
 #[test]
+fn s8_fix_two_overlapping_ice_walls_allow_a_shared_side_exit() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::plane_fixture(Vec3::Z), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_weapon_obstacles([-30., 30.].into_iter().enumerate().map(|(i, x)| Target {
+            id: 800_000_000 + i, center: vec3(x, 0., 59.), half: vec3(24., 24., 59.),
+        }).collect());
+        let half = vec3(10., 10., 20.);
+        let mut feet = vec3(0., 0., 0.1);
+        let inside = |feet| world.sweep(feet + Vec3::Z * half.z, feet + Vec3::Z * half.z, half).start_solid;
+        assert!(inside(feet));
+        for _ in 0..36 {
+            let walk = step(&world, feet, Vec3::X, half, 0);
+            assert!(walk.moved(), "no shared side exit from {feet:?} under {ground:?}: {walk:?}");
+            assert!((walk.feet - feet).truncate().length() <= 1.001, "egress must not teleport");
+            feet = walk.feet;
+            if !inside(feet) { break; }
+        }
+        assert!(feet.y.abs() >= 34. && feet.x.abs() < 0.001 && !inside(feet));
+        assert!(!step(&world, feet, -Vec3::Y * feet.y.signum(), half, 0).moved(),
+            "cannot re-enter either wall ({ground:?})");
+    }
+}
+
+#[test]
+fn s8_fix_single_fence_uses_far_exit_when_nearest_side_faces_wall() {
+    for ground in [NpcGround::Legacy, NpcGround::Retail] {
+        let mut world = with(World::fixture(&[
+            (vec3(-300., -300., -32.), vec3(300., 300., 0.)),
+            (vec3(19., -150., 0.), vec3(24., 150., 128.)),
+        ]), ground);
+        world.set_body_rule(crate::collision::BodyRule { solid: true, tops: true });
+        world.set_actor_query_masks(true);
+        world.set_actor_fences(vec![crate::collision::Collider::box_bounds(
+            vec3(-8., -80., 0.), vec3(8., 80., 128.),
+        )]);
+        let half = vec3(10., 10., 20.);
+        let mut feet = vec3(6., 0., 0.1);
+        let inside = |feet| world.with_cast_queries(|| {
+            let center = feet + Vec3::Z * half.z;
+            world.sweep(center, center, half).start_solid
+        });
+        assert!(inside(feet));
+        for _ in 0..26 {
+            let walk = step(&world, feet, Vec3::X, half, 0);
+            assert!(walk.moved() && walk.feet.x < feet.x,
+                "near wall is not a way out from {feet:?} under {ground:?}: {walk:?}");
+            assert!((walk.feet - feet).truncate().length() <= 1.001, "egress must not teleport");
+            feet = walk.feet;
+            if !inside(feet) { break; }
+        }
+        assert!(feet.x <= -18. && !inside(feet));
+        assert!(!step(&world, feet, Vec3::X, half, 0).moved(), "cannot re-enter fence ({ground:?})");
+    }
+}
+
+#[test]
 fn s8_fix_recoil_stops_at_nearer_wall_or_body() {
     use crate::collision::{BodyObstacle, BodyRule, SKIN};
     for (body_x, end_x) in [(35., 25.), (80., 45.)] {

@@ -15,7 +15,7 @@ use crate::frame_profile::{add_counter, Counter};
 use anyhow::{ensure, Result};
 #[cfg(test)]
 use macroquad::prelude::vec3;
-use macroquad::prelude::{Quat, Vec3};
+use macroquad::prelude::{Quat, Vec2, Vec3};
 // Count logical navigation queries once, including a blocked query that falls
 // back to a full sweep. Nested geometry and collider tests are implementation details.
 #[cfg(test)]
@@ -182,6 +182,66 @@ pub(crate) struct WalkQueries<'a> {
     egress: Egress<'a>,
 }
 impl WalkQueries<'_> {
+    pub(crate) fn has_overlap(&self) -> bool { !self.egress.0.is_empty() }
+
+    pub(crate) fn single_overlap(&self) -> bool { self.egress.0.len() == 1 }
+
+    /// Distance to the last exit and the sum of exit distances along this ray.
+    /// Nearest-face depth alone can increase on a necessary detour, or stay
+    /// constant between two opposed walls even as both side exits get closer.
+    pub(crate) fn escape_distances(&self, center: Vec3, half: Vec3, direction: Vec2) -> (f32, f32) {
+        let mut last: f32 = 0.;
+        let mut total = 0.;
+        for hull in &self.egress.0 {
+            if !hull.overlaps_box(center, half) { continue; }
+            let first = hull.planes.iter().filter_map(|p| {
+                let speed = p.normal.truncate().dot(direction);
+                (speed > 1e-4).then(|| (p.distance + p.normal.abs().dot(half) - p.normal.dot(center)) / speed)
+            }).fold(f32::INFINITY, f32::min);
+            last = last.max(first);
+            total += first;
+        }
+        (last, total)
+    }
+
+    pub(crate) fn escape_candidates(&self, center: Vec3, half: Vec3, wanted: Vec2) -> Vec<(Vec2, f32)> {
+        // The nearest boundary of the union can be on a face or at the
+        // intersection of two faces. Also test bisectors when a non-overlapped
+        // solid blocks the direct approach to a face.
+        let mut planes = Vec::new();
+        for hull in &self.egress.0 {
+            for p in &hull.planes {
+                let side = p.normal.truncate();
+                let length = side.length();
+                if length <= 1e-4 { continue; }
+                let plane = (side / length, (p.distance + p.normal.abs().dot(half) - p.normal.dot(center)) / length);
+                if !planes.contains(&plane) { planes.push(plane); }
+            }
+        }
+        let mut directions = vec![wanted];
+        let mut add = |dir: Vec2| {
+            if dir != Vec2::ZERO && !directions.contains(&dir) { directions.push(dir); }
+        };
+        for &(normal, _) in &planes { add(normal); }
+        for (i, &(a, da)) in planes.iter().enumerate() {
+            for &(b, db) in &planes[..i] {
+                let det = a.perp_dot(b);
+                if det.abs() <= 1e-4 { continue; }
+                add((a + b).normalize_or_zero());
+                add(((da * b.perp() - db * a.perp()) / -det).normalize_or_zero());
+            }
+        }
+        let mut candidates: Vec<_> = directions.into_iter().filter_map(|dir| {
+            let (last, _) = self.escape_distances(center, half, dir);
+            last.is_finite().then_some((dir, last + SKIN))
+        }).collect();
+        // Stable sort preserves hull/face order for ties after input alignment.
+        candidates.sort_by(|(a, da), (b, db)| {
+            da.total_cmp(db).then_with(|| b.dot(wanted).total_cmp(&a.dot(wanted)))
+        });
+        candidates
+    }
+
     pub(crate) fn sweep(&self, start: Vec3, end: Vec3, half: Vec3, nav: Option<&mut NavSweepCache>) -> Trace {
         if self.egress.0.is_empty() {
             self.world.actor_sweep_with_navigation(start, end, half, nav)
@@ -201,31 +261,10 @@ impl WalkQueries<'_> {
 }
 impl Hull {
     /// Strict Minkowski overlap, using the same plane distances as `clip_hull`.
-    /// A ground stride must reduce penetration toward a nearest horizontal escape face.
-    /// Ignore floor/ceiling faces when picking a way out of a floor-standing hull.
-    fn overlap_egress(&self, start: Vec3, half: Vec3, stride: Option<Vec3>) -> bool {
-        if start.cmple(self.bounds.min - half).any() || start.cmpge(self.bounds.max + half).any() {
-            return false;
-        }
-        let mut closest = f32::INFINITY;
-        let mut outward = false;
-        for p in &self.planes {
-            let depth = (p.distance + p.normal.abs().dot(half)) - p.normal.dot(start);
-            if depth <= 0. { return false; }
-            if let Some(stride) = stride {
-                let side = p.normal.truncate().length();
-                if side <= 1e-4 { continue; }
-                let distance = depth / side;
-                let improves = p.normal.dot(stride) > 0.;
-                if distance < closest {
-                    closest = distance;
-                    outward = improves;
-                } else if distance == closest {
-                    outward |= improves;
-                }
-            }
-        }
-        stride.is_none() || outward
+    fn overlaps_box(&self, center: Vec3, half: Vec3) -> bool {
+        center.cmpgt(self.bounds.min - half).all()
+            && center.cmplt(self.bounds.max + half).all()
+            && self.planes.iter().all(|p| p.normal.dot(center) < p.distance + p.normal.abs().dot(half))
     }
 
     /// Exact convex-volume membership, the same test `World::liquid_at` applies to static liquids.
@@ -2925,24 +2964,24 @@ impl World {
         result
     }
 
-    fn locomotion_egress(&self, start: Vec3, half: Vec3, mask: QueryMask, stride: Option<Vec3>) -> Egress<'_> {
+    fn locomotion_egress(&self, start: Vec3, half: Vec3, include_fences: bool) -> Egress<'_> {
         let mut egress = Egress::default();
         if self.body_rule.solid && (!self.weapon_obstacles.is_empty()
-            || (mask == QueryMask::Actor && stride.is_some() && !self.actor_fences.is_empty()))
+            || (include_fences && !self.actor_fences.is_empty()))
         {
             let query = SweepBounds::new(start, start, half);
-            let fences = (mask == QueryMask::Actor && stride.is_some())
+            let fences = include_fences
                 .then_some(self.actor_fences.as_slice()).unwrap_or_default();
             for collider in fences.iter().chain(self.weapon_obstacles.iter().map(|(_, c)| c)) {
                 if collider.bounds.is_none_or(|b| !query.overlaps(b)) { continue; }
-                egress.0.extend(collider.hulls().iter().filter(|h| h.overlap_egress(start, half, stride)));
+                egress.0.extend(collider.hulls().iter().filter(|h| h.overlaps_box(start, half)));
             }
         }
         egress
     }
 
-    pub(crate) fn walking_queries(&self, center: Vec3, half: Vec3, delta: Vec3) -> WalkQueries<'_> {
-        WalkQueries { world: self, egress: self.locomotion_egress(center, half, self.walk_mask(), Some(delta.truncate().extend(0.))) }
+    pub(crate) fn walking_queries(&self, center: Vec3, half: Vec3) -> WalkQueries<'_> {
+        WalkQueries { world: self, egress: self.locomotion_egress(center, half, self.walk_mask() == QueryMask::Actor) }
     }
     /// Visible scenery can block the view without changing player or weapon collision.
     pub fn set_camera_obstacles(&mut self, obstacles: Vec<Collider>) {
@@ -3407,7 +3446,7 @@ impl World {
     fn player_trace(&self, feet: Vec3, end: Vec3, locomotion: bool) -> Trace {
         let (start, end) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
         let egress = if locomotion && start != end && !self.weapon_obstacles.is_empty() {
-            self.locomotion_egress(start, PLAYER_HALF, QueryMask::Player, None)
+            self.locomotion_egress(start, PLAYER_HALF, false)
         } else { Egress::default() };
         let mut hit = if egress.0.is_empty() {
             self.sweep(start, end, PLAYER_HALF)

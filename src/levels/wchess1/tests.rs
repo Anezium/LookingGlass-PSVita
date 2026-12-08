@@ -690,7 +690,8 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
     ];
     let bait = Player::new(to + axis * 135. + Vec3::Z * crate::collision::SKIN);
     let mut samples = Vec::new();
-    for pass in 0..2 {
+    for pass in 0..3 {
+        let held_solid = pass == 2;
         let mut owner = Interactions::empty();
         let mut r = Realm::load(&mut assets, &map)?;
         // Replay starts from serialized owner state. Use its registered wrapper
@@ -716,6 +717,7 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
             // Stage only the walk corridor for the combat phase. The preceding
             // mover phase still uses the real board graph and its regular props.
             w.set_dynamic(corridor.to_vec());
+            if held_solid { w.set_actor_fences(vec![fence.clone()]); }
             let solid = w.with_cast_queries(|| w.sweep(point, point, Vec3::ZERO).start_solid);
             let r = owner.levels[0].ctl.as_any_mut().downcast_mut::<Realm>().unwrap();
             let before = r.saved.cast[pawn_slot].piece.feet;
@@ -742,10 +744,72 @@ fn s8_fix_stock_chess_fence_npc_replay() -> Result<()> {
             }
         }
         assert!(blocked_before > 0, "pawn never touched the solid brush");
-        assert!(opened.zip(crossed).is_some_and(|(o, c)| c > o), "pawn never crossed after toggle");
-        println!("S8_FENCE_REPLAY pass={pass} pawn={} blocked_ticks={blocked_before} opened={opened:?} crossed={crossed:?} frames={}", pawn_id, rows.len());
+        if held_solid {
+            assert!(opened.is_none() && crossed.is_none() && rows.len() == 1200,
+                "pawn should remain on the near side in the permanently solid control");
+        } else {
+            assert!(opened.zip(crossed).is_some_and(|(o, c)| c > o), "pawn never crossed after toggle");
+        }
+        println!("S8_FENCE_REPLAY pass={pass} held_solid={held_solid} pawn={} blocked_ticks={blocked_before} opened={opened:?} crossed={crossed:?} frames={}", pawn_id, rows.len());
         samples.push(rows);
     }
     assert_eq!(samples[0], samples[1]);
+    let before_toggle = samples[0].iter().take_while(|r| r.0).count();
+    assert_eq!(samples[0][..before_toggle], samples[2][..before_toggle]);
     Ok(())
+}
+
+#[test]
+fn s8_fix_chess_fence_state_survives_mid_move_checkpoint() -> Result<()> {
+    use crate::route::{Checkpoint, Route};
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+    if !crate::collision::BodyRule::configured().solid { return Ok(()); }
+    let mut assets = Assets::open(std::path::Path::new(&base))?;
+    let mut route = Route::new(&mut assets, "wchess1", None)?;
+    let piece = Piece::Bishop;
+    let node = piece.nodes().iter().position(|n| n.name == "bishop_3_5_thread").unwrap();
+    let direction = piece.nodes()[node].next.iter().position(|n|
+        n.is_some_and(|i| piece.nodes()[i].name == "bishop_5_11_thread")).unwrap();
+    let r = route.interactions.levels.iter_mut().find_map(|s| s.ctl.downcast_mut::<Realm>()).unwrap();
+    r.saved.intro = true;
+    r.saved.pending = None;
+    r.saved.board = Some(Board { piece, node, moving: None });
+    r.rebuild(&route.map)?;
+    let named_fence = r.objects.iter().find(|o| o.name == "bishop11_clip").unwrap();
+    let (lo, hi) = named_fence.actor_fence.as_ref().unwrap().bounds_for_review().unwrap();
+    let sample = (lo + hi) * 0.5;
+    let solid = |w: &World| w.with_actor_queries(|| w.sweep(sample, sample, Vec3::ZERO).start_solid);
+    route.player = Player::new(r.data.square(piece, 5) + Vec3::Z * crate::collision::SKIN);
+    r.direction(direction, &route.player);
+    route.interactions.sync(&mut route.world);
+    let advance = |route: &mut Route| route.interactions.advance_school(
+        FIXED_DT, &route.map, &mut route.world, &mut route.player,
+    );
+    for _ in 0..12 { advance(&mut route)?; }
+    let r = route.interactions.levels.iter().find_map(|s| s.ctl.downcast_ref::<Realm>()).unwrap();
+    let leg = r.saved.board.as_ref().and_then(|b| b.moving.as_ref()).context("no in-progress leg to save")?;
+    assert!(leg.elapsed > 0. && leg.elapsed < leg.duration && solid(&route.world));
+    let resume = |route: &Route, assets: &mut Assets| {
+        let bytes = serde_json::to_vec(&route.checkpoint())?;
+        Route::resume(assets, &serde_json::from_slice::<Checkpoint>(&bytes)?)
+    };
+    let mut restored = resume(&route, &mut assets)?;
+    assert!(solid(&restored.world), "reload dropped the active fence before arrival");
+    for tick in 0..600 {
+        advance(&mut route)?;
+        advance(&mut restored)?;
+        assert_eq!(restored.player.feet, route.player.feet, "feet at resumed tick {tick}");
+        assert_eq!(solid(&restored.world), solid(&route.world), "fence at resumed tick {tick}");
+        if !solid(&route.world) {
+            let loaded_off = resume(&route, &mut assets)?;
+            assert!(!solid(&loaded_off.world), "reload resurrected the disabled fence");
+            let r = loaded_off.interactions.levels.iter().find_map(|s| s.ctl.downcast_ref::<Realm>()).unwrap();
+            assert_eq!(r.saved.actor_fences_disabled & 1, 1);
+            assert_eq!(serde_json::to_value(restored.interactions.snapshot())?,
+                serde_json::to_value(route.interactions.snapshot())?);
+            println!("S8_FENCE_CHECKPOINT opened_after_resume={} fixed_hz=120", tick + 1);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("restored bishop move never reached notsolid")
 }
