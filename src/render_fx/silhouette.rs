@@ -586,7 +586,9 @@ mod tests {
             vertices: vec![Vertex::new(0., 0., 0., 0., 0., WHITE); 4], indices: vec![0, 1, 2, 0, 2, 3],
         });
         super::super::effect(&mesh, crate::materials::Blend::Alpha);
-        super::super::effect(&mesh, crate::materials::Blend::Alpha);
+        let mut overflow = super::super::copy_mesh(&mesh);
+        overflow.vertices.resize(FALLBACK_VERTICES, mesh.vertices[0]);
+        super::super::effect(&overflow, crate::materials::Blend::Alpha);
         assert_eq!(test_support::frame_vertices(), MAX_VERTICES);
         let mut draws = vec![(Owner::Alice, draw_for(0)), (Owner::Npc(casters[0].owner), draw_for(1))];
         let refused = admit(&mut draws, |_| false);

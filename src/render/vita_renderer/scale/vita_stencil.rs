@@ -1,15 +1,15 @@
 //! Own the S8 plane omitted by deletion in the pinned VitaGL archive.
 use std::{ffi::c_void, ptr::NonNull};
 
-struct S8 {
+struct S8<F: FnMut(NonNull<c_void>)> {
     pointer: NonNull<c_void>,
-    enqueue_free: unsafe extern "C" fn(*mut c_void),
+    enqueue_free: F,
 }
 
-impl Drop for S8 {
+impl<F: FnMut(NonNull<c_void>)> Drop for S8<F> {
     fn drop(&mut self) {
         // Use the same deferred GPU-free ring as VitaGL's depth deletion.
-        unsafe { (self.enqueue_free)(self.pointer.as_ptr()); }
+        (self.enqueue_free)(self.pointer);
     }
 }
 
@@ -26,7 +26,11 @@ mod pinned {
 
     pub(in crate::render::vita_renderer::scale) struct NativeStencil {
         framebuffer: *mut u8,
-        s8: Option<S8>,
+        s8: Option<S8<fn(NonNull<c_void>)>>,
+    }
+
+    fn enqueue_free(pointer: NonNull<c_void>) {
+        unsafe { vglLazyFree(pointer.as_ptr()); }
     }
 
     impl NativeStencil {
@@ -41,7 +45,7 @@ mod pinned {
                 let surface = fb.as_ptr().add(0x4c).cast::<*mut u8>().read();
                 let surface = NonNull::new(surface)?;
                 let pointer = surface.as_ptr().add(8).cast::<*mut c_void>().read();
-                Some(S8 { pointer: NonNull::new(pointer)?, enqueue_free: vglLazyFree })
+                Some(S8 { pointer: NonNull::new(pointer)?, enqueue_free: enqueue_free as fn(_) })
             });
             Self { framebuffer, s8 }
         }
@@ -71,43 +75,39 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    thread_local! {
-        static LIVE: Cell<usize> = const { Cell::new(0) };
-        static DEFERRED: RefCell<Vec<(*mut c_void, usize)>> = const { RefCell::new(Vec::new()) };
-        static FRAME: Cell<usize> = const { Cell::new(0) };
-    }
-
-    fn allocate() -> S8 {
-        LIVE.set(LIVE.get() + 1);
-        S8 { pointer: NonNull::from(Box::leak(Box::new(0u8))).cast(), enqueue_free: defer }
-    }
-    unsafe extern "C" fn defer(pointer: *mut c_void) {
-        DEFERRED.with_borrow_mut(|queue| queue.push((pointer, FRAME.get() + 4)));
-    }
-    fn advance() {
-        FRAME.set(FRAME.get() + 1);
-        DEFERRED.with_borrow_mut(|queue| queue.retain(|&(pointer, deadline)| {
-            if FRAME.get() < deadline { return true; }
-            drop(unsafe { Box::from_raw(pointer.cast::<u8>()) });
-            LIVE.set(LIVE.get() - 1);
-            false
-        }));
-    }
-
     #[test]
     fn separate_s8_allocations_retire_across_twenty_map_changes() {
+        let frame = Cell::new(0);
+        let live = Cell::new(0);
+        let deferred = RefCell::new(Vec::<(NonNull<c_void>, usize)>::new());
+        let allocate = || {
+            live.set(live.get() + 1);
+            S8 {
+                pointer: NonNull::from(Box::leak(Box::new(0u8))).cast(),
+                enqueue_free: |pointer| deferred.borrow_mut().push((pointer, frame.get() + 4)),
+            }
+        };
+        let advance = || {
+            frame.set(frame.get() + 1);
+            deferred.borrow_mut().retain(|&(pointer, deadline)| {
+                if frame.get() < deadline { return true; }
+                drop(unsafe { Box::from_raw(pointer.cast::<u8>().as_ptr()) });
+                live.set(live.get() - 1);
+                false
+            });
+        };
         let mut current = Some(allocate());
         for map in 0..20 {
             // Include an allocated-but-rejected probe and a switch to native.
             let next = (map != 10).then(allocate).filter(|_| map != 5);
             drop(std::mem::replace(&mut current, next));
             advance();
-            assert!(LIVE.get() <= 5, "map {map} accumulated live S8 allocations");
+            assert!(live.get() <= 5, "map {map} accumulated live S8 allocations");
         }
         for _ in 0..4 { advance(); }
-        assert_eq!(LIVE.get(), 1, "only the current scaled owner remains");
+        assert_eq!(live.get(), 1, "only the current scaled owner remains");
         drop(current);
         for _ in 0..4 { advance(); }
-        assert_eq!(LIVE.get(), 0);
+        assert_eq!(live.get(), 0);
     }
 }
