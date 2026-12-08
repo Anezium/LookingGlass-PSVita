@@ -2260,8 +2260,10 @@ impl Audio {
         self.update_mix(dt, world_dt, listener, yaw, paused, voice_paused, false);
     }
 
-    /// The in-game pause menu freezes world sounds and speech, not the score.
-    pub(crate) fn update_pause_menu(&mut self, dt: f32, listener: Vec3, yaw: f32) {
+    /// Keep the score and its EOF fallback live without advancing the director's
+    /// simulation state, world sounds, or speech.
+    pub(crate) fn update_pause_menu(&mut self, assets: &mut Assets, dt: f32, listener: Vec3, yaw: f32) {
+        self.update_director_playback(assets, self.director.pair(), self.scene_presented);
         self.update_mix(dt, 0., listener, yaw, true, true, true);
     }
 
@@ -2808,7 +2810,10 @@ impl Audio {
     fn tick_director(&mut self, assets: &mut Assets, dt: f32) {
         let dt = if self.scene_presented { dt.clamp(0., 0.25) } else { 0. };
         let pair = self.director.advance(dt, self.mood_override);
-        let eof = dt > 0. && self.music.as_ref().is_some_and(|(sink, cue)| !cue.looping && sink.empty());
+        self.update_director_playback(assets, pair, dt > 0.);
+    }
+    fn update_director_playback(&mut self, assets: &mut Assets, pair: Pair, check_eof: bool) {
+        let eof = check_eof && self.music.as_ref().is_some_and(|(sink, cue)| !cue.looping && sink.empty());
         if let Err(e) = self.play_pair(assets, pair, eof) {
             eprintln!("Scene music unavailable: {e:#}");
         }
@@ -4349,12 +4354,12 @@ mod tests {
         let (swim, _swim_queue) = Sink::new_idle();
         audio.swim_bed = Some(swim);
         audio.scene_presented = false;
-        audio.update_pause_menu(0.1, Vec3::ZERO, 0.);
+        audio.update_mix(0.1, 0., Vec3::ZERO, 0., true, true, true);
         assert!(audio.music.as_ref().unwrap().0.is_paused());
         assert!(audio.retiring[0].sink.is_paused());
         assert_eq!(audio.fade_elapsed, 0.);
         audio.scene_presented();
-        audio.update_pause_menu(0.1, Vec3::ZERO, 0.);
+        audio.update_mix(0.1, 0., Vec3::ZERO, 0., true, true, true);
         assert!(!audio.music.as_ref().unwrap().0.is_paused());
         assert!(!audio.retiring[0].sink.is_paused());
         assert!(audio.swim_bed.as_ref().unwrap().is_paused());

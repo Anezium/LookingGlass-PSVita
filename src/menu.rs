@@ -257,6 +257,16 @@ pub fn frontend_music_wanted(frontend: bool, post_game: bool) -> bool {
     frontend || post_game && crate::audio::post_game_music_enabled()
 }
 
+pub(crate) fn update_menu_audio(
+    audio: &mut audio::Audio, assets: &mut Assets, dt: f32, listener: Vec3, yaw: f32, in_game: bool, focused: bool,
+) {
+    if in_game && focused {
+        audio.update_pause_menu(assets, dt, listener, yaw);
+    } else {
+        audio.update(0., listener, yaw, true, true);
+    }
+}
+
 /// Menu art keeps its authored colours; additive stages draw with their own blend (fx.rs).
 fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let im = texture::decode(assets, path)?;
@@ -1683,6 +1693,7 @@ impl Menu {
         &mut self,
         prefs: &mut Preferences,
         audio: &mut audio::Audio,
+        assets: &mut Assets,
         store: &Store,
         deletion_allowed: bool,
         listener: Vec3,
@@ -1706,11 +1717,7 @@ impl Menu {
                 // The pause menu inside a level never carries the front-end track.
                 audio.stop_frontend_music();
             }
-            if !self.frontend && !self.post_game && focused {
-                audio.update_pause_menu(get_frame_time(), listener, yaw);
-            } else {
-                audio.update(0., listener, yaw, true, true);
-            }
+            update_menu_audio(audio, assets, get_frame_time(), listener, yaw, !self.frontend && !self.post_game, focused);
             if page == Page::Credits {
                 self.credits.tick(get_time());
             }

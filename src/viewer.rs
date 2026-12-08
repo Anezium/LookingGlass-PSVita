@@ -1360,6 +1360,10 @@ fn preview_saves_enabled(options: &Options, survey_active: bool) -> bool {
         || options.story_preview.is_some())
 }
 
+pub(crate) fn pause_menu_preview_pending(opening: bool, save: Option<Slot>, new_game: Option<crate::powerups::Difficulty>) -> bool {
+    opening || save.is_some() || new_game.is_some()
+}
+
 fn menu_deletion_allowed(saves_writable: bool, kit_active: bool) -> bool {
     saves_writable && !kit_active
 }
@@ -3089,7 +3093,7 @@ pub async fn run(
                 else if host_transition.starts_with("new-game") || lag_save_action == Some(lag_control::SaveAction::NewGame) { crate::menu::Action::NewGame(options.difficulty) }
                 else if lag_save_action == Some(lag_control::SaveAction::MenuSave) { crate::menu::Action::Save(Slot::One) }
                 else if lag_save_action == Some(lag_control::SaveAction::Resume) { crate::menu::Action::Resume } else {
-                owner_yield!(step_guards, escape_menu.run(std::sync::Arc::make_mut(&mut preferences), &mut audio, &store, menu_deletion_allowed(saves_writable, kit_active), pos, yaw, &mut input))
+                owner_yield!(step_guards, escape_menu.run(std::sync::Arc::make_mut(&mut preferences), &mut audio, &mut assets, &store, menu_deletion_allowed(saves_writable, kit_active), pos, yaw, &mut input))
             };
             #[cfg(feature = "native_timing")]
             timing.with(|r| r.discontinuity(crate::native_timing::Milestone::ModalExit, crate::native_timing::MODAL));
@@ -3113,6 +3117,7 @@ pub async fn run(
                             &mut options.difficulty,
                             &preferences,
                             &mut audio,
+                            &mut assets,
                             &mut input,
                         ))
                     {
@@ -3216,7 +3221,8 @@ pub async fn run(
                 continue;
             }
         }
-        let freeze_capture = opening_escape_menu || pending_menu_save.is_some() || pending_menu_newgame.is_some() || quit_after_frame;
+        let pause_menu_preview = pause_menu_preview_pending(opening_escape_menu, pending_menu_save, pending_menu_newgame);
+        let freeze_capture = pause_menu_preview || quit_after_frame;
         if freeze_capture { paused = true; clock.pause(); }
         let elapsed = source_frame_time();
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -4225,6 +4231,8 @@ pub async fn run(
             inventory_menu,
             console_input,
             focused,
+            // New Game may still be rejected after this frame. Keep the score until the transition commits.
+            pause_menu_audio: focused && !escape_menu.post_game && !quit_after_frame && pause_menu_preview,
             scripted_view,
             bench,
             elapsed,

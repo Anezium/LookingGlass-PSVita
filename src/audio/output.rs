@@ -67,6 +67,12 @@ pub struct Mixer {
 pub fn mixer() -> (Control, Mixer) {
     mixer_with(#[cfg(feature = "native_timing")] &diagnostic::UNIVERSE)
 }
+#[cfg(test)]
+pub(super) fn mixer_for_test(block_mix: bool) -> (Control, Mixer) {
+    let (control, mut mixer) = mixer();
+    mixer.config.mix = block_mix;
+    (control, mixer)
+}
 pub(super) fn mixer_with(#[cfg(feature = "native_timing")] universe: &'static diagnostic::Universe) -> (Control,Mixer) {
     let (tx, rx) = queue::channel(128);
     let (acoustic_client, acoustic_server) = if block::settings().offmain {

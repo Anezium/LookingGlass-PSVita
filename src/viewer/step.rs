@@ -138,6 +138,8 @@ pub(super) struct StepLocals {
     pub(super) inventory_menu: bool,
     pub(super) console_input: bool,
     pub(super) focused: bool,
+    /// A frozen thumbnail frame belongs to the in-game pause menu's audio policy.
+    pub(super) pause_menu_audio: bool,
     pub(super) scripted_view: bool,
     pub(super) bench: bool,
     pub(super) elapsed: f32,
@@ -1204,6 +1206,7 @@ pub(super) fn step_b_in_place(
         inventory_menu,
         console_input,
         focused,
+        pause_menu_audio,
         elapsed,
         dt,
         world_dt,
@@ -2047,6 +2050,7 @@ pub(super) fn step_b_in_place(
             world_dt,
             yaw: listen_direction.y.atan2(listen_direction.x),
             paused: console_input || menu || *sim.paused || inventory_menu || !focused,
+            pause_menu_audio,
             voice_paused: !story_active,
         });
         liquid_contents
