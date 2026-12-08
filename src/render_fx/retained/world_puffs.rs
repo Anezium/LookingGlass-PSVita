@@ -12,6 +12,7 @@ pub(crate) struct Puff {
     pub blend: Blend,
     pub before_group: usize,
     pub blunderbuss: bool,
+    pub blood: bool,
 }
 fn normalized(blend: Blend) -> Blend { if blend == Blend::Add { Blend::AlphaAdd } else { blend } }
 fn puff_key(p: &Puff) -> PacketKey {
@@ -171,6 +172,11 @@ impl Bank {
                 if let Source::Actor(id) = first { batch.output = id; }
                 continue;
             }
+            let blood = batch.members.iter().any(|source| match *source {
+                Source::Puff(id) => puffs[id].blood,
+                Source::Actor(id) => groups[id].passes[0].blood,
+                Source::World(_) => false,
+            });
             let geometry = Self::pack(batch, groups, puffs);
             let mut p = match first {
                 Source::Actor(id) => groups[id].passes.pop().unwrap(),
@@ -184,7 +190,7 @@ impl Bank {
                 }
                 Source::World(_) => unreachable!(),
             };
-            p.effect = true; p.geometry = Some(geometry);
+            p.effect = true; p.blood = blood; p.geometry = Some(geometry);
             for &source in &batch.members {
                 if let Source::Actor(id) = source { groups[id].passes.clear(); }
             }
@@ -212,7 +218,7 @@ mod tests {
     use super::*;
     fn puff(tag: usize, blend: Blend) -> Puff {
         Puff { vertices: std::array::from_fn(|i| Vertex::new(tag as f32, i as f32, 0., i as f32, 0., WHITE)),
-            texture: None, upload_identity: None, blend, before_group: 0, blunderbuss: false }
+            texture: None, upload_identity: None, blend, before_group: 0, blunderbuss: false, blood: false }
     }
     struct Restore(super::super::super::Frame);
     impl Drop for Restore {
@@ -278,6 +284,20 @@ mod tests {
         assert!(!groups[0].passes[0].blunderbuss);
         assert!(groups[1].passes[0].blunderbuss);
         assert_eq!(groups[1].passes[0].geometry().vertices.len(), 8);
+    }
+
+    #[test]
+    fn blood_ownership_survives_merging_without_splitting_the_material() {
+        let _frame = frame();
+        let plain = puff(1, Blend::Alpha);
+        let blood = Puff { blood: true, ..puff(2, Blend::Alpha) };
+        assert!(puff_key(&plain) == puff_key(&blood));
+        let mut groups = Vec::new();
+        let mut order = vec![(3., Source::Puff(0)), (2., Source::Puff(1))];
+        Bank::default().build(&mut groups, &[plain, blood], &mut order, true);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].passes[0].blood);
+        assert_eq!(groups[0].passes[0].geometry().indices, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
     }
 
     #[test]
