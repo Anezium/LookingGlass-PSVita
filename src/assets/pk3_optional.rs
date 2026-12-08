@@ -38,9 +38,13 @@ impl Directory {
         let footer = &tail[at..];
         // zip accepts bytes after the declared comment. Keep the same footer
         // choice so harmless trailing data does not change legacy save IDs.
-        ensure!(footer.len() >= 22 + u16_at(footer, 20) as usize, "truncated ZIP comment");
+        let comment_len = u16_at(footer, 20) as u64;
+        ensure!(footer.len() as u64 >= 22 + comment_len, "truncated ZIP comment");
         let end = reader.tail_start + at as u64;
-        if let Some(locator_at) = end.checked_sub(20) {
+        // zip looks for the ZIP64 locator 42 + comment bytes before the end of
+        // the file, not before the footer. With trailing data it misses the
+        // locator and reads the 32-bit footer, so this must check the same one.
+        if let Some(locator_at) = reader.len.checked_sub(42 + comment_len) {
             let mut locator = [0; 20];
             read_at(reader, locator_at, &mut locator)?;
             if &locator[..4] == ZIP64_LOCATOR {
@@ -209,13 +213,37 @@ mod tests {
         let prefix = vec![b'P'; 4097];
         let temp = crate::config_input::TestDir::new("optional-zip64");
         let path = temp.0.join("optional.pk3");
+        fs::write(&path, [&prefix[..], &bytes].concat())?;
+        assert_same_entry(&path, "é.txt")?;
+
+        // zip 0.6.6 finds the ZIP64 locator from the end of the file, so
+        // trailing data hides it. Both readers must then reject the pack.
         bytes.extend(b"trailing data");
         fs::write(&path, [prefix, bytes].concat())?;
-        let file = std::fs::File::open(&path)?;
-        let mut legacy = super::super::open(file)?;
-        let guarded = super::super::optional_metadata(super::super::Handle::open(&path)?)?;
+        assert!(super::super::open(std::fs::File::open(&path)?).is_err());
+        assert!(super::super::optional_metadata(super::super::Handle::open(&path)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn s7_optional_zip_accepts_trailing_data_like_legacy() -> Result<()> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("x.txt", zip::write::FileOptions::default())?;
+        writer.write_all(b"trailing test")?;
+        writer.set_comment("package");
+        let mut bytes = writer.finish()?.into_inner();
+        bytes.extend(b"trailing data");
+        let temp = crate::config_input::TestDir::new("optional-trailing");
+        let path = temp.0.join("optional.pk3");
+        fs::write(&path, bytes)?;
+        assert_same_entry(&path, "x.txt")
+    }
+
+    fn assert_same_entry(path: &std::path::Path, name: &str) -> Result<()> {
+        let mut legacy = super::super::open(std::fs::File::open(path)?)?;
+        let guarded = super::super::optional_metadata(super::super::Handle::open(path)?)?;
         let entry = legacy.0.by_index(0)?;
-        assert_eq!(entry.name(), "é.txt");
+        assert_eq!(entry.name(), name);
         assert_eq!(guarded.len(), 1);
         assert_eq!((&guarded[0].name[..], guarded[0].size, guarded[0].crc),
             (entry.name(), entry.size(), entry.crc32()));
