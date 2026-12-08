@@ -5665,7 +5665,9 @@ mod tests {
         let off = serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap();
         for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav", "actor_query_masks", "solid_actor_bodies"] {
             assert!(off.get(key).is_none());
-            let on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
+            let mut on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
+            // The master is still a strict boolean, but needs the actor masks to take effect.
+            if key == "solid_actor_bodies" { on.actor_query_masks = true; }
             on.validate().unwrap();
             assert_eq!(serde_json::to_value(&on).unwrap()[key], true);
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());

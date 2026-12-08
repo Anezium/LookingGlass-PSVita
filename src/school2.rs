@@ -2053,6 +2053,9 @@ fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
             s.boojums.iter_mut().for_each(|b| b.active = false);
             let mut g = Guard::new(Vec3::Z, 0., 1.);
             g.place(&world);
+            // Stage the stock contact cue, independent of the preceding alert clip.
+            g.state = crate::combat::State::Attack;
+            g.time = (s.guard_timing.hit - 0.5 / 120.).max(0.);
             let alice = g.feet + vec3(60., 0., -lower);
             if rescue_guard {
                 s.quest.enter(Stage::Rescue);
@@ -2063,11 +2066,9 @@ fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
                 s.reinforcements = vec![g];
                 s.dice_guards = true;
             }
-            let mut damage = 0.;
-            for _ in 0..240 {
-                damage += s.update(1. / 120., &world, alice, false).1.damage;
-                if damage > 0. { break; }
-            }
+            let damage = s.update(1. / 120., &world, alice, false).1.damage;
+            let guard = if rescue_guard { &s.guards[0] } else { &s.reinforcements[0] };
+            assert_eq!(serde_json::to_value(guard)?["hit"], true, "stock Club cue must run");
             assert_eq!(damage, expected, "rescue guard {rescue_guard}, Alice {lower}u below");
         }
     }
