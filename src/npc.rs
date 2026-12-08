@@ -1364,8 +1364,12 @@ pub fn guard_timing(assets: &mut Assets) -> Result<Timing> {
 impl ModelArt {
     /// Retail shadow radius `frameRadius * tikiScale * entityScale * 0.5` (DR-13), with the
     /// pose-reach radius the visual LOD already uses as `frameRadius`.
-    fn shadow_caster(&self, owner: crate::character::skinning::identity::ActorId, feet: Vec3, scale: f32) -> crate::npc_shadow::Caster {
-        crate::npc_shadow::Caster { owner, feet, radius: self.data.visual_radius * self.data.def.scale * scale * 0.5 }
+    fn shadow_caster(&self, _owner: crate::character::skinning::identity::ActorId, feet: Vec3, scale: f32) -> crate::npc_shadow::Caster {
+        crate::npc_shadow::Caster {
+            #[cfg(feature = "vita_renderer")]
+            owner: _owner,
+            feet, radius: self.data.visual_radius * self.data.def.scale * scale * 0.5,
+        }
     }
     fn draw_electric(&mut self, remaining: f32) {
         let _census=crate::phase_census::span(crate::phase_census::Region::ActorConsumers);

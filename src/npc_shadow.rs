@@ -31,6 +31,7 @@ const TRIANGLES: usize = FAN - 2;
 /// One living, drawn NPC: its feet and its shadow radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Caster {
+    #[cfg(feature = "vita_renderer")]
     pub owner: crate::character::skinning::identity::ActorId,
     pub feet: Vec3,
     pub radius: f32,
@@ -173,7 +174,13 @@ mod tests {
     fn ground(top: f32) -> World {
         World::fixture(&[(vec3(-4000., -4000., top - 10.), vec3(4000., 4000., top))])
     }
-    fn caster(x: f32, y: f32) -> Caster { Caster { owner: Default::default(), feet: vec3(x, y, 0.), radius: 16. } }
+    fn caster(x: f32, y: f32) -> Caster {
+        Caster {
+            #[cfg(feature = "vita_renderer")]
+            owner: Default::default(),
+            feet: vec3(x, y, 0.), radius: 16.,
+        }
+    }
 
     #[test]
     fn npc_shadows_merge_into_one_mesh_and_cull_by_distance() {
