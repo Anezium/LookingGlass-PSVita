@@ -1,6 +1,13 @@
 use super::*;
-use crate::combat::{self, Feedback, Hit, Target};
+use crate::{
+    combat::{self, Feedback, Hit, Target},
+    server_clock::ServerClock,
+};
 pub(super) const STEP: f32 = 1. / 120.;
+// RANGE uses the stock bounds centroid, not the collision approximation or eye.
+const LAIR_CENTER: Vec3 = Vec3::new(0., 0., 114.);
+fn zero_ms(ms: &u64) -> bool { *ms == 0 }
+fn no_pain(pain: &bool) -> bool { !pain }
 pub(super) const CLIPS: &[&str] = &[
     "idle1",
     "alert1",
@@ -64,6 +71,7 @@ pub(super) enum Action {
     JumpLand,
     Pain,
     Dead,
+    LairIdle,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Shot {
@@ -98,6 +106,12 @@ pub(super) struct Boss {
     pulse: f32,
     pain_wait: f32,
     contact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lair_clock: Option<ServerClock>,
+    #[serde(default, skip_serializing_if = "zero_ms")]
+    lair_enemy_until: u64,
+    #[serde(default, skip_serializing_if = "no_pain")]
+    lair_pain: bool,
 }
 impl Boss {
     pub fn new(pose: Transform, kind: Kind) -> Self {
@@ -125,6 +139,9 @@ impl Boss {
             pulse: 0.,
             pain_wait: 0.,
             contact: false,
+            lair_clock: None,
+            lair_enemy_until: 0,
+            lair_pain: false,
         }
     }
     pub fn set(&mut self, a: Action) {
@@ -151,6 +168,7 @@ impl Boss {
     pub fn clip(&self) -> &'static str {
         match self.action {
             Action::Ready => "ready_idle1",
+            Action::LairIdle => "idle1",
             Action::Walk => "walk_1",
             Action::Alert => "alert1",
             Action::Takeoff => "takeoff",
@@ -190,6 +208,7 @@ impl Boss {
         matches!(
             self.action,
             Action::Ready
+                | Action::LairIdle
                 | Action::Walk
                 | Action::Fly
                 | Action::Climb
@@ -230,6 +249,16 @@ impl Boss {
             self.shots.clear();
             // The death scene clock owns this cue, including restore suppression.
             return None;
+        }
+        if kind == Kind::Lair {
+            // LAND_IDLE and APPROACH read PAIN before any attack predicate.
+            // Ground attack states never read it or carry it into the next state.
+            if matches!(self.action, Action::Ready | Action::Walk)
+                && !self.lair_pain && combat::pain::roll(&mut self.random, h.damage, 80.)
+            {
+                self.lair_pain = true;
+            }
+            return Some("sound/character/jabberwock/pain1.wav");
         }
         let can_pain = if self.flying {
             matches!(self.action, Action::Fly | Action::Climb | Action::Circle | Action::Search)
@@ -375,6 +404,48 @@ impl Boss {
             id: self.serial,
         });
     }
+    fn track_lair_enemy(&mut self, now: u64, clear: bool, ignore: bool) {
+        // Current sight can acquire/refresh Alice, but a blocked trace does not
+        // immediately clear HAVE_ENEMY (the actor's usual 30 s sight memory).
+        if ignore {
+            self.lair_enemy_until = 0;
+        } else if clear {
+            self.lair_enemy_until = now.saturating_add(30_000);
+        }
+    }
+
+    fn lair_think(&mut self, now: u64, duration: f32, to: Vec3) {
+        if std::mem::take(&mut self.lair_pain) {
+            self.set(Action::Pain);
+            return;
+        }
+        if self.lair_enemy_until <= now {
+            if self.action != Action::LairIdle || self.time >= duration {
+                self.set(Action::LairIdle);
+            }
+            return;
+        }
+        if self.action != Action::Ready {
+            // The named boss immediately returns from APPROACH to LAND_IDLE.
+            self.set(Action::Ready);
+            return;
+        }
+        let clip_done = self.time >= duration;
+        let range = to.length_squared();
+        if range < 180. * 180. && self.rand() < 0.2 {
+            let action = if self.rand() < 0.666 { Action::Punch } else { Action::Bite };
+            self.set(action);
+        } else if clip_done && range >= 180. * 180. && self.rand() < 0.333 {
+            let action = if self.rand() < 0.666 { Action::FireReady } else { Action::BeamReady };
+            self.set(action);
+        } else if range >= 600. * 600. {
+            self.velocity = to.with_z(0.).normalize_or_zero() * 400. + Vec3::Z * 320.;
+            self.set(Action::Jump);
+        } else if clip_done {
+            self.set(Action::Ready);
+        }
+    }
+
     pub fn step(
         &mut self,
         kind: Kind,
@@ -511,6 +582,26 @@ impl Boss {
                 }
             }
         }
+        let breathe = if matches!(self.action, Action::Ready | Action::Walk) && self.time >= duration {
+            // Host oracle fixture only; the console build has no such branch.
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            { crate::sim_maps::probe::jabberwock_fire() }
+            #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
+            { false }
+        } else {
+            false
+        };
+        let mut lair_think = None;
+        let target_center = eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT
+            + crate::collision::PLAYER_CENTER;
+        if kind == Kind::Lair {
+            self.lair_clock.get_or_insert_with(ServerClock::default)
+                .advance(ServerClock::delivery(dt), false, |now| lair_think = Some(now));
+            if let Some(now) = lair_think {
+                let in_vision = (self.at + LAIR_CENTER).distance_squared(target_center) < 1000. * 1000.;
+                self.track_lair_enemy(now, clear && in_vision, ignore);
+            }
+        }
         match self.action {
             Action::Alert if self.time >= duration => {
                 self.set(Action::Takeoff);
@@ -585,6 +676,13 @@ impl Boss {
                 }
             }
             Action::Descend => self.descend(&d.arena),
+            Action::Ready | Action::Walk | Action::LairIdle if kind == Kind::Lair => {
+                if breathe {
+                    self.set(Action::FireReady);
+                } else if let Some(now) = lair_think {
+                    self.lair_think(now, duration, target_center - (self.at + LAIR_CENTER));
+                }
+            }
             Action::Ready | Action::Walk => {
                 if self.action == Action::Walk && clear && distance > 175. {
                     self.at = combat::walk_body_boss(
@@ -599,11 +697,6 @@ impl Boss {
                     );
                 }
                 if self.time >= duration {
-                    // Host oracle fixture only; the console build has no such branch.
-                    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
-                    let breathe = crate::sim_maps::probe::jabberwock_fire();
-                    #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
-                    let breathe = false;
                     if breathe {
                         self.set(Action::FireReady);
                     } else if !clear {
@@ -631,27 +724,21 @@ impl Boss {
                             Action::Bite
                         };
                         self.set(action);
-                    } else if distance >= 175.
-                        && self.rand() < if kind == Kind::Lair { 0.333 } else { 0.666 }
-                    {
+                    } else if distance >= 175. && self.rand() < 0.666 {
                         let choice = self.rand();
-                        let action = if kind == Kind::Grounds && choice < 0.333 {
+                        let action = if choice < 0.333 {
                             Action::Spit
-                        } else if kind == Kind::Lair && choice > 0.666 {
-                            Action::BeamReady
                         } else {
                             Action::FireReady
                         };
                         self.set(action);
                     } else {
-                        self.set(if kind == Kind::Lair {
-                            Action::Ready
-                        } else {
-                            Action::Walk
-                        });
+                        self.set(Action::Walk);
                     }
                 }
             }
+            // JumpAttack's launch delay is independent of the ready animation.
+            Action::Jump if kind == Kind::Lair && self.time < 0.4 => {}
             Action::Jump | Action::Fall => {
                 let body = self.target(0);
                 let delta = self.velocity * dt;
@@ -682,6 +769,16 @@ impl Boss {
                 self.hold = 1. + 2. * self.rand();
             }
             Action::Beam if self.time >= self.hold => self.set(Action::BeamEnd),
+            Action::JumpLand if kind == Kind::Lair && self.time >= duration => {
+                if !ignore && self.lair_clock.as_ref().is_some_and(|clock|
+                    self.lair_enemy_until as f64 / 1000. > clock.elapsed_secs())
+                    && (self.at + LAIR_CENTER).distance_squared(target_center) < 250. * 250.
+                {
+                    self.set(Action::Punch);
+                } else {
+                    self.set(Action::Ready);
+                }
+            }
             Action::Punch
             | Action::Bite
             | Action::Spit
@@ -808,6 +905,7 @@ impl Boss {
             "Invalid boss clock/resources"
         );
         ensure!(!self.landed || !self.flying, "Invalid boss flight phase");
+        ensure!(kind == Kind::Lair || self.action != Action::LairIdle, "Invalid lair idle state");
         ensure!(
             self.beam
                 .is_none_or(|(a, b)| a.is_finite() && b.is_finite() && a.distance(b) <= 1601.),
@@ -850,6 +948,58 @@ mod tests {
             knockback: Vec3::ZERO,
         }
     }
+    fn ready_at(range: Vec3, clip_done: bool, clear: bool, retained: bool, seed: u32) -> Boss {
+        let mut b = boss(Kind::Lair);
+        b.random = seed;
+        if retained { b.track_lair_enemy(50, true, false); }
+        b.track_lair_enemy(100, clear, false);
+        b.time = if clip_done { 1.5 } else { 0.1 };
+        b.lair_think(100, 1.5, range);
+        b
+    }
+
+    #[test]
+    fn lair_uses_strict_3d_ranges_and_does_not_gate_retained_enemies_on_sight() {
+        for clear in [true, false] {
+            let pick = |range, done| ready_at(range, done, clear, !clear, 1).action;
+            assert_eq!(pick(Vec3::X * 179., false), Action::Punch);
+            let at_180 = vec3(108., 0., 144.);
+            assert_eq!(pick(at_180, false), Action::Ready);
+            assert_eq!(pick(at_180, true), Action::FireReady);
+            assert_eq!(pick(Vec3::X * 400., false), Action::Ready);
+            assert_eq!(pick(Vec3::X * 400., true), Action::FireReady);
+            assert_eq!(pick(Vec3::X * 599., false), Action::Ready);
+            assert_eq!(pick(Vec3::X * 599., true), Action::FireReady);
+            for range in [vec3(480., 0., 360.), Vec3::X * 601.] {
+                assert_eq!(pick(range, false), Action::Jump);
+                assert_eq!(pick(range, true), Action::FireReady);
+                assert_eq!(ready_at(range, true, clear, !clear, 0x7abbe12).action, Action::Jump);
+            }
+        }
+        assert_eq!(ready_at(Vec3::X * 601., false, false, false, 1).action, Action::LairIdle);
+    }
+
+    #[test]
+    fn lair_pain_is_prioritized_at_ready_and_cannot_interrupt_a_ground_attack() {
+        let mut b = boss(Kind::Lair);
+        b.random = 1;
+        b.hit(hit(120.), Kind::Lair);
+        assert_eq!(b.action, Action::Ready);
+        b.lair_think(50, 1.5, Vec3::X * 601.);
+        assert_eq!(b.action, Action::Pain, "pain precedes enemy loss and attack selection");
+        for action in [Action::Punch, Action::Bite, Action::FireReady, Action::Fire, Action::FireEnd,
+            Action::BeamReady, Action::Beam, Action::BeamEnd, Action::Jump, Action::Fall, Action::JumpLand]
+        {
+            let mut b = boss(Kind::Lair);
+            b.set(action);
+            let seed = b.random;
+            b.hit(hit(120.), Kind::Lair);
+            assert_eq!(b.action, action);
+            assert!(!b.lair_pain);
+            assert_eq!(b.random, seed);
+        }
+    }
+
     #[test]
     fn lair_is_survival_and_cannot_be_killed_by_any_weapon() {
         let mut b = boss(Kind::Lair);

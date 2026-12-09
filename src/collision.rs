@@ -2290,6 +2290,10 @@ impl World {
     pub(crate) fn shot_sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.sweep_mask_with_navigation(start, end, half, None, self.shot_mask())
     }
+    /// The Jabberspawn's frame event is a point shot, not a player or actor hull trace.
+    pub(crate) fn jabberspawn_beam_trace(&self, start: Vec3, end: Vec3) -> Trace {
+        self.sweep_mask_with_navigation(start, end, Vec3::ZERO, None, QueryMask::Shot)
+    }
     /// `sweep_except` for an actor's damage line, under the same mask as `shot_sweep`.
     pub(crate) fn shot_sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
         self.sweep_except_with_navigation(start, end, half, ignore, None, self.shot_mask())

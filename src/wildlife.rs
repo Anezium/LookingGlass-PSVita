@@ -4,6 +4,7 @@ use crate::{
     clockwork::Rig,
     collision::World,
     combat::{self, DamageKind, Feedback, Hit, Opponents, Target},
+    powerups::Difficulty,
 };
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
@@ -176,6 +177,7 @@ pub enum Phase {
     WebStart,
     Web,
     SleepAlert,
+    Ready,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Creature {
@@ -190,8 +192,10 @@ pub struct Creature {
     pub frozen: bool,
     pub opponents: Opponents,
     pub notarget: bool,
-    /// A clipped beam endpoint; rebuilt only by simulation, never a render clock.
+    /// Phantasm endpoint. Legacy saves may also have a Jabberspawn endpoint.
     pub beam: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jabber_beam: Option<(Vec3, Vec3)>,
     pub web: Option<Vec3>,
     velocity: Vec3,
     placed: bool,
@@ -231,6 +235,7 @@ impl Creature {
             opponents: Default::default(),
             notarget: false,
             beam: None,
+            jabber_beam: None,
             web: None,
             velocity: Vec3::ZERO,
             placed: false,
@@ -289,7 +294,7 @@ impl Creature {
     pub fn loops(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Idle | Phase::Walk | Phase::Run | Phase::Wall | Phase::Air | Phase::WallAir
+            Phase::Idle | Phase::Ready | Phase::Walk | Phase::Run | Phase::Wall | Phase::Air | Phase::WallAir
         )
     }
     pub fn clip(&self) -> &'static str {
@@ -422,6 +427,7 @@ impl Creature {
         self.contacts = 0;
         self.cues = 0;
         self.beam = None;
+        self.jabber_beam = None;
         if !matches!(phase, Phase::WebStart | Phase::Web) {
             self.web = None;
         }
@@ -450,6 +456,7 @@ impl Creature {
                 Phase::Dead
             });
         } else if self.pain == 0.
+            && (!self.kind.jabber() || matches!(self.phase, Phase::Idle | Phase::Ready | Phase::Walk | Phase::Run))
             && hit.damage
                 >= if self.kind == Kind::Phantom {
                     50.
@@ -542,7 +549,96 @@ impl Creature {
             }
         }
     }
+    fn jabber_approach(
+        &mut self, world: &World, target_feet: Vec3, range: f32, visible: bool, duration: f32,
+    ) {
+        let clip_done = self.time >= duration;
+        if clip_done {
+            // Run can loop without transitioning. Consume this ANIM_DONE even
+            // if the roll fails or current cover disqualifies the shot.
+            self.time = self.time.rem_euclid(duration);
+        }
+        if self.phase == Phase::Walk && range < 130. && visible && self.random() % 5 == 0 {
+            self.variant = self.random() % 3;
+            self.set(Phase::Melee);
+        } else if clip_done && (self.phase == Phase::Run || range >= 250.)
+            && visible && self.random() % 2 == 0
+        {
+            if range < 600. && self.jabber_can_pounce(world, target_feet) {
+                self.leap(target_feet - self.feet, false);
+            } else {
+                self.charge = 0.6 + (self.random() % 901) as f32 / 1000.;
+                self.set(Phase::Windup);
+            }
+        } else if self.phase == Phase::Walk && range >= 500. {
+            self.set(Phase::Run);
+        } else if self.phase == Phase::Run && clip_done && range < 450. {
+            self.set(Phase::Walk);
+        } else if self.phase == Phase::Walk && clip_done && range < 120. {
+            self.set(Phase::Ready);
+        }
+    }
+
+    fn jabber_can_pounce(&self, world: &World, target: Vec3) -> bool {
+        // CAN_JUMP_TO_ENEMY uses a ground reachability query, not a ballistic trace.
+        let delta = (target - self.feet).with_z(0.);
+        let half = self.target(0).half;
+        let steps = (delta.length() / (half.x * 0.5).clamp(8., 26.)).ceil() as u32;
+        if steps == 0 { return false; }
+        let step = delta / steps as f32;
+        let mut feet = self.feet;
+        for _ in 0..steps {
+            let walk = combat::walk_body_result(world, feet, step, half, 0, None, world.npc_ground());
+            if !walk.moved() { return false; }
+            feet = walk.feet;
+        }
+        (feet.z - target.z).abs() <= combat::retail_walk::STEP
+    }
+
+    fn jabber_release(
+        &mut self, world: &World, eye: Vec3, aim: Option<Vec3>, muzzle: Vec3,
+        difficulty: Difficulty, out: &mut Feedback,
+    ) {
+        // The frame event is spent even with no enemy, a miss or a solid muzzle.
+        self.cues = 1;
+        self.beam = None;
+        let Some(aim) = aim else { return };
+        let (sin, cos) = self.yaw.sin_cos();
+        let forward = vec3(cos, sin, 0.);
+        let to = aim - muzzle;
+        let mut direction = (forward * to.length()).with_z(to.z).normalize_or_zero();
+        if matches!(difficulty, Difficulty::Hard | Difficulty::Nightmare) {
+            // Stock skill > 1 adds signed right/up offsets after normalization.
+            // The alternate Easy/Normal branch skips spread on the registered cvar.
+            let mut spread = || ((self.random() & 0x7fff) as f32 / 32768. * 2. - 1.) * 0.01;
+            direction += vec3(sin, -cos, 0.) * spread() + Vec3::Z * spread();
+        }
+        let end = muzzle + direction * 1000.;
+        let wall = world.jabberspawn_beam_trace(muzzle, end);
+        if wall.start_solid { return; }
+        let alice = (!self.notarget).then_some(Target {
+            id: crate::dice::ALICE,
+            center: eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT + crate::collision::PLAYER_CENTER,
+            half: crate::collision::PLAYER_HALF,
+        });
+        let hit = [alice, self.opponents.summon].into_iter().flatten().filter_map(|target| {
+            let at = combat::segment_box(muzzle, end, target.center, target.half)?;
+            (at < wall.fraction).then_some((target.id, at))
+        }).min_by(|a, b| a.1.total_cmp(&b.1));
+        let impact = hit.map_or(wall.fraction, |(_, at)| at);
+        self.jabber_beam = Some((muzzle, muzzle.lerp(end, impact)));
+        if let Some((id, _)) = hit {
+            out.strike(id, 5., Vec3::ZERO, DamageKind::Other);
+        }
+    }
+
     pub fn step(&mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback) {
+        self.step_with_difficulty(world, eye, data, Difficulty::Normal, out);
+    }
+
+    pub(crate) fn step_with_difficulty(
+        &mut self, world: &World, eye: Vec3, data: &impl Rig, difficulty: Difficulty, out: &mut Feedback,
+    ) {
         crate::sim_maps::count("wildlife_steps", 1);
         crate::sim_maps::count("wildlife_dead_steps", u64::from(self.health == 0.));
         let model = self.kind.model();
@@ -553,6 +649,7 @@ impl Creature {
             }
             return;
         }
+        let before = self.time;
         self.time = (self.time + DT).min(3600.);
         if self.loops() && self.time >= 3600. {
             self.time = self.time.rem_euclid(data.duration(model, self.clip()));
@@ -579,8 +676,20 @@ impl Creature {
             else if self.kind.spider() { combat::perception::Vision::new(1200., 150.) }
             else if self.kind.rock() { combat::perception::Vision::new(1000., 360.) }
             else { combat::perception::Vision::new(700., 150.) };
+        let jabber = self.kind.jabber();
+        let before_think = if jabber { self.perception.think_time() } else { 0. };
         let seen = self.perception.combat_update(DT, world, b.center, self.yaw, vision,
             eye, self.notarget, &mut self.opponents, false);
+        let jabber_think = jabber && self.perception.think_time() != before_think;
+        let jabber_enemy = seen.target.filter(|_| jabber).map(|t| {
+            let feet = if t.id == crate::dice::ALICE {
+                eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT
+            } else {
+                t.center - Vec3::Z * t.half.z
+            };
+            let center = if t.id == crate::dice::ALICE { feet + crate::collision::PLAYER_CENTER } else { t.center };
+            (feet, center)
+        });
         let aim = seen.target.map_or(eye, |t| t.center);
         let victim = seen.target.map_or(crate::dice::ALICE, |t| t.id);
         let visible = seen.visible;
@@ -600,7 +709,15 @@ impl Creature {
             self.rock_step(world, delta, visible, data);
             return;
         }
-        if pursuing
+        if jabber && matches!(self.phase, Phase::Windup | Phase::Ranged) {
+            // Argumentless Watch can turn up to 360 degrees per actor evaluation.
+            if let Some((_, point)) = jabber_enemy.filter(|_| jabber_think) {
+                let to = point - self.feet;
+                if to.truncate() != Vec2::ZERO {
+                    self.yaw = to.y.atan2(to.x).rem_euclid(std::f32::consts::TAU);
+                }
+            }
+        } else if pursuing
             && matches!(
                 self.phase,
                 Phase::Idle | Phase::Wake | Phase::Walk | Phase::Run | Phase::Windup
@@ -641,10 +758,48 @@ impl Creature {
                     }
                 }
             }
+            Phase::Ready if jabber_think => {
+                if let Some((_, point)) = jabber_enemy {
+                    let range = b.center.distance(point);
+                    if range < 130. && self.random() % 3 == 0
+                        && combat::perception::clear_shot(world, b.center, point)
+                    {
+                        self.variant = self.random() % 3;
+                        self.set(Phase::Melee);
+                    } else if range >= 130. || !vision.in_fov(point - b.center, self.yaw) {
+                        self.set(Phase::Walk);
+                    } else if self.time >= duration {
+                        self.time = self.time.rem_euclid(duration);
+                    }
+                } else {
+                    self.set(Phase::Idle);
+                }
+            }
+            Phase::Wake | Phase::Pain if jabber => {
+                if self.time >= duration {
+                    self.set(Phase::Ready);
+                }
+            }
             Phase::Wake | Phase::Pain | Phase::WallLand => {
                 if self.time >= duration {
                     self.set(Phase::Walk);
                     self.cooldown = 0.35;
+                }
+            }
+            Phase::Walk | Phase::Run if jabber => {
+                if jabber_think {
+                    if let Some((feet, point)) = jabber_enemy {
+                        let range = b.center.distance(point);
+                        let clear = range < 1000. && combat::perception::clear_shot(world, b.center, point);
+                        self.jabber_approach(world, feet, range, clear, duration);
+                    } else {
+                        self.set(Phase::Idle);
+                    }
+                }
+                if matches!(self.phase, Phase::Walk | Phase::Run) && jabber_enemy.is_some() {
+                    let motion = delta.with_z(0.).normalize_or_zero()
+                        * data.speed(model, self.clip()).clamp(20., 320.) * self.scale * DT;
+                    self.move_ground(world, motion);
                 }
             }
             Phase::Walk | Phase::Run => {
@@ -673,11 +828,6 @@ impl Creature {
                         }
                         if self.kind.spider() && distance < 275. {
                             self.set(Phase::Ranged);
-                            return;
-                        }
-                        if self.kind.jabber() && self.time >= duration && self.random() % 2 == 0 {
-                            self.charge = 0.6 + (self.random() % 901) as f32 / 1000.;
-                            self.set(Phase::Windup);
                             return;
                         }
                         if distance > 200. && distance < 600. && self.time >= duration {
@@ -717,6 +867,11 @@ impl Creature {
                     if !visible && delta.truncate().length() < 12. { self.memory = 0.; }
                 } else {
                     self.move_ground(world, motion);
+                }
+            }
+            Phase::Windup if jabber => {
+                if jabber_think && self.time >= self.charge {
+                    self.set(Phase::Ranged);
                 }
             }
             Phase::Windup => {
@@ -783,10 +938,26 @@ impl Creature {
                 if self.time >= duration {
                     self.set(if self.kind == Kind::Phantom {
                         Phase::Recover
+                    } else if jabber {
+                        Phase::Ready
                     } else {
                         Phase::Walk
                     });
-                    self.cooldown = 0.6;
+                    if !jabber { self.cooldown = 0.6; }
+                }
+            }
+            Phase::Ranged if jabber => {
+                if self.cues == 0 && before < frame && self.time >= frame {
+                    let muzzle = self.feet + Quat::from_rotation_z(self.yaw)
+                        * data.tag(self.clip(), frame, "tag_beam").translation * self.scale;
+                    self.jabber_release(world, eye, jabber_enemy.map(|(_, center)| center), muzzle, difficulty, out);
+                }
+                if self.time >= frame + 0.5 {
+                    self.jabber_beam = None;
+                    self.beam = None;
+                }
+                if self.time >= duration {
+                    self.set(Phase::Ready);
                 }
             }
             Phase::Ranged => {
@@ -817,36 +988,6 @@ impl Creature {
                     } else {
                         self.beam = None;
                     }
-                } else if self.time >= frame && self.time < frame + 0.5 && visible {
-                    let from = self.feet
-                        + Quat::from_rotation_z(self.yaw)
-                            * data.tag(self.clip(), self.time, "tag_beam").translation
-                            * self.scale;
-                    let direction = (aim - from).normalize_or_zero();
-                    let muzzle = world.shot_sweep(b.center, from, Vec3::splat(0.5));
-                    if !muzzle.start_solid && muzzle.fraction >= 1. {
-                        let end = from + direction * 1000.;
-                        let ray = world.shot_sweep(from, end, Vec3::splat(0.5));
-                        self.beam = Some(from.lerp(end, ray.fraction));
-                        if self.cues == 0 {
-                            self.cues = 1;
-                            let targets = self.opponents.bodies(eye);
-                            if let Some((id, f)) = combat::contact(
-                                &combat::Context {
-                                    world,
-                                    targets: &targets,
-                                },
-                                from,
-                                end,
-                                0.5,
-                            ) {
-                                self.beam = Some(from.lerp(end, f));
-                                out.strike(id, 5., direction * 20., DamageKind::Other);
-                            }
-                        }
-                    }
-                } else {
-                    self.beam = None;
                 }
                 if self.time >= duration {
                     self.set(if self.kind == Kind::Phantom {
@@ -896,8 +1037,8 @@ impl Creature {
                 }
             }
             Phase::Recover if self.time >= duration => {
-                self.set(Phase::Walk);
-                self.cooldown = 0.8;
+                self.set(if jabber { Phase::Ready } else { Phase::Walk });
+                if !jabber { self.cooldown = 0.8; }
             }
             _ => {}
         }
@@ -960,7 +1101,11 @@ impl Creature {
                 && (0. ..=10.).contains(&self.airborne)
                 && self.contacts < 4
                 && self.recoil.valid()
-                && self.beam.is_none_or(|b| b.is_finite()),
+                && self.beam.is_none_or(|b| b.is_finite())
+                && (self.kind.jabber() || self.phase != Phase::Ready)
+                && self.jabber_beam.is_none_or(|(from, to)| self.kind.jabber()
+                    && self.phase == Phase::Ranged && self.cues == 1
+                    && from.is_finite() && to.is_finite() && from.distance(to) <= 1020.),
             "Invalid creature state"
         );
         ensure!(

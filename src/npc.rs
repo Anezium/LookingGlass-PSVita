@@ -2622,6 +2622,7 @@ pub struct Npcs {
     sim: NpcSim,
 }
 pub(crate) struct NpcSim {
+    difficulty: crate::powerups::Difficulty,
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
@@ -3345,6 +3346,7 @@ impl Npcs {
                 shadows: crate::npc_shadow::NpcShadows::new(),
             }),
             sim: NpcSim {
+                difficulty: map.difficulty,
                 garden,
                 actors,
                 pending_noise: Vec::new(),
@@ -4389,6 +4391,7 @@ impl NpcSim {
                         eye,
                         self.models[actor.model].as_ref(),
                         &mut feedback,
+                        self.difficulty,
                         self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
                     );
                     actor.yaw = p.yaw();

@@ -16,11 +16,11 @@ impl Input {
         Self { phase:g.phase,time:g.time,frozen:g.frozen,visual_scale:g.visual_scale(data),
             transform,scale:g.scale,clip:g.clip(),looping:g.loops(),
             web:g.web.map(|end|(g.target(0).center,end)),
-            beam:g.beam.map(|end| {
-                let from=if g.kind.jabber() { g.feet+transform.rotation*data.tag(g.clip(),g.time,"tag_beam").translation*g.scale }
-                    else { g.target(0).center };
-                (from,end,g.kind.jabber())
-            }),
+            beam: if g.kind.jabber() {
+                g.jabber_beam.map(|(from, end)| (from, end, true))
+            } else {
+                g.beam.map(|end| (g.target(0).center, end, false))
+            },
         }
     }
 }

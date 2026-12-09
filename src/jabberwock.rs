@@ -941,7 +941,7 @@ impl LevelController for Encounter {
                     ) {
                         out.cue_sounds.push((cue.path, w.actor.feet));
                     }
-                    w.actor.step(c.world, c.player.eye(), &self.data, &mut out);
+                    w.actor.step_with_difficulty(c.world, c.player.eye(), &self.data, c.stats.difficulty, &mut out);
                 }
             }
         }
