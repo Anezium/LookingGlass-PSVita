@@ -379,6 +379,33 @@ impl Interactions {
     pub fn levels_controlled(&self) -> bool {
         self.levels.iter().any(|s| s.ctl.controlled())
     }
+    /// The first registered controller's held gameplay yaw.
+    pub fn levels_held_facing(&self) -> Option<f32> {
+        self.levels.iter().find_map(|s| s.ctl.held_facing())
+    }
+    /// Apply a held facing to the view yaw and Alice. Both the windowed loop
+    /// and the simulation step call this before reading look input; they
+    /// accept look input only when it returns false.
+    pub fn hold_view_facing(&self, yaw: &mut f32, player: &mut Player) -> bool {
+        let Some(facing) = self.levels_held_facing() else {
+            return false;
+        };
+        *yaw = facing;
+        player.script_facing = facing;
+        true
+    }
+    /// The windowed loop's facing rule: a held facing wins; otherwise Alice
+    /// takes the view yaw outside a scripted view. Returns whether look input
+    /// may turn the view this frame.
+    pub fn sync_view_facing(&self, scripted_view: bool, yaw: &mut f32, player: &mut Player) -> bool {
+        if self.hold_view_facing(yaw, player) {
+            return false;
+        }
+        if !scripted_view {
+            player.script_facing = *yaw;
+        }
+        !scripted_view
+    }
     /// Whether a registered controller refuses recovery (a scene or ride in progress).
     pub fn levels_transport(&self) -> bool {
         self.levels.iter().any(|s| s.ctl.in_transport())

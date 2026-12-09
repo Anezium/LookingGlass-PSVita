@@ -325,6 +325,12 @@ pub trait LevelController: Any + Send {
     fn controlled(&self) -> bool {
         false
     }
+    /// Authored gameplay yaw held while the controller owns Alice's body.
+    /// The view follows it and look input waits, so control returns facing
+    /// this way. Unlike `scripted`, this is not a skippable scene.
+    fn held_facing(&self) -> Option<f32> {
+        None
+    }
     /// Recovery is refused while true. Defaults to `scripted`.
     fn in_transport(&self) -> bool {
         self.scripted()

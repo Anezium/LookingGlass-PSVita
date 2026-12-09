@@ -115,10 +115,7 @@ impl LevelArt for Art {
                 !pull.started, pull.pose, 1., bright);
         }
         for (k, at) in o.levers.iter().enumerate() {
-            if let Some(t) = s.levers[k] {
-                let time = s.pull.as_ref()
-                    .filter(|pull| pull.lever == k && pull.started && pull.authored_motion)
-                    .map_or(s.age - t, |pull| pull.time as f32);
+            if let Some(time) = o.lever_phase(k) {
                 self.levers[1].draw_frame(*at, 1., bright, time, false);
             } else {
                 self.levers[0].draw(*at, 1., bright);

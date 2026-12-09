@@ -178,8 +178,8 @@ impl Clockwork {
                         return;
                     }
                     player.feet = anchor;
-                    player.script_facing = at.rotation.to_euler(EulerRot::ZYX).0;
                     pull.pose = Transform { translation: anchor, rotation: at.rotation };
+                    player.script_facing = pull.pose.rotation.to_euler(EulerRot::ZYX).0;
                 }
                 player.velocity = Vec3::ZERO;
                 self.press(pull.lever);
@@ -216,6 +216,27 @@ impl Clockwork {
             }
         }
         self.saved.pull = Some(pull);
+    }
+    /// One prop clock for drawing and the 1.05 s cue. An authored pull drives
+    /// it with the legs phase. Once that pull has released, the phase never
+    /// drops below the legs-complete boundary, so neither the f32 machinery
+    /// age nor a rolled-back mover update can step the prop back or replay
+    /// the cue. A fixed-feet pull keeps its original machinery clock.
+    pub(super) fn lever_phase(&self, k: usize) -> Option<f32> {
+        let start = self.saved.levers[k]?;
+        let age = self.saved.age - start;
+        Some(match self.saved.pull.as_ref().filter(|pull| pull.lever == k && pull.started) {
+            Some(pull) if pull.authored_motion => pull.time as f32,
+            Some(_) => age,
+            None => age.max(self.pull_motion.legs_end() as f32),
+        })
+    }
+    /// Lever-relative yaw from the authored use transform through release,
+    /// including a pull resumed from a save.
+    pub(super) fn pull_facing(&self) -> Option<f32> {
+        self.saved.pull.as_ref()
+            .filter(|pull| pull.started && pull.authored_motion)
+            .map(|pull| pull.pose.rotation.to_euler(EulerRot::ZYX).0)
     }
     pub(super) fn pull_camera(&self, world: &World) -> Option<Camera> {
         let pull = self.saved.pull.as_ref()?;
@@ -586,6 +607,182 @@ mod tests {
         let finish = (p.feet - anchor).dot(forward);
         assert!((7.5..=8.01).contains(&peak), "{peak}");
         assert!(finish < -10. && !o.controlled(), "{finish}");
+        Ok(())
+    }
+
+    fn clockwork(i: &crate::interaction::Interactions) -> &Clockwork {
+        i.levels[0].ctl.downcast_ref::<Clockwork>().unwrap()
+    }
+
+    fn same_yaw(a: f32, b: f32) -> bool {
+        (a - b).cos() > 0.99999
+    }
+
+    /// One fixed ordinary tick with the stick held back, built from the view
+    /// yaw the way the simulation step builds its input basis.
+    fn back_step(w: &World, p: &mut Player, yaw: f32) -> Vec2 {
+        let flat = vec2(yaw.cos(), yaw.sin());
+        let before = p.feet;
+        let mut clock = crate::movement::FixedClock::default();
+        clock.advance(1. / 120., w, p, crate::movement::Controls { wish: -flat, ..Default::default() });
+        (p.feet - before).truncate()
+    }
+
+    // The live viewer's facing rule around an off-axis pull: the view keeps
+    // turning (mouse look) until the hand action starts, the held facing then
+    // pins the view through the pull, a resumed pull and the final clock
+    // scene, and ordinary input after release is lever-relative.
+    #[test]
+    fn off_axis_pull_hands_control_back_facing_the_lever() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        for k in [0, 4] {
+            for resume in [false, true] {
+                let mut o = staged(&mut a, &map, k)?;
+                let mut w = World::from_bsp(&map)?;
+                w.set_dynamic(o.colliders());
+                let at = o.levers[k];
+                let lever_yaw = at.rotation.to_euler(EulerRot::ZYX).0;
+                let forward = (at.rotation * Vec3::X).truncate();
+                let target = at.translation + Vec3::Z * 20.;
+                // An off-axis use spot: the view toward the lever is at least
+                // about 25 degrees from the lever yaw.
+                let (mut p, mut yaw) = [60_f32, -60., 45., -45., 30., -30.].into_iter()
+                    .flat_map(|side| [40_f32, 64., 24.].map(|d| (side, d)))
+                    .find_map(|(side, d)| {
+                        let (sin, cos) = side.to_radians().sin_cos();
+                        let feet = w.actor_footing(at.point(vec3(-2.65 - d * cos, d * sin, 60.)), PLAYER_CENTER, PLAYER_HALF, 128.)?;
+                        let mut p = Player::new(feet);
+                        p.tick(&w, crate::movement::Controls::default());
+                        let look = (target - p.eye()).truncate();
+                        let yaw = look.y.atan2(look.x);
+                        (p.grounded && (yaw - lever_yaw).cos() < 0.9
+                            && o.use_lever(&w, p.eye(), target - p.eye()) == Some(k)).then_some((p, yaw))
+                    })
+                    .with_context(|| format!("Lever {k} has no off-axis use spot"))?;
+                let approach_yaw = yaw;
+                o.update(&mut w, &p, target - p.eye(), true);
+                o.saved.pull.as_mut().context("Pull did not start")?.authored_motion = true;
+                let mut i = crate::interaction::Interactions::empty();
+                i.levels.push(crate::level::Slot { reg: &super::super::REGISTRATION, ctl: Box::new(o) });
+                let mut story = Story::load(&mut a, "hatter1");
+                let mut started = false;
+                let mut resumed = !resume;
+                let mut home_checked = k != 4;
+                let mut done = false;
+                for frame in 0..60 * 40 {
+                    // Windowed loop: facing rule, then mouse look if allowed.
+                    let scripted = i.scripted();
+                    if i.sync_view_facing(scripted, &mut yaw, &mut p) {
+                        yaw += 0.02;
+                    }
+                    // Simulation step: the held facing pins the view again
+                    // before stick look; then movers, then the cinematic handoff.
+                    let held = i.hold_view_facing(&mut yaw, &mut p);
+                    let was_cinematic = i.scripted();
+                    i.advance_school(1. / 60., &map, &mut w, &mut p)?;
+                    if was_cinematic && !i.scripted() {
+                        yaw = p.script_facing;
+                    }
+                    let o = clockwork(&i);
+                    if o.saved.pull.as_ref().is_some_and(|pull| pull.started) {
+                        started = true;
+                    }
+                    if held {
+                        ensure!(yaw == lever_yaw && p.script_facing == lever_yaw,
+                            "Lever {k} frame {frame}: view {yaw} / facing {} left the lever yaw {lever_yaw}", p.script_facing);
+                    }
+                    if !resumed && o.saved.pull.as_ref().is_some_and(|pull| pull.started && pull.time >= 1.5) {
+                        // Resume from a save whose view yaw is off-axis.
+                        let saved = o.snapshot();
+                        let mut r = Clockwork::load(&mut a, &map)?;
+                        r.restore(&saved, &map)?;
+                        w.set_dynamic(r.colliders());
+                        i.levels[0].ctl = Box::new(r);
+                        p = serde_json::from_slice(&serde_json::to_vec(&p)?)?;
+                        yaw = lever_yaw + 1.2;
+                        p.script_facing = yaw;
+                        resumed = true;
+                    }
+                    let o = clockwork(&i);
+                    if !home_checked {
+                        if let Some(home) = o.saved.scene.as_ref().and_then(|s| s.home) {
+                            ensure!(same_yaw(home.rotation.to_euler(EulerRot::ZYX).0, lever_yaw),
+                                "Stop scene captured a non-lever facing");
+                            home_checked = true;
+                            if resume {
+                                ensure!(i.skip_cinematic(&map, &mut w, &mut p, &mut story)?, "Stop scene could not be skipped");
+                                // The windowed loop's skip handoff.
+                                yaw = p.script_facing;
+                            }
+                        }
+                    }
+                    let o = clockwork(&i);
+                    if started && o.saved.pull.is_none() && !i.scripted() && !i.levels_controlled() {
+                        ensure!(o.saved.levers[k].is_some() && (k != 4 || o.saved.stopped), "Lever {k} did not commit");
+                        done = true;
+                        break;
+                    }
+                }
+                ensure!(done && resumed && home_checked, "Lever {k} resume={resume} did not hand control back");
+                ensure!(same_yaw(yaw, lever_yaw) && same_yaw(p.script_facing, lever_yaw),
+                    "Lever {k} resume={resume}: control returned with view {yaw} / facing {} instead of {lever_yaw}", p.script_facing);
+                let moved = back_step(&w, &mut p, yaw);
+                ensure!(moved.length() > 0.01 && moved.normalize().dot(-forward) > 0.999,
+                    "Lever {k} resume={resume}: first back step {moved:?} is not lever-relative");
+                eprintln!("PASS off-axis lever {k} resume={resume}: approach view {:.1} deg from lever yaw, first back step {:.3}",
+                    (approach_yaw - lever_yaw).sin().atan2((approach_yaw - lever_yaw).cos()).to_degrees(), moved.length());
+            }
+        }
+        Ok(())
+    }
+
+    // One clock drives the prop and its 1.05 s cue: it equals the legs phase
+    // during the pull, never steps back at release and fires the cue once,
+    // even at a large f32 machinery age with rolled-back mover updates.
+    #[test]
+    fn prop_clock_is_continuous_across_release() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        for (age, rollback) in [(100_f32, false), (32_768., false), (32_768., true)] {
+            let mut o = staged(&mut a, &map, 0)?;
+            o.saved.age = age;
+            let mut w = World::from_bsp(&map)?;
+            let mut p = begin_fixture(&mut o, &map, &mut w, 0, 60, true)?;
+            let lever_clock = |o: &Clockwork| {
+                let mut clocks = Vec::new();
+                o.sound_state(&mut Vec::new(), &mut clocks);
+                clocks.retain(|c| c.key == "hatter1/lever0");
+                clocks
+            };
+            let mut audio = crate::audio::world::State::default();
+            audio.update(lever_clock(&o));
+            let mut last = f32::NEG_INFINITY;
+            let mut cues = 0;
+            let mut released = 0;
+            for tick in 0..60 * 6 {
+                let before = o.saved.age;
+                o.advance(1. / 60., &map, &mut w, &mut p, &[])?;
+                if rollback && tick % 7 == 3 {
+                    // A blocked mover update restores the machinery age.
+                    o.saved.age = before;
+                }
+                let clocks = lever_clock(&o);
+                let time = clocks.first().context("Missing lever clock")?.time;
+                cues += audio.update(clocks).len();
+                ensure!(time >= last, "age {age} rollback {rollback}: lever clock stepped back from {last} to {time} at tick {tick}");
+                ensure!(o.lever_phase(0) == Some(time), "Prop and cue clocks differ");
+                match &o.saved.pull {
+                    Some(pull) => ensure!(time == pull.time as f32, "Prop left the legs phase at tick {tick}"),
+                    None => released += 1,
+                }
+                last = time;
+            }
+            ensure!(released > 60 && last >= 3.75 && cues == 1,
+                "age {age} rollback {rollback}: released {released}, last {last}, cues {cues}");
+        }
         Ok(())
     }
 
