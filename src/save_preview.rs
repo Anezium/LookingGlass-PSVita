@@ -447,17 +447,16 @@ impl Frame {
         }
         let (tw, th) = thumbnail_size(w as u32, h as u32);
         let slot = self.slots.next();
-        if self.thumbs[slot].as_ref().is_none_or(|t| t.texture.width() as u32 != tw || t.texture.height() as u32 != th) {
-            // Sample count 0: the pass owns its colour texture, with no resolve copy.
-            let thumb = render_target_ex(tw, th, RenderTargetParams { sample_count: 0, depth: false });
-            thumb.texture.set_filter(FilterMode::Linear);
-            self.thumbs[slot] = Some(thumb);
-        }
-        let drawn = {
-            #[cfg(target_os = "vita")]
-            let _hotspot = crate::frame_profile::span("save_thumb_draw");
-            crate::render::vita_renderer::draw_save_thumbnail(gamma, self.thumbs[slot].as_ref().unwrap())
-        };
+        let target = &mut self.thumbs[slot];
+        let drawn = crate::render::vita_renderer::draw_save_thumbnail(gamma, move || {
+            if target.as_ref().is_none_or(|t| t.texture.width() as u32 != tw || t.texture.height() as u32 != th) {
+                // Sample count 0: the pass owns its colour texture, with no resolve copy.
+                let thumb = render_target_ex(tw, th, RenderTargetParams { sample_count: 0, depth: false });
+                thumb.texture.set_filter(FilterMode::Linear);
+                *target = Some(thumb);
+            }
+            target.as_ref().unwrap()
+        });
         if drawn {
             self.slots.current = Some(slot);
             self.source = Source::Thumb(slot);

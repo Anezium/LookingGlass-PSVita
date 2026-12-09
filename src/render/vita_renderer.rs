@@ -1815,7 +1815,7 @@ pub(crate) fn redirect_3d_pass(pass: Option<macroquad::miniquad::RenderPass>) { 
 pub(crate) fn present_3d() { scale::present(1.); }
 pub(crate) fn present_3d_with_gamma(gamma: f32) { scale::present(gamma); }
 /// Draw the scaled 3D scene into a save thumbnail as the normal present would draw it.
-pub(crate) fn draw_save_thumbnail(gamma: f32, thumb: &RenderTarget) -> bool {
+pub(crate) fn draw_save_thumbnail<'a>(gamma: f32, thumb: impl FnOnce() -> &'a RenderTarget) -> bool {
     scale::draw_thumbnail(gamma, thumb)
 }
 

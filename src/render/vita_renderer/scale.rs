@@ -520,10 +520,13 @@ pub(super) fn present(gamma: f32) {
 /// GL stores NDC +1 at the last texture row and reads row 0 first; vitaGL's
 /// HAVE_UNFLIPPED_FBOS stores NDC +1 at memory row 0 and its glReadPixels walks memory
 /// rows backwards). The readback is therefore bottom-up and always needs one flip.
-pub(super) fn draw_thumbnail(gamma: f32, thumb: &RenderTarget) -> bool {
+pub(super) fn draw_thumbnail<'a>(gamma: f32, thumb: impl FnOnce() -> &'a RenderTarget) -> bool {
     TARGET.with(|t| {
         let t = t.borrow();
         let Some(target) = t.as_ref() else { return false };
+        let thumb = thumb();
+        #[cfg(target_os = "vita")]
+        let _hotspot = crate::frame_profile::span("save_thumb_draw");
         let (w, h) = (thumb.texture.width(), thumb.texture.height());
         set_camera(&ThumbCamera { pass: thumb.render_pass.clone(), width: w, height: h });
         gamma::with_material(gamma, |material| {
@@ -733,4 +736,10 @@ fn vita_resolve_does_not_allocate_an_extra_stencil_trial() {
     assert!(scaled_stencil_allowed(true, true));
     assert!(scaled_stencil_allowed(false, false));
     assert!(scaled_stencil_allowed(true, false));
+}
+
+#[cfg(test)]
+#[test]
+fn no_scaled_source_never_requests_a_thumbnail_destination() {
+    assert!(!draw_thumbnail(1., || panic!("a native-scale capture must not allocate a thumbnail")));
 }
