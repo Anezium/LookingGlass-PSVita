@@ -687,6 +687,10 @@ mod tests {
             "key-off must short-circuit before opening the optional preview span");
         let stock = source.split_once("if preview_capture && !thumb_captured {").unwrap().1;
         assert!(stock.trim_start().starts_with("let _profile = crate::frame_profile::span(\"save_preview\")"));
+        let retained = include_str!("viewer/lag_frame.rs");
+        let capture = retained.split_once("let thumb_captured = tail.preview_capture").unwrap().1;
+        let guard = capture.split_once("&& save_frame.capture_thumbnail(").unwrap().0;
+        assert_eq!(guard.trim(), "&& crate::render::vita_renderer::config().save_preview_gpu_thumb");
     }
 
     #[test]

@@ -94,7 +94,9 @@ impl Frame {
         trace.owner(stamp, Scope::Render, None, started);
         // `save_preview_gpu_thumb`: thumbnail from the scaled target before the upscale.
         #[cfg(feature = "vita_renderer")]
-        let thumb_captured = tail.preview_capture && save_frame.capture_thumbnail(tail.preferences.gamma);
+        let thumb_captured = tail.preview_capture
+            && crate::render::vita_renderer::config().save_preview_gpu_thumb
+            && save_frame.capture_thumbnail(tail.preferences.gamma);
         #[cfg(not(feature = "vita_renderer"))]
         let thumb_captured = false;
         #[cfg(feature = "vita_renderer")]
