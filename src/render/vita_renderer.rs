@@ -11,7 +11,7 @@ mod state_cache;
 mod submit;
 mod world_list;
 mod world_light;
-mod gxm;
+pub(crate) mod gxm;
 mod low_fog;
 mod draw_cuts;
 mod alpha_fill;
@@ -615,6 +615,9 @@ pub struct Config {
     pub gpu_skin_actors: bool,
     /// Pack immutable GPU skin geometry into shared buffers while keeping ordered draws.
     pub gpu_skin_shared_streams: bool,
+    /// Submit eligible GPU-skinned actors directly to GXM on Vita. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_skin_gxm: bool,
     /// Skip unused cube light samples and reuse default NPC hidden surfaces.
     /// Enabled in both ship profiles. Other profiles and explicit overrides may leave it off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1164,6 +1167,7 @@ impl Default for Config {
             gpu_skin_ants: false,
             gpu_skin_actors: false,
             gpu_skin_shared_streams: false,
+            gpu_skin_gxm: false,
             actor_gather_fast: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
@@ -5519,6 +5523,21 @@ mod tests {
             assert!(rejected.is_none());
             assert!(!off.actor_gather_fast);
         }
+    }
+
+    #[test]
+    fn direct_actor_submission_is_opt_in() {
+        for bytes in [b"{}".as_slice(), &include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(!config.gpu_skin_gxm);
+            assert!(serde_json::to_value(config).unwrap().get("gpu_skin_gxm").is_none());
+        }
+        let (config, rejected) = parse_runtime_config(br#"{"gpu_skin_gxm":true}"#).unwrap();
+        assert!(rejected.is_none());
+        assert!(config.gpu_skin_gxm);
+        assert!(parse_runtime_config(br#"{"gpu_skin_gxm":1}"#).is_err());
     }
 
     #[test]

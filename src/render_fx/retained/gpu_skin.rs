@@ -241,8 +241,464 @@ impl Uniforms {
 /// GL context holds from the last skin draw. Any other draw or GL user clears it.
 #[derive(Default)]
 struct State { pipeline: Option<(usize,usize,bool,bool)>, bindings: Option<(BufferId,TextureId,BufferId)> }
+
+/// Direct sceGxm submission for GPU-skinned actor draws (`gpu_skin_gxm`).
+/// Captures program reflection, buffer/index addresses, and GXM texture pointers from
+/// vitaGL's first seed draw per pipeline/resource, then issues subsequent draws straight
+/// to sceGxm without miniquad bindings, 5x glUniform4fv, or vitaGL uniform shadow copies.
+#[allow(dead_code)]
+mod direct {
+    use super::*;
+    use crate::render::vita_renderer::gxm;
+
+    const VERT_NAMES: [&str; 6] = ["Projection", "Bones", "SkinOrigin", "SkinEye", "SkinCubeA", "SkinCubeB"];
+    const PROJECTION_OFFSET: usize = 16;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct VertexLayout {
+        pub size: u32,
+        pub projection: Option<u16>,
+        pub bones: Option<u16>,
+        pub origin: Option<u16>,
+        pub eye: Option<u16>,
+        pub cube_a: Option<u16>,
+        pub cube_b: Option<u16>,
+    }
+    impl VertexLayout {
+        pub(super) fn valid(&self) -> bool {
+            let ok = |off: Option<u16>, bytes: u32| off.is_none_or(|o| u32::from(o) + bytes <= self.size);
+            self.size > 0
+                && ok(self.projection, 64)
+                && ok(self.bones, (BONES * 32) as u32)
+                && ok(self.origin, 16)
+                && ok(self.eye, 16)
+                && ok(self.cube_a, 16)
+                && ok(self.cube_b, 16)
+        }
+        /// Pack only active vertex uniforms directly into the circular uniform buffer.
+        #[inline]
+        pub(super) unsafe fn write(&self, dst: *mut u8, proj: &[f32; 16], occ: &Occurrence, environment: bool) -> u64 {
+            let mut bytes = 0u64;
+            if let Some(off) = self.projection {
+                std::ptr::copy_nonoverlapping(proj.as_ptr().cast::<u8>(), dst.add(off as usize), 64);
+                bytes += 64;
+            }
+            if let Some(off) = self.bones {
+                let bones = occ.palette.bones.borrow();
+                let mut out = dst.add(off as usize);
+                for &bone in &occ.input.bones {
+                    let b = bones[bone].expect("bone computed at capture");
+                    std::ptr::copy_nonoverlapping(b.as_ptr().cast::<u8>(), out, 32);
+                    out = out.add(32);
+                }
+                bytes += (occ.input.bones.len() * 32) as u64;
+            }
+            if let Some(off) = self.origin {
+                std::ptr::copy_nonoverlapping(occ.palette.origin.as_ptr().cast::<u8>(), dst.add(off as usize), 16);
+                bytes += 16;
+            }
+            if let Some(off) = self.eye {
+                let eye = occ.eye(environment);
+                std::ptr::copy_nonoverlapping(eye.as_ptr().cast::<u8>(), dst.add(off as usize), 16);
+                bytes += 16;
+            }
+            if let Some(off) = self.cube_a {
+                std::ptr::copy_nonoverlapping(occ.palette.cube.as_ptr().cast::<u8>(), dst.add(off as usize), 16);
+                bytes += 16;
+            }
+            if let Some(off) = self.cube_b {
+                std::ptr::copy_nonoverlapping(occ.palette.cube.as_ptr().add(4).cast::<u8>(), dst.add(off as usize), 16);
+                bytes += 16;
+            }
+            bytes
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct ProgramLayout {
+        pub vertex: VertexLayout,
+        pub fragment: gxm::Layout,
+        pub diffuse_unit: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct GeoRecord {
+        pub stream: usize,
+        pub index_ptr: usize,
+        pub streams: u32,
+        pub primitive: u32,
+        pub format: u32,
+    }
+
+    /// What a direct draw that reached `sceGxmDraw` did. A pre-draw rejection is `None` from
+    /// `draw_with` instead: nothing was submitted and the caller draws the packet through vitaGL.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Submitted {
+        /// Every setter and the draw returned 0. Carries the uniform bytes written.
+        Accepted(u64),
+        /// `sceGxmDraw` itself returned an error. The submission may or may not have reached the
+        /// GPU, so the packet must not be drawn again; direct mode is latched off.
+        Rejected,
+    }
+
+    pub(super) struct DirectGxm<G = (BufferId, BufferId, i32), T = TextureId> {
+        fields: Vec<(String, u16, u16)>,
+        pub(super) layouts: [Option<ProgramLayout>; VARIANTS.len()],
+        layout_refused: [bool; VARIANTS.len()],
+        /// Keyed by variant as well as geometry: vitaGL derives the native stream count from the
+        /// linked program's attributes, so a record learned under one program never seeds another.
+        pub(super) geo: std::collections::HashMap<(usize, G), GeoRecord>,
+        pub(super) textures: std::collections::HashMap<T, usize>,
+        pub(super) active_pipeline: Option<(usize, usize, bool, bool)>,
+        pub(super) texture_ptr: usize,
+        pub(super) stream_ptr: usize,
+        last_vert: Option<(usize, Rc<Occurrence>, [u32; 4], [u32; 16])>,
+        last_frag_variant: Option<usize>,
+        last_frag_words: Vec<u32>,
+        dirty_vitagl: bool,
+        ever_drew: bool,
+        pub(super) direct_draws: u64,
+        pub(super) vitagl_draws: u64,
+        pub(super) vert_skips: u64,
+        pub(super) frag_skips: u64,
+        pub(super) tex_skips: u64,
+        pub(super) stream_skips: u64,
+        /// Latched off after a null context, a null uniform reservation or a GXM error.
+        /// Every later draw goes through vitaGL.
+        pub(super) disabled: bool,
+        /// Setter calls (texture, stream, uniform buffer) that returned an error before a draw.
+        pub(super) gxm_errors: u32,
+        /// `sceGxmDraw` calls that returned an error. Never resubmitted.
+        pub(super) draw_errors: u32,
+    }
+
+    #[inline]
+    fn as_bits(u: &[f32; UNIFORM_FLOATS]) -> &[u32; UNIFORM_FLOATS] {
+        unsafe { &*(u as *const [f32; UNIFORM_FLOATS]).cast::<[u32; UNIFORM_FLOATS]>() }
+    }
+
+    #[inline]
+    fn proj_slice(u: &[f32; UNIFORM_FLOATS]) -> &[f32; 16] {
+        u[PROJECTION_OFFSET..PROJECTION_OFFSET + 16].try_into().unwrap()
+    }
+
+    impl<G: Copy + Eq + std::hash::Hash, T: Copy + Eq + std::hash::Hash> DirectGxm<G, T> {
+        pub(super) fn new() -> Self {
+            Self {
+                fields: gxm::field_table(&meta()),
+                layouts: std::array::from_fn(|_| None),
+                layout_refused: [false; VARIANTS.len()],
+                geo: std::collections::HashMap::new(),
+                textures: std::collections::HashMap::new(),
+                active_pipeline: None,
+                texture_ptr: 0,
+                stream_ptr: 0,
+                last_vert: None,
+                last_frag_variant: None,
+                last_frag_words: Vec::new(),
+                dirty_vitagl: false,
+                ever_drew: false,
+                direct_draws: 0,
+                vitagl_draws: 0,
+                vert_skips: 0,
+                frag_skips: 0,
+                tex_skips: 0,
+                stream_skips: 0,
+                disabled: false,
+                gxm_errors: 0,
+                draw_errors: 0,
+            }
+        }
+
+        /// Stop direct submission for good and hand the context back to vitaGL.
+        pub(super) fn disable(&mut self) {
+            self.disabled = true;
+            self.leave_direct();
+        }
+
+        /// A setter returned an error before the draw: count it and latch direct mode off.
+        fn setter_failed(&mut self) -> Option<Submitted> {
+            self.gxm_errors = self.gxm_errors.saturating_add(1);
+            self.disable();
+            None
+        }
+
+        pub(super) fn leave_direct(&mut self) {
+            if self.dirty_vitagl {
+                #[cfg(target_os = "vita")]
+                gxm::vita::uniforms_are_stale();
+                self.dirty_vitagl = false;
+            }
+            self.active_pipeline = None;
+            self.texture_ptr = 0;
+            self.stream_ptr = 0;
+            self.last_vert = None;
+            self.last_frag_variant = None;
+        }
+
+        pub(super) fn wait_for_gpu_if_used(&self) {
+            if self.ever_drew {
+                #[cfg(target_os = "vita")]
+                gxm::vita::wait_for_gpu();
+            }
+            if self.direct_draws > 0 || self.disabled || self.draw_errors > 0 {
+                println!(
+                    "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} gxm_errors={} draw_errors={} disabled={}",
+                    self.direct_draws, self.vitagl_draws, self.vert_skips, self.frag_skips,
+                    self.tex_skips, self.stream_skips, self.geo.len(), self.textures.len(),
+                    self.gxm_errors, self.draw_errors, self.disabled
+                );
+            }
+        }
+
+        #[inline]
+        pub(super) fn can_draw(
+            &self,
+            pipeline_key: (usize, usize, bool, bool),
+            variant: usize,
+            geo_key: G,
+            texture: T,
+        ) -> bool {
+            !self.disabled
+                && self.active_pipeline == Some(pipeline_key)
+                && self.layouts[variant].is_some()
+                && self.geo.contains_key(&(variant, geo_key))
+                && self.textures.contains_key(&texture)
+        }
+
+        fn frag_matches(&self, variant: usize, frag: &gxm::Layout, bits: &[u32; UNIFORM_FLOATS]) -> bool {
+            if self.last_frag_variant != Some(variant) {
+                return false;
+            }
+            let mut cursor = 0usize;
+            for slot in &frag.slots {
+                let n = slot.words as usize;
+                let src = &bits[slot.first as usize..slot.first as usize + n];
+                if self.last_frag_words.get(cursor..cursor + n) != Some(src) {
+                    return false;
+                }
+                cursor += n;
+            }
+            cursor == self.last_frag_words.len()
+        }
+
+        fn record_frag(&mut self, variant: usize, frag: &gxm::Layout, bits: &[u32; UNIFORM_FLOATS]) {
+            self.last_frag_words.clear();
+            for slot in &frag.slots {
+                let first = slot.first as usize;
+                self.last_frag_words.extend_from_slice(&bits[first..first + slot.words as usize]);
+            }
+            self.last_frag_variant = Some(variant);
+        }
+
+        /// One direct draw.
+        ///
+        /// `None`: nothing reached `sceGxmDraw`. A uniform reservation came back null or a
+        /// texture, stream or uniform-buffer setter returned an error. Direct mode is latched
+        /// off (the cached vitaGL uniform state is marked stale) and the caller must reapply its
+        /// pipeline and bindings and draw this packet through vitaGL.
+        ///
+        /// `Some(Submitted::Accepted(bytes))`: every call returned 0.
+        ///
+        /// `Some(Submitted::Rejected)`: `sceGxmDraw` returned an error. Direct mode is latched off
+        /// and `direct_draws` is not incremented, but the caller must not draw the packet again.
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn draw_with<B: gxm::Backend>(
+            &mut self,
+            backend: &mut B,
+            variant: usize,
+            geo_key: G,
+            texture: T,
+            index_count: u32,
+            skin: &Skin,
+            u: &[f32; UNIFORM_FLOATS],
+        ) -> Option<Submitted> {
+            let layout = self.layouts[variant].as_ref().unwrap();
+            let geo = *self.geo.get(&(variant, geo_key)).unwrap();
+            let tex_ptr = *self.textures.get(&texture).unwrap();
+            let u_bits = as_bits(u);
+            let proj = proj_slice(u);
+            let proj_bits: [u32; 16] = u_bits[PROJECTION_OFFSET..PROJECTION_OFFSET + 16].try_into().unwrap();
+            let eye_bits = skin.occurrence.eye(skin.environment).map(f32::to_bits);
+            let vert_same = self.last_vert.as_ref().is_some_and(|(v, o, e, p)| {
+                *v == variant && Rc::ptr_eq(o, &skin.occurrence) && *e == eye_bits && *p == proj_bits
+            });
+            let frag_same = layout.fragment.size == 0 || self.frag_matches(variant, &layout.fragment, u_bits);
+
+            // Reserve every uniform buffer before any context call or byte write, so a null
+            // reservation leaves the GXM context and memory untouched.
+            let vertex_size = layout.vertex.size;
+            let fragment_size = layout.fragment.size;
+            let vbuf = if vert_same { None } else {
+                let buf = backend.reserve_uniforms(vertex_size);
+                if buf.is_null() { self.disable(); return None; }
+                Some(buf)
+            };
+            let fbuf = if frag_same { None } else {
+                let buf = backend.reserve_uniforms(fragment_size);
+                if buf.is_null() { self.disable(); return None; }
+                Some(buf)
+            };
+            let layout = self.layouts[variant].as_ref().unwrap();
+            // From here on the context differs from what vitaGL believes. `disable` on any
+            // failure below marks vitaGL's uniform state stale; vitaGL sets its own textures and
+            // streams again on its next draw, as after every successful direct run.
+            self.dirty_vitagl = true;
+
+            // Each setter's result is checked before the next call. A rejected setter means
+            // nothing was submitted, so the packet can still go through vitaGL.
+            if tex_ptr != self.texture_ptr {
+                if !backend.texture(layout.diffuse_unit, tex_ptr) { return self.setter_failed(); }
+                self.texture_ptr = tex_ptr;
+            } else {
+                self.tex_skips += 1;
+            }
+
+            if geo.stream != self.stream_ptr {
+                for i in 0..geo.streams {
+                    if !backend.stream(i, geo.stream) { return self.setter_failed(); }
+                }
+                self.stream_ptr = geo.stream;
+            } else {
+                self.stream_skips += 1;
+            }
+
+            let mut bytes = 0u64;
+            if let Some(buf) = vbuf {
+                bytes += unsafe { layout.vertex.write(buf, proj, &skin.occurrence, skin.environment) };
+                if !backend.vertex_uniforms(buf) { return self.setter_failed(); }
+                self.last_vert = Some((variant, skin.occurrence.clone(), eye_bits, proj_bits));
+            } else {
+                self.vert_skips += 1;
+            }
+
+            if let Some(buf) = fbuf {
+                let frag = layout.fragment.clone();
+                unsafe { frag.write_slice(buf, u_bits); }
+                if !backend.fragment_uniforms(buf) { return self.setter_failed(); }
+                bytes += u64::from(frag.size);
+                self.record_frag(variant, &frag, u_bits);
+            } else {
+                self.frag_skips += 1;
+            }
+
+            // Whatever the result, the GPU may now read this packet's buffers and textures.
+            self.ever_drew = true;
+            if !backend.draw(geo.primitive, geo.format, geo.index_ptr, index_count, index_count) {
+                self.draw_errors = self.draw_errors.saturating_add(1);
+                self.disable();
+                return Some(Submitted::Rejected);
+            }
+            self.direct_draws += 1;
+            Some(Submitted::Accepted(bytes))
+        }
+
+        #[cfg(target_os = "vita")]
+        #[inline]
+        pub(super) fn draw_vita(
+            &mut self,
+            variant: usize,
+            geo_key: G,
+            texture: T,
+            index_count: u32,
+            skin: &Skin,
+            u: &[f32; UNIFORM_FLOATS],
+        ) -> Option<Submitted> {
+            let mut real = gxm::vita::Real::new();
+            if real.context.is_null() {
+                self.disable();
+                return None;
+            }
+            self.draw_with(&mut real, variant, geo_key, texture, index_count, skin, u)
+        }
+
+        /// Whether a vitaGL capture can seed direct draws of this skin program: one whole
+        /// learnable draw, streams 0..n set contiguously on one buffer, and a diffuse texture.
+        pub(super) fn capture_usable(capture: &gxm::Capture, layout: &ProgramLayout) -> bool {
+            let stream_count = capture.stream_mask.count_ones();
+            capture.learnable()
+                && stream_count != 0
+                && u32::from(capture.stream_mask) == (1u32 << stream_count) - 1
+                && (layout.diffuse_unit as usize) < capture.textures.len()
+                && capture.textures[layout.diffuse_unit as usize] != 0
+        }
+
+        #[cfg(target_os = "vita")]
+        pub(super) fn after_vitagl(
+            &mut self,
+            capture: &gxm::Capture,
+            pipeline_key: (usize, usize, bool, bool),
+            variant: usize,
+            geo_key: G,
+            texture: T,
+            skin: &Skin,
+            u: &[f32; UNIFORM_FLOATS],
+        ) {
+            self.vitagl_draws += 1;
+            if self.disabled || !capture.learnable() {
+                self.active_pipeline = None;
+                return;
+            }
+            if self.layouts[variant].is_none() && !self.layout_refused[variant] {
+                self.layouts[variant] = gxm::vita::reflect_pair(
+                    capture,
+                    &self.fields,
+                    UNIFORM_FLOATS as u32,
+                    &VERT_NAMES,
+                    "Texture",
+                )
+                .and_then(|(vsize, fragment, diffuse_unit, offs)| {
+                    let vertex = VertexLayout {
+                        size: vsize,
+                        projection: offs[0],
+                        bones: offs[1],
+                        origin: offs[2],
+                        eye: offs[3],
+                        cube_a: offs[4],
+                        cube_b: offs[5],
+                    };
+                    vertex.valid().then_some(ProgramLayout { vertex, fragment, diffuse_unit })
+                });
+                self.layout_refused[variant] = self.layouts[variant].is_none();
+            }
+            let Some(layout) = self.layouts[variant].as_ref() else {
+                self.active_pipeline = None;
+                return;
+            };
+            if !Self::capture_usable(capture, layout) {
+                self.active_pipeline = None;
+                return;
+            }
+            let tex_ptr = capture.textures[layout.diffuse_unit as usize];
+            self.textures.insert(texture, tex_ptr);
+            // The newest vitaGL witness for this program and geometry wins.
+            self.geo.insert((variant, geo_key), GeoRecord {
+                stream: capture.streams[0],
+                index_ptr: capture.index,
+                streams: capture.stream_mask.count_ones(),
+                primitive: capture.primitive,
+                format: capture.format,
+            });
+            self.active_pipeline = Some(pipeline_key);
+            self.texture_ptr = tex_ptr;
+            self.stream_ptr = capture.streams[0];
+            let u_bits = as_bits(u);
+            let proj_bits: [u32; 16] = u_bits[PROJECTION_OFFSET..PROJECTION_OFFSET + 16].try_into().unwrap();
+            let eye_bits = skin.occurrence.eye(skin.environment).map(f32::to_bits);
+            self.last_vert = Some((variant, skin.occurrence.clone(), eye_bits, proj_bits));
+            let frag_clone = layout.fragment.clone();
+            self.record_frag(variant, &frag_clone, u_bits);
+        }
+    }
+}
+
 pub(crate) struct Gpu { shaders:[Option<ShaderId>; VARIANTS.len()],pipelines:BTreeMap<(usize,usize,bool),Pipeline>,buffers:BTreeMap<usize,Buffers>,
-    uniforms:[Uniforms; VARIANTS.len()], state:State, active:bool }
+    uniforms:[Uniforms; VARIANTS.len()], state:State, direct:direct::DirectGxm, active:bool,
+    /// Strong handles for every texture the direct route caches a `SceGxmTexture` pointer for,
+    /// so vitaGL cannot free or recycle that slot while the pointer is live. Cleared in `Drop`
+    /// after the GPU wait.
+    texture_pins:std::collections::HashMap<TextureId,Texture2D> }
 impl Gpu {
     pub(super) fn new(fragments:[Option<String>; VARIANTS.len()], active:bool)->Result<Self> {
         let mut attributes=0;let mut uniforms=0;
@@ -269,7 +725,8 @@ impl Gpu {
         if active { AVAILABLE.with(|v|v.set(v.get()+1)); }
         println!("[lg/gpu-skin] READY programs={}",shaders.iter().flatten().count());
         let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None});
-        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),active})
+        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),direct:direct::DirectGxm::new(),active,
+            texture_pins:std::collections::HashMap::new()})
     }
     pub(super) fn activate(&mut self) {
         if !self.active {
@@ -284,7 +741,10 @@ impl Gpu {
 
     /// Another program, pipeline, binding or depth mask may have been applied since the
     /// last skin draw: apply them again. Uniform values stay (they belong to the program).
-    pub(super) fn interrupt_state(&mut self) {self.state=State::default();}
+    pub(super) fn interrupt_state(&mut self) {
+        self.direct.leave_direct();
+        self.state = State::default();
+    }
     /// Pass and frame boundaries, where the CPU programs' uniform caches are cleared too.
     pub(super) fn interrupt(&mut self) {self.interrupt_state();for u in &mut self.uniforms {u.interrupt();}}
     pub(super) fn upload(&mut self,skin:&Occurrence) {
@@ -367,7 +827,8 @@ impl Gpu {
         count(["vita_gpu_skin_full_draws","vita_gpu_skin_discard_free_draws","vita_gpu_skin_lean_draws","vita_gpu_skin_lean_opaque_draws",
             "vita_gpu_skin_lean_lit_draws", "vita_gpu_skin_lean_lit_opaque_draws"][variant],1);
         let occurrence=&skin.occurrence;
-        let texture=p.mesh.texture.as_ref().unwrap_or(white).raw_miniquad_id();let white=white.raw_miniquad_id();
+        let texture_handle=p.mesh.texture.as_ref().unwrap_or(white);
+        let texture=texture_handle.raw_miniquad_id();let white=white.raw_miniquad_id();
         let ctx=unsafe{get_internal_gl()}.quad_context;
         let shader=self.shaders[variant].unwrap();
         let c=crate::render::vita_renderer::config();
@@ -403,6 +864,50 @@ impl Gpu {
         // `fx_submit_state_cache`: the CPU programs' rule. A pipeline change reapplies the
         // bindings (vertex layout); otherwise only a changed stream or texture does.
         let key=(variant,p.blend_index,p.depth_equal,depth_write);
+        let geo_key = (vertex, index, first);
+        // Only geometry this object owns (deleted in `Drop` after the GPU wait) may seed or take
+        // the direct route; a material's glow-subset index buffer can be freed and its id reused.
+        #[cfg(target_os = "vita")]
+        let direct_geometry = index == b.index;
+        #[cfg(target_os = "vita")]
+        if c.gpu_skin_gxm && !cull && index_count > 0 && direct_geometry
+            && !crate::gpu_timing::masked(crate::gpu_timing::MASK_ACTORS)
+            && self.direct.can_draw(key, variant, geo_key, texture)
+        {
+            let emit = emit_actor_geometry(zero_glow && subset.is_none() && variant == 2);
+            let direct = if emit {
+                let _upload = Clock::new(2);
+                self.direct.draw_vita(variant, geo_key, texture, index_count as u32, skin, u)
+            } else { Some(direct::Submitted::Accepted(0)) };
+            match direct {
+                Some(direct::Submitted::Accepted(bytes)) => {
+                    if emit {
+                        if let Some(subset) = subset { subset.record(true); }
+                        self.state.bindings = None;
+                    }
+                    count("gpu_skin_draws", 1);
+                    count("gpu_skin_logical_palette_bytes", (occurrence.bones() * 32) as u64);
+                    count("gpu_skin_uniform_upload_bytes", bytes);
+                    return;
+                }
+                Some(direct::Submitted::Rejected) => {
+                    // `sceGxmDraw` was attempted and failed. Drawing again could double-draw, so
+                    // this packet is reported, not resubmitted. `disable` already marked
+                    // vitaGL's uniforms stale; the next packet reapplies pipeline and bindings.
+                    count("vita_gpu_skin_gxm_draw_rejected", 1);
+                    self.state = State::default();
+                    return;
+                }
+                None => {}
+            }
+            // Nothing reached `sceGxmDraw` and direct mode is latched off (`disable` already
+            // handed the context back): this packet goes through vitaGL below with its pipeline
+            // and bindings applied again.
+            count("vita_gpu_skin_gxm_fallbacks", 1);
+            self.state = State::default();
+        }
+        let _ = geo_key;
+        self.direct.leave_direct();
         let state=!c.fx_submit_state_cache || self.state.pipeline!=Some(key);
         let binding_key = (vertex, texture, index);
         let binding=state || self.state.bindings!=Some(binding_key);
@@ -421,7 +926,22 @@ impl Gpu {
             unsafe { if cull { gl::glEnable(0x0B44); gl::glCullFace(0x0404); } }
             if emit_actor_geometry(zero_glow && subset.is_none() && variant == 2) {
                 if let Some(subset) = subset { subset.record(true); }
-                if index_count != 0 { ctx.draw(first, index_count, 1); }
+                if index_count != 0 {
+                    #[cfg(target_os = "vita")]
+                    if c.gpu_skin_gxm && !cull && direct_geometry && !self.direct.disabled {
+                        crate::render::vita_renderer::gxm::vita::arm_actor();
+                        ctx.draw(first, index_count, 1);
+                        let capture = crate::render::vita_renderer::gxm::vita::take();
+                        self.direct.after_vitagl(&capture, key, variant, geo_key, texture, skin, u);
+                        if self.direct.textures.contains_key(&texture) {
+                            self.texture_pins.entry(texture).or_insert_with(|| texture_handle.clone());
+                        }
+                    } else {
+                        ctx.draw(first, index_count, 1);
+                    }
+                    #[cfg(not(target_os = "vita"))]
+                    ctx.draw(first, index_count, 1);
+                }
             }
             unsafe { if cull { gl::glDisable(0x0B44); } }
         }
@@ -469,6 +989,9 @@ impl Gpu {
     }
 }
 impl Drop for Gpu {fn drop(&mut self) {
+    self.direct.wait_for_gpu_if_used();
+    // Only now, with the GPU idle, may the pinned textures go.
+    self.texture_pins.clear();
     if self.active { AVAILABLE.with(|v|v.set(v.get()-1)); }
     let ctx=unsafe{get_internal_gl()}.quad_context;
     for (_, b) in std::mem::take(&mut self.buffers) {
@@ -679,5 +1202,256 @@ mod tests {
         let shader=vertex();assert!(shader.contains("Offset4"));assert!(shader.contains("Indices.w"));assert!(shader.contains("int(Fifth)"));
         assert!(shader.find("vec3 unpack3(").unwrap() < shader.find("void main()").unwrap(),
             "GLSL ES 1.00 / Cg forbid nested functions inside main()");
+    }
+    #[test]
+    fn direct_gxm_packs_vertex_uniforms_and_skips_unchanged_state() {
+        use crate::render::vita_renderer::gxm::{Backend, FieldSlot, Layout};
+        #[derive(Default)]
+        struct Tape { calls: Vec<String>, memory: Vec<Box<[u8]>> }
+        impl Backend for Tape {
+            fn texture(&mut self, unit: u32, texture: usize) -> bool { self.calls.push(format!("tex {unit} {texture}")); true }
+            fn stream(&mut self, index: u32, data: usize) -> bool { self.calls.push(format!("stream {index} {data}")); true }
+            fn reserve_uniforms(&mut self, size: u32) -> *mut u8 {
+                self.memory.push(vec![0xaa; size as usize].into_boxed_slice());
+                self.memory.last_mut().unwrap().as_mut_ptr()
+            }
+            fn vertex_uniforms(&mut self, _buf: *mut u8) -> bool { self.calls.push("vunif".into()); true }
+            fn fragment_uniforms(&mut self, _buf: *mut u8) -> bool { self.calls.push("funif".into()); true }
+            fn draw(&mut self, p: u32, f: u32, idx: usize, c: u32, w: u32) -> bool {
+                self.calls.push(format!("draw {p} {f} {idx} {c} {w}"));
+                true
+            }
+        }
+        let pose: Vec<Transform> = (0..4).map(|i| Transform {
+            rotation: Quat::from_rotation_z(0.25 * i as f32),
+            translation: vec3(i as f32, -1., 2.),
+        }).collect();
+        let inp = input(surface(3)).ok().unwrap();
+        let occ = occurrence(inp, &mut Share::default(), &pose, &[1.; 4],
+            Transform { rotation: Quat::IDENTITY, translation: vec3(5., 6., 7.) },
+            1., true, 1., vec3(1., 2., 3.), crate::lighting::CubeLight::IDENTITY).ok().unwrap();
+        let skin = Skin { occurrence: occ.clone(), environment: false };
+        let vlayout = direct::VertexLayout {
+            size: 2048,
+            projection: Some(0),
+            bones: Some(64),
+            origin: Some(1984),
+            eye: Some(2000),
+            cube_a: Some(2016),
+            cube_b: Some(2032),
+        };
+        assert!(vlayout.valid());
+        let flayout = Layout { slots: vec![FieldSlot { first: 39, words: 4, offset: 0 }], size: 16 };
+        let mut d: direct::DirectGxm<(u32, u32, i32), u32> = direct::DirectGxm::new();
+        d.layouts[2] = Some(direct::ProgramLayout { vertex: vlayout, fragment: flayout, diffuse_unit: 0 });
+        let (buf, ibuf, tex1, tex2) = (1u32, 2u32, 10u32, 20u32);
+        d.geo.insert((2, (buf, ibuf, 0)), direct::GeoRecord { stream: 0x1000, index_ptr: 0x2000, streams: 9, primitive: 0, format: 0 });
+        d.textures.insert(tex1, 0x3000);
+        d.textures.insert(tex2, 0x4000);
+        d.active_pipeline = Some((2, 0, false, true));
+        assert!(d.can_draw((2, 0, false, true), 2, (buf, ibuf, 0), tex1));
+
+        let mut u = [0f32; UNIFORM_FLOATS];
+        u[16..32].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        u[39..43].copy_from_slice(&[1., 0.5, 0.25, 1.]);
+        let mut tape = Tape::default();
+        assert!(matches!(d.draw_with(&mut tape, 2, (buf, ibuf, 0), tex1, 30, &skin, &u), Some(direct::Submitted::Accepted(_))));
+        assert_eq!(tape.calls.iter().filter(|c| c.starts_with("stream ")).count(), 9, "all 9 skin streams set");
+        assert!(tape.calls.contains(&"tex 0 12288".to_string()));
+        assert!(tape.calls.contains(&"vunif".to_string()) && tape.calls.contains(&"funif".to_string()));
+        // Verify packed vertex buffer bytes match Occurrence::table().
+        let vbuf = &tape.memory[0];
+        let expected_table = occ.table(false);
+        let read_f32 = |off: usize| f32::from_le_bytes(vbuf[off..off + 4].try_into().unwrap());
+        for i in 0..16 { assert_eq!(read_f32(i * 4).to_bits(), Mat4::IDENTITY.to_cols_array()[i].to_bits()); }
+        for i in 0..(3 * 8) { assert_eq!(read_f32(64 + i * 4).to_bits(), expected_table[i].to_bits()); }
+        for i in 0..4 { assert_eq!(read_f32(1984 + i * 4).to_bits(), expected_table[ORIGIN + i].to_bits()); }
+        for i in 0..4 { assert_eq!(read_f32(2000 + i * 4).to_bits(), expected_table[EYE + i].to_bits()); }
+        for i in 0..8 { assert_eq!(read_f32(2016 + i * 4).to_bits(), expected_table[CUBE + i].to_bits()); }
+
+        // Identical second draw: skips texture, all 9 streams, vertex uniforms, and fragment uniforms.
+        tape.calls.clear();
+        d.draw_with(&mut tape, 2, (buf, ibuf, 0), tex1, 30, &skin, &u);
+        assert_eq!(tape.calls, vec!["draw 0 0 8192 30 30"]);
+        assert_eq!((d.tex_skips, d.stream_skips, d.vert_skips, d.frag_skips), (1, 1, 1, 1));
+
+        // Second texture + changed gain: updates only texture and fragment uniforms.
+        tape.calls.clear();
+        u[39] = 0.75;
+        d.draw_with(&mut tape, 2, (buf, ibuf, 0), tex2, 30, &skin, &u);
+        assert_eq!(tape.calls, vec!["tex 0 16384", "funif", "draw 0 0 8192 30 30"]);
+        assert_eq!((d.stream_skips, d.vert_skips), (2, 2));
+
+        // Leave direct clears active pipeline.
+        d.leave_direct();
+        assert!(!d.can_draw((2, 0, false, true), 2, (buf, ibuf, 0), tex1));
+    }
+
+    /// A tape whose reservations can come back null and whose named call can return an error.
+    struct FaultTape {
+        calls: Vec<String>,
+        memory: Vec<Box<[u8]>>,
+        null_reservations: bool,
+        /// The call kind ("tex", "stream", "vunif", "funif" or "draw") that returns an error.
+        fail: Option<&'static str>,
+    }
+    impl FaultTape {
+        fn result(&self, kind: &str) -> bool { self.fail != Some(kind) }
+    }
+    impl crate::render::vita_renderer::gxm::Backend for FaultTape {
+        fn texture(&mut self, unit: u32, texture: usize) -> bool { self.calls.push(format!("tex {unit} {texture}")); self.result("tex") }
+        fn stream(&mut self, index: u32, data: usize) -> bool { self.calls.push(format!("stream {index} {data}")); self.result("stream") }
+        fn reserve_uniforms(&mut self, size: u32) -> *mut u8 {
+            self.calls.push(format!("reserve {size}"));
+            if self.null_reservations { return std::ptr::null_mut(); }
+            self.memory.push(vec![0xaa; size as usize].into_boxed_slice());
+            self.memory.last_mut().unwrap().as_mut_ptr()
+        }
+        fn vertex_uniforms(&mut self, _buf: *mut u8) -> bool { self.calls.push("vunif".into()); self.result("vunif") }
+        fn fragment_uniforms(&mut self, _buf: *mut u8) -> bool { self.calls.push("funif".into()); self.result("funif") }
+        fn draw(&mut self, p: u32, f: u32, idx: usize, c: u32, w: u32) -> bool {
+            self.calls.push(format!("draw {p} {f} {idx} {c} {w}"));
+            self.result("draw")
+        }
+    }
+    fn fault_tape() -> FaultTape {
+        FaultTape { calls: Vec::new(), memory: Vec::new(), null_reservations: false, fail: None }
+    }
+    type TestDirect = direct::DirectGxm<(u32, u32, i32), u32>;
+    const KEY: (usize, usize, bool, bool) = (2, 0, false, true);
+    const GEO: (u32, u32, i32) = (1, 2, 0);
+    fn armed_direct() -> (TestDirect, Skin, [f32; UNIFORM_FLOATS]) {
+        use crate::render::vita_renderer::gxm::{FieldSlot, Layout};
+        let pose: Vec<Transform> = (0..4).map(|i| Transform {
+            rotation: Quat::from_rotation_z(0.25 * i as f32),
+            translation: vec3(i as f32, -1., 2.),
+        }).collect();
+        let occ = occurrence(input(surface(3)).ok().unwrap(), &mut Share::default(), &pose, &[1.; 4],
+            Transform { rotation: Quat::IDENTITY, translation: vec3(5., 6., 7.) },
+            1., true, 1., vec3(1., 2., 3.), crate::lighting::CubeLight::IDENTITY).ok().unwrap();
+        let vertex = direct::VertexLayout { size: 2048, projection: Some(0), bones: Some(64), origin: Some(1984),
+            eye: Some(2000), cube_a: Some(2016), cube_b: Some(2032) };
+        let fragment = Layout { slots: vec![FieldSlot { first: 39, words: 4, offset: 0 }], size: 16 };
+        let mut d = TestDirect::new();
+        d.layouts[2] = Some(direct::ProgramLayout { vertex, fragment, diffuse_unit: 0 });
+        d.geo.insert((2, GEO), direct::GeoRecord { stream: 0x1000, index_ptr: 0x2000, streams: 9, primitive: 0, format: 0 });
+        d.textures.insert(10, 0x3000);
+        d.active_pipeline = Some(KEY);
+        let mut u = [0f32; UNIFORM_FLOATS];
+        u[16..32].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        u[39..43].copy_from_slice(&[1., 0.5, 0.25, 1.]);
+        (d, Skin { occurrence: occ, environment: false }, u)
+    }
+    #[test]
+    fn direct_gxm_null_uniform_reservation_latches_fallback_without_writes() {
+        let (mut d, skin, u) = armed_direct();
+        assert!(d.can_draw(KEY, 2, GEO, 10));
+        let mut tape = fault_tape();
+        tape.null_reservations = true;
+        assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), None, "caller must draw through vitaGL");
+        // Only the failed reservation reached the backend: no texture, stream, uniform or draw.
+        assert_eq!(tape.calls, vec!["reserve 2048"]);
+        assert!(tape.memory.is_empty());
+        assert!(d.disabled && d.direct_draws == 0 && !d.can_draw(KEY, 2, GEO, 10));
+        assert_eq!(d.active_pipeline, None);
+        // A failed fragment reservation after a good vertex one also submits nothing.
+        let (mut d, skin, u) = armed_direct();
+        struct SecondNull(FaultTape, u32);
+        impl crate::render::vita_renderer::gxm::Backend for SecondNull {
+            fn texture(&mut self, a: u32, b: usize) -> bool { self.0.texture(a, b) }
+            fn stream(&mut self, a: u32, b: usize) -> bool { self.0.stream(a, b) }
+            fn reserve_uniforms(&mut self, size: u32) -> *mut u8 {
+                self.1 += 1;
+                if self.1 == 2 { self.0.calls.push(format!("reserve {size}")); return std::ptr::null_mut(); }
+                self.0.reserve_uniforms(size)
+            }
+            fn vertex_uniforms(&mut self, b: *mut u8) -> bool { self.0.vertex_uniforms(b) }
+            fn fragment_uniforms(&mut self, b: *mut u8) -> bool { self.0.fragment_uniforms(b) }
+            fn draw(&mut self, p: u32, f: u32, i: usize, c: u32, w: u32) -> bool { self.0.draw(p, f, i, c, w) }
+        }
+        let mut tape = SecondNull(fault_tape(), 0);
+        assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), None);
+        assert_eq!(tape.0.calls, vec!["reserve 2048", "reserve 16"]);
+        assert!(tape.0.memory[0].iter().all(|&b| b == 0xaa), "reserved vertex bytes stay unwritten");
+        assert!(d.disabled && d.direct_draws == 0);
+    }
+    #[test]
+    fn direct_gxm_rejects_non_contiguous_stream_masks_and_missing_diffuse() {
+        use crate::render::vita_renderer::gxm::{Capture, Layout, MAX_STREAMS, MAX_TEXTURES};
+        let layout = direct::ProgramLayout {
+            vertex: direct::VertexLayout { size: 64, projection: Some(0), bones: None, origin: None, eye: None, cube_a: None, cube_b: None },
+            fragment: Layout::default(), diffuse_unit: 1,
+        };
+        let capture = |mask: u16| {
+            let mut textures = [0; MAX_TEXTURES];
+            textures[1] = 0x3000;
+            Capture { vertex_program: 7, fragment_program: 8, textures, stream_mask: mask, streams: [0x1000; MAX_STREAMS],
+                vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1 }
+        };
+        assert!(TestDirect::capture_usable(&capture(0b1_1111_1111), &layout), "nine skin streams 0..8");
+        assert!(TestDirect::capture_usable(&capture(u16::MAX), &layout));
+        for mask in [0b1_1111_1101u16, 0b101, 0b1_0000_0001, 0] {
+            assert!(!TestDirect::capture_usable(&capture(mask), &layout), "mask {mask:#b}");
+        }
+        let mut no_diffuse = capture(0b111);
+        no_diffuse.textures[1] = 0;
+        assert!(!TestDirect::capture_usable(&no_diffuse, &layout));
+        let mut two_draws = capture(0b111);
+        two_draws.draws = 2;
+        assert!(!TestDirect::capture_usable(&two_draws, &layout));
+    }
+    #[test]
+    fn direct_gxm_pre_draw_setter_failure_aborts_before_draw_and_falls_back() {
+        // Each setter kind, failing on a first draw that sets all of them.
+        for (kind, calls_before_abort) in [("tex", 3), ("stream", 4), ("vunif", 13), ("funif", 14)] {
+            let (mut d, skin, u) = armed_direct();
+            // A fresh state sets every call: reserve x2, texture, 9 streams, both uniform buffers.
+            assert_eq!((d.texture_ptr, d.stream_ptr), (0, 0));
+            let mut tape = fault_tape();
+            tape.fail = Some(kind);
+            assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), None, "{kind}: caller draws through vitaGL");
+            assert!(!tape.calls.iter().any(|c| c.starts_with("draw ")), "{kind}: no sceGxmDraw after a rejected setter");
+            assert_eq!(tape.calls.len(), calls_before_abort, "{kind}: stops at the failing call: {:?}", tape.calls);
+            assert_eq!(d.direct_draws, 0, "{kind}");
+            assert_eq!((d.gxm_errors, d.draw_errors), (1, 0), "{kind}");
+            assert!(d.disabled && !d.can_draw(KEY, 2, GEO, 10), "{kind}");
+            assert_eq!((d.active_pipeline, d.texture_ptr, d.stream_ptr), (None, 0, 0), "{kind}");
+        }
+    }
+    #[test]
+    fn direct_gxm_draw_failure_latches_off_without_counting_or_resubmitting() {
+        let (mut d, skin, u) = armed_direct();
+        let mut tape = fault_tape();
+        // A clean draw leaves direct mode on.
+        assert!(matches!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), Some(direct::Submitted::Accepted(_))));
+        assert!(!d.disabled && d.direct_draws == 1 && d.can_draw(KEY, 2, GEO, 10));
+        // A rejected sceGxmDraw is reported as such: one draw call, no count, latched off.
+        tape.calls.clear();
+        tape.fail = Some("draw");
+        let mut u2 = u;
+        u2[39] = 0.75;
+        assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u2), Some(direct::Submitted::Rejected));
+        assert_eq!(tape.calls.iter().filter(|c| c.starts_with("draw ")).count(), 1, "never a second draw: {:?}", tape.calls);
+        assert_eq!(d.direct_draws, 1, "a rejected draw is not a valid native draw");
+        assert_eq!((d.gxm_errors, d.draw_errors), (0, 1));
+        assert!(d.disabled && !d.can_draw(KEY, 2, GEO, 10));
+        assert_eq!((d.active_pipeline, d.texture_ptr, d.stream_ptr), (None, 0, 0));
+        // Re-arming the pipeline cannot bring it back.
+        d.active_pipeline = Some(KEY);
+        assert!(!d.can_draw(KEY, 2, GEO, 10));
+    }
+    #[test]
+    fn direct_gxm_geometry_is_learned_per_program_variant() {
+        let (mut d, _, _) = armed_direct();
+        d.layouts[4] = d.layouts[2].clone();
+        // Variant 2 learned the geometry; variant 4 shares the buffers but not the record.
+        assert!(d.can_draw(KEY, 2, GEO, 10));
+        let key4 = (4, 0, false, true);
+        d.active_pipeline = Some(key4);
+        assert!(!d.can_draw(key4, 4, GEO, 10), "a record learned under another program never seeds this one");
+        d.geo.insert((4, GEO), direct::GeoRecord { stream: 0x1000, index_ptr: 0x2000, streams: 7, primitive: 0, format: 0 });
+        assert!(d.can_draw(key4, 4, GEO, 10));
+        assert_eq!(d.geo[&(2, GEO)].streams, 9);
+        assert_eq!(d.geo[&(4, GEO)].streams, 7);
     }
 }
