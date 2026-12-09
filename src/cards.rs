@@ -176,7 +176,10 @@ pub struct Guard {
     #[serde(default, skip_serializing_if = "ServerClock::is_idle")]
     think_clock: ServerClock,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
-    legacy_clock_offset: i64,
+    legacy_clock_delta: i64,
+    // Older pilot saves stored a modulo-50-ms offset without frame carries.
+    #[serde(default, skip_serializing)]
+    legacy_clock_offset: Option<u64>,
     #[serde(default, skip_serializing_if = "combat::pain::Pending::is_empty")]
     pending_hits: combat::pain::Pending,
     // Older pilot saves reserved a successful pain roll at contact.
@@ -223,7 +226,8 @@ impl Guard {
             detour: Default::default(),
             held: false,
             think_clock: Default::default(),
-            legacy_clock_offset: 0,
+            legacy_clock_delta: 0,
+            legacy_clock_offset: None,
             pending_hits: Default::default(),
             reserved_pain: false,
             pending_provocation: false,
@@ -491,17 +495,35 @@ impl Guard {
     }
 
     fn has_pilot_clock(&self) -> bool {
-        !self.think_clock.is_idle() || self.legacy_clock_offset != 0
+        !self.think_clock.is_idle()
+            || self.legacy_clock_delta != 0
+            || self.legacy_clock_offset.is_some()
+    }
+
+    fn resolved_legacy_delta(&self) -> Option<i64> {
+        match self.legacy_clock_offset {
+            Some(raw) if self.legacy_clock_delta == 0 => {
+                self.think_clock.migrated_legacy_offset(raw)
+            }
+            Some(_) => None,
+            None => Some(self.legacy_clock_delta),
+        }
     }
 
     pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
+        if let Some(raw) = self.legacy_clock_offset.take() {
+            self.legacy_clock_delta = self
+                .think_clock
+                .migrated_legacy_offset(raw)
+                .expect("validated legacy clock offset migrates to a signed delta");
+        }
         if cadence == Cadence::Step {
             if self.has_pilot_clock() {
-                let legacy = self.think_clock.legacy_with_offset(self.legacy_clock_offset)
+                let legacy = self.think_clock.legacy_with_offset(self.legacy_clock_delta)
                     .expect("validated pilot clock projects to a legacy timestamp");
                 self.perception.set_clock(legacy);
                 self.think_clock = ServerClock::default();
-                self.legacy_clock_offset = 0;
+                self.legacy_clock_delta = 0;
             }
             self.pending_hits.clear();
             self.reserved_pain = false;
@@ -510,7 +532,7 @@ impl Guard {
         } else if !self.has_pilot_clock() {
             let legacy = self.perception.clock();
             self.think_clock = legacy.aligned();
-            self.legacy_clock_offset = self.think_clock.legacy_offset(legacy);
+            self.legacy_clock_delta = self.think_clock.legacy_offset(legacy);
             self.perception.set_clock(self.think_clock.clone());
         }
     }
@@ -999,7 +1021,9 @@ impl Guard {
             self.detour.valid() && self.perception.valid() && self.perception.valid_guard_track()
                 && (if self.has_pilot_clock() {
                     self.think_clock.valid_fixed() && self.perception.clock() == &self.think_clock
-                        && self.think_clock.legacy_with_offset(self.legacy_clock_offset).is_some()
+                        && self.resolved_legacy_delta()
+                            .and_then(|delta| self.think_clock.legacy_with_offset(delta))
+                            .is_some()
                 } else {
                     self.perception.clock().valid_legacy()
                 })

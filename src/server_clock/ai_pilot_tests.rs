@@ -782,3 +782,53 @@ fn server_clock_current_wall_blocks_cached_legacy_and_diamond_contacts() {
         assert_eq!(run(true), 0.);
     }
 }
+
+#[test]
+fn card_guard_migrates_prior_modulo_legacy_clock_offset_without_50ms_shift() {
+    let world = floor();
+    let eye = vec3(500., 0., 48.);
+    for kind in [cards::Kind::Heart, cards::Kind::Spade] {
+        // Fixture matching a save upgraded at 104,166,700 ms + 2 ns under the prior
+        // modulo-50-ms `legacy_clock_offset` writer (`41_666_666` ns at phase 0).
+        let base = cards::Guard::new(kind, Vec3::Z * 0.1, 0., 1., 7);
+        let mut raw = serde_json::to_value(&base).unwrap();
+        let pilot_clock = serde_json::json!({ "now_ms": 104_166_700u64, "pending": { "secs": 0, "nanos": 0 } });
+        raw["think_clock"] = pilot_clock.clone();
+        raw["perception"]["clock"] = pilot_clock;
+        raw["legacy_clock_offset"] = serde_json::json!(41_666_666u64);
+
+        // Immediate downgrade without any intervening delivery keeps 104,166,700 ms + 2 ns.
+        let mut downgraded: cards::Guard = serde_json::from_value(raw.clone()).unwrap();
+        downgraded.validate().unwrap();
+        downgraded.restore_cadence(Cadence::Step);
+        let downgraded_json = serde_json::to_value(&downgraded).unwrap();
+        assert_eq!(downgraded_json["perception"]["clock"]["now_ms"], 104_166_700u64);
+        assert_eq!(downgraded_json["perception"]["clock"]["pending"]["nanos"], 2u64);
+        assert!(downgraded_json.get("think_clock").is_none());
+        assert!(downgraded_json.get("legacy_clock_offset").is_none());
+        assert!(downgraded_json.get("legacy_clock_delta").is_none());
+
+        // Restoring in Server mode rewrites to signed `legacy_clock_delta` and preserves carry.
+        let mut continued: cards::Guard = serde_json::from_value(raw.clone()).unwrap();
+        continued.validate().unwrap();
+        continued.restore_cadence(Cadence::Server);
+        let migrated_json = serde_json::to_value(&continued).unwrap();
+        assert!(migrated_json.get("legacy_clock_offset").is_none());
+        assert_eq!(migrated_json["legacy_clock_delta"], -8_333_334i64);
+        for _ in 0..6 {
+            continued.step_cadence(&world, eye, &Clips, &mut Feedback::default(), Cadence::Server);
+        }
+        continued.restore_cadence(Cadence::Step);
+        let after_frame = serde_json::to_value(&continued).unwrap();
+        assert_eq!(after_frame["perception"]["clock"]["now_ms"], 104_166_750u64);
+        assert_eq!(after_frame["perception"]["clock"]["pending"]["nanos"], 6u64);
+
+        // Conflicting old + new offset fields or out-of-range prior offsets fail validation.
+        let mut both = raw.clone();
+        both["legacy_clock_delta"] = serde_json::json!(-8_333_334i64);
+        assert!(serde_json::from_value::<cards::Guard>(both).unwrap().validate().is_err());
+        let mut oob = raw;
+        oob["legacy_clock_offset"] = serde_json::json!(50_000_000u64);
+        assert!(serde_json::from_value::<cards::Guard>(oob).unwrap().validate().is_err());
+    }
+}

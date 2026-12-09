@@ -18,6 +18,8 @@ const FRAME_NS: u64 = 50_000_000;
 const LEGACY_STEP_NS: u64 = 8_333_334;
 // Six S22 steps total FRAME_NS + 4 ns.
 const LEGACY_FRAME_DRIFT_NS: i64 = (STEPS_PER_FRAME as u64 * LEGACY_STEP_NS - FRAME_NS) as i64;
+// Every aligned S22 phase satisfies `-4 <= legacy_pending - phase * LEGACY_STEP_NS < 8_333_330`.
+const MAX_LEGACY_ALIGNMENT_OFFSET_NS: i64 = LEGACY_STEP_NS as i64 - LEGACY_FRAME_DRIFT_NS;
 const FRAME_SECONDS: f32 = 0.05;
 // A server-cadence timer within this of zero has expired: repeated f32 debits of 0.05 can
 // leave a residue that would otherwise cost one extra 50 ms frame.
@@ -169,31 +171,58 @@ impl ServerClock {
     /// preserves an upgraded clock's exact starting time even after drift
     /// has already carried into a different legacy frame.
     pub(crate) fn legacy_offset(&self, legacy: &Self) -> i64 {
-        i64::from(legacy.pending.subsec_nanos()) - self.legacy_nanos()
+        i64::try_from(i128::from(legacy.pending.subsec_nanos()) - self.legacy_nanos())
+            .expect("valid ServerClock legacy offset fits in i64")
+    }
+
+    /// Migrate a prior modulo-50-ms `legacy_clock_offset` (0..50_000_000) into
+    /// the signed delta representation that preserves frame carries.
+    pub(crate) fn migrated_legacy_offset(&self, offset: u64) -> Option<i64> {
+        if offset >= FRAME_NS {
+            return None;
+        }
+        let legacy_pending = ((self.legacy_nanos().rem_euclid(i128::from(FRAME_NS)) as u64)
+            + offset)
+            % FRAME_NS;
+        let same_frame = i128::from(legacy_pending) - self.legacy_nanos();
+        let candidate = if same_frame < -self.legacy_drift() - i128::from(LEGACY_FRAME_DRIFT_NS) {
+            same_frame + i128::from(FRAME_NS)
+        } else {
+            same_frame
+        };
+        let delta = i64::try_from(candidate).ok()?;
+        self.legacy_with_offset(delta).is_some().then_some(delta)
     }
 
     pub(crate) fn legacy_with_offset(&self, offset: i64) -> Option<Self> {
+        if !self.valid_fixed() {
+            return None;
+        }
         // An aligned legacy phase can precede the rounded step by at most
-        // four ns, in addition to the accumulated drift at its upgrade point.
-        if !(-self.legacy_drift() - LEGACY_FRAME_DRIFT_NS..FRAME_NS as i64).contains(&offset) {
+        // four ns (plus accumulated drift) and never exceeds one step minus four ns.
+        let min_offset = -self.legacy_drift() - i128::from(LEGACY_FRAME_DRIFT_NS);
+        let max_offset = i128::from(MAX_LEGACY_ALIGNMENT_OFFSET_NS);
+        let offset = i128::from(offset);
+        if !(min_offset..max_offset).contains(&offset) {
             return None;
         }
         let nanos = self.legacy_nanos() + offset;
-        let frames = nanos.div_euclid(FRAME_NS as i64);
+        let frames = nanos.div_euclid(i128::from(FRAME_NS));
+        let delta_ms = i64::try_from(frames.checked_mul(i128::from(FRAME_MS))?).ok()?;
         let clock = Self {
-            now_ms: self.now_ms.checked_add_signed(frames * FRAME_MS as i64)?,
-            pending: Duration::from_nanos(nanos.rem_euclid(FRAME_NS as i64) as u64),
+            now_ms: self.now_ms.checked_add_signed(delta_ms)?,
+            pending: Duration::from_nanos(nanos.rem_euclid(i128::from(FRAME_NS)) as u64),
         };
         clock.valid_legacy().then_some(clock)
     }
 
-    fn legacy_nanos(&self) -> i64 {
-        self.legacy_drift() + i64::from(self.phase()) * LEGACY_STEP_NS as i64
+    fn legacy_nanos(&self) -> i128 {
+        self.legacy_drift() + i128::from(self.phase()) * i128::from(LEGACY_STEP_NS)
     }
 
-    fn legacy_drift(&self) -> i64 {
+    fn legacy_drift(&self) -> i128 {
         // Keep whole frames until projection, so they carry into the legacy timestamp.
-        (self.now_ms / FRAME_MS) as i64 * LEGACY_FRAME_DRIFT_NS
+        i128::from(self.now_ms / FRAME_MS) * i128::from(LEGACY_FRAME_DRIFT_NS)
     }
 
     fn phase(&self) -> u32 {
@@ -298,13 +327,44 @@ mod tests {
         let upgraded = expected.aligned();
         let offset = upgraded.legacy_offset(&expected);
         assert!(offset < 0);
-        assert_eq!(upgraded.legacy_with_offset(offset), Some(expected));
+        assert_eq!(upgraded.legacy_with_offset(offset), Some(expected.clone()));
         let mut upgraded = upgraded;
         for _ in 0..6 {
             upgraded.think(Cadence::Server, 1. / 120.);
         }
         let later = upgraded.legacy_with_offset(offset).unwrap();
         assert_eq!((later.now_ms, later.pending), (104_166_750, Duration::from_nanos(6)));
+
+        // Prior modulo-50-ms offsets (0..50_000_000) migrate without gaining 50 ms.
+        let prior_mod = (FRAME_NS + 2 - (upgraded.legacy_nanos().rem_euclid(i128::from(FRAME_NS)) as u64)) % FRAME_NS;
+        let at_upgrade = expected.aligned();
+        let prior_at_upgrade = (FRAME_NS + 2 - (at_upgrade.legacy_nanos().rem_euclid(i128::from(FRAME_NS)) as u64)) % FRAME_NS;
+        assert_eq!(prior_at_upgrade, 41_666_666);
+        let migrated = at_upgrade.migrated_legacy_offset(prior_at_upgrade).unwrap();
+        assert_eq!(migrated, -8_333_334);
+        assert_eq!(at_upgrade.legacy_with_offset(migrated), Some(expected));
+        assert_eq!(prior_mod, 41_666_662);
+
+        // Wrapped phase-5 positive alignment offset preserves frame carry.
+        let wrapped = ServerClock { now_ms: 100_000, pending: ServerClock::phase_duration(5) };
+        let wrapped_delta = wrapped.migrated_legacy_offset(8_333_329).unwrap();
+        assert_eq!(wrapped_delta, 8_333_329);
+        let projected = wrapped.legacy_with_offset(wrapped_delta).unwrap();
+        assert_eq!((projected.now_ms, projected.pending), (100_050, Duration::from_nanos(7_999)));
+
+        // Past the 6-day and 7.2-day drift boundaries, same-frame migration still holds.
+        let day6 = ServerClock { now_ms: 520_833_500, pending: Duration::ZERO };
+        let day6_delta = day6.migrated_legacy_offset(8_333_322).unwrap();
+        assert_eq!(day6.legacy_with_offset(day6_delta), Some(ServerClock { now_ms: 520_833_500, pending: Duration::from_nanos(2) }));
+        let day7 = ServerClock { now_ms: 625_000_000, pending: Duration::ZERO };
+        let day7_delta = day7.migrated_legacy_offset(2).unwrap();
+        assert_eq!(day7.legacy_with_offset(day7_delta), Some(ServerClock { now_ms: 625_000_000, pending: Duration::from_nanos(2) }));
+
+        // Out-of-range offsets are rejected.
+        let early = ServerClock { now_ms: 50, pending: Duration::ZERO };
+        assert_eq!(early.migrated_legacy_offset(30_000_000), None);
+        assert_eq!(early.migrated_legacy_offset(FRAME_NS), None);
+        assert_eq!(early.legacy_with_offset(MAX_LEGACY_ALIGNMENT_OFFSET_NS), None);
     }
 
     #[test]
