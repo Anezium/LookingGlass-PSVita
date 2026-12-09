@@ -126,6 +126,8 @@ pub struct Pandemonium {
     ropes: Vec<(usize, Vec3, f32)>,
     rope_ids: Vec<crate::entity::Id>,
     rope_release_requested: bool,
+    /// Use pressed with no grip under retail motion: admits one grounded touch.
+    rope_grab_requested: bool,
     key: Vec3,
     cart_base: Vec3,
     end: Vec3,
@@ -342,6 +344,7 @@ impl Pandemonium {
             ropes,
             rope_ids,
             rope_release_requested: false,
+            rope_grab_requested: false,
             key: point(map, "gnome_key")?,
             cart_base: point(map, "minecart")?,
             end: point(map, "minecart_endnode2")?,
@@ -483,6 +486,7 @@ impl Pandemonium {
         );
         self.state = s.clone();
         self.rope_release_requested = false;
+        self.rope_grab_requested = false;
         self.rebuild(map)
     }
     pub fn validate_player(&self, player: &Player) -> Result<()> {
@@ -638,7 +642,7 @@ impl Pandemonium {
         }
         if player.uses_retail_motion() {
             return player.swings.available(world, player, player.facing_vector(Vec2::ZERO), true)
-                .map(|_| Player::RETAIL_ROPE_PROMPT);
+                .map(|_| player.retail_rope_prompt());
         }
         self.near_rope(world, player.eye(), |i| !player.rope_locked(self.rope_ids[i]))
             .map(|_| "E grab rope")
@@ -671,7 +675,9 @@ impl Pandemonium {
         if use_pressed && !self.cinematic() {
             if self.state.grip.is_some() {
                 self.rope_release_requested = true;
-            } else if !player.uses_retail_motion() && player.knockback_time <= 0. && !player.grip_impaired {
+            } else if player.uses_retail_motion() {
+                self.rope_grab_requested = true;
+            } else if player.knockback_time <= 0. && !player.grip_impaired {
                 if let Some(index) = self.near_rope(world, player.eye(), |i| {
                     !player.rope_locked(self.rope_ids[i])
                 }) {
@@ -727,6 +733,7 @@ impl Pandemonium {
             return true;
         }
         let requested = std::mem::take(&mut self.rope_release_requested);
+        let grab_requested = std::mem::take(&mut self.rope_grab_requested);
         let jump_off = (input.jump && input.rise <= 0.) || (requested && input.rise > 0.);
         let angular = self.state.grip.as_ref().is_some_and(|g| g.angular);
         let forced = if angular { player.angular_pain_release() } else { player.grip_impaired || player.knockback_time > 0. };
@@ -743,7 +750,8 @@ impl Pandemonium {
             }
         }
         if player.uses_retail_motion() && self.state.grip.is_none() && dt > 0. && !jump_off
-            && player.knockback_time <= 0. && player.ledge.is_none() && !player.climbing() {
+            && player.knockback_time <= 0. && player.ledge.is_none() && !player.climbing()
+            && player.rope_touch_admitted(grab_requested) {
             if let Some(r) = player.swings.available(world, player, player.facing_vector(input.wish), true) {
                 if let Some(index) = self.rope_ids.iter().position(|&id| id == r.id) {
                     if let Some(length) = player.swings.mount(world, r, &mut player.feet, player.velocity) {
@@ -2051,6 +2059,36 @@ mod tests {
             assert!(p.rope_locked(id) && !p.rope_locked(pan.rope_ids[1 - index]));
         }
         Ok(())
+    }
+
+    #[test]
+    fn grounded_managed_rope_touch_needs_use_and_airborne_touch_does_not() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        world.traversal.managed_ropes = true;
+        let dt = crate::movement::FIXED_DT;
+        let toward = Controls { wish: Vec2::X, ..Default::default() };
+        for grounded in [true, false] {
+            let mut pan = Pandemonium::load(&mut assets, &map)?;
+            let (_, top, span) = pan.ropes[0];
+            let mut p = Player::retail(top - vec3(12., 0., span * 0.5 + 72.));
+            p.grounded = grounded;
+            ensure!(player_touches(&pan, &world, &p), "fixture does not touch the rope");
+            assert_eq!(pan.control(dt, &world, &mut p, toward), !grounded, "grounded={grounded}");
+            if grounded {
+                assert!(p.swings.owner().is_none());
+                pan.update(&world, &p, true);
+                assert!(pan.control(dt, &world, &mut p, toward));
+            }
+            assert!(p.swings.held(pan.rope_ids[0]));
+        }
+        Ok(())
+    }
+
+    fn player_touches(pan: &Pandemonium, world: &World, p: &Player) -> bool {
+        p.swings.available(world, p, Vec2::X, true).is_some_and(|r| r.id == pan.rope_ids[0])
     }
 
     #[test]

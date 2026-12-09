@@ -741,9 +741,23 @@ impl Player {
 
     pub(crate) fn rope_hand(&self) -> Vec3 { self.swings.hand(self.feet) }
 
-    /// Retail motion mounts a rope from the jump and camera facing; the use key
-    /// does not grab, so the prompt must not name it.
+    /// Airborne retail motion mounts a rope on touch and camera facing; the
+    /// use key does not grab there, so the prompt must not name it.
     pub(crate) const RETAIL_ROPE_PROMPT: &'static str = "Jump toward the rope";
+    /// Grounded retail motion mounts only with Use (`ROPE_USE`).
+    pub(crate) const GROUNDED_ROPE_PROMPT: &'static str = "E grab rope";
+
+    /// Stock `global/alice_torso.st` enters `ROPE_HANG` on `!ONGROUND
+    /// TOUCHED_ROPE` and `ROPE_USE` on `ONGROUND USE TOUCHED_ROPE`. A rope
+    /// touch therefore mounts automatically in the air or water, while a
+    /// grounded touch needs Use. The port's Use is the latched press edge.
+    pub(crate) fn rope_touch_admitted(&self, use_pressed: bool) -> bool {
+        !self.grounded || use_pressed
+    }
+
+    pub(crate) fn retail_rope_prompt(&self) -> &'static str {
+        if self.grounded { Self::GROUNDED_ROPE_PROMPT } else { Self::RETAIL_ROPE_PROMPT }
+    }
 
     pub fn rope_prompt(&self, world: &World) -> Option<&'static str> {
         if self.ledge.is_some() {
@@ -751,7 +765,7 @@ impl Player {
         } else if self.rope.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else if self.retail_motion {
-            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| Self::RETAIL_ROPE_PROMPT)
+            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| self.retail_rope_prompt())
         } else {
             crate::rope::nearest_available(world, self.eye(), 76., &self.rope_lockouts)
                 .map(|_| "E grab rope")
@@ -816,7 +830,9 @@ impl Player {
                 return false;
             }
         }
-        if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none() {
+        if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none()
+            && self.rope_touch_admitted(input.use_pressed)
+        {
             if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
                 if let Some(length) = self.swings.mount(world, r, &mut self.feet, self.velocity) {
                     self.velocity = Vec3::ZERO;
@@ -2681,6 +2697,57 @@ mod tests {
         // Facing away from the rope: retail would not mount, so no prompt.
         retail.script_facing = std::f32::consts::PI;
         assert_eq!(retail.rope_prompt(&world), None);
+    }
+
+    /// A retail rope standing on a floor (top at z=0), touched from 20 u west.
+    fn grounded_retail_rope_fixture() -> (World, Player) {
+        use crate::{entity::Id, traversal::Rope};
+        let mut world = floor();
+        world.traversal.ropes.push(Rope {
+            id: Id(1), model: 1, enabled: true, origin: Vec3::ZERO, anchor: Vec3::Z * 200., length: 240.,
+        });
+        world.traversal.rope_bounds.insert(Id(1), (Vec2::splat(-8.), Vec2::splat(8.)));
+        let mut player = Player::spawn(&world, vec3(-20., 0., EYE_HEIGHT + 0.04)).unwrap();
+        player.retail_motion = true;
+        player.script_facing = 0.;
+        assert!(player.grounded);
+        (world, player)
+    }
+
+    #[test]
+    fn grounded_retail_rope_touch_without_use_does_not_mount() {
+        let (world, mut player) = grounded_retail_rope_fixture();
+        assert!(player.swings.available(&world, &player, Vec2::X, false).is_some());
+        for _ in 0..24 {
+            player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+            assert!(player.rope.is_none() && player.swings.owner().is_none());
+            assert!(player.grounded);
+        }
+    }
+
+    #[test]
+    fn grounded_retail_rope_touch_with_use_mounts() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        assert_eq!(player.rope_prompt(&world), Some(Player::GROUNDED_ROPE_PROMPT));
+        player.tick(&world, Controls { wish: Vec2::X, use_pressed: true, ..Default::default() });
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(1)));
+        assert!(player.swings.held(Id(1)));
+        // The press that mounted must not also count as a release.
+        player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        assert!(player.swings.held(Id(1)));
+    }
+
+    #[test]
+    fn airborne_retail_rope_touch_without_use_still_mounts() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        player.feet.z += 60.;
+        player.grounded = false;
+        assert_eq!(player.rope_prompt(&world), Some(Player::RETAIL_ROPE_PROMPT));
+        player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(1)));
+        assert!(player.swings.held(Id(1)));
     }
 
     #[test]
