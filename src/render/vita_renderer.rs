@@ -957,6 +957,10 @@ pub struct Config {
     /// Read before the mount.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub load_read_window_kib: u32,
+    /// Load the Settings mirror puppet on the first visit to a Settings page instead of during
+    /// the menu build. It is loaded before that page's first frame; thunder is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub menu_mirror_deferred: bool,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -1287,6 +1291,7 @@ impl Default for Config {
             load_pk3_buffer: false,
             load_art_read_cache: false,
             load_read_window_kib: 0,
+            menu_mirror_deferred: false,
         }
     }
 }
@@ -7498,14 +7503,15 @@ mod tests {
     #[test]
     fn load_wave1_keys_are_off_by_default_strict_and_bounded() {
         let default = Config::default();
-        assert_eq!(default.load_read_window_kib, 0);
+        assert_eq!((default.load_read_window_kib, default.menu_mirror_deferred), (0, false));
         let empty = serde_json::from_str::<Config>("{}").unwrap();
-        assert_eq!(empty.load_read_window_kib, 0);
-        let on = serde_json::from_str::<Config>(r#"{"load_read_window_kib":256}"#).unwrap();
-        assert_eq!(on.load_read_window_kib, 256);
+        assert_eq!((empty.load_read_window_kib, empty.menu_mirror_deferred), (0, false));
+        let on = serde_json::from_str::<Config>(r#"{"load_read_window_kib":256,"menu_mirror_deferred":true}"#).unwrap();
+        assert_eq!((on.load_read_window_kib, on.menu_mirror_deferred), (256, true));
         on.validate().unwrap();
         for bad in [r#"{"load_read_window_kib":"on"}"#, r#"{"load_read_window_kib":-1}"#,
-                    r#"{"load_read_window_kib":1.5}"#] {
+                    r#"{"load_read_window_kib":1.5}"#, r#"{"menu_mirror_deferred":1}"#,
+                    r#"{"menu_mirror_deferred":"on"}"#] {
             assert!(serde_json::from_str::<Config>(bad).is_err(), "{bad}");
         }
         let mut largest = Config::default();
@@ -7515,9 +7521,10 @@ mod tests {
         assert!(largest.validate().is_err(), "a window above 1 MiB is not a bounded setting");
         // Off is the absent key: configs written before these keys serialize unchanged.
         let written = serde_json::to_value(Config::default()).unwrap();
-        assert!(written.get("load_read_window_kib").is_none());
+        assert!(written.get("load_read_window_kib").is_none() && written.get("menu_mirror_deferred").is_none());
         let written = serde_json::to_value(&on).unwrap();
-        assert_eq!(written["load_read_window_kib"], serde_json::json!(256));
+        assert_eq!((&written["load_read_window_kib"], &written["menu_mirror_deferred"]),
+                   (&serde_json::json!(256), &serde_json::json!(true)));
     }
     #[test]
     fn load_texture_share_is_off_by_default_and_a_strict_boolean() {

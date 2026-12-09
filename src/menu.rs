@@ -277,6 +277,21 @@ pub(crate) fn update_menu_audio(
 }
 
 /// Menu art keeps its authored colours; additive stages draw with their own blend (fx.rs).
+/// `menu_mirror_deferred`: the Settings mirror puppet waits for the first Settings page.
+fn menu_mirror_deferred() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().menu_mirror_deferred }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+
+/// The Settings mirror: Alice in her idle pose, attachments hidden.
+fn load_mirror(assets: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<crate::npc::Puppet> {
+    let mut mirror = crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], specs)?;
+    mirror.show_attachments(false);
+    Ok(mirror)
+}
+
 fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let im = texture::decode(assets, path)?;
     let tex = crate::texture::upload_rgba8(im.width, im.height, &im.pixels);
@@ -718,7 +733,11 @@ pub struct Menu {
     credits: credits::Credits,
     /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
     thunder: Option<thunder::Thunder>,
-    mirror: crate::npc::Puppet,
+    /// The Settings mirror puppet. `None` until the first Settings-family page under
+    /// `menu_mirror_deferred`; `ensure_mirror` loads it before that page's first frame.
+    mirror: Option<crate::npc::Puppet>,
+    /// A deferred load failed; the mirror stays empty for this process instead of retrying.
+    mirror_failed: bool,
     mirror_target: RenderTarget,
     material: crate::character::SkinMaterial,
 }
@@ -881,9 +900,12 @@ impl Menu {
         }
         let save_film = save_screen::Film::load(assets, &sounds)?;
         timing.mark("textures");
-        let mut mirror =
-            crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], &specs)?;
-        mirror.show_attachments(false);
+        let mirror = if menu_mirror_deferred() {
+            eprintln!("[lg/menu] mirror_actor deferred to the first Settings page");
+            None
+        } else {
+            Some(load_mirror(assets, &specs)?)
+        };
         timing.mark("mirror_actor");
         let menu = Self {
             page: None,
@@ -923,6 +945,7 @@ impl Menu {
             credits,
             thunder,
             mirror,
+            mirror_failed: false,
             mirror_target: render_target_ex(
                 384,
                 480,
@@ -1400,6 +1423,28 @@ impl Menu {
             Some(Action::Resume)
         }
     }
+    /// Load the deferred mirror puppet before the first frame of a Settings-family page. The
+    /// menu build's own phase and texture scope are long closed, so it gets its own: the timing
+    /// line prices the first visit, and its reads use the load-time read window.
+    fn ensure_mirror(&mut self, page: Page, assets: &mut Assets) {
+        if self.mirror.is_some() || self.mirror_failed || page.layout() != "controls" {
+            return;
+        }
+        let _share = crate::texture::load_scope();
+        let mut timing = crate::startup::Phase::new("menu_mirror_load");
+        let loaded = texture::read_materials(assets).and_then(|specs| load_mirror(assets, &specs));
+        timing.mark("mirror_actor");
+        drop(timing);
+        match loaded {
+            Ok(mirror) => self.mirror = Some(mirror),
+            // At boot this failure stopped the menu build. Here a level may be running, so the
+            // mirror stays empty and the page and its thunder keep working.
+            Err(error) => {
+                eprintln!("[lg/menu] mirror_actor failed: {error:#}");
+                self.mirror_failed = true;
+            }
+        }
+    }
     fn draw_mirror(&mut self) {
         let eye = vec3(125., 0., 38.);
         set_camera(&Camera3D {
@@ -1416,7 +1461,7 @@ impl Menu {
         self.material
             .atmosphere(&crate::environment::Atmosphere::default(), eye);
         self.material.bind();
-        self.mirror.draw_filtered(
+        if let Some(mirror) = &mut self.mirror { mirror.draw_filtered(
             "idle_stand_rocktoes",
             get_time() as f32,
             true,
@@ -1427,7 +1472,7 @@ impl Menu {
             1.,
             false,
             &["material15", "material16", "material17"],
-        );
+        ); }
         gl_use_default_material();
         set_default_camera();
     }
@@ -2122,6 +2167,7 @@ impl Menu {
                 return action;
             }
             let page = self.page.unwrap_or(Page::Main);
+            self.ensure_mirror(page, assets);
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
             self.draw(page, &buttons);
