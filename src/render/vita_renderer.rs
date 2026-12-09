@@ -20,6 +20,7 @@ mod sky_room;
 mod sprite_stream;
 mod water_join;
 mod water_probe;
+mod reconcile;
 #[cfg(not(target_os = "vita"))]
 pub(crate) mod interop_check;
 use super::Scene;
@@ -1551,41 +1552,26 @@ fn parse_config_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_jso
     Ok(object)
 }
 
-fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
-    decode_runtime_config(parse_config_object(bytes)?, None)
-}
+type ConfigObject = serde_json::Map<String, serde_json::Value>;
 
-fn parse_private_config(bytes: &[u8], release: &[u8]) -> Result<(Config, Option<String>)> {
-    let private = parse_config_object(bytes)?;
-    let profile = parse_config_object(release)?;
-    decode_runtime_config(private, Some(profile))
-}
-
-/// Apply overrides before typed decoding and validation. In particular, do not round-trip the
-/// base through Config serialization, which can omit values such as an explicit false.
-fn decode_runtime_config(
-    mut object: serde_json::Map<String, serde_json::Value>,
-    profile: Option<serde_json::Map<String, serde_json::Value>>,
-) -> Result<(Config, Option<String>)> {
-    let bad_cadence = if object.get("log_frame_time_every")
+fn remove_bad_cadence(object: &mut ConfigObject) -> Option<serde_json::Value> {
+    if object.get("log_frame_time_every")
         .is_some_and(|raw| serde_json::from_value::<Option<u32>>(raw.clone()).is_err())
     {
         object.remove("log_frame_time_every")
-    } else { None };
-    if let Some(mut profile) = profile {
-        // The legacy alias overrides the ship's canonical key, but two spellings in the
-        // private object still reach serde and are rejected as a duplicate field.
-        if object.contains_key("renderer_world_only") {
-            profile.remove("world_only");
-        }
-        profile.extend(object);
-        object = profile;
-    }
+    } else { None }
+}
+
+fn cadence_warning(bad: Option<serde_json::Value>, config: &Config) -> Option<String> {
+    bad.map(|raw| format!("log_frame_time_every={raw}: expected null or u32; rejecting key, effective value={}; preserving other config keys", report_cadence(config)))
+}
+
+fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
+    let mut object = parse_config_object(bytes)?;
+    let bad_cadence = remove_bad_cadence(&mut object);
     let mut config: Config = serde_json::from_value(serde_json::Value::Object(object))?;
-    let mut rejected = bad_cadence.map(|raw| format!("log_frame_time_every={raw}: expected null or u32; rejecting key, effective value={}; preserving other config keys", report_cadence(&config)));
-    // The join submits the parameter table's payload. Without reuse that table keeps its
-    // construction-time uniforms, so the key cannot take effect; refuse it alone rather
-    // than discard the rest of the configuration.
+    let mut rejected = cadence_warning(bad_cadence, &config);
+    // Keep the standalone reader's legacy treatment of a stale parameter table.
     if config.water_draw_join && !config.world_parameter_reuse {
         let message = "water_draw_join requires world_parameter_reuse: with reuse off the parameter table keeps its construction-time uniforms and a joined run would submit a stale payload; rejecting key, effective value=false; preserving other config keys";
         config.water_draw_join = false;
@@ -1597,8 +1583,28 @@ fn decode_runtime_config(
     config.validate()?;
     Ok((config, rejected))
 }
+
+type PrivateConfig = (Config, Option<String>, Vec<reconcile::Adjustment>);
+
+fn parse_private_config(bytes: &[u8], release: &[u8]) -> Result<PrivateConfig> {
+    let mut private = parse_config_object(bytes)?;
+    let bad_cadence = remove_bad_cadence(&mut private);
+    let mut profile = parse_config_object(release)?;
+    // Do not round-trip the profile through Config serialization, which can omit values.
+    // Two spellings in the private file must still reach serde and fail as a duplicate.
+    if private.contains_key("renderer_world_only") {
+        profile.remove("world_only");
+    }
+    profile.extend(private.clone());
+    // Decode the strict field schema directly. The standalone deserializer's actor and
+    // skin adjustments now belong to reconciliation, which can see private provenance.
+    let config = Config::deserialize(serde_json::Value::Object(profile))?;
+    let (config, adjustments) = reconcile::reconcile(config, &private)?;
+    let rejected = cadence_warning(bad_cadence, &config);
+    Ok((config, rejected, adjustments))
+}
 // Owner decision #2: with no saved Frame Limit preference, the release runs capped at
-// 30 fps. The uncapped profile stays selectable in Video Settings and by `release_uncapped`.
+// 30 fps. The uncapped profile stays selectable in Game Options and by `release_uncapped`.
 #[cfg(not(feature = "release_uncapped"))]
 const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-ship-cap30.json");
 #[cfg(feature = "release_uncapped")]
@@ -1634,7 +1640,13 @@ fn read_runtime_config_with_profile(
     eprintln!("[lg/startup] renderer_config read done bytes={} elapsed_ms={:.3}; parse begin", bytes.len(), start.elapsed().as_secs_f64()*1000.);
     let (c, rejected) = match bytes {
         Cow::Owned(private) => match parse_private_config(&private, release) {
-            Ok(result) => result,
+            Ok((config, rejected, adjustments)) => {
+                for adjustment in adjustments {
+                    eprintln!("[lg/vita-renderer] reconciled inherited key {}: {}: {} -> {}",
+                        path.display(), adjustment.key, adjustment.from, adjustment.to);
+                }
+                (config, rejected)
+            }
             Err(error) => {
                 eprintln!("[lg/vita-renderer] invalid config {}: {error:#}; source=compiled-release reason=invalid", path.display());
                 parse_runtime_config(release)?
@@ -5471,8 +5483,8 @@ mod tests {
                     assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
                 }
             }
-            let (uncapped, warning) = parse_private_config(br#"{"sim_overlap_cap_30":false,"cap_queue_depth":2}"#, release).unwrap();
-            assert!(!uncapped.sim_overlap_cap_30 && uncapped.cap_queue_depth == 2 && warning.is_none());
+            let (uncapped, warning, adjustments) = parse_private_config(br#"{"sim_overlap_cap_30":false,"cap_queue_depth":2}"#, release).unwrap();
+            assert!(!uncapped.sim_overlap_cap_30 && uncapped.cap_queue_depth == 2 && warning.is_none() && adjustments.is_empty());
             assert!(parse_private_config(br#"{"renderer_world_only":true,"world_only":false}"#, release)
                 .unwrap_err().to_string().contains("duplicate field"));
         }
@@ -5482,6 +5494,86 @@ mod tests {
             assert_eq!(value(read_runtime_config(&unreadable, policy).unwrap()), expected);
             assert!(unreadable.is_dir());
             assert_eq!(std::fs::read_dir(&unreadable).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn private_renderer_reconciles_replay_and_preserves_playback_preset() {
+        let profiles = [
+            include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice(),
+            include_bytes!("../../configs/PL-v13-ship.json").as_slice(),
+        ];
+        for (index, release) in profiles.into_iter().enumerate() {
+            let (record, warning, changes) = parse_private_config(
+                br#"{"replay_record":"test.lgtape","replay_start":"chapter:potears2","replay_stop_after":2}"#, release,
+            ).unwrap();
+            assert!(warning.is_none());
+            assert_eq!(record.replay_record, "test.lgtape");
+            assert_eq!(record.replay_start, "chapter:potears2");
+            assert_eq!(record.replay_stop_after, 2);
+            let mut keys = vec!["sim_overlap", "sim_overlap_normal", "sim_overlap_lazy_layout", "sim_overlap_maps"];
+            if index == 0 { keys.extend(["sim_overlap_cap_30", "cap_queue_depth"]); }
+            assert_eq!(changes.iter().map(|change| change.key).collect::<Vec<_>>(), keys);
+            assert!(!record.sim_overlap && !record.sim_overlap_normal && !record.sim_overlap_lazy_layout);
+            assert!(record.sim_overlap_maps.is_empty() && !record.sim_overlap_cap_30 && record.cap_queue_depth == 2);
+
+            let (play, warning, changes) = parse_private_config(
+                include_bytes!("../../configs/PL-v11-2-play.json"), release,
+            ).unwrap();
+            assert!(warning.is_none());
+            assert_eq!(play.replay_play, "a2-04.lgtape");
+            assert_eq!(play.log_frame_time_every, Some(10));
+            assert_eq!(play.skin_workers, 1);
+            assert_eq!(play.gpu_skin_actor_maps.unwrap(), ["wchess1", "skool1"]);
+            assert!(play.sim_overlap && !play.sim_overlap_normal && !play.sim_overlap_lazy_layout);
+            assert_eq!(changes.iter().map(|change| change.key).collect::<Vec<_>>(),
+                ["sim_overlap_normal", "sim_overlap_lazy_layout"]);
+        }
+    }
+
+    #[test]
+    fn private_renderer_repairs_in_both_directions_and_rejects_explicit_conflicts() {
+        use crate::config_input::{MissingFile, TestDir};
+        let dir = TestDir::new("reconciled-renderer");
+        let path = dir.0.join("private.json");
+        for release in [include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice(),
+                        include_bytes!("../../configs/PL-v13-ship.json").as_slice()] {
+            for (file, want) in [
+                (br#"{"sim_overlap_cap_30":false,"menu_thunder":false}"#.as_slice(),
+                    serde_json::json!({"sim_overlap_cap_30":false,"cap_queue_depth":2,"menu_thunder":false})),
+                (br#"{"cap_queue_depth":1}"#, serde_json::json!({"sim_overlap_cap_30":true,"cap_queue_depth":1})),
+                (br#"{"actor_single_prepare":true,"skin_workers":0}"#, serde_json::Value::Null),
+                (br#"{"skin_workers":0}"#, serde_json::json!({"skin_workers":0,"skin_overlap":false,"actor_single_prepare":false,"sim_overlap":false})),
+                (br#"{"water_draw_join":true,"world_parameter_reuse":false}"#, serde_json::Value::Null),
+                (br#"{"authored_sky":true,"sky_live":true}"#, serde_json::Value::Null),
+                (br#"{"sim_overlap_cap_30":false,"cap_queue_depth":1}"#, serde_json::Value::Null),
+                (br#"{"replay_record":"test.lgtape","replay_play":"other.lgtape","replay_start":"chapter:potears2"}"#, serde_json::Value::Null),
+                (br#"{"replay_record":"test.lgtape","sim_overlap":true,"replay_start":"chapter:potears2"}"#, serde_json::Value::Null),
+                (br#"{"world_gxm":"live","world_state_cache":false}"#, serde_json::Value::Null),
+                (br#"{"msaa_samples":4}"#, serde_json::json!({"render_scale":1.0,"msaa_samples":4,"per_map_render_scale":false,"actor_glow_subset":false,"actor_fogfree_route":false,"actor_fogfree_gpu_gate":false})),
+            ] {
+                let result = parse_private_config(file, release);
+                if let Some(fields) = want.as_object() {
+                    let (config, warning, changes) = result.unwrap();
+                    let actual = serde_json::to_value(config).unwrap();
+                    let supplied = parse_config_object(file).unwrap();
+                    assert!(warning.is_none());
+                    for (key, value) in fields {
+                        if actual.get(key).is_none() {
+                            // Off switches and the uncapped depth are omitted in the log schema.
+                            assert!(value == false || (key == "cap_queue_depth" && value == 2), "{key}");
+                        } else { assert_eq!(actual[key], *value, "{key}"); }
+                    }
+                    for change in changes {
+                        assert!(!supplied.contains_key(change.key), "{} was supplied", change.key);
+                    }
+                } else {
+                    assert!(result.is_err(), "{}", String::from_utf8_lossy(file));
+                    std::fs::write(&path, file).unwrap();
+                    let fallback = read_runtime_config_with_profile(&path, MissingFile::CompiledRelease, release).unwrap();
+                    assert_eq!(serde_json::to_value(fallback).unwrap(), serde_json::to_value(parse_runtime_config(release).unwrap().0).unwrap());
+                }
+            }
         }
     }
 
@@ -5499,7 +5591,8 @@ mod tests {
             ] {
                 let old = parse_config_object(bytes).unwrap();
                 let standalone = value(parse_runtime_config(bytes).unwrap().0);
-                let (merged, warning) = parse_private_config(bytes, release).unwrap();
+                let (merged, warning, adjustments) = parse_private_config(bytes, release).unwrap();
+                assert!(adjustments.is_empty());
                 assert!(warning.is_none(), "{warning:?}");
                 assert_eq!(merged.sim_overlap_cap_30, capped);
                 assert_eq!(merged.cap_queue_depth, if capped { 1 } else { 2 });

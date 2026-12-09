@@ -39,6 +39,19 @@ simulation is still the same.
 Tapes live next to the configs (`ux0:data/alice/private/` on the Vita, `private/` on the host).
 The game never creates a directory and never replaces a tape.
 
+To make a two-step host test recording, put this object in `private/vita_renderer.json`:
+
+```json
+{"replay_record":"test.lgtape","replay_start":"chapter:potears2","replay_stop_after":2}
+```
+
+For a normal play recording, omit `replay_stop_after` and choose a new tape name.
+On both builds the reader disables inherited simulation overlap and its dependent
+settings for recording. If adding recording to a full preset, remove its
+`sim_overlap`, `sim_overlap_normal`, `sim_overlap_lazy_layout`, `sim_overlap_maps`,
+`sim_overlap_live`, `sim_overlap_cap_30`, and `cap_queue_depth` entries. Explicitly
+requesting both recording and overlap rejects the private file.
+
 A recording goes straight to its start, without the menu. Play, then press Start: the tape is
 closed and the menu works as usual. A replay goes to the same start, plays the tape, prints a
 summary and quits. It uses the recorded control preferences and writes no save.

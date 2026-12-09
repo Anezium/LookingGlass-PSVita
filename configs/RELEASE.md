@@ -215,8 +215,11 @@ v1.2 profiles with `retry_collision_reuse`, `collision_sah_prefix`,
 and `load_fast_r3`. No other field changes. The release builder selects the
 30 fps profile by default (owner decision #2) and the uncapped profile with
 `--uncapped`; `--cap30` is still accepted and changes nothing. A saved Frame
-Limit preference overrides the embedded choice at startup, and Video Settings
-keeps both settings selectable.
+Limit preference overrides the embedded choice at startup. To switch, go to
+**Settings → Game Options → Frame Limit**, choose **30 fps** or **Off**, then
+Apply and restart. Without a saved preference, a private config can also set
+`sim_overlap_cap_30` to `false`. The reader adjusts an inherited queue depth
+to 2, or you can set `cap_queue_depth` to `2` explicitly.
 
 The Wave 4 integration adds `per_map_render_scale` to both profiles: the
 per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
