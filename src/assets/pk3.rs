@@ -259,12 +259,15 @@ pub(super) struct PackReader {
     id: u64,
     /// Local header offset and load epoch of the member this reader has been delivering
     /// payload bytes from, on the current descriptor. Set only when the member table is known
-    /// (window on); cleared at each member's local header and by a reopen.
+    /// (window on), whether or not the directory is cached; cleared at each member's local
+    /// header and by a reopen.
     delivered: Option<(u64, u64)>,
     /// Largest window fill in bytes; 0 keeps the original read path.
     window_size: usize,
-    /// Sorted local-header offsets of every member, set once the mount has resolved them.
-    /// Each member's extent ends at the next start, the last one at `directory_start`.
+    /// Sorted local-header offsets of every member, set once the mount has resolved them
+    /// (window on). They mark member operations for the reopen check on every such pack.
+    /// Window fills also need each member's end: the next start, or `directory_start` for the
+    /// last one, so only a pack with a cached directory has extents (`member_record`).
     member_starts: Arc<OnceLock<Box<[u64]>>>,
     #[cfg(test)]
     pub reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -352,8 +355,8 @@ impl Read for PackReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() { return Ok(0); }
         // zip opens every member read with its local header signature: a new member operation.
-        let record = self.member_record(self.pos);
-        if record.is_some_and(|(start, _)| start == self.pos) {
+        let member = self.member_header(self.pos);
+        if member == Some(self.pos) {
             self.delivered = None;
         }
         let cached = if self.pos >= self.directory_start
@@ -370,7 +373,7 @@ impl Read for PackReader {
         } else {
             let count = self.read_payload(output)?;
             // The cached tail and directory are compared on every reopen; payload is not.
-            if let (true, Some((start, _))) = (count > 0, record) {
+            if let (true, Some(start)) = (count > 0, member) {
                 self.delivered = Some((start, load_epoch()));
             }
             count
@@ -419,8 +422,11 @@ impl PackReader {
     }
 
     /// The record [start, end) of the member whose local record holds `pos`, when the mount
-    /// resolved the members and `pos` lies inside one.
+    /// resolved the members, the cached directory bounds the last one and `pos` lies inside one.
     fn member_record(&self, pos: u64) -> Option<(u64, u64)> {
+        if self.directory.is_empty() {
+            return None;
+        }
         let starts = self.member_starts.get()?;
         let next = starts.partition_point(|&start| start <= pos);
         if next == 0 {
@@ -431,6 +437,16 @@ impl PackReader {
     }
     fn member_end(&self, pos: u64) -> Option<u64> {
         self.member_record(pos).map(|(_, end)| end)
+    }
+    /// Local header offset of the member operation that `pos` belongs to. Without a cached
+    /// directory the last member has no known end: the last header at or before `pos` stands
+    /// in, which can only ask for a restart that was not needed, never miss one.
+    fn member_header(&self, pos: u64) -> Option<u64> {
+        if !self.directory.is_empty() {
+            return self.member_record(pos).map(|(start, _)| start);
+        }
+        let starts = self.member_starts.get()?;
+        starts.partition_point(|&start| start <= pos).checked_sub(1).map(|i| starts[i])
     }
 
     /// Serve `output` from the window, refilling it first when that is worth a read. `None`
@@ -532,7 +548,7 @@ impl PackReader {
         let offset = at;
         let started = std::time::Instant::now();
         let served = self.delivered.is_some_and(|(start, epoch)| epoch == load_epoch()
-            && self.member_record(at).is_some_and(|(at_start, _)| at_start == start));
+            && self.member_header(at) == Some(start));
         let result = self.reopen_same_pack(&path).and_then(|()| match served {
             true => Err(io::Error::other(MemberRestart)),
             false => self.physical_read(at, output).map_err(|(_, e)| e),
@@ -733,10 +749,12 @@ fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metada
         }).collect::<Result<Vec<_>>>()?
     };
     ensure!(entries.len() == pack.len(), "PK3 metadata count mismatch");
-    // Only a pack whose central directory is cached has a known end for its last member.
-    if window && !directory_empty {
+    // Every windowed pack gets the header table, so a reopen after delivered payload restarts
+    // the member. Only a pack whose central directory is cached has a known end for its last
+    // member, and only that one fills the window (`member_record`).
+    if window {
         let mut starts = entries.iter().map(|entry| entry.header_start)
-            .filter(|&start| start < directory_start).collect::<Vec<_>>();
+            .filter(|&start| directory_empty || start < directory_start).collect::<Vec<_>>();
         starts.sort_unstable();
         starts.dedup();
         let _ = member_starts.set(starts.into_boxed_slice());

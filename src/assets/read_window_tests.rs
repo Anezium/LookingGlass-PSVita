@@ -445,6 +445,55 @@ fn a_reader_without_the_window_restarts_a_member_after_a_reopen() {
     }
 }
 
+// A pack whose directory the reader does not cache still marks its member operations. One
+// trailing byte after the footer: zip mounts the pack, the exact-footer check declines it, so
+// no member has a known end and the window never fills. Descriptor reads return at most 4 KiB;
+// right after the first payload read the second payload byte changes on disk, the mounted
+// modification time is put back, and the next read reopens the pack. The read must restart the
+// member and fail its CRC as a fresh read does, not finish with the bytes read before the reopen.
+#[test]
+fn a_pack_without_a_cached_directory_restarts_a_member_after_a_reopen() {
+    let _serial = serial();
+    let (corpus, data_start) = damage_fixture("uncached-directory");
+    std::fs::OpenOptions::new().append(true).open(&corpus.pak0).unwrap().write_all(&[0]).unwrap();
+    let mounted_at = std::fs::metadata(&corpus.pak0).unwrap().modified().unwrap();
+    let corpus = std::sync::Arc::new(corpus);
+    let plan = faults::install(&corpus.pak0);
+    plan.max_read.store(4096, SeqCst);
+    let run = |damage_after: Option<usize>| {
+        let corpus = corpus.clone();
+        let plan = plan.clone();
+        std::thread::spawn(move || {
+            let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+            let _phase = crate::startup::Phase::new("read_window_uncached_test");
+            plan.reads_at.lock().unwrap().clear();
+            if let Some(reads) = damage_after {
+                let pack = corpus.pak0.clone();
+                *plan.on_suspend.lock().unwrap() = Some(Box::new(move || {
+                    damage(&pack, data_start + 1);
+                    File::options().write(true).open(&pack).unwrap().set_modified(mounted_at).unwrap();
+                }));
+                plan.suspend_after_reads.store(reads, SeqCst);
+            }
+            let result = assets.read("big.bin");
+            assert_eq!(pk3::read_window_bytes(), 0, "a pack without a cached directory never fills the window");
+            (result, plan.reads_at.lock().unwrap().clone())
+        }).join().unwrap()
+    };
+    let (clean, reads) = run(None);
+    assert!(clean.unwrap() == corpus.files["big.bin"]);
+    assert!(reopens(&plan).is_empty());
+    let first_payload = reads.iter().position(|&(at, _)| at >= data_start).expect("a payload read");
+    let (result, _) = run(Some(first_payload + 1));
+    let error = checksum_error(result);
+    assert_eq!(std::fs::metadata(&corpus.pak0).unwrap().modified().unwrap(), mounted_at);
+    let reopened = reopens(&plan);
+    assert_eq!(reopened.len(), 1, "{reopened:?} {error}");
+    assert!(reopened[0].1 > data_start && reopened[0].2, "a restart inside the payload: {reopened:?}");
+    let mut fresh = Assets::open_windowed(&corpus.dir, true, false, 0, None).unwrap();
+    checksum_error(fresh.read("big.bin"));
+}
+
 // Every resolved entry of the real packs, read with the window off and at 256 KiB inside one
 // load: identical bytes, and the read counts for the record.
 #[test]
