@@ -115,7 +115,7 @@ pub(super) async fn run(a: &mut Assets, write: bool) -> Result<()> {
             );
         }
         let game = store.read(Slot::One)?.game;
-        let restored = crate::save::Restored::build(a, game.clone())?;
+        let mut restored = crate::save::Restored::build(a, game.clone())?;
         ensure!(
             serde_json::to_value(restored.interactions.snapshot())?
                 == serde_json::to_value(&game.level()?.interactions)?,
@@ -130,11 +130,57 @@ pub(super) async fn run(a: &mut Assets, write: bool) -> Result<()> {
             restored.game.player.feet == game.player.feet,
             "Clockwork phase {phase} moved Alice on restore"
         );
+        if phase == 7 && !write {
+            continue_pull(&mut restored)?;
+        }
         println!(
             "PASS Clockwork Store {} phase {phase}",
             if write { "write" } else { "fresh process read" }
         );
         next_frame().await;
     }
+    Ok(())
+}
+
+/// Advance a lever action restored in a separate process to its release.
+/// The saved action keeps its own motion policy whatever this process's
+/// configuration says: an authored pull travels and releases behind the
+/// anchor, a fixed-feet pull from an older save finishes in place.
+fn continue_pull(restored: &mut crate::save::Restored) -> Result<()> {
+    let map = &restored.scene.map;
+    let world = &mut restored.world;
+    let mut p = restored.game.player.clone();
+    let o = restored.interactions.levels.iter_mut()
+        .find_map(|s| s.ctl.downcast_mut::<Clockwork>())
+        .context("Restored visit has no Clockwork")?;
+    let pull = o.saved.pull.clone().context("Mid-action save lost its lever action")?;
+    ensure!(pull.started, "Mid-action save restored before the hand action");
+    let (k, authored, phase) = (pull.lever, pull.authored_motion, pull.time);
+    let at = o.levers[k];
+    let forward = at.rotation * Vec3::X;
+    let entry = p.feet;
+    world.set_dynamic(o.colliders());
+    let mut ticks = 0_u32;
+    while o.saved.pull.is_some() && ticks < 60 * 5 {
+        o.advance(1. / 60., map, world, &mut p, &[])?;
+        ticks += 1;
+        ensure!(world.body_clear(p.feet), "Restored lever action entered solid at tick {ticks}");
+    }
+    ensure!(o.saved.pull.is_none() && o.saved.levers[k].is_some() && !o.controlled(),
+        "Restored lever action did not release");
+    let end = if authored { 3.75 } else { f64::from(o.pull_motion.legacy_end()) };
+    let expected = ((end - phase) * 60.).ceil() as u32;
+    ensure!(ticks.abs_diff(expected) <= 1, "Restored lever action released after {ticks} ticks, expected {expected}");
+    let behind = (p.feet - super::lever::use_anchor(at)).dot(forward);
+    if authored {
+        ensure!((behind + 4.925).abs() < 0.15, "Restored authored pull released at {behind:.3}");
+    } else {
+        ensure!(p.feet == entry, "Restored fixed-feet pull moved Alice");
+    }
+    println!(
+        "PASS Clockwork Store phase 7 continued in a separate process: authored_motion={authored} \
+         process_default={} saved_phase={phase:.3} release_ticks={ticks} release_offset={behind:.3}",
+        crate::vita_sim::effective().hatter1_lever_motion()
+    );
     Ok(())
 }

@@ -96,6 +96,10 @@ impl Motion {
         })
     }
 
+    pub(super) fn legacy_end(&self) -> f32 {
+        self.legacy_end
+    }
+
     fn legs_end(&self) -> f64 {
         // ANIMDONE_LEGS on the last pose, before the terminal export sample
         // could contribute any additional displacement.
@@ -110,7 +114,7 @@ impl Motion {
     }
 }
 
-fn use_anchor(at: Transform) -> Vec3 {
+pub(super) fn use_anchor(at: Transform) -> Vec3 {
     at.point(vec3(-2.65, 0., 0.2))
 }
 
