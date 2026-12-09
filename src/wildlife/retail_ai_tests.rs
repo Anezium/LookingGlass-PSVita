@@ -116,8 +116,11 @@ fn a_held_enemy_behind_the_spawn_is_chased_and_attacked_again() {
         // From APPROACH, Alice enters the 220-degree FOV within a 70-degree turn: 0.49 s
         // at 2.5 rad/s.
         assert!(in_view.is_some_and(|t| t <= 0.5), "{side}: Alice back in the FOV {in_view:?} s after APPROACH");
-        // Then the 0.2-0.3 s sight cache, at most one 1.5 s clip to the next clip-end
-        // CHANCE, and a few such clips while closing the distance.
+        // 8 s is a generous budget for these two pinned scenarios, not a retail bound.
+        // The fixed creature seed, the `Clips` rig (every clip 1.5 s, both approach
+        // speeds 160 units/s) and the 0.2-0.3 s sight cache make the outcome
+        // deterministic here. Another random stream can reject several clip-end
+        // CHANCE rolls in a row, so no universal attack deadline follows from this.
         assert!(attack.is_some_and(|t| t <= 8.), "{side}: first attack {attack:?} s after APPROACH, {:?} at {}",
             g.phase, g.feet);
         assert!(attacks.contains(&g.phase), "{side}: {:?}", g.phase);

@@ -55,7 +55,13 @@ ordinary input after release, or the stop-clock scene's return position, uses
 that facing. The pull is still not a skippable scene. The prop and its 1.05 s
 cue share one clock: the legs phase during the pull, then never less than the
 3.75 s release phase, so the handle does not step back and the cue does not
-repeat at release.
+repeat at release. That floor applies to any used lever without an active pull,
+not only to a completed authored pull. A lever activated directly through its
+script thread, with no pull, therefore shows the final handle frame and plays
+no cue; no stock map trigger was found that does this. Only yaw is held: look
+input on both axes waits during the pull, but no pitch is restored at release.
+On desktop builds the held yaw also releases mouse capture for the pull and
+takes it again afterwards.
 
 Authored lever motion is on by default on Vita and hosts, including
 `vita_sim.json` files and the packaged release fallback that omit the key.

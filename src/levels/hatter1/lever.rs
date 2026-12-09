@@ -225,7 +225,10 @@ impl Clockwork {
     /// it with the legs phase. Once that pull has released, the phase never
     /// drops below the legs-complete boundary, so neither the f32 machinery
     /// age nor a rolled-back mover update can step the prop back or replay
-    /// the cue. A fixed-feet pull keeps its original machinery clock.
+    /// the cue. A fixed-feet pull keeps its original machinery clock while it
+    /// runs. The floor covers every used lever without an active pull, so a
+    /// lever pressed directly through its event, with no pull at all, starts
+    /// on the final frame without the cue. No stock map trigger does that.
     pub(super) fn lever_phase(&self, k: usize) -> Option<f32> {
         let start = self.saved.levers[k]?;
         let age = self.saved.age - start;
@@ -744,7 +747,9 @@ mod tests {
 
     // One clock drives the prop and its 1.05 s cue: it equals the legs phase
     // during the pull, never steps back at release and fires the cue once,
-    // even at a large f32 machinery age with rolled-back mover updates.
+    // even at a large f32 machinery age with rolled-back mover updates. The
+    // cue must be the lever sound at the lever origin, on the very update
+    // whose clock crosses 1.05 s.
     #[test]
     fn prop_clock_is_continuous_across_release() -> Result<()> {
         let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
@@ -775,7 +780,14 @@ mod tests {
                 }
                 let clocks = lever_clock(&o);
                 let time = clocks.first().context("Missing lever clock")?.time;
-                cues += audio.update(clocks).len();
+                let fired = audio.update(clocks);
+                for (path, origin) in &fired {
+                    ensure!(*path == "sound/world/machine/lever1.wav" && *origin == o.levers[0].translation,
+                        "age {age} rollback {rollback}: unexpected cue {path} at {origin:?}");
+                    ensure!(last < 1.05 && time >= 1.05,
+                        "age {age} rollback {rollback}: cue fired at tick {tick} on {last} -> {time}, not on the 1.05 s crossing");
+                }
+                cues += fired.len();
                 ensure!(time >= last, "age {age} rollback {rollback}: lever clock stepped back from {last} to {time} at tick {tick}");
                 ensure!(o.lever_phase(0) == Some(time), "Prop and cue clocks differ");
                 match &o.saved.pull {

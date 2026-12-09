@@ -128,3 +128,10 @@ but portions of aerial choreography and root-motion alignment remain approximate
 The gnome's falling guard uses bounded kinematic motion. The moving drawbridge
 pauses if it would embed Alice instead of reproducing the original crushing
 damage. Original game audio assets are wired in; automated runs use no audio.
+
+Known Lair AI differences, left for later work: a Jabberspawn that holds Alice
+behind a wall steers straight toward her current position and can stop against
+the wall, where the original can route around its end through path nodes. A
+beam stopped by another actor does not damage that actor. Corpses do not block
+the beam. The boss blocks with its 246-unit port hull instead of the original
+228. Resident Jabberspawn blockers use their positions at the start of the frame.
