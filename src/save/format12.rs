@@ -270,7 +270,7 @@ mod joined {
         settle(
             game,
             None,
-            &synthetic::served(&map, c),
+            &mut synthetic::served(&map, c),
             &map,
             world,
             migrate,

@@ -208,6 +208,19 @@ struct Climb {
 
 fn legacy_climb_duration() -> f32 { 0.65 }
 
+/// What `Player::migrate_to_retail_motion` did to a restored player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetailMigration {
+    /// The save already used retail motion.
+    Unchanged,
+    /// Policy switched; no grip was in flight.
+    Policy,
+    /// Policy switched; the Cartesian grip is now an angular hold at the same pose.
+    AngularGrip,
+    /// Policy switched; the Cartesian grip finishes on its own controller.
+    CartesianGrip,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RopeGrip {
     pub id: crate::entity::Id,
@@ -437,10 +450,7 @@ impl Player {
     }
     pub fn new(feet: Vec3) -> Self {
         Self {
-            // Ship retail 1:1 locomotion by default on PS Vita; legacy saves keep
-            // their serialized flag, and host tests can opt in/out explicitly.
-            retail_motion: std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT")
-                .map_or(cfg!(target_os = "vita"), |v| v == "1"),
+            retail_motion: Self::shipped_retail_motion(),
             air_speed: AIR_SPEED,
             jump_request: None,
             running_launch: false,
@@ -501,6 +511,47 @@ impl Player {
 
     pub(crate) fn uses_retail_motion(&self) -> bool {
         self.retail_motion
+    }
+
+    /// The movement policy of a newly constructed player: retail 1:1
+    /// locomotion on PS Vita, and on the host only when the environment opts in.
+    /// Restored legacy saves move to it through `migrate_to_retail_motion`.
+    pub(crate) fn shipped_retail_motion() -> bool {
+        std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT")
+            .map_or(cfg!(target_os = "vita"), |v| v == "1")
+    }
+
+    /// Move a player restored from a legacy-policy save (v1.0 or an older
+    /// v1.1 slot) onto retail motion, which owns the S15 angular rope. Call it
+    /// after `validate_world` accepted the legacy state. A legacy Cartesian
+    /// grip on an ordinary rope is held at the same body pose by the angular
+    /// controller when that pose is representable; otherwise it stays on the
+    /// Cartesian controller, which retail motion still steps and releases, and
+    /// the next grab is angular. Managed (Pandemonium) grips belong to their
+    /// owner and migrate there. Retail state the legacy policy never writes
+    /// starts empty.
+    pub(crate) fn migrate_to_retail_motion(&mut self, world: &World) -> RetailMigration {
+        if self.retail_motion {
+            return RetailMigration::Unchanged;
+        }
+        self.retail_motion = true;
+        self.jump_request = None;
+        self.running_launch = false;
+        let Some(grip) = self.rope.clone() else {
+            return RetailMigration::Policy;
+        };
+        let Some(r) = world.traversal.rope(grip.id).filter(|_| !world.traversal.managed_ropes) else {
+            return RetailMigration::CartesianGrip;
+        };
+        match self.swings.adopt(world, r, self.feet, self.velocity) {
+            Some(span) => {
+                self.velocity = Vec3::ZERO;
+                self.rope = Some(RopeGrip { id: grip.id, length: span, rise: 0. });
+                self.script_rope_length = Some(span);
+                RetailMigration::AngularGrip
+            }
+            None => RetailMigration::CartesianGrip,
+        }
     }
 
     #[cfg(test)]

@@ -289,6 +289,52 @@ impl Swings {
         Some(span)
     }
 
+    /// Hold `r` at the pose of a legacy Cartesian grip, for a save that moves
+    /// from the legacy movement policy to the retail one. The body stays where
+    /// it is: the retail grip point sits `GRIP_HEIGHT` above the feet, so the
+    /// lean and span come from that point, and the feet are not rewritten.
+    /// The saved Cartesian velocity enters through the same one-shot rule as a
+    /// fresh grab. `None` when the angular model cannot hold this exact pose (a
+    /// lean past its per-axis limit, a span outside the rope) or the body is
+    /// not clear there.
+    pub(crate) fn adopt(
+        &mut self,
+        world: &World,
+        r: &Rope,
+        feet: Vec3,
+        velocity: Vec3,
+    ) -> Option<f32> {
+        if self.held.is_some() {
+            return None;
+        }
+        let offset = feet + Vec3::Z * GRIP_HEIGHT - r.anchor;
+        let depth = -offset.z;
+        if depth < 1. {
+            return None;
+        }
+        let lean = offset.truncate() / depth;
+        if lean.abs().max_element() >= ANGLE_LIMIT.sin() {
+            return None;
+        }
+        let span = offset.length();
+        if !(32. ..=r.length).contains(&span) {
+            return None;
+        }
+        let swing = Swing {
+            angle: vec2(lean.x.asin(), lean.y.asin()),
+            rate: grab_rate(velocity, span),
+            span,
+        };
+        let target = r.anchor + swing.direction() * span - Vec3::Z * GRIP_HEIGHT;
+        if target.distance(feet) > 0.01 || !world.body_clear(feet) {
+            return None;
+        }
+        self.ropes.insert(r.id, swing);
+        self.held = Some(r.id);
+        self.held_air_time = Some(0.);
+        Some(span)
+    }
+
     /// Import an old angular grip once, before a step or an immediate release.
     /// Old rates used oversized kicks and could point into the clamp even
     /// while the hand was stationary. Preserve the pose, not excess speed.

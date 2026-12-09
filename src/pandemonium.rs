@@ -489,6 +489,29 @@ impl Pandemonium {
         self.rope_grab_requested = false;
         self.rebuild(map)
     }
+    /// The managed half of `Player::migrate_to_retail_motion`: a legacy
+    /// Cartesian grip restored under retail motion becomes an angular hold at
+    /// the same body pose when the angular model can represent it, and
+    /// otherwise keeps its Cartesian step until release.
+    pub(crate) fn adopt_retail_grip(&mut self, world: &World, player: &mut Player) -> bool {
+        if !player.uses_retail_motion() {
+            return false;
+        }
+        let Some(g) = self.state.grip.as_mut().filter(|g| !g.angular) else {
+            return false;
+        };
+        let id = self.rope_ids[g.index];
+        let Some(r) = world.traversal.ropes.iter().find(|r| r.id == id) else {
+            return false;
+        };
+        let Some(span) = player.swings.adopt(world, r, player.feet, g.velocity) else {
+            return false;
+        };
+        *g = Grip { index: g.index, length: span, velocity: Vec3::ZERO, hand: player.rope_hand(), angular: true };
+        player.velocity = Vec3::ZERO;
+        player.script_rope_length = Some(span);
+        true
+    }
     pub fn validate_player(&self, player: &Player) -> Result<()> {
         let expected = if self.state.cinema.beat == Some(Beat::BoardShip) {
             None // Authored boarding walk is still on the deck, before the seat attachment.
