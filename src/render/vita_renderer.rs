@@ -68,8 +68,8 @@ impl WorldLightmapMode {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct Config {
-    /// Miniquad timing report cadence in frames; omitted keeps the historical 10, null or 0
-    /// disables it. Measurement runs set 0: the report adds 3-5 ms to p95 (r15b).
+    /// Miniquad timing report cadence in frames. The serde default is 10, but a private file
+    /// inherits the build's cadence when omitted. Null or 0 disables it.
     pub log_frame_time_every: Option<u32>,
     /// Retail poison blink, camera warp and full-screen modulation.
     /// Omitted keys retain a platform default without changing archived preset serialization.
@@ -1544,20 +1544,45 @@ fn optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::resu
     <bool as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
-/// Reject a malformed report cadence, or a join without a live parameter table, without
-/// discarding unrelated flags.
+fn parse_config_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let serde_json::Value::Object(object) = serde_json::from_slice(bytes)? else {
+        anyhow::bail!("expected a top-level JSON object");
+    };
+    Ok(object)
+}
+
 fn parse_runtime_config(bytes: &[u8]) -> Result<(Config, Option<String>)> {
-    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let mut rejected = if let Some(object) = value.as_object_mut() {
-        if let Some(raw) = object.get("log_frame_time_every") {
-            if serde_json::from_value::<Option<u32>>(raw.clone()).is_err() {
-                let message = format!("log_frame_time_every={raw}: expected null or u32; rejecting key, effective value={}; preserving other config keys", report_cadence(&Config::default()));
-                object.remove("log_frame_time_every");
-                Some(message)
-            } else { None }
-        } else { None }
+    decode_runtime_config(parse_config_object(bytes)?, None)
+}
+
+fn parse_private_config(bytes: &[u8], release: &[u8]) -> Result<(Config, Option<String>)> {
+    let private = parse_config_object(bytes)?;
+    let profile = parse_config_object(release)?;
+    decode_runtime_config(private, Some(profile))
+}
+
+/// Apply overrides before typed decoding and validation. In particular, do not round-trip the
+/// base through Config serialization, which can omit values such as an explicit false.
+fn decode_runtime_config(
+    mut object: serde_json::Map<String, serde_json::Value>,
+    profile: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<(Config, Option<String>)> {
+    let bad_cadence = if object.get("log_frame_time_every")
+        .is_some_and(|raw| serde_json::from_value::<Option<u32>>(raw.clone()).is_err())
+    {
+        object.remove("log_frame_time_every")
     } else { None };
-    let mut config: Config = serde_json::from_value(value)?;
+    if let Some(mut profile) = profile {
+        // The legacy alias overrides the ship's canonical key, but two spellings in the
+        // private object still reach serde and are rejected as a duplicate field.
+        if object.contains_key("renderer_world_only") {
+            profile.remove("world_only");
+        }
+        profile.extend(object);
+        object = profile;
+    }
+    let mut config: Config = serde_json::from_value(serde_json::Value::Object(object))?;
+    let mut rejected = bad_cadence.map(|raw| format!("log_frame_time_every={raw}: expected null or u32; rejecting key, effective value={}; preserving other config keys", report_cadence(&config)));
     // The join submits the parameter table's payload. Without reuse that table keeps its
     // construction-time uniforms, so the key cannot take effect; refuse it alone rather
     // than discard the rest of the configuration.
@@ -1581,11 +1606,18 @@ const RELEASE_RENDERER_PROFILE: &[u8] = include_bytes!("../../configs/PL-v13-shi
 
 /// Read a private renderer config, recovering rejected files with the release profile.
 fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::MissingFile) -> Result<Config> {
+    read_runtime_config_with_profile(path, missing, RELEASE_RENDERER_PROFILE)
+}
+
+fn read_runtime_config_with_profile(
+    path: &std::path::Path,
+    missing: crate::config_input::MissingFile,
+    release: &[u8],
+) -> Result<Config> {
     use std::borrow::Cow;
 
     let start = std::time::Instant::now();
     eprintln!("[lg/startup] renderer_config read begin path={}", path.display());
-    let release = RELEASE_RENDERER_PROFILE;
     let bytes = match crate::config_input::read(path, missing, release) {
         Ok(Some(bytes)) => {
             if matches!(bytes, Cow::Borrowed(_)) {
@@ -1600,12 +1632,15 @@ fn read_runtime_config(path: &std::path::Path, missing: crate::config_input::Mis
         }
     };
     eprintln!("[lg/startup] renderer_config read done bytes={} elapsed_ms={:.3}; parse begin", bytes.len(), start.elapsed().as_secs_f64()*1000.);
-    let (c, rejected) = match parse_runtime_config(&bytes) {
-        Err(error) if matches!(bytes, Cow::Owned(_)) => {
-            eprintln!("[lg/vita-renderer] invalid config {}: {error:#}; source=compiled-release reason=invalid", path.display());
-            parse_runtime_config(release)?
-        }
-        result => result?,
+    let (c, rejected) = match bytes {
+        Cow::Owned(private) => match parse_private_config(&private, release) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("[lg/vita-renderer] invalid config {}: {error:#}; source=compiled-release reason=invalid", path.display());
+                parse_runtime_config(release)?
+            }
+        },
+        Cow::Borrowed(profile) => parse_runtime_config(profile)?,
     };
     if let Some(message) = rejected {
         eprintln!("[lg/vita-renderer] invalid config key {}: {message}", path.display());
@@ -5401,28 +5436,45 @@ mod tests {
         assert!(!missing.parent().unwrap().exists(), "the fallback must not create private directories or files");
 
         let supplied = dir.0.join("supplied.json");
-        for bytes in [b"{}".as_slice(), br#"{"world_list_submit":false,"audio_music_thread":false,"water_normals":true,"log_frame_time_every":10}"#, release] {
-            std::fs::write(&supplied, bytes).unwrap();
-            let expected = value(parse_runtime_config(bytes).unwrap().0);
-            for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
-                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), expected);
-                assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
+        let profiles = [
+            include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice(),
+            include_bytes!("../../configs/PL-v13-ship.json").as_slice(),
+        ];
+        for release in profiles {
+            let expected = value(parse_runtime_config(release).unwrap().0);
+            for bytes in [b"[]".as_slice(), b"[0]", b"0", b"3.5", br#""text""#, b"null", b"true"] {
+                let error = parse_private_config(bytes, release).unwrap_err();
+                assert_eq!(error.to_string(), "expected a top-level JSON object");
             }
-        }
-        // Existing cadence salvage uses the original serde defaults, even on Vita.
-        let bad_cadence = br#"{"log_frame_time_every":"bad","world_list_submit":true}"#;
-        std::fs::write(&supplied, bad_cadence).unwrap();
-        let recovered = read_runtime_config(&supplied, MissingFile::CompiledRelease).unwrap();
-        assert_eq!(recovered.log_frame_time_every, Config::default().log_frame_time_every);
-        assert!(recovered.world_list_submit);
-        assert_eq!(std::fs::read(&supplied).unwrap(), bad_cadence);
-        for bytes in [b"{".as_slice(), br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#,
-                      br#"{"frontend_music":"off"}"#] {
-            std::fs::write(&supplied, bytes).unwrap();
-            for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
-                assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), expected);
-                assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
+            for bytes in [b"[]".as_slice(), b"[0]", b"0", b"3.5", br#""text""#, b"null", b"true", b"{",
+                          br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#, br#"{"frontend_music":"bad"}"#] {
+                std::fs::write(&supplied, bytes).unwrap();
+                for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
+                    assert_eq!(value(read_runtime_config_with_profile(&supplied, policy, release).unwrap()), expected);
+                    assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
+                }
             }
+            for (bytes, changes) in [
+                (b"{}".as_slice(), serde_json::json!({})),
+                (release, serde_json::json!({})),
+                (br#"{"menu_thunder":false}"#, serde_json::json!({"menu_thunder":false})),
+                (br#"{"renderer_world_only":true}"#, serde_json::json!({"world_only":true})),
+                (br#"{"log_frame_time_every":"bad","audio_music_thread":false}"#, serde_json::json!({"audio_music_thread":false})),
+                (br#"{"log_frame_time_every":null}"#, serde_json::json!({"log_frame_time_every":null})),
+            ] {
+                std::fs::write(&supplied, bytes).unwrap();
+                let mut want = expected.clone();
+                want.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+                for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
+                    let config = read_runtime_config_with_profile(&supplied, policy, release).unwrap();
+                    assert_eq!(value(config), want, "{}", String::from_utf8_lossy(bytes));
+                    assert_eq!(std::fs::read(&supplied).unwrap(), bytes);
+                }
+            }
+            let (uncapped, warning) = parse_private_config(br#"{"sim_overlap_cap_30":false,"cap_queue_depth":2}"#, release).unwrap();
+            assert!(!uncapped.sim_overlap_cap_30 && uncapped.cap_queue_depth == 2 && warning.is_none());
+            assert!(parse_private_config(br#"{"renderer_world_only":true,"world_only":false}"#, release)
+                .unwrap_err().to_string().contains("duplicate field"));
         }
         let unreadable = dir.0.join("directory-in-place-of-config.json");
         std::fs::create_dir(&unreadable).unwrap();
@@ -5430,6 +5482,37 @@ mod tests {
             assert_eq!(value(read_runtime_config(&unreadable, policy).unwrap()), expected);
             assert!(unreadable.is_dir());
             assert_eq!(std::fs::read_dir(&unreadable).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn legacy_private_renderer_files_preserve_supplied_values() {
+        let value = |config: Config| serde_json::to_value(config).unwrap();
+        for (capped, release) in [
+            (true, include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice()),
+            (false, include_bytes!("../../configs/PL-v13-ship.json").as_slice()),
+        ] {
+            let ship = value(parse_runtime_config(release).unwrap().0);
+            for bytes in [
+                include_bytes!("../../configs/PL-release.json").as_slice(),
+                include_bytes!("../../configs/PL-v11-2c-ship.json").as_slice(),
+            ] {
+                let old = parse_config_object(bytes).unwrap();
+                let standalone = value(parse_runtime_config(bytes).unwrap().0);
+                let (merged, warning) = parse_private_config(bytes, release).unwrap();
+                assert!(warning.is_none(), "{warning:?}");
+                assert_eq!(merged.sim_overlap_cap_30, capped);
+                assert_eq!(merged.cap_queue_depth, if capped { 1 } else { 2 });
+                let merged = value(merged);
+                for key in old.keys() {
+                    assert_eq!(merged.get(key), standalone.get(key), "supplied key {key}");
+                }
+                for key in ship.as_object().unwrap().keys().chain(merged.as_object().unwrap().keys()) {
+                    if !old.contains_key(key) {
+                        assert_eq!(merged.get(key), ship.get(key), "inherited key {key}");
+                    }
+                }
+            }
         }
     }
     #[test]

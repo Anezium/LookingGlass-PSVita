@@ -224,13 +224,16 @@ per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
 (fortress1, skool2, hatter1 and keep under the shipping sky).
 
 Both ship profiles enable DXT5 world mipmaps, the streamed front-end and
-post-game credits soundtrack, and thunder on the Settings mirror. These four
-keys also default to on when omitted from a private renderer file. On Vita,
-set `world_dxt5_mipmaps`, `frontend_music`, `post_game_credits_music`, or
-`menu_thunder` to `false` to disable the corresponding feature. Turning off
-`frontend_music` also turns off credits music. These are config keys, not menu
-checkboxes. Desktop keeps its native mipmap and menu audio paths.
+post-game credits soundtrack, and thunder on the Settings mirror. A private
+`vita_renderer.json` must be a JSON object. Its supplied keys override the
+build's embedded capped or uncapped profile, and omitted keys keep that
+profile's settings. To disable only thunder on Vita, a file containing
+`{"menu_thunder":false}` is enough. Likewise, set `world_dxt5_mipmaps`,
+`frontend_music`, or `post_game_credits_music` to `false` to disable that
+feature. Turning off `frontend_music` also turns off credits music. These
+are config keys, not menu checkboxes. Desktop keeps its native mipmap and
+menu audio paths.
 
-On Vita, the selected embedded profile is used when the private renderer
-file is missing, rejected, or unreadable. The renderer never writes the
-private file.
+On Vita, a missing private renderer file uses the embedded profile.
+Rejected or unreadable files also fall back to that profile. Unknown keys
+still cause rejection. The renderer never writes the private file.
