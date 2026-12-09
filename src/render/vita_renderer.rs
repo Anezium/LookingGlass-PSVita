@@ -5821,7 +5821,35 @@ mod tests {
             maps.push("grounds2".into());
             assert_eq!(new.gpu_skin_actor_maps.as_ref(), Some(&maps));
             expected["gpu_skin_actor_maps"] = serde_json::to_value(&maps).unwrap();
+            // Load wave 1: the bounded pack read window and the deferred Settings mirror.
+            // Host-qualified; device timing is a separate task.
+            assert!(expected.get("load_read_window_kib").is_none() && expected.get("menu_mirror_deferred").is_none());
+            expected["load_read_window_kib"] = 256.into();
+            expected["menu_mirror_deferred"] = true.into();
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
+        }
+    }
+    #[test]
+    fn load_wave1_keys_are_on_in_ship_profiles_and_can_be_disabled() {
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+                      RELEASE_RENDERER_PROFILE] {
+            let (ship, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert_eq!((ship.load_read_window_kib, ship.menu_mirror_deferred), (256, true));
+            for (private, window, deferred) in [(br#"{"load_read_window_kib":0}"#.as_slice(), 0, true),
+                                                (br#"{"menu_mirror_deferred":false}"#, 256, false)] {
+                let (config, warning, adjustments) = parse_private_config(private, bytes).unwrap();
+                assert!(warning.is_none() && adjustments.is_empty());
+                assert_eq!((config.load_read_window_kib, config.menu_mirror_deferred), (window, deferred));
+                let mut want = serde_json::to_value(&ship).unwrap();
+                let mut got = serde_json::to_value(&config).unwrap();
+                for value in [&mut want, &mut got] {
+                    value.as_object_mut().unwrap().remove("load_read_window_kib");
+                    value.as_object_mut().unwrap().remove("menu_mirror_deferred");
+                }
+                assert_eq!(got, want, "only the supplied key changes");
+            }
         }
     }
     #[test]

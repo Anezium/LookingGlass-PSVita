@@ -226,6 +226,13 @@ per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
 `vita_camera_portals` (DR-18) is on in both since the D41b device run
 (fortress1, skool2, hatter1 and keep under the shipping sky).
 
+Load wave 1 adds two load-time keys to both profiles. `load_read_window_kib`
+is 256: during a load, pack reads go through one 256 KiB window that never
+reads past the member being read, and the window is freed when the load ends.
+`menu_mirror_deferred` is `true`: the Settings mirror puppet loads on the
+first Settings visit instead of at startup. Set either to `0` or `false` in a
+private config to restore the previous behaviour.
+
 Both ship profiles enable DXT5 world mipmaps, the streamed front-end and
 post-game credits soundtrack, and thunder on the Settings mirror. A private
 `vita_renderer.json` must be a JSON object. Its supplied keys override the

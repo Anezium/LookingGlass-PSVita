@@ -32,6 +32,13 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/allocation_census.rs:169` | `LOWER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:170` | `UPPER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:171` | `FALLBACKS` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 174. |
+| `src/assets.rs:607` | `OUT` | state | No. Host proof only (`LOOKING_GLASS_ASSET_READ_DIGEST`): append-only digest file behind a mutex, compiled out on Vita. Loads read on the owner thread. |
+| `src/assets/pk3.rs:94` | `thread_local!` | state | TLS block. Load phases and loading screens read packs on the owner; the read window is per thread, so a worker never sees the owner's fill. |
+| `src/assets/pk3.rs:95` | `WINDOW` | state | Owner pack reads during a load fill and serve it; tagged with the filling reader's id. Freed when the last load phase or loading screen of the thread closes. No step access. |
+| `src/assets/pk3.rs:97` | `NEXT_READER` | counter | Unique reader ids for window tags, taken at pack open. Relaxed counter; no ordering with other state. |
+| `src/assets/pk3.rs:128` | `thread_local!` | counter | TLS block. Per-thread pack read counters for the `load_read` line. |
+| `src/assets/pk3.rs:129` | `IO` | counter | Every pack file read and seek on this thread adds to it. Reported per outermost load phase or loading screen. |
+| `src/assets/pk3.rs:130` | `REPORTED` | counter | Snapshot of `IO` at the last `load_read` line on this thread. |
 | `src/assets/pk3.rs:421` | `PLANS` | state | No. Test fixture or override: per-path fault plans for the PK3 reopen tests. Keep scoped to its test thread or harness. |
 | `src/audio/block.rs:31` | `TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 33. |
 | `src/audio/block.rs:99` | `COST` | diagnostic | Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. See line 101. |
