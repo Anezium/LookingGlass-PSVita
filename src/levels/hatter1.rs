@@ -190,7 +190,7 @@ struct Clockwork {
     objects: Vec<motion::Object>,
     points: BTreeMap<String, Transform>,
     levers: Vec<Transform>,
-    pull_duration: f32,
+    pull_motion: lever::Motion,
     cameras: BTreeMap<String, crate::fortress::spline::Spline>,
     floater: crate::fortress::spline::Spline,
 }
@@ -269,7 +269,7 @@ impl Clockwork {
             cameras,
             floater,
             levers: LEVERS.into_iter().map(|i| at(&map.entities[i])).collect(),
-            pull_duration: lever::duration(a)?,
+            pull_motion: lever::Motion::load(a)?,
         };
         o.rebuild(map)?;
         Ok(o)

@@ -5,7 +5,11 @@ pub(super) struct Pull {
     pub lever: usize,
     pub pose: Transform,
     pub goal: Vec3,
-    pub time: f32,
+    pub time: f64,
+    // Preserve fixed feet for a legacy save already in flight, and keep the
+    // selected policy stable even if the setting changes before restoring.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub authored_motion: bool,
     pub started: bool,
     #[serde(default)]
     accumulator: f32,
@@ -57,22 +61,70 @@ fn approach(feet: Vec3, goal: Vec3) -> crate::movement::Controls {
     }
 }
 
-pub(super) fn duration(a: &mut Assets) -> Result<f32> {
+fn read_clip(a: &mut Assets) -> Result<(crate::skeletal::Skeleton, crate::skeletal::Animation)> {
     use crate::skeletal::{Animation, Definition, Skeleton};
     let def = Definition::load(a, "models/alice.tik")?;
     let rig = Skeleton::parse(&a.read(&format!("{}/{}", def.path, def.model))?)?;
+    let file = def.animations.get("use_lever").context("Missing use_lever clip")?;
     let clip = Animation::parse(
-        &a.read(&format!("{}/{}", def.path, def.animations["use_lever"]))?,
+        &a.read(&format!("{}/{file}", def.path))?,
         rig.bones.len(),
     )?;
-    let (_, lever) = crate::weapons::read_model_clip(a, "lever", Some("move"))?;
-    ensure!(
-        (lever.frame_time - 0.05).abs() < 0.001,
-        "Changed lever cue timing"
-    );
-    Ok(clip
-        .duration()
-        .max(lever.surfaces[0].frames.len() as f32 * lever.frame_time))
+    Ok((rig, clip))
+}
+
+pub(super) struct Motion {
+    deltas: Vec<Vec3>,
+    frame_time: f32,
+    legacy_end: f32,
+}
+
+impl Motion {
+    pub(super) fn load(a: &mut Assets) -> Result<Self> {
+        let (_, clip) = read_clip(a)?;
+        let (_, lever) = crate::weapons::read_model_clip(a, "lever", Some("move"))?;
+        ensure!(
+            (lever.frame_time - 0.05).abs() < 0.001,
+            "Changed lever cue timing"
+        );
+        let legacy_end = clip.duration()
+            .max(lever.surfaces[0].frames.len() as f32 * lever.frame_time);
+        Ok(Self {
+            deltas: clip.frames.into_iter().map(|frame| frame.delta).collect(),
+            frame_time: clip.frame_time,
+            legacy_end,
+        })
+    }
+
+    fn legs_end(&self) -> f64 {
+        // ANIMDONE_LEGS on the last pose, before the terminal export sample
+        // could contribute any additional displacement.
+        f64::from((self.deltas.len() - 1) as f32 * self.frame_time)
+    }
+
+    fn displacement(&self, from: f64, to: f64) -> Vec3 {
+        crate::movement::signed_root_interval(
+            self.deltas.len(), self.frame_time, from as f32, to as f32, false,
+            |frame| self.deltas[frame],
+        )
+    }
+}
+
+fn use_anchor(at: Transform) -> Vec3 {
+    at.point(vec3(-2.65, 0., 0.2))
+}
+
+// Keep only the reachable part. A blocked interval is spent, not banked
+// for later, so the subsequent authored step back can always reverse.
+fn resolve_body(world: &World, from: Vec3, to: Vec3) -> Vec3 {
+    let trace = world.body_trace(from, to);
+    if !trace.start_solid && !trace.all_solid {
+        let resolved = from.lerp(to, trace.fraction);
+        if world.body_clear(resolved) {
+            return resolved;
+        }
+    }
+    from
 }
 impl Clockwork {
     pub(super) fn start_pull(&mut self, k: usize, world: &World, player: &Player) {
@@ -81,7 +133,7 @@ impl Clockwork {
             return;
         }
         let at = self.levers[k];
-        let anchor = at.point(vec3(-2.65, 0., 0.2));
+        let anchor = use_anchor(at);
         let Some(goal) =
             world.actor_footing(anchor + Vec3::Z * 16., PLAYER_CENTER, PLAYER_HALF, 64.)
         else {
@@ -97,14 +149,16 @@ impl Clockwork {
             time: 0.,
             started: false,
             accumulator: 0.,
+            authored_motion: crate::vita_sim::effective().hatter1_lever_motion(),
         });
     }
     pub(super) fn advance_pull(&mut self, dt: f32, world: &World, player: &mut Player) {
         let Some(mut pull) = self.saved.pull.take() else {
             return;
         };
+        let _bodies = world.player_body_scope();
         if !pull.started {
-            pull.time += dt;
+            pull.time = f64::from(pull.time as f32 + dt);
             pull.accumulator += dt;
             while pull.accumulator + 0.000001 >= crate::movement::FIXED_DT {
                 pull.accumulator = (pull.accumulator - crate::movement::FIXED_DT).max(0.);
@@ -112,9 +166,21 @@ impl Clockwork {
                     player.tick_world_relative(world, approach(player.feet, pull.goal));
                 }
             }
-            let next = player.feet;
-            pull.pose.translation = next;
+            pull.pose.translation = player.feet;
             if arrived(player, pull.goal) {
+                if pull.authored_motion {
+                    let at = self.levers[pull.lever];
+                    let anchor = use_anchor(at);
+                    let trace = world.body_trace(player.feet, anchor);
+                    if trace.start_solid || trace.fraction < 1. || !world.body_clear(anchor) {
+                        // Do not fire the prop or leave the player locked if the
+                        // use transform became obstructed during the approach.
+                        return;
+                    }
+                    player.feet = anchor;
+                    player.script_facing = at.rotation.to_euler(EulerRot::ZYX).0;
+                    pull.pose = Transform { translation: anchor, rotation: at.rotation };
+                }
                 player.velocity = Vec3::ZERO;
                 self.press(pull.lever);
                 // The final camera sequence follows the hand action.
@@ -123,14 +189,26 @@ impl Clockwork {
                 }
                 pull.started = true;
                 pull.time = 0.;
-            } else if pull.time >= APPROACH_TIMEOUT {
+            } else if pull.time >= f64::from(APPROACH_TIMEOUT) {
                 return;
             }
         } else {
             player.velocity = Vec3::ZERO;
-            pull.time = (pull.time + dt).min(self.pull_duration);
+            let end = if pull.authored_motion {
+                let end = self.pull_motion.legs_end();
+                let next = pull.time + f64::from(dt);
+                let next = if next + 1e-6 >= end { end } else { next };
+                let delta = pull.pose.rotation * self.pull_motion.displacement(pull.time, next);
+                player.feet = resolve_body(world, player.feet, player.feet + delta);
+                pull.time = next;
+                end
+            } else {
+                let end = self.pull_motion.legacy_end;
+                pull.time = f64::from((pull.time as f32 + dt).min(end));
+                f64::from(end)
+            };
             pull.pose.translation = player.feet;
-            if pull.time >= self.pull_duration {
+            if pull.time >= end {
                 if pull.lever == 4 {
                     self.begin(Kind::Stop);
                 }
@@ -171,107 +249,204 @@ impl Clockwork {
     }
 }
 
+fn staged(a: &mut Assets, map: &Bsp, k: usize) -> Result<Clockwork> {
+    let mut o = Clockwork::load(a, map)?;
+    o.saved.initialized = true;
+    o.saved.age = 100.;
+    if k >= 2 {
+        o.saved.levers[0] = Some(1.);
+        o.saved.levers[1] = Some(2.);
+    }
+    if k >= 3 {
+        o.saved.levers[2] = Some(5.);
+        o.saved.hare = Some(10.);
+    }
+    if k == 4 {
+        o.saved.levers[3] = Some(12.);
+        o.saved.port = Some(30.);
+        o.saved.gryphon = Some(40.);
+        o.saved.extendo = Some(60.);
+        o.saved.cubes = [true; 4];
+        o.saved.clock = Some(90.);
+    }
+    o.rebuild(map)?;
+    Ok(o)
+}
+
+fn begin_fixture(
+    o: &mut Clockwork, map: &Bsp, w: &mut World, k: usize, hz: u32,
+    authored: bool,
+) -> Result<Player> {
+    w.set_dynamic(o.colliders());
+    let at = o.levers[k];
+    let feet = w.actor_footing(at.point(vec3(-64., 0., 60.)), PLAYER_CENTER, PLAYER_HALF, 128.)
+        .context("Lever approach unsupported")?;
+    let mut p = Player::new(feet);
+    p.grounded = true;
+    let aim = (at.translation + Vec3::Z * 20. - p.eye()).normalize();
+    ensure!(o.use_lever(w, p.eye(), aim) == Some(k), "Lever {k} unavailable");
+    o.update(w, &p, aim, true);
+    ensure!(o.controlled() && o.blocks_weapons(), "Lever {k} did not start approach");
+    o.saved.pull.as_mut().unwrap().authored_motion = authored;
+    for _ in 0..hz * 3 {
+        if o.saved.pull.as_ref().is_some_and(|p| p.started) {
+            break;
+        }
+        o.advance(1. / hz as f32, map, w, &mut p, &[])?;
+    }
+    ensure!(o.saved.pull.as_ref().is_some_and(|p| p.started), "Lever {k} approach blocked at {:?}", p.feet);
+    if authored {
+        let pull = o.saved.pull.as_ref().unwrap();
+        ensure!(p.feet == use_anchor(at) && pull.pose.translation == p.feet
+            && pull.pose.rotation == at.rotation
+            && Quat::from_rotation_z(p.script_facing).dot(at.rotation).abs() > 0.99999,
+            "Lever {k} did not snap to the exact use transform");
+    }
+    Ok(p)
+}
+
+struct GripCheck {
+    rig: crate::skeletal::Skeleton,
+    clip: crate::skeletal::Animation,
+    fingers: [usize; 3],
+    model: crate::tan::Model,
+}
+
+impl GripCheck {
+    fn load(a: &mut Assets) -> Result<Self> {
+        let (rig, clip) = read_clip(a)?;
+        let (_, model) = crate::weapons::read_model_clip(a, "lever", Some("move"))?;
+        let mut fingers = [0; 3];
+        for (finger, name) in fingers.iter_mut().zip(["Bip01 R Finger01", "Bip01 R Finger11", "Bip01 R Finger21"]) {
+            *finger = rig.bones.iter().position(|b| b.name == name).context("Missing finger joint")?;
+        }
+        Ok(Self { rig, clip, fingers, model })
+    }
+
+    fn distance(&self, at: Transform, pull: &Pull) -> f32 {
+        let time = pull.time as f32;
+        let joints = self.rig.global_pose(&self.clip.sample(time, false));
+        let fingers = self.fingers.map(|i| pull.pose.point(joints[i].translation));
+        let mut gap = f32::INFINITY;
+        for surface in &self.model.surfaces {
+            let frame = (time / self.model.frame_time).min((surface.frames.len() - 1) as f32);
+            let start = frame.floor() as usize;
+            let end = (start + 1).min(surface.frames.len() - 1);
+            // The handle tips move farthest from the first to last pose.
+            // Use this same moving-vertex proxy in each lever's local frame.
+            for (i, start_vertex) in surface.frames[0].iter().enumerate() {
+                if start_vertex.distance(surface.frames.last().unwrap()[i]) > 30. {
+                    let vertex = at.point(surface.frames[start][i].lerp(surface.frames[end][i], frame.fract()));
+                    for finger in fingers {
+                        gap = gap.min(finger.distance(vertex));
+                    }
+                }
+            }
+        }
+        gap
+    }
+}
+
+fn first_input(o: &Clockwork, w: &World, p: &mut Player) -> Result<f32> {
+    ensure!(!o.controlled() && !o.scripted() && !o.blocks_weapons() && !o.hides_player(),
+        "Lever or cinematic still owns player controls");
+    let before = p.feet;
+    let wish = Vec2::from_angle(p.script_facing + std::f32::consts::PI);
+    let mut clock = crate::movement::FixedClock::default();
+    clock.advance(1. / 120., w, p, crate::movement::Controls { wish, ..Default::default() });
+    let moved = (p.feet - before).truncate().dot(wish);
+    ensure!(clock.ticks == 1 && moved > 0.01, "First ordinary input tick moved only {moved}");
+    Ok(moved)
+}
+
 pub(super) fn check(a: &mut Assets) -> Result<()> {
     let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
-    let (_, model) = crate::weapons::read_model_clip(a, "lever", Some("move"))?;
-    ensure!(
-        model.surfaces.iter().any(|s| s.frames[0]
-            .iter()
-            .zip(s.frames.last().unwrap())
-            .any(|(a, b)| a.distance(*b) > 10.)),
-        "Lever frames never move"
-    );
-    for hz in [30, 60, 144] {
-        for k in 0..5 {
-            let mut o = Clockwork::load(a, &map)?;
-            o.saved.initialized = true;
-            o.saved.age = 100.;
-            if k >= 2 {
-                o.saved.levers[0] = Some(1.);
-                o.saved.levers[1] = Some(2.);
-            }
-            if k >= 3 {
-                o.saved.levers[2] = Some(5.);
-                o.saved.hare = Some(10.);
-            }
-            if k == 4 {
-                o.saved.levers[3] = Some(12.);
-                o.saved.port = Some(30.);
-                o.saved.gryphon = Some(40.);
-                o.saved.extendo = Some(60.);
-                o.saved.cubes = [true; 4];
-                o.saved.clock = Some(90.);
-            }
-            o.rebuild(&map)?;
+    let contact = GripCheck::load(a)?;
+    for hz in [30u32, 60, 144] {
+        let dt = 1. / hz as f32;
+        for k in 0..LEVERS.len() {
+            let mut o = staged(a, &map, k)?;
             let mut w = World::from_bsp(&map)?;
-            w.set_dynamic(o.colliders());
+            let mut p = begin_fixture(&mut o, &map, &mut w, k, hz, true)?;
             let at = o.levers[k];
-            let approach = at.point(vec3(-64., 0., 60.));
-            let feet = w
-                .actor_footing(approach, PLAYER_CENTER, PLAYER_HALF, 128.)
-                .context("Lever approach unsupported")?;
-            let mut p = Player::new(feet);
-            p.grounded = true;
-            let aim = (at.translation + Vec3::Z * 20. - p.eye()).normalize();
-            ensure!(
-                o.use_lever(&w, p.eye(), aim) == Some(k),
-                "Lever {k} unavailable"
-            );
-            o.update(&mut w, &p, aim, true);
-            ensure!(o.controlled() && o.blocks_weapons(), "Lever {k} did not start approach");
-            for _ in 0..hz * 3 {
-                if o.saved.pull.as_ref().is_some_and(|p| p.started) {
-                    break;
-                }
-                o.advance(1. / hz as f32, &map, &mut w, &mut p, &[])?;
-            }
-            ensure!(
-                o.saved.pull.as_ref().is_some_and(|p| p.started),
-                "Lever {k} approach blocked at {:?}",
-                p.feet
-            );
+            let entry = p.feet;
+            let forward = at.rotation * Vec3::X;
+            let along = |feet: Vec3| (feet - entry).dot(forward);
+            let end = o.pull_motion.legs_end();
+            ensure!(end == 3.75, "Changed legs-complete boundary {end}");
+            let finish_tick = (end * f64::from(hz)).ceil() as u32;
             for _ in 0..hz {
-                o.advance(1. / hz as f32, &map, &mut w, &mut p, &[])?;
+                o.advance(dt, &map, &mut w, &mut p, &[])?;
             }
             let saved = o.snapshot();
+            let saved_player = serde_json::to_vec(&p)?;
             if k == 4 && hz == 30 {
                 let mut interrupted = Clockwork::load(a, &map)?;
                 interrupted.restore(&saved, &map)?;
                 let mut stats = Stats::for_level("hatter1", None);
                 stats.set_health(0.)?;
                 interrupted.prepare_player(&mut stats, &mut p.clone());
-                ensure!(
-                    !interrupted.controlled() && interrupted.saved.levers[4].is_none(),
-                    "Death locked the final lever"
-                );
+                ensure!(!interrupted.controlled() && interrupted.saved.levers[4].is_none(),
+                    "Death locked the final lever");
             }
             o.advance(0., &map, &mut w, &mut p, &[])?;
-            ensure!(saved == o.snapshot(), "Paused lever changed");
+            ensure!(saved == o.snapshot() && saved_player == serde_json::to_vec(&p)?,
+                "Paused lever changed");
             let mut r = Clockwork::load(a, &map)?;
             r.restore(&saved, &map)?;
-            let mut rp = p.clone();
+            let mut rp: Player = serde_json::from_slice(&saved_player)?;
             let mut rw = World::from_bsp(&map)?;
             rw.set_dynamic(r.colliders());
-            for _ in 0..hz * 5 {
-                o.advance(1. / hz as f32, &map, &mut w, &mut p, &[])?;
-                r.advance(1. / hz as f32, &map, &mut rw, &mut rp, &[])?;
-                ensure!(
-                    o.snapshot() == r.snapshot() && p.feet == rp.feet,
-                    "Lever continuation diverged"
-                );
-                ensure!(w.body_clear(p.feet), "Lever action entered solid");
+            let mut gap = 0.;
+            let mut back = 0.;
+            for tick in (hz + 1)..=finish_tick {
+                o.advance(dt, &map, &mut w, &mut p, &[])?;
+                r.advance(dt, &map, &mut rw, &mut rp, &[])?;
+                ensure!(o.snapshot() == r.snapshot() && p.feet == rp.feet && p.velocity == rp.velocity,
+                    "Lever {k} at {hz} Hz diverged after restoring phase and feet");
+                ensure!(w.body_clear(p.feet), "Lever {k} entered solid at tick {tick}");
+                ensure!(o.controlled() == (tick < finish_tick), "Lever {k} released at the wrong tick {tick}/{finish_tick}");
+                if let Some(pull) = &o.saved.pull {
+                    ensure!(pull.pose.translation == p.feet, "Puppet left the resolved feet");
+                    if tick * 2 == hz * 3 {
+                        gap = contact.distance(at, pull);
+                        ensure!(gap <= 1.5, "Lever {k} at {hz} Hz: hand gap {gap:.3}");
+                    }
+                    if tick == (hz * 11) / 4 {
+                        back = along(p.feet);
+                        ensure!(back < -8., "Lever {k} at {hz} Hz: no authored step back ({back:.3})");
+                    }
+                }
             }
-            ensure!(
-                o.saved.pull.is_none() && o.saved.levers[k].is_some(),
-                "Lever {k} did not release"
-            );
-            ensure!(
-                o.saved.scene.is_some() == (k == 3 || k == 4),
-                "Wrong lever scene handoff"
-            );
+            ensure!(gap > 0. && back < -8., "Missing contact or backward measurement");
+            let finish = along(p.feet);
+            ensure!((finish + 4.925).abs() < 0.15 && o.saved.levers[k].is_some(),
+                "Lever {k} released at the wrong feet ({finish:.3})");
+            ensure!(!o.controlled() && !o.blocks_weapons() && !o.hides_player(), "Pull did not relinquish control");
+            ensure!(o.scripted() == (k == 4), "Wrong scene at lever release");
+            if k == 4 {
+                // The required end cinematic is a separate owner of input.
+                // Exercise its actual skip/fade handoff, then the first tick.
+                let mut story = Story::load(a, "hatter1");
+                ensure!(o.skip(&map, &mut w, &mut p, &mut story)?, "Stop scene could not be skipped");
+                for _ in 0..=hz {
+                    if !o.scripted() { break; }
+                    o.advance(dt, &map, &mut w, &mut p, &[])?;
+                }
+                ensure!(o.saved.stopped, "Stop scene did not commit");
+            }
+            let moved = first_input(&o, &w, &mut p)?;
+            if k == 3 {
+                for _ in 0..hz {
+                    if o.scripted() { break; }
+                    o.advance(dt, &map, &mut w, &mut p, &[])?;
+                }
+                ensure!(o.saved.scene.as_ref().is_some_and(|s| s.kind == Kind::Port),
+                    "Port cinematic lost its independent cue");
+            }
+            println!("PASS lever {k} {hz} Hz: hand={gap:.3} back={back:.3} end={finish:.3} release_tick={finish_tick} first_input={moved:.3} restore=exact");
         }
     }
-    println!("PASS five Clockwork lever actions: source animation, physical approach, pause, restore, completion at 30/60/144 Hz");
     Ok(())
 }
 
@@ -281,39 +456,51 @@ pub(super) async fn render(
     world: &mut World,
     art: &mut super::art::Art,
 ) -> Result<()> {
-    let mut o = Clockwork::load(a, &scene.map)?;
-    world.set_dynamic(o.colliders());
-    let at = o.levers[0];
-    let feet = world
-        .actor_footing(
-            at.point(vec3(-64., 0., 60.)),
-            PLAYER_CENTER,
-            PLAYER_HALF,
-            128.,
-        )
-        .context("Lever render approach")?;
-    let mut p = Player::new(feet);
-    p.grounded = true;
-    o.update(
-        world,
-        &p,
-        (at.translation + Vec3::Z * 20. - p.eye()).normalize(),
-        true,
-    );
-    let mut elapsed = 0.;
+    let authored = crate::vita_sim::effective().hatter1_lever_motion();
+    let contact = GripCheck::load(a)?;
+    let mut o = staged(a, &scene.map, 0)?;
+    o.saved.age = 0.;
+    let mut p = begin_fixture(&mut o, &scene.map, world, 0, 120, authored)?;
+    // Fixed camera relative to the lever, independent of body travel.
+    let mut framing = o.saved.pull.clone().unwrap();
+    framing.pose.translation = use_anchor(o.levers[0]);
+    let live = o.saved.pull.replace(framing);
+    let camera = o.pull_camera(world).context("Lever camera missing")?;
+    o.saved.pull = live;
+    let mut tick = 0;
     for (name, time) in [
-        ("lever-approach", 0.),
-        ("lever-reach", 1.),
-        ("lever-pull", 2.),
-        ("lever-finish", 3.8),
+        ("lever-075", 0.75),
+        ("lever-150", 1.50),
+        ("lever-275", 2.75),
+        ("lever-375", 3.75),
     ] {
-        while elapsed < time {
+        let mut terminal = None;
+        while tick < (time * 120.) as u32 {
+            let last = o.saved.pull.clone();
             o.advance(1. / 120., &scene.map, world, &mut p, &[])?;
-            elapsed += 1. / 120.;
+            tick += 1;
+            if o.saved.pull.is_none() {
+                // At the release boundary show the last authored pose at
+                // the released feet, for a like-for-like animation still.
+                let mut last = last.context("Lever released before the terminal capture")?;
+                last.time = o.pull_motion.legs_end();
+                last.pose.translation = p.feet;
+                terminal = Some(last);
+            }
         }
-        let camera = o
-            .pull_camera(world)
-            .context("Lever camera missing")?;
+        ensure!(terminal.is_some() == (authored && time == 3.75),
+            "Wrong release boundary in lever render fixture");
+        if terminal.is_some() {
+            o.saved.pull = terminal;
+        }
+        let pull = o.saved.pull.as_ref().context("Missing lever capture pose")?;
+        ensure!((pull.time - time).abs() < 0.0001, "Wrong lever capture phase");
+        if time == 1.50 {
+            let gap = contact.distance(o.levers[0], pull);
+            ensure!(gap.is_finite() && (gap <= 1.5) == authored,
+                "Unexpected grip proxy distance {gap:.3} at 1.50 s");
+            println!("PASS gear lever at 1.50 s: authored_motion={authored} hand={gap:.3}");
+        }
         let eye = camera.eye;
         let cam = Camera3D {
             position: eye,
@@ -327,11 +514,11 @@ pub(super) async fn render(
         for frame in 0..3 {
             clear_background(BLACK);
             set_camera(&cam);
-            crate::render_fx::begin_view(&cam, elapsed, &scene.atmosphere, false);
-            scene.draw(eye, elapsed, false, false, &o.transforms());
+            crate::render_fx::begin_view(&cam, time as f32, &scene.atmosphere, false);
+            scene.draw(eye, time as f32, false, false, &o.transforms());
             art.draw(&o, &scene.atmosphere, eye, false);
             crate::render::depth_read_only(|| {
-                scene.draw(eye, elapsed, false, true, &o.transforms())
+                scene.draw(eye, time as f32, false, true, &o.transforms())
             });
             crate::render_fx::finish();
             set_default_camera();
@@ -342,8 +529,11 @@ pub(super) async fn render(
             }
             next_frame().await;
         }
+        if authored && time == 3.75 {
+            o.saved.pull = None;
+        }
     }
-    println!("PASS native Clockwork lever approach/reach/pull/finish captures");
+    println!("PASS Clockwork lever clip-phase captures at 0.75/1.50/2.75/3.75 s");
     Ok(())
 }
 
@@ -351,28 +541,81 @@ pub(super) async fn render(
 mod tests {
     use super::*;
 
-    fn staged(a: &mut Assets, map: &Bsp, k: usize) -> Result<Clockwork> {
-        let mut o = Clockwork::load(a, map)?;
-        o.saved.initialized = true;
-        o.saved.age = 100.;
-        if k >= 2 {
-            o.saved.levers[0] = Some(1.);
-            o.saved.levers[1] = Some(2.);
+    #[test]
+    fn blocked_snap_does_not_press_and_blocked_motion_can_reverse() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut o = staged(&mut a, &map, 0)?;
+        let mut w = World::from_bsp(&map)?;
+        let at = o.levers[0];
+        let anchor = use_anchor(at);
+        let forward = at.rotation * Vec3::X;
+        let wall = |distance| {
+            let face = anchor + forward * (PLAYER_HALF.x + distance);
+            let back = face + forward * 16.;
+            Collider::box_bounds(
+                vec3(face.x.min(back.x), anchor.y - 30., anchor.z - 1.),
+                vec3(face.x.max(back.x), anchor.y + 30., anchor.z + 75.),
+            )
+        };
+
+        // Open at admission, obstruct only the exact transform before entry.
+        w.set_dynamic(o.colliders());
+        let mut p = Player::new(anchor - forward);
+        p.grounded = true;
+        o.start_pull(0, &w, &p);
+        o.saved.pull.as_mut().unwrap().authored_motion = true;
+        w.set_dynamic(o.colliders().into_iter().chain([wall(-0.5)]).collect());
+        let before = p.feet;
+        assert!(w.body_clear(before) && !w.body_clear(anchor));
+        o.advance_pull(1. / 60., &w, &mut p);
+        assert_eq!(p.feet, before);
+        assert!(!o.controlled() && o.saved.levers[0].is_none());
+
+        // Block the outward travel eight units into the clip. Collision
+        // spends this part of the interval but must not prevent reversal.
+        let mut p = begin_fixture(&mut o, &map, &mut w, 0, 60, true)?;
+        w.set_dynamic(o.colliders().into_iter().chain([wall(8.)]).collect());
+        let mut peak = 0_f32;
+        for _ in 0..225 {
+            o.advance_pull(1. / 60., &w, &mut p);
+            assert!(w.body_clear(p.feet));
+            peak = peak.max((p.feet - anchor).dot(forward));
         }
-        if k >= 3 {
-            o.saved.levers[2] = Some(5.);
-            o.saved.hare = Some(10.);
+        let finish = (p.feet - anchor).dot(forward);
+        assert!((7.5..=8.01).contains(&peak), "{peak}");
+        assert!(finish < -10. && !o.controlled(), "{finish}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_in_flight_save_finishes_in_place() -> Result<()> {
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut o = staged(&mut a, &map, 0)?;
+        let mut w = World::from_bsp(&map)?;
+        let mut p = begin_fixture(&mut o, &map, &mut w, 0, 60, false)?;
+        let feet = p.feet;
+        for _ in 0..60 {
+            o.advance(1. / 60., &map, &mut w, &mut p, &[])?;
         }
-        if k == 4 {
-            o.saved.levers[3] = Some(12.);
-            o.saved.port = Some(30.);
-            o.saved.gryphon = Some(40.);
-            o.saved.extendo = Some(60.);
-            o.saved.cubes = [true; 4];
-            o.saved.clock = Some(90.);
+        let save = o.snapshot();
+        assert!(!serde_json::to_string(&save)?.contains("authored_motion"));
+        let mut o = Clockwork::load(&mut a, &map)?;
+        o.restore(&save, &map)?;
+        w.set_dynamic(o.colliders());
+        for _ in 0..165 {
+            o.advance(1. / 60., &map, &mut w, &mut p, &[])?;
         }
-        o.rebuild(map)?;
-        Ok(o)
+        assert!(o.controlled());
+        for _ in 0..5 {
+            o.advance(1. / 60., &map, &mut w, &mut p, &[])?;
+        }
+        assert!(!o.controlled() && o.saved.levers[0].is_some());
+        assert_eq!(p.feet, feet);
+        Ok(())
     }
 
     #[test]

@@ -44,8 +44,20 @@ collision-checked oblique camera frames the interaction. The final clock scene
 follows the pull. Pause and optional saved action state retain the approach and
 animation phase; old saves do not replay already-used levers.
 
-The lever contract exercises all five contacts at 30/60/144 Hz, pause and
-restored continuation. Native captures cover approach, reach, pull and finish.
+With authored lever motion, Alice snaps to the exact use transform only if
+the player hull fits and the path is clear. Her feet then follow the signed,
+collision-resolved legs motion and release on the final legs pose at 3.75 s.
+Existing saves taken during a fixed-feet pull finish with their original motion
+policy. The port and stop-clock cinematics retain their separate input gates.
+
+Set `"hatter1_lever_motion": true` in the private `vita_sim.json` to opt in on
+Vita. It defaults on on hosts, where an explicit `false` keeps the fixed-feet
+behavior for comparison.
+
+The lever contract exercises exact placement, grip contact, backward travel,
+pause, mid-pull restore and the first ordinary input tick for all five levers
+at 30/60/144 Hz. Host captures use fixed camera framing at clip phases
+0.75, 1.50, 2.75 and 3.75 s.
 The Clockwork Store suite includes an eighth case saved during the hand action.
 These are component and persistence checks, not a new full-map campaign run.
 

@@ -111,12 +111,15 @@ impl LevelArt for Art {
         let s = &o.saved;
         if let Some(pull) = &s.pull {
             self.alice.atmosphere(atmo, camera);
-            self.alice.draw(if pull.started {"use_lever"} else {"walk"}, pull.time,
+            self.alice.draw(if pull.started {"use_lever"} else {"walk"}, pull.time as f32,
                 !pull.started, pull.pose, 1., bright);
         }
         for (k, at) in o.levers.iter().enumerate() {
             if let Some(t) = s.levers[k] {
-                self.levers[1].draw_frame(*at, 1., bright, s.age - t, false);
+                let time = s.pull.as_ref()
+                    .filter(|pull| pull.lever == k && pull.started && pull.authored_motion)
+                    .map_or(s.age - t, |pull| pull.time as f32);
+                self.levers[1].draw_frame(*at, 1., bright, time, false);
             } else {
                 self.levers[0].draw(*at, 1., bright);
             }

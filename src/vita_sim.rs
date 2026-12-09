@@ -22,6 +22,9 @@ pub struct Config {
     pub anim_far_distance: Option<f32>,
     pub anim_far_every: u32,
     pub mover_far_every: u32,
+    /// Absent keeps the ship profile off on Vita and enables parity on hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hatter1_lever_motion: Option<bool>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,10 +36,14 @@ impl Default for Config {
             anim_far_distance: None,
             anim_far_every: 1,
             mover_far_every: 1,
+            hatter1_lever_motion: None,
         }
     }
 }
 impl Config {
+    pub(crate) fn hatter1_lever_motion(self) -> bool {
+        self.hatter1_lever_motion.unwrap_or(!cfg!(target_os = "vita"))
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         // Serde also accepts a struct as a sequence; configuration must be an object.
         ensure!(serde_json::from_slice::<serde_json::Value>(bytes)?.is_object(),
@@ -138,6 +145,7 @@ mod tests {
         assert_eq!(Config::parse(bytes).unwrap(), Config {
             puff_cap: 128, puff_collide: PuffCollide::None, puff_sweep_every: 4,
             anim_cull: true, anim_far_distance: Some(800.), anim_far_every: 4, mover_far_every: 4,
+            hatter1_lever_motion: None,
         });
     }
     #[test]
@@ -146,6 +154,16 @@ mod tests {
         let c = Config::parse(br#"{"puff_cap":128}"#).unwrap();
         assert_eq!(c, Config { puff_cap: 128, ..Config::default() });
         assert_eq!(Config::parse(&serde_json::to_vec(&c).unwrap()).unwrap(), c);
+    }
+    #[test]
+    fn lever_motion_opt_in_does_not_change_existing_profile_schema() {
+        let default = Config::default();
+        assert_eq!(default.hatter1_lever_motion(), !cfg!(target_os = "vita"));
+        assert!(!serde_json::to_value(default).unwrap().as_object().unwrap().contains_key("hatter1_lever_motion"));
+        for enabled in [true, false] {
+            let config = Config::parse(format!(r#"{{"hatter1_lever_motion":{enabled}}}"#).as_bytes()).unwrap();
+            assert_eq!(config.hatter1_lever_motion(), enabled);
+        }
     }
     #[test]
     fn invalid_config_rejects_whole_document() {
