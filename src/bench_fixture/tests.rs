@@ -1,0 +1,314 @@
+use super::{sha256_hex, tier1, tier2, PinnedFile};
+use macroquad::prelude::*;
+use tier1::{CameraKey, CameraSpline, LivePose, PoseTrack, Recorder};
+use tier2::{CountingClock, Fixture, Goal, GuardKind, GuardSpec, Snapshot};
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lg-bench-fixture-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spline() -> CameraSpline {
+    CameraSpline {
+        keys: vec![
+            CameraKey { t: 0., eye: [0., 0., 64.], target: [100., 0., 48.] },
+            CameraKey { t: 1., eye: [200., 50., 80.], target: [300., 50., 48.] },
+            CameraKey { t: 2.5, eye: [260., 300., 96.], target: [260., 420., 40.] },
+            CameraKey { t: 4., eye: [0., 400., 64.], target: [-100., 400., 48.] },
+        ],
+    }
+}
+
+fn recorded(frames: u32) -> PoseTrack {
+    let mut r = Recorder::default();
+    for n in 0..frames {
+        let t = n as f32 / 60.;
+        let mut actors = vec![
+            LivePose { actor: 77, model: "cardguard_heart", origin: vec3(100. + t * 40., 0., 0.), yaw: t, scale: 1.,
+                clip: "run", time: t % 1.25, blend: None, flags: tier1::VISIBLE },
+            LivePose { actor: 12, model: "alice", origin: vec3(0., 20., 0.), yaw: 0.5, scale: 1.,
+                clip: "idle", time: t % 2., blend: Some(("walk", t % 1., 0.25)), flags: tier1::VISIBLE },
+        ];
+        if n % 3 == 0 {
+            actors.push(LivePose { actor: 5, model: "cardguard_club", origin: vec3(-50., 0., 0.), yaw: 3., scale: 1.2,
+                clip: "die", time: 1.0, blend: None, flags: tier1::VISIBLE | tier1::DEAD });
+        }
+        r.frame(actors).unwrap();
+    }
+    r.finish().unwrap()
+}
+
+fn scene_manifest(frames: u32, snapshot: PinnedFile, pose_track: PinnedFile) -> tier1::Manifest {
+    tier1::Manifest {
+        version: tier1::VERSION,
+        name: "school-hall".into(),
+        map: "skool1".into(),
+        entry: None,
+        snapshot,
+        pose_track,
+        frames,
+        frame_seconds: 1. / 60.,
+        camera: spline(),
+    }
+}
+
+fn pin(path: &str, bytes: &[u8]) -> PinnedFile {
+    PinnedFile { path: path.into(), sha256: sha256_hex(bytes) }
+}
+
+#[test]
+fn camera_spline_passes_through_keys_and_holds_the_ends() {
+    let s = spline();
+    s.validate().unwrap();
+    for k in &s.keys {
+        let p = s.sample(k.t);
+        assert!(p.eye.distance(Vec3::from(k.eye)) < 1e-3 && p.target.distance(Vec3::from(k.target)) < 1e-3);
+    }
+    assert_eq!(s.sample(-3.), s.sample(0.));
+    assert_eq!(s.sample(99.), s.sample(4.));
+    // Continuous across a key: no jump between just before and just after t = 1.
+    assert!(s.sample(1. - 1e-3).eye.distance(s.sample(1. + 1e-3).eye) < 1.);
+    let mut bad = s.clone();
+    bad.keys[2].t = 1.;
+    assert!(bad.validate().is_err());
+    bad = s.clone();
+    bad.keys[0].target = bad.keys[0].eye;
+    assert!(bad.validate().is_err());
+    assert!(CameraSpline { keys: vec![s.keys[0]] }.validate().is_err());
+}
+
+#[test]
+fn pose_track_round_trips_and_rejects_damage() {
+    let track = recorded(90);
+    assert_eq!(track.slots.len(), 3);
+    assert_eq!(track.frames[0].iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(track.frames[1][1].blend_clip().map(|c| track.strings[c as usize].as_str()), Some("walk"));
+    let bytes = track.encode();
+    assert_eq!(PoseTrack::decode(&bytes).unwrap(), track);
+    assert_eq!(track.encode(), bytes, "encoding is stable");
+
+    let mut flipped = bytes.clone();
+    flipped[40] ^= 1;
+    assert!(PoseTrack::decode(&flipped).unwrap_err().to_string().contains("checksum"));
+    assert!(PoseTrack::decode(&bytes[..bytes.len() - 1]).is_err());
+    assert!(PoseTrack::decode(&bytes[..10]).is_err());
+
+    // Well-formed checksums over bad content still fail validation.
+    let mut wrong = track.clone();
+    wrong.frames[3][0].clip = 99;
+    assert!(PoseTrack::decode(&wrong.encode()).is_err());
+    wrong = track.clone();
+    wrong.frames[3].swap(0, 1);
+    assert!(PoseTrack::decode(&wrong.encode()).is_err());
+    wrong = track.clone();
+    wrong.frames[3][0].origin.x = f32::NAN;
+    assert!(PoseTrack::decode(&wrong.encode()).is_err());
+    let mut body = bytes[..bytes.len() - 32].to_vec();
+    body[4] = 2;
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&body);
+    body.extend_from_slice(&digest);
+    assert!(PoseTrack::decode(&body).unwrap_err().to_string().contains("version"));
+}
+
+#[test]
+fn recorder_keeps_one_model_per_actor() {
+    let mut r = Recorder::default();
+    let pose = |model| LivePose { actor: 1, model, origin: Vec3::ZERO, yaw: 0., scale: 1., clip: "idle", time: 0.,
+        blend: None, flags: 0 };
+    r.frame([pose("alice")]).unwrap();
+    assert!(r.frame([pose("cardguard_heart")]).is_err());
+}
+
+#[test]
+fn tier1_player_is_frame_indexed_deterministic_and_sim_free() {
+    let track = recorded(120);
+    let file = pin("x", b"x");
+    let m = scene_manifest(120, file.clone(), file.clone());
+    let player = tier1::Player::new(&m, &track).unwrap();
+    assert!(!player.simulation_enabled());
+    let a = player.play_headless();
+    let b = tier1::Player::new(&m, &track).unwrap().play_headless();
+    assert_eq!(a, b);
+    assert_eq!((a.frames, a.actors, a.poses, a.sim), (120, 3, 280, "disabled"));
+    let f = player.frame(60);
+    assert_eq!(f.index, 60);
+    assert!((f.seconds - 1.).abs() < 1e-6);
+    assert_eq!(f.camera, m.camera.sample(1.));
+    assert_eq!(f.poses, track.frames[60].as_slice());
+
+    let mut moved = track.clone();
+    moved.frames[119][0].time += 0.001;
+    assert_ne!(tier1::Player::new(&m, &moved).unwrap().digest(), a.digest);
+    let mut camera = m.clone();
+    camera.camera.keys[1].eye[2] += 1.;
+    assert_ne!(tier1::Player::new(&camera, &track).unwrap().digest(), a.digest);
+
+    assert!(tier1::Player::new(&scene_manifest(119, file.clone(), file.clone()), &track).is_err());
+    let mut bad = m.clone();
+    bad.frame_seconds = 0.;
+    assert!(tier1::Player::new(&bad, &track).is_err());
+    bad = m.clone();
+    bad.map = "../skool1".into();
+    assert!(tier1::Player::new(&bad, &track).is_err());
+}
+
+fn arena(seed: u64, steps: u32, server: bool) -> tier2::Manifest {
+    let guard = |kind, x: f32, y: f32| GuardSpec { kind, feet: [x, y, 0.1], yaw: 3.1 };
+    tier2::Manifest {
+        version: tier2::VERSION,
+        name: "arena-four-suits".into(),
+        seed,
+        steps,
+        ai_server_clock: server,
+        arena: tier2::Arena {
+            boxes: vec![
+                [[-3000., -3000., -30.], [3000., 3000., 0.]],
+                [[300., 120., 0.], [340., 160., 200.]],
+                [[-200., -600., 0.], [-180., -300., 160.]],
+            ],
+        },
+        guards: vec![
+            guard(GuardKind::Heart, 520., 0.),
+            guard(GuardKind::Spade, 560., 260.),
+            guard(GuardKind::Club, 200., -260.),
+            guard(GuardKind::Diamond, -120., 420.),
+        ],
+        mover: Some(tier2::MoverSpec { min: [600., -400., 0.], max: [700., -300., 20.], travel: [0., 300., 0.],
+            period: 3. }),
+        bot: tier2::BotSpec {
+            feet: [0., 0., 0.1],
+            goals: vec![
+                Goal::MoveTo { at: [200., 0., 0.], within: 24. },
+                Goal::Engage { guard: 2, range: 60., swing: 0.5, damage: 30., seconds: 4. },
+                Goal::Engage { guard: 0, range: 60., swing: 0.5, damage: 30., seconds: 4. },
+                Goal::Wait { seconds: 0.5 },
+                Goal::Engage { guard: 1, range: 60., swing: 0.5, damage: 30., seconds: 4. },
+                Goal::Engage { guard: 3, range: 60., swing: 0.5, damage: 30., seconds: 4. },
+            ],
+        },
+        expect_digest: None,
+    }
+}
+
+#[test]
+fn tier2_same_seed_same_digest_whatever_the_clock() {
+    let m = arena(7, 1800, false);
+    let counted = tier2::run(&m, &mut CountingClock::default()).unwrap();
+    let wall = tier2::run(&m, &mut tier2::WallClock::default()).unwrap();
+    eprintln!("tier2 step cadence: {}", serde_json::to_string(&counted).unwrap());
+    assert_eq!(counted.digest, wall.digest);
+    assert_eq!((counted.bot_health, counted.bot_dealt, counted.guards_alive),
+        (wall.bot_health, wall.bot_dealt, wall.guards_alive));
+    assert!(counted.bot_dealt > 0., "the bot never landed a strike");
+    assert!(counted.bot_health < 400., "no guard ever hurt the bot");
+    assert_ne!(tier2::run(&arena(8, 1800, false), &mut CountingClock::default()).unwrap().digest, counted.digest);
+}
+
+#[test]
+fn tier2_reports_every_subclock_for_every_step() {
+    let report = tier2::run(&arena(3, 240, false), &mut CountingClock::default()).unwrap();
+    assert_eq!(report.steps, 240);
+    assert_eq!(report.subclocks.keys().copied().collect::<Vec<_>>(),
+        ["body_queries", "collision", "encounters", "movers", "nav"]);
+    for (name, c) in &report.subclocks {
+        assert_eq!(c.samples, 240, "{name}");
+        // The counting clock advances 1 us per read, one read per stage.
+        assert_eq!((c.p50_us, c.p95_us, c.p99_us, c.max_us, c.total_us), (1., 1., 1., 1., 240.), "{name}");
+    }
+    assert_eq!(report.tails.len(), 8);
+    assert!(report.tails.iter().all(|t| t.total_us == 5.));
+}
+
+#[test]
+fn tier2_snapshot_resume_matches_the_uninterrupted_run() {
+    let m = arena(11, 900, true);
+    let whole = tier2::run(&m, &mut CountingClock::default()).unwrap();
+    for cut in [1, 299, 300, 451] {
+        let mut first = Fixture::new(&m).unwrap();
+        for _ in 0..cut {
+            first.step(&mut CountingClock::default());
+        }
+        let bytes = first.state.encode().unwrap();
+        let mut second = Fixture::resume(&m, Snapshot::decode(&m, &bytes).unwrap()).unwrap();
+        while !second.done() {
+            second.step(&mut CountingClock::default());
+        }
+        let resumed = second.report();
+        assert_eq!(resumed.digest, whole.digest, "resume after step {cut}");
+        assert_eq!(resumed.subclocks["nav"].samples, 900 - cut as usize);
+    }
+    let mut other = arena(11, 900, true);
+    other.name = "another".into();
+    let bytes = Fixture::new(&m).unwrap().state.encode().unwrap();
+    assert!(Snapshot::decode(&other, &bytes).is_err());
+}
+
+#[test]
+fn tier2_server_clock_cadence_is_deterministic_and_distinct() {
+    let step = tier2::run(&arena(5, 1500, false), &mut CountingClock::default()).unwrap();
+    let a = tier2::run(&arena(5, 1500, true), &mut CountingClock::default()).unwrap();
+    let b = tier2::run(&arena(5, 1500, true), &mut CountingClock::default()).unwrap();
+    eprintln!("tier2 server cadence: {}", serde_json::to_string(&a).unwrap());
+    assert_eq!(a, b);
+    assert_ne!(a.digest, step.digest);
+    assert!(a.bot_dealt > 0. && a.bot_health < 400.);
+}
+
+#[test]
+fn tier2_manifest_rejects_bad_input_and_moved_digests() {
+    let mut m = arena(1, 60, false);
+    m.expect_digest = Some("0".repeat(64));
+    assert!(tier2::run(&m, &mut CountingClock::default()).unwrap_err().to_string().contains("digest"));
+    m.expect_digest = Some(tier2::run(&arena(1, 60, false), &mut CountingClock::default()).unwrap().digest);
+    tier2::run(&m, &mut CountingClock::default()).unwrap();
+
+    let mut bad = arena(1, 60, false);
+    bad.bot.goals.push(Goal::Engage { guard: 9, range: 60., swing: 0.5, damage: 30., seconds: 1. });
+    assert!(bad.validate().is_err());
+    bad = arena(1, 60, false);
+    bad.arena.boxes[0] = [[0., 0., 0.], [0., 1., 1.]];
+    assert!(bad.validate().is_err());
+    bad = arena(1, 0, false);
+    assert!(bad.validate().is_err());
+    let mut json = serde_json::to_value(arena(1, 60, false)).unwrap();
+    json["surprise"] = 1.into();
+    assert!(serde_json::from_value::<tier2::Manifest>(json).is_err());
+}
+
+#[test]
+fn cli_runs_both_tiers_from_pinned_files() {
+    let dir = temp_dir("cli");
+    let track = recorded(30).encode();
+    std::fs::write(dir.join("hall.lgpose"), &track).unwrap();
+    std::fs::write(dir.join("hall.save"), b"snapshot bytes").unwrap();
+    let mut scene = serde_json::to_value(scene_manifest(30, pin("hall.save", b"snapshot bytes"),
+        pin("hall.lgpose", &track))).unwrap();
+    scene["tier"] = "scene_anchored".into();
+    std::fs::write(dir.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+    let out = dir.join("out");
+    let (path, digest) = super::run_to(&dir.join("scene.json"), &out).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(path, out.join("school-hall.json"));
+    assert_eq!((report["tier"].as_str(), report["sim"].as_str()), (Some("scene_anchored"), Some("disabled")));
+    assert_eq!(report["digest"].as_str(), Some(digest.as_str()));
+    assert_eq!(super::run_to(&dir.join("scene.json"), &out).unwrap().1, digest);
+
+    // A changed pinned file stops the run.
+    std::fs::write(dir.join("hall.save"), b"snapshot bytez").unwrap();
+    assert!(super::run_to(&dir.join("scene.json"), &out).unwrap_err().to_string().contains("changed"));
+    scene["snapshot"]["path"] = "../hall.save".into();
+    std::fs::write(dir.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+    assert!(super::run_to(&dir.join("scene.json"), &out).is_err());
+
+    let mut live = serde_json::to_value(arena(2, 120, true)).unwrap();
+    live["tier"] = "live_sim".into();
+    std::fs::write(dir.join("live.json"), serde_json::to_vec(&live).unwrap()).unwrap();
+    let (path, digest) = super::run_to(&dir.join("live.json"), &out).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(report["tier"].as_str(), Some("live_sim"));
+    assert_eq!(report["subclocks"].as_object().unwrap().len(), 5);
+    assert_eq!(digest, tier2::run(&arena(2, 120, true), &mut CountingClock::default()).unwrap().digest);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -541,6 +541,14 @@ impl Guard {
     ) {
         self.step_inner(world, eye, rig, out, None, None, cadence);
     }
+    /// `step_with_navigation` with the fixture's own cadence (bench tier 2), independent of
+    /// the global `vita_sim` key.
+    pub(crate) fn step_fixture(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
+        nav: Option<&mut crate::collision::NavSweepCache>, cadence: Cadence,
+    ) {
+        self.step_inner(world, eye, rig, out, None, nav, cadence);
+    }
     /// Milliseconds of server time this guard has thought through (0 with the key off).
     #[cfg(test)]
     pub(crate) fn think_ms(&self) -> u64 {
