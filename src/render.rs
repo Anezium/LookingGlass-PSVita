@@ -57,6 +57,7 @@ pub(crate) use camera_portal::{MirrorAlice, MirrorCull};
 #[cfg(not(target_os = "vita"))]
 pub(crate) use camera_portal::check_mirror_alice;
 mod texture_prep;
+pub(crate) mod mipmap;
 mod room_sky;
 #[cfg(feature = "vita_renderer")]
 pub(crate) mod vita_renderer;
@@ -611,8 +612,25 @@ fn world_image_key(path: &str, mipmaps: bool) -> String {
 fn upload(image: texture::RgbaImage) -> Texture2D {
     upload_sampled(image, true)
 }
+
+const DEFAULT_ROPE_SKIN: &str = "models/vine/skin01.tga";
+
+fn load_rope_skin(
+    assets: &mut Assets,
+    skin: &str,
+    specs: &BTreeMap<String, texture::MaterialSpec>,
+) -> Option<(texture::RgbaImage, bool)> {
+    let (path, mipmaps) = texture::resolve_sampled(assets, skin, specs)
+        .or_else(|| texture::resolve_sampled(assets, DEFAULT_ROPE_SKIN, specs))?;
+    Some((texture::decode(assets, &path).ok()?, mipmaps))
+}
 fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
-    let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
+    // `world_dxt5_mipmaps`: a POT DXT5 world image gets its explicit mip chain inside the level-0
+    // upload, because vitaGL refuses glGenerateMipmap on DXT5. Key off: no request, same path.
+    let request = if mipmaps { mipmap::request(image.width, image.height) } else { None };
+    let (t, chained) = mipmap::upload(request, || {
+        crate::texture::upload_rgba8(image.width, image.height, &image.pixels)
+    });
     t.set_filter(FilterMode::Linear);
     // World UVs tile. Use the sampler's wrap instead of fract() in the shader:
     // fract introduces derivative discontinuities and incorrect mip levels.
@@ -623,7 +641,7 @@ fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
             macroquad::miniquad::TextureWrap::Repeat,
             macroquad::miniquad::TextureWrap::Repeat,
         );
-        if mipmaps {
+        if mipmaps && !chained {
             gl.quad_context.texture_generate_mipmaps(t.raw_miniquad_id());
         }
         gl.quad_context.texture_set_min_filter(
@@ -1986,6 +2004,8 @@ impl Scene {
         Self::from_parts_selected(assets, name, Arc::new(map), world, true)
     }
     fn from_parts_selected(assets: &mut Assets, name: &str, map: Arc<Bsp>, world: World, allow_retained: bool) -> Result<Loaded> {
+        #[cfg(target_os = "vita")]
+        let _mipmap_report = mipmap::enabled().then(mipmap::LoadReport::begin);
         let _r13_memory = crate::allocation_census::Scope::new(1);
         #[cfg(not(feature = "vita_renderer"))]
         let _ = allow_retained;
@@ -2244,11 +2264,9 @@ impl Scene {
                 .clone()
                 .next()
                 .map(|i| map.shaders[map.surfaces[i].shader].name.as_str())
-                .unwrap_or("models/vine/skin01.tga");
-            let image = texture::resolve(assets, skin, &specs)
-                .or_else(|| texture::resolve(assets, "models/vine/skin01.tga", &specs))
-                .and_then(|path| texture::decode(assets, &path).ok())
-                .map(upload)
+                .unwrap_or(DEFAULT_ROPE_SKIN);
+            let image = load_rope_skin(assets, skin, &specs)
+                .map(|(image, mipmaps)| upload_sampled(image, mipmaps))
                 .unwrap_or_else(|| white.clone());
             let vertices = shape.vertices(rope.origin, Quat::IDENTITY);
             let count = vertices.len();
@@ -3687,6 +3705,36 @@ mod billboard_tests {
         assert_ne!(world_image_key("a.tga", true), world_image_key("a.tga", false));
         assert_eq!(world_image_key("a.tga", true), "a.tga");
     }
+    #[test]
+    fn pot_rope_skin_and_fallback_keep_authored_nomipmaps() -> Result<()> {
+        use std::{fs, io::Write};
+        let dir = std::env::temp_dir().join(format!("lg-rope-skin-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let mut pack = zip::ZipWriter::new(fs::File::create(dir.join("pak0.pk3"))?);
+        for (path, texel) in [("textures/direct.ftx", 17), ("textures/fallback.ftx", 31)] {
+            pack.start_file(path, zip::write::FileOptions::default())?;
+            pack.write_all(&[16u32, 16, 1].map(u32::to_le_bytes).concat())?;
+            pack.write_all(&[texel; 16 * 16 * 4])?;
+        }
+        pack.finish()?;
+        let specs = crate::materials::parse(
+            "models/rope/skin\n{\nnomipmaps\n{\nmap textures/direct\n}\n}\n\
+             models/rope/missing\n{\n{\nmap textures/not_present\n}\n}\n\
+             models/vine/skin01\n{\nnomipmaps\n{\nmap textures/fallback\n}\n}\n",
+        )?;
+        let mut assets = Assets::open(&dir)?;
+        for (skin, texel) in [("/MODELS/ROPE/SKIN.TGA", 17), ("models/rope/missing", 31)] {
+            let (image, mipmaps) = load_rope_skin(&mut assets, skin, &specs).unwrap();
+            assert_eq!(image.pixels[0], texel);
+            assert!(mipmap::request_for(image.width, image.height, Some(512)).is_some());
+            assert!(!mipmaps, "the selected material disables both mip generation paths");
+            assert_eq!(world_min_filter(mipmaps), macroquad::miniquad::MipmapFilterMode::None);
+        }
+        drop(assets);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn blended_first_shaders_take_the_retail_fog_adjust() {
         use crate::materials::StageFog;

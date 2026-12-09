@@ -48,6 +48,8 @@ pub(crate) fn read(path: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
     let mut b = Vec::new(); Read::by_ref(&mut f).take((HEADER + MAX_BINARY + 1) as u64).read_to_end(&mut b).ok()?;
     decode(&b, key).map(<[u8]>::to_vec)
 }
+// Never publish a partial payload. Vita's rename unlinks an existing destination first,
+// so interruption can leave a missing cache entry. The next load can rebuild it.
 pub(crate) fn write(path: &Path, key: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
     let data = encode(key, payload).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "cache payload size"))?;
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
@@ -116,7 +118,7 @@ mod tests {
         for offset in [0,132,136,148,296] { let mut bad=b.clone(); bad[offset..offset+4].copy_from_slice(&u32::MAX.to_le_bytes()); assert!(stages(&bad).is_none()); }
         let mut sized = fake_stage(); sized.insert(4,0); assert!(stage_gxp(&sized).is_some());
     }
-    #[test] fn atomic_file_roundtrip_replaces_invalid_entry() {
+    #[test] fn file_roundtrip_replaces_invalid_entry() {
         let dir=std::env::temp_dir().join(format!("lg-j7-cache-{}",std::process::id())); let p=dir.join("entry.bin");
         let k=[7;32]; write(&p,&k,b"one").unwrap(); assert_eq!(read(&p,&k).unwrap(),b"one");
         fs::write(&p,b"broken").unwrap(); assert!(read(&p,&k).is_none());

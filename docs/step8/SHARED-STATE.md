@@ -722,16 +722,20 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/texture.rs:180` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 181. |
 | `src/texture.rs:180` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture.rs:402` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/render/texture_prep.rs:28` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
-| `src/render/texture_prep.rs:248` | `VERIFY` | diagnostic | Host probe only. Immutable verification toggle, read by the graphics owner during scene construction. |
-| `src/texture_cache.rs:66` | `thread_local!` | cache | Vita-only owner upload handoff. The CPU worker sends owned bytes through the scene-local channel and never accesses GL TLS. |
-| `src/texture_cache.rs:67` | `PREPARED` | cache | The graphics owner provides one precompressed payload for the scoped texture upload. The GL shim consumes it or the scope guard drops it. |
-| `src/texture_cache.rs:17` | `fast_texture_compression` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/texture_cache.rs:26` | `MOCK` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 29. |
-| `src/texture_cache.rs:26` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/texture_cache.rs:28` | `fast_texture_compression` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 74. |
-| `src/texture_cache.rs:46` | `TEST_ROOT` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 48. |
-| `src/texture_cache.rs:46` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/render/texture_prep.rs:29` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
+| `src/render/texture_prep.rs:263` | `VERIFY` | diagnostic | Host probe only. Immutable verification toggle, read by the graphics owner during scene construction. |
+| `src/texture_cache.rs:199` | `thread_local!` | cache | Owner upload handoff (Vita, and host tests through the mock). The CPU worker sends owned bytes through the scene-local channel and never accesses GL TLS. |
+| `src/texture_cache.rs:200` | `PREPARED` | cache | The graphics owner provides one precompressed payload (level 0, or the contiguous mip chain under `world_dxt5_mipmaps`) for the scoped texture upload. The GL shim consumes it or the scope guard drops it. |
+| `src/texture_cache.rs:217` | `thread_local!` | cache | Owner upload handoff (Vita, and host tests through the mock). Holds the mip-chain request for one scoped upload. |
+| `src/texture_cache.rs:218` | `CHAIN` | cache | `world_dxt5_mipmaps` only. The graphics owner arms one chain request for the scoped level-0 upload; the GL shim consumes it and records which source installed the chain; the scope guard clears both. Keep on the owner. |
+| `src/render/mipmap.rs:253` | `thread_local!` | counter | TLS block. World load with world_dxt5_mipmaps enabled: owner mip-chain totals, reset by the outermost `LoadReport::begin` and printed when it drops. Keep on the owner. |
+| `src/render/mipmap.rs:254` | `TOTALS` | counter | World load with world_dxt5_mipmaps enabled: owner mip-chain totals and report depth, reset by the outermost `LoadReport::begin` and printed when it drops. Keep on the owner. |
+| `src/texture_cache.rs:26` | `fast_texture_compression` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture_cache.rs:76` | `MOCK` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 79. |
+| `src/texture_cache.rs:76` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture_cache.rs:78` | `fast_texture_compression` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 317. |
+| `src/texture_cache.rs:180` | `TEST_ROOT` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 181. |
+| `src/texture_cache.rs:180` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/tls_count.rs:31` | `MODE` | counter | Instrumented Vita TLS access enters the pthread wrapper on any thread. Keep main-only fast-table writes gated by stack identity and atomics for other threads. See line 71. |
 | `src/tls_count.rs:32` | `MAIN_HEAD` | counter | Instrumented Vita TLS access enters the pthread wrapper on any thread. Keep main-only fast-table writes gated by stack identity and atomics for other threads. See line 104. |
 | `src/tls_count.rs:33` | `MAIN_LOOKUPS` | counter | Instrumented Vita TLS access enters the pthread wrapper on any thread. Keep main-only fast-table writes gated by stack identity and atomics for other threads. See line 78. |

@@ -1,4 +1,5 @@
 //! One prepared BSP texture ahead of the owner's ordered GPU uploads.
+use super::mipmap::{self, PreparedChain};
 use crate::{
     assets::Assets,
     texture::{self, RgbaImage},
@@ -44,22 +45,27 @@ fn compressor() -> Option<Compressor> {
     None
 }
 
-fn compress(function: Compressor, image: &RgbaImage, cap: u16) -> Option<Vec<u8>> {
+/// Level 0 in vitaGL's swizzled DXT5 layout, or with `chain` (`world_dxt5_mipmaps`) the whole
+/// box-filtered mip chain contiguous in the layout `gpu_get_compressed_mip_offset` expects. The
+/// worker does not know whether the image will be `nomipmaps`; such an upload uses level 0,
+/// which sits at offset 0.
+fn compress(function: Compressor, image: &RgbaImage, cap: u16, chain: bool) -> Option<PreparedChain> {
     let (w, h) = (image.width, image.height);
     if !w.is_power_of_two() || !h.is_power_of_two() || w.min(h) < 4 || w.max(h) > cap {
         return None;
     }
-    let mut bytes = vec![0; usize::from(w) * usize::from(h)];
-    unsafe {
-        function(
-            bytes.as_mut_ptr(),
-            image.pixels.as_ptr(),
-            w.into(),
-            h.into(),
-            1,
-        )
-    };
-    Some(bytes)
+    if image.pixels.len() != usize::from(w) * usize::from(h) * 4 {
+        return None;
+    }
+    let levels = if chain { mipmap::level_count(w, h) } else { 1 };
+    if levels == 1 {
+        let mut bytes = vec![0; usize::from(w) * usize::from(h)];
+        unsafe { function(bytes.as_mut_ptr(), image.pixels.as_ptr(), w.into(), h.into(), 1) };
+        return Some(PreparedChain { levels, bytes });
+    }
+    mipmap::compress_chain(w, h, &image.pixels, levels, |dst, rgba, lw, lh| unsafe {
+        function(dst.as_mut_ptr(), rgba.as_ptr(), lw.into(), lh.into(), 1)
+    })
 }
 
 fn cap() -> u16 {
@@ -76,7 +82,7 @@ fn cap() -> u16 {
 pub(super) fn host_serial_dxt(path: &str, image: &RgbaImage) {
     if path.ends_with(".ftx") {
         if let Some(function) = compressor() {
-            std::hint::black_box(compress(function, image, cap()));
+            std::hint::black_box(compress(function, image, cap(), mipmap::enabled()));
         }
     }
 }
@@ -88,7 +94,7 @@ struct Job {
 
 struct Prepared {
     image: RgbaImage,
-    dxt: Option<Vec<u8>>,
+    dxt: Option<PreparedChain>,
     cpu: Duration,
     compressed: Duration,
 }
@@ -102,6 +108,8 @@ pub(super) struct Prep {
     worker: Option<JoinHandle<()>>,
     count: u32,
     dxt_count: u32,
+    chain: bool,
+    chain_count: u32,
     decode_ms: f64,
     dxt_ms: f64,
     wait_ms: f64,
@@ -126,6 +134,7 @@ impl Prep {
     fn spawn() -> Option<Self> {
         let function = compressor();
         let cap = cap();
+        let chain = mipmap::enabled();
         // vitaGL's compressor initializes static STB lookup tables on its first
         // call. Finish that call on the graphics owner before starting the worker.
         if let Some(function) = function {
@@ -147,7 +156,7 @@ impl Prep {
                         drop(bytes);
                         let cpu = time.elapsed();
                         let time = Instant::now();
-                        let dxt = function.and_then(|function| compress(function, &image, cap));
+                        let dxt = function.and_then(|function| compress(function, &image, cap, chain));
                         Ok(Prepared {
                             image,
                             dxt,
@@ -170,6 +179,8 @@ impl Prep {
             worker: Some(worker),
             count: 0,
             dxt_count: 0,
+            chain,
+            chain_count: 0,
             decode_ms: 0.,
             dxt_ms: 0.,
             wait_ms: 0.,
@@ -233,6 +244,9 @@ impl Prep {
         } = result?;
         self.count += 1;
         self.dxt_count += u32::from(dxt.is_some());
+        if self.chain {
+            self.chain_count += u32::from(dxt.as_ref().is_some_and(|d| d.levels > 1));
+        }
         self.decode_ms += cpu.as_secs_f64() * 1000.;
         self.dxt_ms += compressed.as_secs_f64() * 1000.;
         #[cfg(target_os = "vita")]
@@ -250,8 +264,8 @@ impl Prep {
                 if *VERIFY
                     .get_or_init(|| std::env::var_os("LOOKING_GLASS_PREP_DXT_VERIFY").is_some())
                 {
-                    let serial =
-                        compressor().and_then(|function| compress(function, &image, cap()));
+                    let serial = compressor()
+                        .and_then(|function| compress(function, &image, cap(), self.chain));
                     anyhow::ensure!(dxt == serial, "off-owner DXT differs for {path}");
                 }
             }
@@ -273,5 +287,65 @@ impl Drop for Prep {
             "[lg/texture-prep] images={} dxt={} decode_ms={:.3} dxt_ms={:.3} wait_ms={:.3}",
             self.count, self.dxt_count, self.decode_ms, self.dxt_ms, self.wait_ms
         );
+        if self.chain {
+            eprintln!("[lg/texture-prep] world_dxt5_mipmaps=true chains={}", self.chain_count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stand-in for vitaGL's `dxt_compress`: one byte per texel, DXT5's size for POT >= 4 x 4.
+    unsafe extern "C" fn xor_dxt(dst: *mut u8, src: *const u8, w: i32, h: i32, dxt5: i32) {
+        assert_eq!(dxt5, 1);
+        let texels = (w * h) as usize;
+        let src = std::slice::from_raw_parts(src, texels * 4);
+        let dst = std::slice::from_raw_parts_mut(dst, texels);
+        for (d, p) in dst.iter_mut().zip(src.chunks_exact(4)) {
+            *d = p[0] ^ p[1] ^ p[2] ^ p[3];
+        }
+    }
+
+    fn image(width: u16, height: u16) -> RgbaImage {
+        let pixels = (0..u32::from(width) * u32::from(height) * 4).map(|i| (i * 37 % 253) as u8).collect();
+        RgbaImage { width, height, pixels }
+    }
+
+    #[test]
+    fn worker_prepares_level_zero_with_the_key_off_and_the_full_chain_with_it_on() {
+        let img = image(64, 16);
+        let single = compress(xor_dxt, &img, 512, false).unwrap();
+        assert_eq!(single.levels, 1);
+        let mut level0 = vec![0; 64 * 16];
+        unsafe { xor_dxt(level0.as_mut_ptr(), img.pixels.as_ptr(), 64, 16, 1) };
+        assert_eq!(single.bytes, level0, "key off: the old level-0 payload");
+
+        let chain = compress(xor_dxt, &img, 512, true).unwrap();
+        assert_eq!(chain.levels, mipmap::level_count(64, 16));
+        let layout = mipmap::Layout::new(64, 16, chain.levels).unwrap();
+        assert_eq!(chain.bytes.len(), layout.total);
+        assert_eq!(chain.bytes[..64 * 16], level0[..], "a nomipmaps upload reads level 0 at offset 0");
+        for (level, rgba) in layout.levels[1..].iter().zip(mipmap::build_chain(64, 16, &img.pixels)) {
+            let mut expected = vec![0; level.size];
+            unsafe { xor_dxt(expected.as_mut_ptr(), rgba.pixels.as_ptr(), rgba.width.into(), rgba.height.into(), 1) };
+            assert_eq!(chain.bytes[level.offset..][..level.size], expected[..]);
+        }
+        // Long and thin: two levels.
+        let thin = compress(xor_dxt, &image(8, 512), 512, true).unwrap();
+        assert_eq!((thin.levels, thin.bytes.len()), (2, 8 * 512 + 4 * 256));
+    }
+
+    #[test]
+    fn worker_eligibility_is_unchanged_by_the_chain() {
+        for chain in [false, true] {
+            assert!(compress(xor_dxt, &image(1024, 64), 512, chain).is_none(), "over the cap");
+            assert!(compress(xor_dxt, &image(64, 64), 32, chain).is_none(), "over a lower cap");
+            assert!(compress(xor_dxt, &image(48, 64), 512, chain).is_none(), "NPOT");
+            assert!(compress(xor_dxt, &image(2, 64), 512, chain).is_none(), "under one block");
+        }
+        // 4 x 4 has no level above one block: one level either way.
+        assert_eq!(compress(xor_dxt, &image(4, 4), 512, true).unwrap().levels, 1);
     }
 }
