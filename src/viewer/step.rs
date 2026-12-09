@@ -280,7 +280,11 @@ pub(super) struct CameraOut {
     pub(super) position: Vec3,
     pub(super) target: Vec3,
     pub(super) up: Vec3,
+    /// The unwarped lens and the validated aspect used to derive it.
     pub(super) fovy: f32,
+    pub(super) aspect: f32,
+    /// The camera point is in a liquid.
+    pub(super) water_wave: bool,
 }
 
 pub(super) struct StepView {
@@ -458,6 +462,7 @@ pub(super) fn step_a_in_place(
     } = input;
     #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
     let force_checkpoint = false;
+    let original = preferences.controls == crate::preferences::ControlMode::Original;
     let mut advance_dialogue = step.advance_dialogue;
     let mut pending_transition = step.pending_transition.take();
     if simulate && !*sim.paused && !menu && !inventory_menu && !console_input && focused {
@@ -502,7 +507,11 @@ pub(super) fn step_a_in_place(
             if !scripted_view && held!(KeyCode::Down) {
                 *sim.pitch -= dt;
             }
-            *sim.pitch = sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            *sim.pitch = if original {
+                crate::input::original_pitch(*sim.pitch)
+            } else {
+                sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+            };
             let forward = vec3(
                 sim.yaw.cos() * sim.pitch.cos(),
                 sim.yaw.sin() * sim.pitch.cos(),
@@ -580,7 +589,7 @@ pub(super) fn step_a_in_place(
                     world_rope,
                     talk.is_some(),
                     sim.interactions
-                        .prompt(&sim.world, sim.player.eye(), aim, sim.player.uses_retail_motion())
+                        .prompt(&sim.world, sim.player, aim)
                         .is_some(),
                 );
                 let use_pressed = pressed!(KeyCode::E);
@@ -720,6 +729,7 @@ pub(super) fn step_a_in_place(
                 let before_air_warning = sim.player.breath.warning_age().is_some();
                 sim.stats.prepare_player(sim.player);
                 sim.player.set_gait_context(*sim.yaw, *sim.pitch, sim.stats.equipped(), sim.alice.gait_clips());
+                sim.player.locked_view_yaw = original.then_some(*sim.yaw);
                 let before_grounded = sim.player.grounded;
                 // A supported spawn has already landed before its first tick.
                 // Its first later fall must receive ordinary fall damage.
@@ -754,6 +764,7 @@ pub(super) fn step_a_in_place(
                 let mut control = Controls {
                     use_pressed: use_pressed
                         && matches!(owner, UseOwner::SharedRope | UseOwner::Traversal),
+                    use_held: held!(KeyCode::E) && !matches!(owner, UseOwner::Dialogue | UseOwner::None),
                     wish,
                     swim: movement.clamp_length_max(1.),
                     rise: f32::from(held!(KeyCode::Space)) - f32::from(held!(KeyCode::LeftControl)),
@@ -1599,6 +1610,8 @@ pub(super) fn step_b_in_place(
         sim.alice.world_time(dt, world_dt);
         sim.alice.notarget(sim.stats.ignores_alice());
         sync_water(sim, art_ops);
+        sim.player.locked_view_yaw = (preferences.controls == crate::preferences::ControlMode::Original)
+            .then_some(*sim.yaw);
         let ice_occupants = |summon| sim.interactions.ice_wall_occupants(
             sim.player.feet,
             sim.npcs.ice_wall_occupants(map_name, sim.entry_spawn.as_deref()),
@@ -1942,12 +1955,23 @@ pub(super) fn step_b_in_place(
     });
     drop(census_leaf);
     let census_leaf = crate::phase_census::span(crate::phase_census::Region::CameraFollow);
+    let original = preferences.controls == crate::preferences::ControlMode::Original;
     let (eye, aim, gameplay_alice) = (|| {
         #[cfg(target_os = "vita")]
         if let Some(pose) = bench_camera {
             return pose;
         }
         if *sim.third_person && !*sim.flying {
+            sim.follow_camera.select_original(original);
+            if original {
+                return sim.follow_camera.update_original(
+                    &sim.world,
+                    sim.player.feet,
+                    direction,
+                    preferences.controls.camera_distance(preferences.camera_distance),
+                    if active { dt } else { 0. },
+                );
+            }
             sim.follow_camera.update(
                 &sim.world,
                 sim.player.feet,
@@ -2096,24 +2120,27 @@ pub(super) fn step_b_in_place(
     #[cfg(target_os = "vita")]
     let quake = if bench_camera.is_some() { Vec3::ZERO } else { quake };
     let (target, up) = crate::camera::quake::shaken(camera, target, up, quake);
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    let aspect = if crate::sim_maps::probe::enabled() { 960. / 544. } else { aspect };
+    let aspect = crate::camera::viewport_aspect(aspect);
+    let scene_fovy = sim
+        .interactions
+        .beyond
+        .as_ref()
+        .and_then(|b| b.scene_fovy(aspect))
+        .or_else(|| {
+            sim.interactions
+                .levels
+                .iter()
+                .find_map(|s| s.ctl.scene_fovy(aspect))
+        });
     let camera_out = CameraOut {
         position: camera,
         target,
         up,
-        fovy: sim
-            .interactions
-            .beyond
-            .as_ref()
-            .and_then(|b| b.scene_fovy(aspect))
-            .or_else(|| {
-                sim.interactions
-                    .levels
-                    .iter()
-                    .find_map(|s| s.ctl.scene_fovy(aspect))
-            })
-            .unwrap_or_else(|| crate::camera::gameplay_fovy(
-                aspect, liquid_contents & crate::collision::LIQUID_MASK != 0, *sim.environment_clock,
-            )),
+        fovy: scene_fovy.unwrap_or_else(|| crate::camera::gameplay_fovy(aspect)),
+        aspect,
+        water_wave: liquid_contents & crate::collision::LIQUID_MASK != 0,
     };
     // Restore the pre-overlap census boundary: the transform capture keeps
     // billing to camera_transforms_ropes, under camera_scene, as it did

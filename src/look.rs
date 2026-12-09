@@ -1,6 +1,6 @@
 //! Relative mouse-look; movement is measured in counts, never scaled by frame time.
 use macroquad::prelude::*;
-use crate::input::PointerFrame;
+use crate::{input::PointerFrame, preferences::ControlMode};
 
 pub mod stick;
 
@@ -20,6 +20,7 @@ impl MouseLook {
         pointer: PointerFrame,
         yaw: &mut f32,
         pitch: &mut f32,
+        mode: ControlMode,
     ) {
         if self.grabbed != capture {
             set_cursor_grab(capture);
@@ -41,6 +42,7 @@ impl MouseLook {
             vec2(delta.x, delta.y * if self.inverted { -1. } else { 1. }) * sensitivity,
             yaw,
             pitch,
+            mode,
         );
     }
     pub fn release(&mut self) {
@@ -67,9 +69,9 @@ fn sample_motion(previous: &mut Option<Vec2>, position: Vec2, capture: bool) -> 
         .replace(position)
         .map_or(Vec2::ZERO, |last| position - last)
 }
-fn turn(delta: Vec2, yaw: &mut f32, pitch: &mut f32) {
+fn turn(delta: Vec2, yaw: &mut f32, pitch: &mut f32, mode: ControlMode) {
     *yaw = (*yaw - delta.x * SENSITIVITY).rem_euclid(std::f32::consts::TAU);
-    *pitch = (*pitch - delta.y * SENSITIVITY).clamp(-1.5, 1.5);
+    *pitch = crate::input::look_pitch(*pitch - delta.y * SENSITIVITY, mode);
 }
 
 // Miniquad 0.4.8 explicitly does not release its desktop grab on focus loss, and
@@ -122,20 +124,36 @@ mod tests {
     #[test]
     fn right_and_up_motion_turn_right_and_up_without_flipping() {
         let (mut yaw, mut pitch) = (1., 0.);
-        turn(vec2(100., -50.), &mut yaw, &mut pitch);
+        turn(vec2(100., -50.), &mut yaw, &mut pitch, ControlMode::Modern);
         assert!((yaw - 0.75).abs() < 1e-6 && (pitch - 0.125).abs() < 1e-6);
-        turn(vec2(0., -100000.), &mut yaw, &mut pitch);
+        turn(vec2(0., -100000.), &mut yaw, &mut pitch, ControlMode::Modern);
         assert_eq!(pitch, 1.5);
-        turn(vec2(0., 100000.), &mut yaw, &mut pitch);
+        turn(vec2(0., 100000.), &mut yaw, &mut pitch, ControlMode::Modern);
         assert_eq!(pitch, -1.5);
     }
+    #[test]
+    fn sustained_mouse_motion_reaches_both_limits_for_each_mode() {
+        for (mode, endpoint) in [
+            (ControlMode::Modern, 1.5),
+            (ControlMode::Original, 1.5339808),
+        ] {
+            let (mut yaw, mut pitch) = (0., 0.);
+            for direction in [-1., 1.] {
+                for _ in 0..180 {
+                    turn(vec2(0., -10. * direction), &mut yaw, &mut pitch, mode);
+                }
+                assert!((pitch - direction * endpoint).abs() < 1e-6);
+            }
+        }
+    }
+
     #[test]
     fn equal_mouse_distance_has_equal_turn_at_different_frame_rates() {
         let mut angles = Vec::new();
         for frames in [30, 60, 144] {
             let (mut yaw, mut pitch) = (3., 0.);
             for _ in 0..frames {
-                turn(vec2(300., 80.) / frames as f32, &mut yaw, &mut pitch);
+                turn(vec2(300., 80.) / frames as f32, &mut yaw, &mut pitch, ControlMode::Modern);
             }
             angles.push(vec2(yaw, pitch));
         }

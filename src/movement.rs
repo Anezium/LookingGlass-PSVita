@@ -188,6 +188,8 @@ fn root_slice(clip: &crate::skeletal::Animation, phase: f32) -> Vec2 {
 #[derive(Clone, Copy, Default)]
 pub struct Controls {
     pub use_pressed: bool,
+    /// Current Use command, independent of the one-shot press.
+    pub use_held: bool,
     pub wish: Vec2,
     /// Full look-relative direction, used only in water.
     pub swim: Vec3,
@@ -207,6 +209,19 @@ struct Climb {
 }
 
 fn legacy_climb_duration() -> f32 { 0.65 }
+
+/// What `Player::migrate_to_retail_motion` did to a restored player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetailMigration {
+    /// The save already used retail motion.
+    Unchanged,
+    /// Policy switched; no grip was in flight.
+    Policy,
+    /// Policy switched; the Cartesian grip is now an angular hold at the same pose.
+    AngularGrip,
+    /// Policy switched; the Cartesian grip finishes on its own controller.
+    CartesianGrip,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RopeGrip {
@@ -297,6 +312,9 @@ pub struct Player {
     gait_weapon: GaitWeapon,
     #[serde(skip)]
     gait_yaw: Option<f32>,
+    /// User control mode and yaw are frame context, never part of a save or digest.
+    #[serde(skip)]
+    pub(crate) locked_view_yaw: Option<f32>,
     #[serde(skip)]
     gait_pitch: f32,
     #[serde(skip)]
@@ -437,10 +455,7 @@ impl Player {
     }
     pub fn new(feet: Vec3) -> Self {
         Self {
-            // Ship retail 1:1 locomotion by default on PS Vita; legacy saves keep
-            // their serialized flag, and host tests can opt in/out explicitly.
-            retail_motion: std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT")
-                .map_or(cfg!(target_os = "vita"), |v| v == "1"),
+            retail_motion: Self::shipped_retail_motion(),
             air_speed: AIR_SPEED,
             jump_request: None,
             running_launch: false,
@@ -449,6 +464,7 @@ impl Player {
             gait_clip: None,
             gait_weapon: GaitWeapon::default(),
             gait_yaw: None,
+            locked_view_yaw: None,
             gait_pitch: 0.,
             gait_clips: None,
             hazard_clock: Default::default(),
@@ -503,6 +519,47 @@ impl Player {
         self.retail_motion
     }
 
+    /// The movement policy of a newly constructed player: retail 1:1
+    /// locomotion on PS Vita, and on the host only when the environment opts in.
+    /// Restored legacy saves move to it through `migrate_to_retail_motion`.
+    pub(crate) fn shipped_retail_motion() -> bool {
+        std::env::var_os("LOOKING_GLASS_RETAIL_MOVEMENT")
+            .map_or(cfg!(target_os = "vita"), |v| v == "1")
+    }
+
+    /// Move a player restored from a legacy-policy save (v1.0 or an older
+    /// v1.1 slot) onto retail motion, which owns the S15 angular rope. Call it
+    /// after `validate_world` accepted the legacy state. A legacy Cartesian
+    /// grip on an ordinary rope is held at the same body pose by the angular
+    /// controller when that pose is representable; otherwise it stays on the
+    /// Cartesian controller, which retail motion still steps and releases, and
+    /// the next grab is angular. Managed (Pandemonium) grips belong to their
+    /// owner and migrate there. Retail state the legacy policy never writes
+    /// starts empty.
+    pub(crate) fn migrate_to_retail_motion(&mut self, world: &World) -> RetailMigration {
+        if self.retail_motion {
+            return RetailMigration::Unchanged;
+        }
+        self.retail_motion = true;
+        self.jump_request = None;
+        self.running_launch = false;
+        let Some(grip) = self.rope.clone() else {
+            return RetailMigration::Policy;
+        };
+        let Some(r) = world.traversal.rope(grip.id).filter(|_| !world.traversal.managed_ropes) else {
+            return RetailMigration::CartesianGrip;
+        };
+        match self.swings.adopt(world, r, self.feet, self.velocity) {
+            Some(span) => {
+                self.velocity = Vec3::ZERO;
+                self.rope = Some(RopeGrip { id: grip.id, length: span, rise: 0. });
+                self.script_rope_length = Some(span);
+                RetailMigration::AngularGrip
+            }
+            None => RetailMigration::CartesianGrip,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn retail(feet: Vec3) -> Self {
         let mut player = Self::new(feet);
@@ -533,6 +590,12 @@ impl Player {
 
     pub(crate) fn gait_pose(&self) -> Option<(usize, f32)> {
         self.gait_clip.map(|clip| (clip, self.gait_phase))
+    }
+
+    pub(crate) fn locked_backpedal_clip(&self, running: bool) -> Option<usize> {
+        let yaw = self.locked_view_yaw?;
+        (self.velocity.truncate().dot(Vec2::from_angle(yaw)) < -1.)
+            .then(|| gait(running, true, self.gait_weapon, self.tea).clip)
     }
 
     pub(crate) fn set_gait_context(
@@ -741,9 +804,23 @@ impl Player {
 
     pub(crate) fn rope_hand(&self) -> Vec3 { self.swings.hand(self.feet) }
 
-    /// Retail motion mounts a rope from the jump and camera facing; the use key
-    /// does not grab, so the prompt must not name it.
+    /// Airborne retail motion mounts a rope on touch and camera facing; the
+    /// use key does not grab there, so the prompt must not name it.
     pub(crate) const RETAIL_ROPE_PROMPT: &'static str = "Jump toward the rope";
+    /// Grounded retail motion mounts only with Use (`ROPE_USE`).
+    pub(crate) const GROUNDED_ROPE_PROMPT: &'static str = "E grab rope";
+
+    /// Stock `global/alice_torso.st` enters `ROPE_HANG` on `!ONGROUND
+    /// TOUCHED_ROPE` and `ROPE_USE` on `ONGROUND USE TOUCHED_ROPE`. A rope
+    /// touch therefore mounts automatically in the air or water, while a
+    /// grounded touch needs the current Use command.
+    pub(crate) fn rope_touch_admitted(&self, use_active: bool) -> bool {
+        !self.grounded || use_active
+    }
+
+    pub(crate) fn retail_rope_prompt(&self) -> &'static str {
+        if self.grounded { Self::GROUNDED_ROPE_PROMPT } else { Self::RETAIL_ROPE_PROMPT }
+    }
 
     pub fn rope_prompt(&self, world: &World) -> Option<&'static str> {
         if self.ledge.is_some() {
@@ -751,7 +828,7 @@ impl Player {
         } else if self.rope.is_some() {
             Some("E release rope / Space up / Ctrl down / WASD swing")
         } else if self.retail_motion {
-            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| Self::RETAIL_ROPE_PROMPT)
+            self.swings.available(world, self, self.facing_vector(Vec2::ZERO), false).map(|_| self.retail_rope_prompt())
         } else {
             crate::rope::nearest_available(world, self.eye(), 76., &self.rope_lockouts)
                 .map(|_| "E grab rope")
@@ -816,7 +893,9 @@ impl Player {
                 return false;
             }
         }
-        if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none() {
+        if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none()
+            && self.rope_touch_admitted(input.use_held || input.use_pressed)
+        {
             if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
                 if let Some(length) = self.swings.mount(world, r, &mut self.feet, self.velocity) {
                     self.velocity = Vec3::ZERO;
@@ -1223,7 +1302,10 @@ impl Player {
         let dry = self.immersion.level == 0 && self.updraft_time <= 0.;
         let power = if self.tea { 2. } else { 1. };
         let gait = gait(input.run, backward, self.gait_weapon, self.tea);
-        let ground_speed = if self.retail_motion {
+        // Stock legs route lateral inputs through the forward/back aliases,
+        // so the Pmove fallback has no separate strafe cap. Use the same
+        // caps on old saves in Original mode without changing their hull.
+        let ground_speed = if self.retail_motion || (self.gait_yaw.is_some() && self.locked_view_yaw.is_some()) {
             if self.immersion.level >= 2 { AIR_SPEED } else { gait.cap }
         } else {
             (if input.run { RUN_SPEED } else { WALK_SPEED }) * power
@@ -2169,6 +2251,64 @@ mod tests {
     }
 
     #[test]
+    fn original_strafes_use_forward_gait_caps_and_keep_signed_axes() {
+        // Forward legs aliases on lateral input in the stock state table.
+        // Fgame 0x100bafc0–0x100bb006 supplies the fallback speed for those clips.
+        let world = World::fixture(&[(Vec3::new(-2000., -2000., -16.), Vec3::new(2000., 2000., 0.))]);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for retail in [false, true] {
+            for (wish, run, tea, speed) in [
+                (Vec2::X, false, false, 64.), (-Vec2::X, true, false, 216.),
+                (Vec2::X, true, true, 432.), (-Vec2::Y, true, false, 196.),
+                (Vec2::new(1., -1.), true, false, 196.),
+            ] {
+                let mut player = if retail { Player::retail(Vec3::Z * crate::collision::SKIN) }
+                    else { Player::legacy(Vec3::Z * crate::collision::SKIN) };
+                player.gait_yaw = Some(yaw);
+                player.locked_view_yaw = Some(yaw);
+                player.tea = tea;
+                let control = Controls { wish, run, ..Default::default() };
+                for _ in 0..240 { player.tick(&world, control); }
+                assert_eq!(player.locked_view_yaw, Some(yaw));
+                assert!(player.grounded);
+                assert!(player.velocity.truncate().distance(wish.normalize() * speed) < 0.03,
+                    "{retail} {wish:?} {run} {tea}: {:?}", player.velocity);
+                assert_eq!(player.locked_backpedal_clip(run), (wish.y < 0.).then_some(34));
+            }
+        }
+    }
+
+    #[test]
+    fn modern_controls_keep_their_speeds_and_gait() {
+        // Modern is the default: no locked view yaw, the legacy walk/run speeds, and
+        // the same retail gait caps as Original, which changes only the heading.
+        let world = World::fixture(&[(Vec3::new(-2000., -2000., -16.), Vec3::new(2000., 2000., 0.))]);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for (wish, run) in [(Vec2::Y, false), (Vec2::Y, true), (Vec2::X, true), (-Vec2::Y, true)] {
+            let control = Controls { wish, run, ..Default::default() };
+            let mut legacy = Player::legacy(Vec3::Z * crate::collision::SKIN);
+            legacy.gait_yaw = Some(yaw);
+            for _ in 0..240 { legacy.tick(&world, control); }
+            let speed = if run { RUN_SPEED } else { WALK_SPEED };
+            assert!(legacy.velocity.truncate().distance(wish * speed) < 0.03, "{wish:?} {run}: {:?}", legacy.velocity);
+            let (mut modern, mut original) = (Player::retail(Vec3::Z * crate::collision::SKIN), Player::retail(Vec3::Z * crate::collision::SKIN));
+            modern.gait_yaw = Some(yaw);
+            original.gait_yaw = Some(yaw);
+            original.locked_view_yaw = Some(yaw);
+            for _ in 0..240 {
+                modern.tick(&world, control);
+                original.tick(&world, control);
+            }
+            assert!(modern.grounded && modern.velocity.truncate().length() > 50.);
+            assert_eq!(modern.velocity, original.velocity, "{wish:?} {run}");
+            for player in [&legacy, &modern] {
+                assert_eq!(player.locked_view_yaw, None);
+                assert_eq!(player.locked_backpedal_clip(run), None);
+            }
+        }
+    }
+
+    #[test]
     fn retail_root_slices_move_body_without_injecting_momentum() {
         use crate::skeletal::{Animation, Frame};
         let animation = || Animation {
@@ -2681,6 +2821,75 @@ mod tests {
         // Facing away from the rope: retail would not mount, so no prompt.
         retail.script_facing = std::f32::consts::PI;
         assert_eq!(retail.rope_prompt(&world), None);
+    }
+
+    /// A retail rope standing on a floor (top at z=0), touched from 20 u west.
+    fn grounded_retail_rope_fixture() -> (World, Player) {
+        use crate::{entity::Id, traversal::Rope};
+        let mut world = floor();
+        world.traversal.ropes.push(Rope {
+            id: Id(1), model: 1, enabled: true, origin: Vec3::ZERO, anchor: Vec3::Z * 200., length: 240.,
+        });
+        world.traversal.rope_bounds.insert(Id(1), (Vec2::splat(-8.), Vec2::splat(8.)));
+        let mut player = Player::spawn(&world, vec3(-20., 0., EYE_HEIGHT + 0.04)).unwrap();
+        player.retail_motion = true;
+        player.script_facing = 0.;
+        assert!(player.grounded);
+        (world, player)
+    }
+
+    #[test]
+    fn grounded_retail_rope_touch_without_use_does_not_mount() {
+        let (world, mut player) = grounded_retail_rope_fixture();
+        assert!(player.swings.available(&world, &player, Vec2::X, false).is_some());
+        for _ in 0..24 {
+            player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+            assert!(player.rope.is_none() && player.swings.owner().is_none());
+            assert!(player.grounded);
+        }
+    }
+
+    #[test]
+    fn grounded_retail_rope_touch_with_use_mounts() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        assert_eq!(player.rope_prompt(&world), Some(Player::GROUNDED_ROPE_PROMPT));
+        player.tick(&world, Controls { wish: Vec2::X, use_pressed: true, ..Default::default() });
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(1)));
+        assert!(player.swings.held(Id(1)));
+        // The press that mounted must not also count as a release.
+        player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        assert!(player.swings.held(Id(1)));
+    }
+
+    #[test]
+    fn held_use_admits_a_later_ground_contact_without_releasing() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        player.feet.x = -44.;
+        let mut clock = FixedClock::default();
+        let held = Controls { wish: Vec2::X, use_held: true, ..Default::default() };
+        clock.advance(1. / 120., &world, &mut player, Controls { use_pressed: true, ..held });
+        assert!(player.grounded && player.swings.owner().is_none());
+        for _ in 0..60 {
+            clock.advance(1. / 120., &world, &mut player, held);
+        }
+        assert!(player.swings.held(Id(1)));
+        assert!(!player.rope_locked(Id(1)));
+        clock.advance(1. / 120., &world, &mut player, Controls { use_pressed: true, ..held });
+        assert!(!player.swings.held(Id(1)) && player.rope_locked(Id(1)));
+    }
+
+    #[test]
+    fn airborne_retail_rope_touch_without_use_still_mounts() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        player.feet.z += 60.;
+        player.grounded = false;
+        assert_eq!(player.rope_prompt(&world), Some(Player::RETAIL_ROPE_PROMPT));
+        player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        assert_eq!(player.rope.as_ref().map(|g| g.id), Some(Id(1)));
+        assert!(player.swings.held(Id(1)));
     }
 
     #[test]

@@ -1234,6 +1234,7 @@ struct Migrations {
     duchess: bool,
     /// A registered controller joined the visit after the save was made (F2).
     levels: bool,
+    retail_motion: bool,
 }
 /// What a restore needs from the map's logic and collision alone: no window, model or texture.
 pub struct Logic {
@@ -1247,6 +1248,7 @@ fn prepare(
     assets: &mut Assets,
     game: &mut Game,
     regenerate_cast: bool,
+    retail_motion: bool,
 ) -> Result<(Level, Migrations)> {
     game.validate()?;
     let migrate = Migrations {
@@ -1255,6 +1257,7 @@ fn prepare(
         fortress: game.level()?.map == "fortress1" && !game.level()?.interactions.has_fortress(),
         duchess: game.level()?.map == "potears3" && !game.level()?.interactions.has_duchess(),
         levels: game.level()?.registry_upgrade(),
+        retail_motion,
     };
     // Upgrade every cached visit, including newly supported encounter ownership.
     let difficulty = game.stats.difficulty;
@@ -1291,7 +1294,7 @@ fn resume(
     settle(
         game,
         level.entry.as_deref(),
-        &interactions,
+        &mut interactions,
         map,
         world,
         migrate,
@@ -1324,12 +1327,38 @@ fn repair_ice_on_restore(
     game.character.remove_saved_ice_overlaps(bodies);
     Ok(())
 }
+/// Owner decision (S15 legacy saves): a save written under the legacy movement
+/// policy, including an older v1.1 slot, resumes under the retail policy a new
+/// player ships with, so the next rope grab uses the S15 angular controller.
+/// The saved payload and its checksum are not touched; the next write records
+/// the migrated player. Runs after the legacy state has validated against the
+/// world, and validates the migrated state again.
+fn migrate_movement_policy(game: &mut Game, interactions: &mut Interactions, world: &World) -> Result<()> {
+    let outcome = game.player.migrate_to_retail_motion(world);
+    if outcome == crate::movement::RetailMigration::Unchanged {
+        return Ok(());
+    }
+    let mut managed = false;
+    if let Some(p) = interactions.pandemonium.as_mut() {
+        managed = p.adopt_retail_grip(world, &mut game.player)?;
+        if managed {
+            // In-game load installs this Game directly as the death checkpoint.
+            // Rewrite both halves of the grip before that checkpoint can be used.
+            game.campaign.levels.get_mut(&game.current)
+                .context("Saved current level is missing")?
+                .interactions.save_migrated_rope(p)?;
+        }
+    }
+    crate::route::trace(|| format!("save: legacy movement policy migrated to retail ({outcome:?}, managed grip adopted: {managed})"));
+    game.player.validate_save()?;
+    game.player.validate_world(world).context("Migrated player does not fit the restored world")
+}
 /// Put Alice back in a restored visit: sync the world, validate her, move her to the entrance
 /// where a migration or an upgrade says so, and refuse a position that cannot stand.
 fn settle(
     game: &mut Game,
     entry: Option<&str>,
-    interactions: &Interactions,
+    interactions: &mut Interactions,
     map: &Bsp,
     world: &mut World,
     migrate: Migrations,
@@ -1337,6 +1366,9 @@ fn settle(
     interactions.sync(world);
     game.stats.prepare_player(&mut game.player);
     game.player.validate_world(world)?;
+    if migrate.retail_motion {
+        migrate_movement_policy(game, interactions, world)?;
+    }
     // F2 step 6: a visit a controller joined restarts at the entrance instead of failing when the
     // controller rejects the saved position or her body is not clear there.
     let joined =
@@ -1386,8 +1418,12 @@ pub struct Headless {
     pub world: World,
     pub logic: Logic,
 }
-pub fn rebuild_headless(assets: &mut Assets, mut game: Game) -> Result<Headless> {
-    let (level, migrate) = prepare(assets, &mut game, false)?;
+pub fn rebuild_headless(assets: &mut Assets, game: Game) -> Result<Headless> {
+    rebuild_headless_with_policy(assets, game, Player::shipped_retail_motion())
+}
+
+fn rebuild_headless_with_policy(assets: &mut Assets, mut game: Game, retail_motion: bool) -> Result<Headless> {
+    let (level, migrate) = prepare(assets, &mut game, false, retail_motion)?;
     let mut map = Bsp::parse(&assets.read(&format!("maps/{}.bsp", level.map))?)?;
     // `Scene::load` builds its world before the saved difficulty is applied to the map.
     let mut world = World::from_bsp(&map)?;
@@ -1395,8 +1431,8 @@ pub fn rebuild_headless(assets: &mut Assets, mut game: Game) -> Result<Headless>
     let logic = resume(assets, &mut game, &level, &map, &mut world, migrate, false)?;
     world.set_weapon_obstacles(game.character.saved_ice_targets()?);
     Ok(Headless {
+        level: game.level()?.clone(),
         game,
-        level,
         map,
         world,
         logic,
@@ -1423,7 +1459,7 @@ impl Restored {
         collision: Option<crate::collision::RetryCollision>,
     ) -> Result<Self> {
         let mut timing = crate::startup::Phase::new("save_restore");
-        let (level, migrate) = prepare(assets, &mut game, true)?;
+        let (level, migrate) = prepare(assets, &mut game, true, Player::shipped_retail_motion())?;
         timing.mark("prepare_migrate");
         crate::transition_memory::fault("prepare")?;
         let crate::render::Loaded { mut scene, mut world } =
@@ -1674,7 +1710,7 @@ mod continuity {
 
         // Call the shared resume entry point, not just the wall-filtering helper.
         let restored = resume(&mut assets, &mut game, &level, &map, &mut world, Migrations {
-            pool: false, beyond: false, fortress: false, duchess: false, levels: false,
+            pool: false, beyond: false, fortress: false, duchess: false, levels: false, retail_motion: false,
         }, false)?;
         let saved_walls = game.character.saved_ice_targets()?;
         assert_eq!(saved_walls.len(), 1);
@@ -2227,6 +2263,228 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(&restored.player)?, serde_json::to_value(&game.player)?);
         Ok(())
     }
+    /// The v1.1 release wrote format 12. Its envelope checksum covers the payload only.
+    const V11_FORMAT: u32 = 12;
+
+    /// Write `payload` as a v1.1 quick slot, the way that release laid it out.
+    fn write_v11_slot(scratch: &format12::Scratch, payload: serde_json::Value) -> Result<()> {
+        let envelope = Envelope {
+            format: "looking-glass-save".into(),
+            version: V11_FORMAT,
+            game_data: "synthetic-game-data".into(),
+            saved_at: 1,
+            checksum: format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?)),
+            payload,
+            preview: serde_json::Value::Null,
+        };
+        fs::write(scratch.file(Slot::Quick), serde_json::to_vec(&envelope)?)?;
+        Ok(())
+    }
+
+    /// One ordinary rope hanging from (0, 0, 300), 300 u long, in open space.
+    fn migration_rope_world() -> World {
+        let mut world = World::fixture(&[]);
+        let id = crate::entity::Id(1);
+        world.traversal.ropes.push(crate::traversal::Rope {
+            id, model: 1, enabled: true, origin: Vec3::Z * 150., anchor: Vec3::Z * 300., length: 300.,
+        });
+        world.traversal.rope_bounds.insert(id, (Vec2::splat(-8.), Vec2::splat(8.)));
+        world
+    }
+
+    #[test]
+    fn legacy_v11_save_loads_and_resumes_on_the_retail_rope_policy() -> Result<()> {
+        use crate::movement::Controls;
+        let world = migration_rope_world();
+        let id = crate::entity::Id(1);
+        let mut game = format12::game(vec![format12::level("garden1", None, serde_json::Value::Null)]);
+        game.player = Player::legacy(vec3(-20., 0., 60.));
+        game.view.position = game.player.eye();
+        let legacy = serde_json::to_value(&game)?;
+        assert_eq!(legacy["player"]["retail_motion"], false);
+        let mut absent = legacy.clone();
+        absent["player"].as_object_mut().context("player block")?.remove("retail_motion");
+        // A v1.1 slot that recorded the legacy flag, and one written before the flag existed.
+        for payload in [legacy, absent] {
+            let scratch = format12::Scratch::new("v11-retail-migration");
+            let store = scratch.store();
+            write_v11_slot(&scratch, payload)?;
+            let mut loaded = store.read(Slot::Quick)?.game;
+            assert!(!loaded.player.uses_retail_motion(), "reading alone keeps the saved policy");
+            migrate_movement_policy(&mut loaded, &mut Interactions::empty(), &world)?;
+            assert!(loaded.player.uses_retail_motion());
+            loaded.validate()?;
+            // An airborne touch now takes the S15 angular hold, not the Cartesian grip.
+            loaded.player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+            assert!(loaded.player.swings.held(id) && loaded.player.rope.is_some());
+            // The next write records the migrated policy under a fresh, valid checksum.
+            store.write(Slot::Quick, &loaded)?;
+            let reread = store.read(Slot::Quick)?.game;
+            assert!(reread.player.uses_retail_motion() && reread.player.swings.held(id));
+            reread.player.validate_world(&world)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_mid_rope_save_becomes_an_angular_hold_at_the_same_pose() -> Result<()> {
+        use crate::movement::{Controls, RetailMigration};
+        let world = migration_rope_world();
+        let id = crate::entity::Id(1);
+        // A genuine legacy Cartesian catch and a few swinging ticks.
+        let mut player = Player::legacy(vec3(0., 0., 100.));
+        player.tick(&world, Controls::default());
+        assert!(player.rope.is_some() && !player.swings.held(id));
+        for _ in 0..40 {
+            player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        }
+        assert!(player.rope.is_some() && player.velocity.truncate().length() > 1.);
+        let mut game = format12::game(vec![format12::level("garden1", None, serde_json::Value::Null)]);
+        game.view.position = player.eye();
+        game.player = player;
+        let scratch = format12::Scratch::new("v11-mid-rope-migration");
+        write_v11_slot(&scratch, serde_json::to_value(&game)?)?;
+        let mut loaded = scratch.store().read(Slot::Quick)?.game;
+        loaded.player.validate_world(&world)?;
+        let feet = loaded.player.feet;
+        assert_eq!(loaded.player.migrate_to_retail_motion(&world), RetailMigration::AngularGrip);
+        assert_eq!(loaded.player.feet, feet, "migration must not move Alice");
+        assert!(loaded.player.swings.held(id) && loaded.player.velocity == Vec3::ZERO);
+        loaded.player.validate_save()?;
+        loaded.player.validate_world(&world)?;
+        // Reload once more, then release with the S15 angular launch and lockout.
+        let mut resumed: Player = serde_json::from_value(serde_json::to_value(&loaded.player)?)?;
+        resumed.validate_world(&world)?;
+        for _ in 0..6 {
+            resumed.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+            resumed.validate_world(&world)?;
+        }
+        resumed.tick(&world, Controls { wish: Vec2::X, jump: true, ..Default::default() });
+        assert!(resumed.rope.is_none() && resumed.rope_locked(id) && !resumed.swings.held(id));
+        assert!(resumed.velocity.z > 285., "angular launch missing: {:?}", resumed.velocity);
+        Ok(())
+    }
+
+    fn legacy_managed_rope_game(assets: &mut Assets, velocity: Vec3) -> Result<Game> {
+        let map_name = "pandemonium";
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let mut interactions = Interactions::load(&map)?;
+        interactions.set_entry(assets, &map, map_name, None)?;
+        interactions.sync(&mut world);
+        assert!(world.traversal.managed_ropes);
+        let rope = world.traversal.ropes.iter().find(|r| {
+            r.length >= 232. && world.body_clear(r.anchor - Vec3::Z * 272.)
+        }).context("No clear 200-unit angular span on the stock managed ropes")?;
+        let mut player = Player::legacy(rope.anchor - Vec3::Z * 272.);
+        player.velocity = velocity;
+        let pan = interactions.pandemonium.as_mut().context("missing rope controller")?;
+        pan.update(&world, &player, true);
+        let (_, hand) = pan.rope_hand().context("legacy Use did not grab the rope")?;
+        assert_eq!(hand, player.rope_hand());
+        player.script_motion = 1;
+        player.script_rope_length = Some(232.);
+        let mut level = format12::level(map_name, None, serde_json::Value::Null);
+        level.interactions = interactions.snapshot();
+        let mut game = format12::game(vec![level]);
+        game.view.position = player.eye();
+        game.player = player;
+        Ok(game)
+    }
+
+    #[test]
+    fn in_game_legacy_managed_load_preserves_momentum_and_retries_the_migrated_grip() -> Result<()> {
+        use crate::movement::{Controls, FIXED_DT};
+        let Some(base) = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .or_else(|| std::env::var_os("ALICE_BASE_DIR")) else { return Ok(()) };
+        let mut assets = Assets::open(Path::new(&base))?;
+        let legacy = legacy_managed_rope_game(&mut assets, Vec3::X * 200.)?;
+        let scratch = format12::Scratch::new("legacy-managed-rope-retry");
+        write_v11_slot(&scratch, serde_json::to_value(&legacy)?)?;
+        let loaded = scratch.store().read(Slot::Quick)?.game;
+        assert!(!loaded.player.uses_retail_motion());
+        // This is the viewer's load/retry sequence, sharing restore logic with
+        // the in-game loader but without the window and render assets.
+        let mut live = rebuild_headless_with_policy(&mut assets, loaded, true)?;
+        let feet = legacy.player.feet;
+        assert_eq!(live.game.player.feet, feet);
+        assert_eq!(live.game.player.script_rope_length, Some(200.));
+        let id = live.game.player.swings.owner().context("load did not adopt the grip")?;
+        let key = live.game.current.clone();
+        let mut retry = crate::recovery::RetryPoint::default();
+        for _ in 0..2 {
+            retry.remember(live.game.clone());
+            let pan = live.logic.interactions.pandemonium.as_mut().unwrap();
+            pan.validate_player(&live.game.player)?;
+            let jump = Controls { jump: true, wish: Vec2::X, ..Default::default() };
+            assert!(!pan.control(FIXED_DT, &live.world, &mut live.game.player, jump));
+            assert!(live.game.player.rope_locked(id) && pan.rope_hand().is_none());
+            assert!(live.game.player.velocity.abs_diff_eq(vec3(300., 0., 300.), 1e-3),
+                "200 u/s swing plus 100 u/s launch, got {:?}", live.game.player.velocity);
+            live.game.stats.set_health(0.)?;
+            assert!(!live.game.stats.alive());
+            live = rebuild_headless_with_policy(&mut assets, retry.game_for(&key)?, true)?;
+            assert!(live.game.stats.alive() && live.game.player.swings.held(id));
+            assert_eq!(live.game.player.feet, feet);
+            live.logic.interactions.pandemonium.as_ref().unwrap().validate_player(&live.game.player)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_managed_load_rejects_a_mismatched_player_before_adoption() -> Result<()> {
+        let Some(base) = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .or_else(|| std::env::var_os("ALICE_BASE_DIR")) else { return Ok(()) };
+        let mut assets = Assets::open(Path::new(&base))?;
+        let mut legacy = legacy_managed_rope_game(&mut assets, Vec3::ZERO)?;
+        legacy.player.feet.x += 8.;
+        legacy.view.position = legacy.player.eye();
+        let scratch = format12::Scratch::new("legacy-managed-rope-mismatch");
+        write_v11_slot(&scratch, serde_json::to_value(&legacy)?)?;
+        let loaded = scratch.store().read(Slot::Quick)?.game;
+        let err = rebuild_headless_with_policy(&mut assets, loaded, true)
+            .err().context("mismatched managed grip was accepted")?;
+        assert!(format!("{err:#}").contains("Saved player detached from rope"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_wide_rope_save_finishes_its_cartesian_swing_under_retail_motion() -> Result<()> {
+        use crate::movement::{Controls, RetailMigration, RopeGrip};
+        let world = migration_rope_world();
+        let id = crate::entity::Id(1);
+        // A legacy hold far out on the rope, past the angular per-axis lean limit.
+        let mut player = Player::legacy(vec3(200., 0., 200.));
+        let length = (player.feet + Vec3::Z * 40.).distance(Vec3::Z * 300.);
+        player.rope = Some(RopeGrip { id, length, rise: 0. });
+        player.script_motion = 1;
+        player.validate_world(&world)?;
+        let before = serde_json::to_value(&player)?;
+        assert_eq!(player.migrate_to_retail_motion(&world), RetailMigration::CartesianGrip);
+        let mut after = serde_json::to_value(&player)?;
+        assert_eq!(after["retail_motion"], true);
+        after["retail_motion"] = false.into();
+        assert_eq!(after, before, "only the policy changes");
+        player.validate_world(&world)?;
+        player.tick(&world, Controls::default());
+        assert!(player.rope.is_some() && !player.swings.held(id));
+        player.validate_world(&world)?;
+        player.tick(&world, Controls { jump: true, ..Default::default() });
+        assert!(player.rope.is_none() && player.rope_locked(id));
+        Ok(())
+    }
+
+    #[test]
+    fn retail_saves_are_untouched_by_the_policy_migration() -> Result<()> {
+        let world = migration_rope_world();
+        let mut game = format12::game(vec![format12::level("garden1", None, serde_json::Value::Null)]);
+        game.player = Player::retail(vec3(-20., 0., 60.));
+        let before = serde_json::to_value(&game)?;
+        migrate_movement_policy(&mut game, &mut Interactions::empty(), &world)?;
+        assert_eq!(serde_json::to_value(&game)?, before);
+        Ok(())
+    }
+
     #[test]
     fn integrity_checked_decode_rejects_a_missing_current_level() {
         let scratch = format12::Scratch::new("missing-current-load");

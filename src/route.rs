@@ -501,7 +501,7 @@ impl Route {
         let aim = input.wish.extend(0.);
         let use_door = self
             .interactions
-            .prompt(&self.world, self.player.eye(), aim, self.player.uses_retail_motion())
+            .prompt(&self.world, &self.player, aim)
             == Some("E  open door");
         let shared_rope = self.player.rope_prompt(&self.world).is_some();
         let updates = self.interactions.update(

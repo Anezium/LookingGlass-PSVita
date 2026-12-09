@@ -719,9 +719,9 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/texture.rs:53` | `SHARE_WINDOW` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 66. |
 | `src/texture.rs:113` | `TEST_SHARE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 115. |
 | `src/texture.rs:113` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/texture.rs:180` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 181. |
-| `src/texture.rs:180` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/texture.rs:402` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture.rs:188` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 189. |
+| `src/texture.rs:188` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture.rs:485` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/render/texture_prep.rs:29` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
 | `src/render/texture_prep.rs:263` | `VERIFY` | diagnostic | Host probe only. Immutable verification toggle, read by the graphics owner during scene construction. |
 | `src/texture_cache.rs:199` | `thread_local!` | cache | Owner upload handoff (Vita, and host tests through the mock). The CPU worker sends owned bytes through the scene-local channel and never accesses GL TLS. |

@@ -833,7 +833,7 @@ pub fn finish() -> (usize, usize) {
 /// as `StageFog::Fade` (`render.rs`).
 pub fn fog(blend: Blend) -> f32 {
     match blend {
-        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd | Blend::Factors(0, 3) => 1.,
+        Blend::Add | Blend::AlphaAdd | Blend::ColorAdd | Blend::Factors(0, 3) | COLOR_ADD => 1.,
         Blend::Filter => 2.,
         Blend::DoubleFilter => 3.,
         Blend::AlphaColor => 4.,
@@ -910,6 +910,13 @@ fn pass_at(
         unlit_white: false,
     })
 }
+/// Literal `GL_ONE GL_ONE` for an effect. Effects otherwise draw `Blend::Add`
+/// as source-alpha additive, which carries the vertex fade and the texture
+/// alpha. A sprite whose texture has colour but no alpha (`roguespray`,
+/// `models/fx/wfall/water1`) would add nothing that way, so particles select
+/// this blend for it and fold the fade into the vertex colour instead.
+pub(crate) const COLOR_ADD: Blend = Blend::Factors(1, 1);
+
 pub fn effect(mesh: &Mesh, blend: Blend) {
     if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
     if crate::character::skinning::overlap::gather_only() { return; }
@@ -2008,6 +2015,7 @@ mod tests {
         // `markShadow` draws `GL_ZERO GL_ONE_MINUS_SRC_COLOR`: fog must fade its darkening
         // to nothing, as the world path does, never mix it toward the fog colour.
         assert_eq!(fog(Blend::Factors(0, 3)), 1.);
+        assert_eq!(fog(COLOR_ADD), 1.);
         for blend in [Blend::Add, Blend::AlphaAdd, Blend::ColorAdd] { assert_eq!(fog(blend), 1.); }
         assert_eq!(fog(Blend::Filter), 2.);
         assert_eq!(fog(Blend::DoubleFilter), 3.);

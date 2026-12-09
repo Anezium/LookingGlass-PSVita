@@ -3710,6 +3710,7 @@ pub async fn run(
             pointer,
             &mut yaw,
             &mut pitch,
+            preferences.controls,
         );
         hud_ops.push(HudOp::Tick(dt));
         if focused && !console_input && stats.alive() && !menu && (inventory_menu || !paused) {
@@ -4657,8 +4658,7 @@ pub async fn run(
         if let Some(p) = &load_probe { p.gl("prepare-3d-returned"); }
         let drug_fade = drug_fade_art.as_ref().and_then(|_| stats.drug_fade.sample());
         let mut world_camera = Camera3D {
-            #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
-            aspect:crate::sim_maps::probe::enabled().then_some(960./544.),
+            aspect: Some(camera_out.aspect),
             #[cfg(feature="vita_renderer")]
             viewport: crate::render::vita_renderer::world_viewport(),
             position: camera_out.position,
@@ -4669,9 +4669,11 @@ pub async fn run(
             z_far: crate::render::draw_distance_far(30000.),
             ..Default::default()
         };
-        if let Some(sample) = drug_fade {
-            sample.warp_camera(&mut world_camera, environment_clock);
-        }
+        crate::camera::LensWave::select(
+            drug_fade.is_some_and(|s| s.drugview()),
+            camera_out.water_wave,
+        )
+        .warp(&mut world_camera, environment_clock);
         #[cfg(feature="vita_renderer")]
         crate::render::vita_renderer::set_3d_camera(&world_camera);
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -4751,22 +4753,22 @@ pub async fn run(
                 let world_rope = interactions
                     .pandemonium
                     .as_ref()
-                    .is_some_and(|p| p.prompt(&world, player.eye(), player.uses_retail_motion()).is_some());
+                    .and_then(|p| p.prompt_for(&world, &player));
                 let talk =
                     interactions.conversation(&world, player.eye(), direction, &npcs, &story);
-                let world_prompt = interactions.prompt(&world, player.eye(), direction, player.uses_retail_motion());
+                let world_prompt = interactions.prompt(&world, &player, direction);
                 let owner = use_owner(
                     story.busy(),
                     interactions.scripted(),
                     rope.is_some(),
-                    world_rope,
+                    world_rope.is_some(),
                     talk.is_some(),
                     world_prompt.is_some(),
                 );
                 let prompt = match owner {
                     UseOwner::Talk => talk.map(|c| c.prompt()),
                     UseOwner::SharedRope => rope.map(str::to_owned),
-                    UseOwner::World => world_prompt.map(str::to_owned),
+                    UseOwner::World => world_rope.or(world_prompt).map(str::to_owned),
                     _ => None,
                 };
             prompt

@@ -649,6 +649,55 @@ struct SpriteRef<'a> {
     additive: bool,
 }
 
+impl SpriteRef<'_> {
+    /// `GL_ONE GL_ONE` over a colour-only texture: see `render_fx::COLOR_ADD`.
+    fn color_add(&self) -> bool {
+        self.stage.blend == crate::render_fx::COLOR_ADD
+    }
+    fn blend(&self) -> crate::materials::Blend {
+        if self.color_add() {
+            crate::render_fx::COLOR_ADD
+        } else if self.additive {
+            crate::materials::Blend::Add
+        } else {
+            crate::materials::Blend::Alpha
+        }
+    }
+    /// Index into the particle materials: alpha, source-alpha additive, colour additive.
+    fn material(&self) -> usize {
+        if self.color_add() { 2 } else { usize::from(self.additive) }
+    }
+}
+
+/// The vertex colour of one puff. A colour-additive sprite ignores alpha in
+/// its blend, so its fade scales the colour.
+fn puff_color(color: Vec3, opacity: f32, color_add: bool) -> Color {
+    if color_add {
+        Color::new(color.x * opacity, color.y * opacity, color.z * opacity, opacity)
+    } else {
+        Color::new(color.x, color.y, color.z, opacity)
+    }
+}
+
+/// Sprites drawn with `render_fx::COLOR_ADD`. pak0 `scripts/waterfall.shader` gives
+/// `roguespray` `blendFunc GL_ONE GL_ONE`, `rgbGen vertex`, `alphaGen vertex` over
+/// `models/fx/wfall/water1`, whose 4,096 alpha bytes are all zero. Retail adds its grey;
+/// source-alpha additive adds nothing, which hid the waterfall mist. Each entry is
+/// checked against the retail assets by
+/// `waterfall_mist_adds_its_colour_and_other_additive_sprites_keep_source_alpha`.
+const COLOR_ONLY_SPRITES: &[&str] = &["roguespray"];
+
+/// The blend a sprite draws with: `COLOR_ADD` for a listed `GL_ONE GL_ONE` sprite whose
+/// every frame has colour but no alpha, otherwise its shader's blend.
+fn sprite_blend(image: &str, blend: crate::materials::Blend, color_without_alpha: bool) -> crate::materials::Blend {
+    let listed = COLOR_ONLY_SPRITES.iter().any(|s| s.eq_ignore_ascii_case(image));
+    if listed && color_without_alpha && blend == crate::materials::Blend::Add {
+        crate::render_fx::COLOR_ADD
+    } else {
+        blend
+    }
+}
+
 fn load_sprite(
     assets: &mut Assets,
     image: &str,
@@ -658,6 +707,7 @@ fn load_sprite(
         .unwrap_or_else(|| crate::materials::Stage { images: vec![image.to_owned()], ..Default::default() });
     let mut textures = Vec::new();
     let mut upload_identities = Vec::new();
+    let mut color_without_alpha = true;
     for frame in &stage.images {
         let Some(path) = texture::resolve(assets, frame, materials) else { continue; };
         let shared = texture::decode_upload_shared_full(assets, &path)?;
@@ -665,10 +715,14 @@ fn load_sprite(
         crate::sim_maps::probe::draw_query::label_texture(shared.texture.raw_miniquad_id(), &path);
         #[cfg(feature = "vita_renderer")]
         crate::render_fx::retained::note_particle_texture_zero_alpha(&shared.texture, shared.zero_alpha);
+        color_without_alpha &= shared.color_without_alpha;
         upload_identities.push(shared.upload_identity);
         textures.push(shared.texture);
     }
-    let additive = matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd);
+    let mut stage = stage;
+    stage.blend = sprite_blend(image, stage.blend, color_without_alpha && !textures.is_empty());
+    let additive = matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd)
+        || stage.blend == crate::render_fx::COLOR_ADD;
     let spritegen = emitter_language::spritegen(assets, image);
     let model_size = textures.first().map_or(0., |t| {
         emitter_language::sprite_model_radius(t.width(), t.height(), spritegen.scale)
@@ -1802,7 +1856,8 @@ impl<'a> SteamDraw<'a> {
             // Stage::frame is 0 for at most one image, whatever the age.
             let frame = if e.stage.images.len() <= 1 { 0 } else { e.stage.frame(p.age) };
             (quads.raw_ref(i).unwrap(), e.textures.get(frame).cloned(), e.upload_identities.get(frame).copied(),
-                if e.additive || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) && negative("persist-blend") { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha })
+                if e.color_add() { crate::render_fx::COLOR_ADD }
+                else if e.additive || cfg!(all(feature="sim_maps_probe",not(target_os="vita"))) && negative("persist-blend") { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha })
         }));
         true
     }
@@ -1810,7 +1865,7 @@ impl<'a> SteamDraw<'a> {
         if crate::draw_diagnostics::skip(crate::draw_diagnostics::Class::Fx) { return; }
         let p = self.puffs.at(index);
         let sprite = self.art.emitters[p.emitter].sprite(p.variant);
-        let blend = if sprite.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha };
+        let blend = sprite.blend();
         #[cfg(feature="vita_renderer")]
         if crate::render_fx::retained_active() && crate::render::vita_renderer::config().particle_producer_reuse {
             let frame = sprite.stage.frame(p.age);
@@ -1829,9 +1884,9 @@ impl<'a> SteamDraw<'a> {
         }
         crate::sim_maps::count("fx_funnel_registered_legacy", 1);
         #[cfg(feature="vita_renderer")]
-        if !crate::render_fx::retained_active(){gl_use_material(&self.art.materials[usize::from(sprite.additive)]);}
+        if !crate::render_fx::retained_active(){gl_use_material(&self.art.materials[sprite.material()]);}
         #[cfg(not(feature="vita_renderer"))]
-        gl_use_material(&self.art.materials[usize::from(sprite.additive)]);
+        gl_use_material(&self.art.materials[sprite.material()]);
         let mesh = self.puff_mesh(index, camera, direction);
         crate::render_fx::effect(&mesh, blend);
     }
@@ -1855,7 +1910,8 @@ impl<'a> SteamDraw<'a> {
             * if e.spec.fade { 1. - p.age / p.life } else { 1. }
             * (p.age / e.spec.fade_in.max(0.02)).min(1.)
             * (camera.distance(p.position) / 28.).min(1.);
-        let color = Color::new(e.spec.color.x, e.spec.color.y, e.spec.color.z, opacity);
+        let sprite = e.sprite(p.variant);
+        let color = puff_color(e.spec.color, opacity, sprite.color_add());
         let vertices = [
             p.position - x - y,
             p.position + x - y,
@@ -1871,7 +1927,6 @@ impl<'a> SteamDraw<'a> {
             normal: Vec4::ZERO,
         })
         .collect();
-        let sprite = e.sprite(p.variant);
         let frame = sprite.stage.frame(p.age);
         Mesh::new(crate::mesh::MeshData { upload_identity: sprite.upload_identities.get(frame).copied(), surface: None, vertices, indices: vec![0, 1, 2, 0, 2, 3],
             texture: sprite.textures.get(frame).cloned() })
@@ -1879,9 +1934,9 @@ impl<'a> SteamDraw<'a> {
     }
 }
 const FRAGMENT: &str = r#"#version 100
-precision mediump float; uniform sampler2D Texture; uniform float Additive; varying highp vec2 uv; varying lowp vec4 color;
+precision mediump float; uniform sampler2D Texture; uniform float Additive; uniform float Premultiply; varying highp vec2 uv; varying lowp vec4 color;
 // FOG
-void main(){vec4 t=texture2D(Texture,uv)*color; if(Additive>0.5)t.rgb*=t.a;gl_FragColor=vec4(fogged(t.rgb,Additive),t.a);}
+void main(){vec4 t=texture2D(Texture,uv)*color; if(Premultiply>0.5)t.rgb*=t.a;gl_FragColor=vec4(fogged(t.rgb,Additive),t.a);}
 "#;
 
 /// Gnome disappearance: the original pickup sprite and a deterministic, finite
@@ -1907,6 +1962,7 @@ impl PickupBurst {
             }
             let mut uniforms = crate::environment::uniforms();
             uniforms.push(UniformDesc::new("Additive", UniformType::Float1));
+            uniforms.push(UniformDesc::new("Premultiply", UniformType::Float1));
             let m = crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: crate::character::VERTEX,
@@ -1924,6 +1980,8 @@ impl PickupBurst {
             )
             .map_err(|e| anyhow::anyhow!("Burst shader: {e:?}"))?;
             m.set_uniform("Additive", 1_f32);
+            // White vertices carry the lifetime fade in alpha, not RGB.
+            m.set_uniform("Premultiply", 1_f32);
             let m = std::rc::Rc::new(m);
             *cache.borrow_mut() = std::rc::Rc::downgrade(&m);
             Ok(m)
@@ -1985,6 +2043,46 @@ impl PickupBurst {
         gl_use_default_material();
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires an X display and the original game data"]
+fn immediate_pickup_burst_fades_in_and_out() {
+    let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").expect("game archive directory");
+    macroquad::Window::new("Immediate pickup burst regression", async move {
+        assert!(!crate::render_fx::active());
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let burst = PickupBurst::load(&mut assets).unwrap();
+        let target = render_target_ex(320, 240, RenderTargetParams { depth: true, ..Default::default() });
+        let lens = Camera3D {
+            position: vec3(-800., 0., 180.),
+            target: vec3(0., 0., 180.),
+            up: Vec3::Z,
+            aspect: Some(4. / 3.),
+            render_target: Some(target.clone()),
+            ..Default::default()
+        };
+        async fn draw(burst: &PickupBurst, lens: &Camera3D, target: &RenderTarget, age: f32) -> u64 {
+            set_camera(lens);
+            clear_background(BLACK);
+            burst.draw(Vec3::ZERO, age, lens.position, &Atmosphere::default());
+            set_default_camera();
+            let pixels = target.texture.get_texture_data();
+            // The readback binds a texture. Let the backend retire it before the next sample.
+            next_frame().await;
+            pixels.bytes.chunks_exact(4).flat_map(|p| &p[..3]).map(|&v| u64::from(v)).sum()
+        }
+        let first = draw(&burst, &lens, &target, 0.).await;
+        let peak = draw(&burst, &lens, &target, 0.2).await;
+        let tail = draw(&burst, &lens, &target, 3.75).await;
+        let ended = draw(&burst, &lens, &target, 4.).await;
+        assert_eq!(first, 0, "age zero must not add colour");
+        assert!(0 < tail && tail < peak, "tail {tail}, peak {peak}");
+        assert_eq!(ended, 0, "the ended burst must not draw");
+        println!("PASS immediate PickupBurst: RGB sum first={first}, peak={peak}, tail={tail}, ended={ended}");
+        std::process::exit(0);
+    });
+}
+
 pub fn check(assets: &mut Assets) -> Result<()> {
     let names = assets
         .names()
@@ -2010,14 +2108,17 @@ thread_local! {
 fn shared_materials() -> Result<Vec<std::rc::Rc<Material>>> {
     PARTICLE_MATERIALS.with(|cache| {
         let existing: Option<Vec<_>> = cache.borrow().iter().map(|m| m.upgrade()).collect();
-        if let Some(m) = existing.filter(|m| m.len() == 2) {
+        if let Some(m) = existing.filter(|m| m.len() == 3) {
             return Ok(m);
         }
         let fragment = crate::environment::fragment(FRAGMENT);
         let mut materials = Vec::new();
-        for additive in [false, true] {
+        // Alpha, source-alpha additive (premultiplied in the shader), and
+        // colour additive (`render_fx::COLOR_ADD`, fade already in the colour).
+        for (additive, premultiply) in [(false, false), (true, true), (true, false)] {
             let mut uniforms = crate::environment::uniforms();
             uniforms.push(UniformDesc::new("Additive", UniformType::Float1));
+            uniforms.push(UniformDesc::new("Premultiply", UniformType::Float1));
             let material = crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: crate::character::VERTEX,
@@ -2043,6 +2144,7 @@ fn shared_materials() -> Result<Vec<std::rc::Rc<Material>>> {
             )
             .map_err(|e| anyhow::anyhow!("Particle shader: {e:?}"))?;
             material.set_uniform("Additive", if additive { 1_f32 } else { 0. });
+            material.set_uniform("Premultiply", if premultiply { 1_f32 } else { 0. });
             materials.push(std::rc::Rc::new(material));
         }
 
@@ -2729,6 +2831,59 @@ impl Attached {
 pub(crate) mod tests {
     use super::*;
     pub(crate) fn world_test_steam() -> Steam { attached_fixture(2).steam }
+    #[test]
+    fn waterfall_mist_adds_its_colour_and_other_additive_sprites_keep_source_alpha() -> Result<()> {
+        use crate::materials::Blend;
+        use crate::render_fx::COLOR_ADD;
+        assert_eq!(sprite_blend("roguespray", Blend::Add, true), COLOR_ADD);
+        assert_eq!(sprite_blend("roguespray", Blend::Add, false), Blend::Add);
+        assert_eq!(sprite_blend("roguespray", Blend::Alpha, true), Blend::Alpha);
+        // Unlisted sprites keep their blend even with colour-only frames.
+        assert_eq!(sprite_blend("bw_roguespray", Blend::Add, true), Blend::Add);
+        assert_eq!(sprite_blend("waterdrop1", Blend::Add, false), Blend::Add);
+        // GL_ONE GL_ONE, and the third particle material, which does not multiply by alpha.
+        assert_eq!(crate::render::blend(crate::render::blend_index(COLOR_ADD)),
+            Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)));
+        let stage = |blend| crate::materials::Stage { blend, ..Default::default() };
+        fn sprite(stage: &crate::materials::Stage, additive: bool) -> SpriteRef<'_> {
+            SpriteRef { textures: &[], upload_identities: &[], stage, additive }
+        }
+        let (mist, drop, smoke) = (stage(COLOR_ADD), stage(Blend::Add), stage(Blend::Alpha));
+        assert_eq!((sprite(&mist, true).material(), sprite(&mist, true).blend()), (2, COLOR_ADD));
+        assert_eq!((sprite(&drop, true).material(), sprite(&drop, true).blend()), (1, Blend::Add));
+        assert_eq!((sprite(&smoke, false).material(), sprite(&smoke, false).blend()), (0, Blend::Alpha));
+        // The fade scales the added colour; other sprites keep it in alpha.
+        let faded = puff_color(vec3(0.8, 0.9, 1.), 0.5, true);
+        assert_eq!([faded.r, faded.g, faded.b, faded.a], [0.4, 0.45, 0.5, 0.5]);
+        let kept = puff_color(vec3(0.8, 0.9, 1.), 0.5, false);
+        assert_eq!([kept.r, kept.g, kept.b, kept.a], [0.8, 0.9, 1., 0.5]);
+
+        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()); };
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let materials = crate::texture::read_materials(&mut assets)?;
+        // The waterfall TIKIs spray `roguespray` (mist) and `waterdrop1` (drops).
+        let bytes = assets.read("models/fx_waterfall_g1.tik")?;
+        let images: Vec<_> = parse(&String::from_utf8_lossy(&bytes)).into_iter().map(|s| s.emission.image).collect();
+        assert!(images.iter().any(|i| i == "roguespray") && images.iter().any(|i| i == "waterdrop1"), "{images:?}");
+        for (name, colour_only) in [("roguespray", true), ("waterdrop1", false), ("bw_roguespray", true), ("bw_waterdrop1", true)] {
+            let stage = &materials.get(name).unwrap().stages[0];
+            assert_eq!(stage.blend, Blend::Add, "{name}");
+            let mut frames = 0;
+            for frame in &stage.images {
+                let path = texture::resolve(&assets, frame, &materials).unwrap();
+                let image = texture::decode(&mut assets, &path)?;
+                assert_eq!(texture::color_without_alpha(&image.pixels), colour_only, "{name}: {path}");
+                if name == "roguespray" {
+                    // water1: grey with alpha 0 in every texel; the cut skips it only because of its colour.
+                    assert!(image.pixels.chunks_exact(4).all(|p| p[3] == 0));
+                    assert!(image.pixels.chunks_exact(4).any(|p| p[0] > 100), "{path}");
+                }
+                frames += 1;
+            }
+            assert!(frames > 0, "{name}");
+        }
+        Ok(())
+    }
     #[test]
     fn authored_water_drop_uses_its_texture_width() {
         let sized = |image: &str, width, enabled| {

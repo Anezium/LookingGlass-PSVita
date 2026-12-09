@@ -237,6 +237,7 @@ mod joined {
         fortress: false,
         duchess: false,
         levels: false,
+        retail_motion: false,
     };
     const JOINED: Migrations = Migrations {
         levels: true,
@@ -270,7 +271,7 @@ mod joined {
         settle(
             game,
             None,
-            &synthetic::served(&map, c),
+            &mut synthetic::served(&map, c),
             &map,
             world,
             migrate,

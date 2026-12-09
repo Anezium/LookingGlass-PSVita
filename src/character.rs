@@ -356,8 +356,15 @@ impl Animator {
                 0.
             };
         }
+        let ground_clip = authored.map(|(_, clip, _)| clip).or_else(|| {
+            match self.motion {
+                Motion::Walk => player.locked_backpedal_clip(false),
+                Motion::Run => player.locked_backpedal_clip(true),
+                _ => None,
+            }
+        });
         let index = match self.motion {
-            Motion::Walk | Motion::Run if authored.is_some() => authored.unwrap().1,
+            Motion::Walk | Motion::Run if ground_clip.is_some() => ground_clip.unwrap(),
             Motion::RunTakeoff => 2,
             Motion::Slide => CLIPS.len() - 1,
             Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
@@ -1044,6 +1051,10 @@ impl AliceSim {
             });
         if dt > 0. && player.climbing() {
             self.facing = player.climb_direction.y.atan2(player.climb_direction.x);
+        } else if let Some(yaw) = player.locked_view_yaw {
+            // Right stick / mouse sets both the view and Alice's heading.
+            // The wish and velocity can point sideways or backwards.
+            self.facing = yaw;
         } else if dt > 0. && attack_aim.is_some() {
             let aim = attack_aim.unwrap();
             self.facing = aim.y.atan2(aim.x);

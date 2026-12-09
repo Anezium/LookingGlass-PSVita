@@ -128,6 +128,10 @@ pub(crate) fn pointer_input_allowed(vita: bool, enter_down: bool, enter_released
 fn activation_index(pointer: bool, pressed: bool, hit: Option<usize>, confirm: bool, selected: usize) -> Option<usize> {
     if pointer && pressed { hit } else if confirm { Some(selected) } else { None }
 }
+fn step_focus(selected: usize, count: usize, down: bool) -> usize {
+    (selected + if down { 1 } else { count - 1 }) % count
+}
+
 impl Button {
     fn text(rect: Rect, text: impl Into<String>, click: Click) -> Self {
         Self {
@@ -404,23 +408,57 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
     committed.resolution != draft.resolution || committed.fullscreen != draft.fullscreen
 }
 
+fn finish_preferences(
+    click: Click,
+    committed: &mut Preferences,
+    draft: &mut Preferences,
+    save: impl FnOnce(&Preferences) -> Result<()>,
+) -> Result<()> {
+    match click {
+        Click::Apply => {
+            save(draft)?;
+            committed.clone_from(draft);
+        }
+        Click::Cancel => draft.clone_from(committed),
+        _ => unreachable!("only Apply and Cancel finish a settings draft"),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum GameRow {
     Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit, PromptDisplay,
-    HudTimers,
+    ControlStyle, HudTimers,
 }
 use GameRow::*;
+
+fn game_header_art() -> Rect {
+    Rect::new(82., 10., 192., 48.)
+}
 
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
         &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
           (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
           (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.),
-          (HudTimers, 352.)]
+          (ControlStyle, 352.), (HudTimers, 376.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
-          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.), (HudTimers, 321.)]
+          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.),
+          (ControlStyle, 321.), (HudTimers, 348.)]
     }
+}
+
+fn adjust_game(draft: &mut Preferences, vita: bool, row: usize, delta: f32, available: &[PackLanguage], startup_cap_30: bool) {
+    let row = game_rows(vita)[row].0;
+    if matches!(row, FrameLimit) && draft.vita_cap_30.is_none() {
+        draft.vita_cap_30 = Some(startup_cap_30);
+    }
+    row.adjust(draft, vita, delta, available);
+}
+
+fn camera_distance_range(draft: &Preferences) -> (f32, f32) {
+    draft.controls.camera_distance_range()
 }
 
 impl GameRow {
@@ -431,6 +469,7 @@ impl GameRow {
             Look => "Sensitivity",
             InvertLook => "Invert Mouse",
             Camera => "Camera Distance",
+            ControlStyle => return format!("Controls: {}", draft.controls.label()),
             AlwaysRun => "Always Run",
             Subtitles => "Subtitles",
             SubtitleStyle => return format!("Subtitle Font: {}", draft.subtitle_font.label()),
@@ -459,7 +498,10 @@ impl GameRow {
         match self {
             Look if vita => Some((draft.pad_sensitivity - 0.2) / 2.8),
             Look | Touch => Some((draft.sensitivity - 0.2) / 2.8),
-            Camera => Some(((draft.camera_distance - 80.) / 140.).clamp(0., 1.)),
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                Some(((draft.camera_distance - min) / (max - min)).clamp(0., 1.))
+            }
             Deadzone => Some((draft.pad_deadzone - 0.1) / 0.3),
             _ => None,
         }
@@ -469,7 +511,10 @@ impl GameRow {
         match self {
             Look if vita => draft.pad_sensitivity = 0.2 + v * 2.8,
             Look | Touch => draft.sensitivity = 0.2 + v * 2.8,
-            Camera => draft.camera_distance = 80. + v * 140.,
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = min + v * (max - min);
+            }
             Deadzone => draft.pad_deadzone = 0.1 + v * 0.3,
             _ => (),
         }
@@ -479,11 +524,19 @@ impl GameRow {
         match self {
             Look if vita => draft.pad_sensitivity = (draft.pad_sensitivity + delta * 0.1).clamp(0.2, 3.),
             Look | Touch => draft.sensitivity = (draft.sensitivity + delta * 0.1).clamp(0.2, 3.),
-            Camera => draft.camera_distance = (draft.camera_distance + delta * 10.).clamp(80., 220.),
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = (draft.camera_distance + delta * 10.).clamp(min, max);
+            }
             Deadzone => draft.pad_deadzone = (draft.pad_deadzone + delta * 0.02).clamp(0.1, 0.4),
             InvertLook if vita => draft.invert_pad = !draft.invert_pad,
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
+            ControlStyle => {
+                draft.controls = draft.controls.next();
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = draft.camera_distance.clamp(min, max);
+            }
             Subtitles => draft.subtitles = !draft.subtitles,
             SubtitleStyle => draft.subtitle_font = draft.subtitle_font.next(),
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
@@ -1088,11 +1141,7 @@ impl Menu {
             }
             (Page::Audio, 2) => self.draft_audio.muted = !self.draft_audio.muted,
             (Page::Game, i) => {
-                let row = game_rows(self.vita)[i].0;
-                if matches!(row, FrameLimit) && self.draft.vita_cap_30.is_none() {
-                    self.draft.vita_cap_30 = Some(self.startup_cap_30);
-                }
-                row.adjust(&mut self.draft, self.vita, delta, &self.available_languages);
+                adjust_game(&mut self.draft, self.vita, i, delta, &self.available_languages, self.startup_cap_30);
             }
             (Page::Controls, row) if row < BINDINGS.len() => self.binding = Some(row),
             (Page::Controls, row) if row == BINDINGS.len() => {
@@ -1459,7 +1508,7 @@ impl Menu {
             self.art(
                 canvas,
                 &format!("ui/control/head_2_{name}"),
-                Rect::new(48., if page == Page::Game && self.vita { 331. } else { 319. }, 256., 64.),
+                if page == Page::Game { game_header_art() } else { Rect::new(48., 319., 256., 64.) },
                 1.,
             );
         }
@@ -1802,10 +1851,10 @@ impl Menu {
                         }
                     }
                     if input.ui(KeyCode::Down) {
-                        self.selected = (self.selected + 1) % buttons.len();
+                        self.selected = step_focus(self.selected, buttons.len(), true);
                     }
                     if input.ui(KeyCode::Up) {
-                        self.selected = (self.selected + buttons.len() - 1) % buttons.len();
+                        self.selected = step_focus(self.selected, buttons.len(), false);
                     }
                     if matches!(page, Page::ConfirmDelete(_)) {
                         if input.ui(KeyCode::Left) {
@@ -1871,7 +1920,10 @@ impl Menu {
                         }
                         match click {
                             Click::Back | Click::Cancel => {
-                                action = self.back(page, prefs, audio.settings)
+                                if click == Click::Cancel {
+                                    finish_preferences(click, prefs, &mut self.draft, |_| Ok(())).expect("cancel does not write settings");
+                                }
+                                action = self.back(page, prefs, audio.settings);
                             }
                             Click::Page(p) => {
                                 if p == Page::LoadSave && self.save_page != 0 {
@@ -1996,9 +2048,11 @@ impl Menu {
                             }
                             Click::Apply => {
                                 let display_changed = display_changed(prefs, &self.draft);
-                                match self.draft.save().and_then(|_| self.draft_audio.save()) {
+                                let draft_audio = self.draft_audio;
+                                match finish_preferences(click, prefs, &mut self.draft, |draft| {
+                                    draft.save().and_then(|_| draft_audio.save())
+                                }) {
                                     Ok(()) => {
-                                        *prefs = self.draft.clone();
                                         audio.settings = self.draft_audio;
                                         if display_changed {
                                             prefs.display();
@@ -2125,6 +2179,46 @@ mod tests {
     }
 
     #[test]
+    fn game_layout_keeps_all_buttons_clear_of_one_another_and_the_header() {
+        for (vita, controls_y, timers_y, height) in [(false, 321., 348., 26.), (true, 352., 376., 23.)] {
+            let buttons = game_buttons(vita, &Preferences::default(), &[], false);
+            let controls = buttons.iter().find(|b| b.text == "Controls: Modern").unwrap();
+            let timers = buttons.iter().find(|b| b.text == "HUD Timers").unwrap();
+            assert_eq!(controls.rect, Rect::new(65., controls_y, 226., height));
+            assert_eq!(timers.rect, Rect::new(65., timers_y, 226., height));
+            let rects: Vec<_> = std::iter::once(("Game header artwork", game_header_art()))
+                .chain(buttons.iter().map(|b| (b.text.as_str(), b.rect))).collect();
+            for (i, (name, rect)) in rects.iter().enumerate() {
+                assert!(rect.x >= 0. && rect.y >= 0. && rect.right() <= 640. && rect.bottom() <= 480.);
+                for (other_name, other) in &rects[..i] {
+                    assert!(!other.overlaps(rect), "Vita={vita}: {name} overlaps {other_name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switching_control_modes_normalizes_the_distance_before_adjusting() {
+        use crate::preferences::ControlMode;
+        let mut draft = Preferences { camera_distance: 220., ..Preferences::default() };
+        ControlStyle.adjust(&mut draft, false, 1., &[]);
+        assert_eq!(draft.controls, ControlMode::Original);
+        assert_eq!(draft.camera_distance, 192.);
+        assert_eq!(Camera.slider(&draft, false), Some(1.));
+        Camera.adjust(&mut draft, false, -1., &[]);
+        assert_eq!(draft.camera_distance, 182.);
+        assert!(Camera.slider(&draft, false).unwrap() < 1.);
+
+        Camera.drag(&mut draft, false, 0.);
+        assert_eq!(draft.camera_distance, 76.);
+        ControlStyle.adjust(&mut draft, false, 1., &[]);
+        assert_eq!(draft.controls, ControlMode::Modern);
+        assert_eq!(draft.camera_distance, 80.);
+        assert_eq!(draft.controls.camera_distance(draft.camera_distance), 80.);
+        assert_eq!(Camera.slider(&draft, false), Some(0.));
+    }
+
+    #[test]
     fn button_prompt_style_is_vita_only_and_updates_the_settings_draft() {
         let mut draft = Preferences::default();
         assert!(!game_buttons(false, &draft, &[], false).iter().any(|b| b.text.starts_with("Button Prompts")));
@@ -2137,25 +2231,79 @@ mod tests {
     }
 
     #[test]
-    fn hud_timers_row_toggles_in_both_layouts_below_the_existing_rows() {
+    fn game_controls_choice_cycles_in_both_layouts() {
         for vita in [false, true] {
-            let rows = game_rows(vita);
-            let index = rows.iter().position(|(row, _)| matches!(row, HudTimers)).unwrap();
-            assert_eq!(index, rows.len() - 1, "appended: earlier row indices do not move");
-            let (row, y) = rows[index];
-            let height = if vita { 23. } else { 26. };
-            assert!(y > rows[index - 1].1 && y + height < 400., "clear of Apply/Cancel at y=400");
             let mut draft = Preferences::default();
+            let index = game_rows(vita).iter().position(|(row, _)| matches!(row, ControlStyle)).unwrap();
+            assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Modern");
+            ControlStyle.adjust(&mut draft, vita, 1., &[]);
+            assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Original");
+            Camera.drag(&mut draft, vita, 0.);
+            assert_eq!(draft.camera_distance, 76.);
+            Camera.adjust(&mut draft, vita, 50., &[]);
+            assert_eq!(draft.camera_distance, 192.);
+            ControlStyle.adjust(&mut draft, vita, -1., &[]);
+            assert_eq!(draft.controls, crate::preferences::ControlMode::Modern);
+            Camera.drag(&mut draft, vita, 1.);
+            assert_eq!(draft.camera_distance, 220.);
+        }
+    }
+
+    #[test]
+    fn game_controls_and_hud_timers_confirm_click_apply_and_cancel_independently() {
+        use crate::preferences::ControlMode::{Modern, Original};
+        for vita in [false, true] {
+            let mut committed = Preferences::default();
+            let mut draft = committed.clone();
             let buttons = game_buttons(vita, &draft, &[], false);
-            assert_eq!(buttons[index].text, "HUD Timers");
-            assert_eq!(buttons[index].click, Click::Row(index));
-            assert_eq!(row.toggle(&draft, vita), Some(true));
-            for expected in [false, true] {
-                row.adjust(&mut draft, vita, 1., &[]);
-                assert_eq!(row.toggle(&draft, vita), Some(expected));
-                assert_eq!(draft.hud_timers, expected);
+            let mut selected = buttons.iter().position(|b| b.text.starts_with("Controls:")).unwrap() - 1;
+            let at_start = selected;
+            selected = step_focus(selected, buttons.len(), true);
+            assert_eq!(buttons[selected].text, "Controls: Modern");
+            let controls = selected;
+            selected = step_focus(selected, buttons.len(), true);
+            assert_eq!(buttons[selected].text, "HUD Timers");
+            let timers = selected;
+            selected = step_focus(selected, buttons.len(), true);
+            assert_eq!(buttons[selected].click, Click::Apply);
+            let apply = selected;
+            let cancel = step_focus(apply, buttons.len(), true);
+            assert_eq!(buttons[cancel].click, Click::Cancel);
+            for expected in [timers, controls, at_start] {
+                selected = step_focus(selected, buttons.len(), false);
+                assert_eq!(selected, expected);
             }
-            assert_eq!(row.slider(&draft, vita), None);
+
+            let activate_row = |index: usize, via_pointer: bool, draft: &mut Preferences| {
+                let hit = buttons.iter().position(|button| button.rect.contains(buttons[index].rect.center()));
+                let selected = if via_pointer { at_start } else { index };
+                let activated = activation_index(via_pointer, via_pointer, hit, !via_pointer, selected).unwrap();
+                let Click::Row(row) = buttons[activated].click else { panic!("expected a Game row") };
+                adjust_game(draft, vita, row, 1., &[], false);
+            };
+            for (action, pointer) in [(apply, false), (cancel, true)] {
+                let before = draft.clone();
+                let mut expected = before.clone();
+                expected.controls = if action == apply { Original } else { Modern };
+                activate_row(controls, pointer, &mut draft);
+                assert_eq!(draft, expected);
+                expected.hud_timers = !expected.hud_timers;
+                activate_row(timers, !pointer, &mut draft);
+                assert_eq!(draft, expected);
+                assert_eq!(committed, before, "editing only changes the draft");
+                finish_preferences(buttons[action].click, &mut committed, &mut draft, |saved| {
+                    assert_eq!(action, apply, "Cancel must not persist");
+                    let bytes = serde_json::to_vec_pretty(saved)?;
+                    assert_eq!(serde_json::from_slice::<Preferences>(&bytes)?, expected);
+                    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+                    assert_eq!(json["controls"], "Original");
+                    assert_eq!(json["hud_timers"], false);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(committed.controls, Original);
+                assert!(!committed.hud_timers);
+                assert_eq!(draft, committed, "Cancel restores both applied values");
+            }
         }
     }
 

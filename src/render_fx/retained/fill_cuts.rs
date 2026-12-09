@@ -3,7 +3,9 @@
 //! `fx_add_zero_alpha_cut`: the port draws additive effects with source alpha (one source factor
 //! of src_alpha, see `render_fx::effect`), so an additive effect whose texture has alpha 0 in
 //! every texel adds src * 0 to each pixel it covers. Such puffs and effect groups are not drawn;
-//! no pixel changes. Particle loading registers those textures.
+//! no pixel changes. Particle loading registers those textures. The cut reads only those
+//! source-alpha blends: a `render_fx::COLOR_ADD` sprite (the waterfall mist) adds its colour
+//! whatever its alpha, so it stays.
 //!
 //! `fx_add_max_area`: an additive world puff (an emitter quad such as waterfall spray) whose
 //! projected area is more than this fraction of the screen shrinks about its centre until it
@@ -42,8 +44,13 @@ pub(super) fn cut_zero_alpha(groups: &mut [super::super::Group], puffs: &mut Vec
         }
     }
     let before = puffs.len();
-    puffs.retain(|p| !(matches!(p.blend, Blend::Add | Blend::AlphaAdd) && zero_alpha(p.texture.as_ref())));
+    puffs.retain(|p| !cut_puff(p.blend, zero_alpha(p.texture.as_ref())));
     (cut_groups, (before - puffs.len()) as u64)
+}
+/// A puff adds nothing when it blends by source alpha and its texture has none.
+/// `render_fx::COLOR_ADD` blends `GL_ONE GL_ONE`, so it is never cut.
+fn cut_puff(blend: Blend, zero_alpha: bool) -> bool {
+    matches!(blend, Blend::Add | Blend::AlphaAdd) && zero_alpha
 }
 
 /// Area of the quad's projection as a fraction of the view, or infinity when a corner is at or
@@ -79,7 +86,9 @@ pub(super) fn scale(m: Mat4, corners: [Vec3; 4], cap: f32) -> f32 {
     lo
 }
 
-fn additive(blend: Blend) -> bool { matches!(blend, Blend::Add | Blend::AlphaAdd | Blend::ColorAdd) }
+fn additive(blend: Blend) -> bool {
+    matches!(blend, Blend::Add | Blend::AlphaAdd | Blend::ColorAdd) || blend == crate::render_fx::COLOR_ADD
+}
 
 /// Shrink every additive puff over `cap`. Returns how many changed.
 pub(super) fn cap(puffs: &mut [world_puffs::Puff], m: Mat4, cap: f32) -> u64 {
@@ -100,6 +109,18 @@ pub(super) fn cap(puffs: &mut [world_puffs::Puff], m: Mat4, cap: f32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_zero_alpha_cut_keeps_colour_additive_puffs_and_drops_source_alpha_ones() {
+        use crate::render_fx::COLOR_ADD;
+        // Zero-alpha source-alpha additive puffs are cut; the mist and alpha-blended puffs stay.
+        assert!(cut_puff(Blend::Add, true) && cut_puff(Blend::AlphaAdd, true));
+        assert!(!cut_puff(COLOR_ADD, true) && !cut_puff(Blend::Alpha, true));
+        assert!(!cut_puff(Blend::Add, false) && !cut_puff(Blend::AlphaAdd, false));
+        // Effect groups are cut only at the source-alpha additive index, which the mist does not use.
+        assert_ne!(crate::render::blend_index(COLOR_ADD), crate::render::blend_index(Blend::AlphaAdd));
+        // The area cap still treats the mist as additive.
+        assert!(additive(COLOR_ADD) && !additive(Blend::Alpha));
+    }
     #[test]
     fn a_quad_over_the_cap_shrinks_to_it_and_one_under_it_stays() {
         let m = Mat4::perspective_rh_gl(75_f32.to_radians(), 960. / 544., 2., 30000.);

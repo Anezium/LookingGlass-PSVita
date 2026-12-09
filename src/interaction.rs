@@ -8,7 +8,7 @@ use crate::{
     entity::{Id, Registry},
     event::{self, Action, Condition, Effect, Event, Facts, Input, Rule, Runtime},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use macroquad::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 type Entity = BTreeMap<String, String>;
@@ -1402,9 +1402,9 @@ impl Interactions {
             .map(|(i, _)| i)
     }
 
-    /// `retail` selects the same door reach as `update`: the 64-unit hand ray under
-    /// retail motion, `nearest` otherwise, so the prompt never offers an unreachable door.
-    pub fn prompt(&self, world: &World, eye: Vec3, aim: Vec3, retail: bool) -> Option<&'static str> {
+    /// Match the same rope eligibility and door reach as input routing.
+    pub fn prompt(&self, world: &World, player: &Player, aim: Vec3) -> Option<&'static str> {
+        let eye = player.eye();
         if let Some(p) = self.beyond.as_ref().and_then(|b| b.prompt(world, eye, aim)) {
             return Some(p);
         }
@@ -1416,13 +1416,13 @@ impl Interactions {
                 return Some(prompt);
             }
         }
-        if let Some(p) = self.pandemonium.as_ref().and_then(|p| p.prompt(world, eye, retail)) {
+        if let Some(p) = self.pandemonium.as_ref().and_then(|p| p.prompt_for(world, player)) {
             return Some(p);
         }
         if let Some(p) = self.level_prompt(world, eye, aim) {
             return Some(p);
         }
-        let door = if retail { self.hand_reach(world, eye, aim) } else { self.nearest(world, eye, aim) };
+        let door = if player.uses_retail_motion() { self.hand_reach(world, eye, aim) } else { self.nearest(world, eye, aim) };
         door.map(|i| {
             let d = &self.doors[i];
             if d.locked {
@@ -2142,6 +2142,14 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     levels: BTreeMap<String, serde_json::Value>,
 }
+impl Snapshot {
+    pub(crate) fn save_migrated_rope(&mut self, live: &crate::pandemonium::Pandemonium) -> Result<()> {
+        let saved = self.pandemonium.as_mut().context("Saved Pandemonium state is missing")?;
+        live.save_grip_into(saved);
+        Ok(())
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DoorSave {
     #[serde(default)]
@@ -2990,8 +2998,8 @@ pub(crate) mod tests {
             let mut i = Interactions::load(&map).unwrap();
             i.sync(&mut world);
             let player = Player::retail(feet);
-            let prompt = i.prompt(&world, player.eye(), Vec3::Y, true);
-            let legacy = i.prompt(&world, player.eye(), Vec3::Y, false);
+            let prompt = i.prompt(&world, &player, Vec3::Y);
+            let legacy = i.prompt(&world, &Player::legacy(feet), Vec3::Y);
             i.update(0.05, &map, &mut world, &player, Vec3::Y, true).unwrap();
             let opened = i.doors[0].target != 0.;
             assert_eq!(prompt.is_some(), opened, "feet {feet:?}: prompt {prompt:?}");
@@ -3050,10 +3058,11 @@ pub(crate) mod tests {
         let mut world = World::from_bsp(&map).unwrap();
         let mut i = Interactions::load(&map).unwrap();
         i.sync(&mut world);
-        let mut player = Player::new(vec3(32., 40., 0.));
-        assert!(i.prompt(&world, player.eye(), Vec3::Y, false).is_some());
-        assert!(i.prompt(&world, player.eye(), -Vec3::Y, false).is_none());
-        assert!(i.prompt(&world, vec3(32., -100., 48.), Vec3::Y, false).is_none());
+        let mut player = Player::legacy(vec3(32., 40., 0.));
+        assert!(i.prompt(&world, &player, Vec3::Y).is_some());
+        assert!(i.prompt(&world, &player, -Vec3::Y).is_none());
+        let far = Player::legacy(vec3(32., -100., 0.));
+        assert!(i.prompt(&world, &far, Vec3::Y).is_none());
         i.update(0., &map, &mut world, &player, Vec3::Y, true)
             .unwrap();
         assert_eq!(i.used, 0);
@@ -3075,7 +3084,8 @@ pub(crate) mod tests {
         assert!(i.doors[0].angle > 1.);
         // A solid wall closer than the handle prevents interaction through it.
         let wall = World::fixture(&[(vec3(-100., 55., 0.), vec3(100., 65., 100.))]);
-        assert!(i.prompt(&wall, vec3(32., 40., 48.), Vec3::Y, false).is_none());
+        let near = Player::legacy(vec3(32., 40., 0.));
+        assert!(i.prompt(&wall, &near, Vec3::Y).is_none());
     }
     #[test]
     fn triggers_use_swept_volume_contacts_pause_and_reentry() {

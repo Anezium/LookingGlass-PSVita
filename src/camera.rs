@@ -3,6 +3,7 @@ use crate::collision::World;
 use macroquad::prelude::*;
 
 mod handoff;
+mod original;
 pub(crate) mod quake;
 pub(crate) mod scene;
 pub use handoff::Handoff;
@@ -19,21 +20,91 @@ pub(crate) fn gameplay_up(eye: Vec3, target: Vec3, yaw: f32) -> Vec3 {
     else { vec3(-yaw.cos(), -yaw.sin(), 0.) * dir.z.signum() }
 }
 
-/// cgame `0x30026710`: vertical FOV from horizontal FOV and the aspect.
-pub(crate) fn horizontal_to_fovy(horizontal_degrees: f32, aspect: f32) -> f32 {
-    2. * ((horizontal_degrees.to_radians() * 0.5).tan() / aspect.max(0.1)).atan()
+/// Use the same projection aspect to derive and reconstruct the lens axes.
+pub(crate) fn viewport_aspect(aspect: f32) -> f32 {
+    if aspect.is_finite() && aspect > 0. { aspect.clamp(0.1, 10.) } else { 4. / 3. }
 }
 
-pub(crate) fn gameplay_fovy(aspect: f32, submerged: bool, time: f32) -> f32 {
-    let warp = if submerged { (time * std::f32::consts::TAU * 0.4).sin() } else { 0. };
-    let horizontal = (90. + warp).to_radians();
-    2. * ((horizontal * 0.5).tan() / aspect.max(0.01)).atan() - warp.to_radians()
+/// cgame `0x30026710`: vertical FOV from horizontal FOV and the aspect.
+pub(crate) fn horizontal_to_fovy(horizontal_degrees: f32, aspect: f32) -> f32 {
+    2. * ((horizontal_degrees.to_radians() * 0.5).tan() / viewport_aspect(aspect)).atan()
+}
+
+/// The unwarped gameplay lens: 90 degrees horizontal, vertical from the aspect.
+pub(crate) fn gameplay_fovy(aspect: f32) -> f32 {
+    horizontal_to_fovy(90., aspect)
+}
+
+/// The one view wave cgame `0x30026710–0x3002683C` applies after it has
+/// derived the vertical FOV from the unwarped horizontal FOV and the aspect.
+/// Drugview (player state bit `0x8000`) takes precedence over liquid at the
+/// camera point (contents mask `0x38`); never both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LensWave {
+    None,
+    /// `+sin(2π·0.4·t)` degrees horizontal, `−sin(2π·0.4·t)` vertical.
+    Water,
+    /// `+18·sin(2π·0.23·t)` degrees horizontal, `−21·sin(π·0.23·t)` vertical.
+    Drug,
+}
+
+impl LensWave {
+    pub(crate) fn select(drugview: bool, camera_in_liquid: bool) -> Self {
+        if drugview {
+            Self::Drug
+        } else if camera_in_liquid {
+            Self::Water
+        } else {
+            Self::None
+        }
+    }
+
+    /// Horizontal and vertical offsets in degrees at game time `t` seconds.
+    fn offsets(self, t: f32) -> (f32, f32) {
+        use std::f32::consts::TAU;
+        match self {
+            Self::None => (0., 0.),
+            Self::Water => {
+                let s = (TAU * 0.4 * t).sin();
+                (s, -s)
+            }
+            Self::Drug => {
+                let a = TAU * 0.23 * t;
+                (18. * a.sin(), -21. * (a * 0.5).sin())
+            }
+        }
+    }
+
+    /// Both lens axes in radians. `fovy` is the unwarped vertical FOV and
+    /// `aspect` the viewport's; the horizontal base comes from the two of them.
+    pub(crate) fn axes(self, fovy: f32, aspect: f32, t: f32) -> (f32, f32) {
+        let (dh, dv) = self.offsets(t);
+        let horizontal = 2. * ((fovy * 0.5).tan() * viewport_aspect(aspect)).atan();
+        (
+            (horizontal + dh.to_radians()).clamp(0.01, 3.13),
+            (fovy + dv.to_radians()).clamp(0.01, 3.13),
+        )
+    }
+
+    /// Apply the wave to a camera holding the unwarped lens. A projection
+    /// aspect carries the two independent axes.
+    pub(crate) fn warp(self, camera: &mut Camera3D, t: f32) {
+        let aspect = viewport_aspect(camera.aspect.unwrap_or_else(|| screen_width() / screen_height()));
+        if self == Self::None {
+            camera.aspect = Some(aspect);
+            return;
+        }
+        let (x, y) = self.axes(camera.fovy, aspect, t);
+        camera.fovy = y;
+        camera.aspect = Some((x * 0.5).tan() / (y * 0.5).tan());
+    }
 }
 
 const RELEASE_DELAY: f32 = 0.12;
 
 #[derive(Default)]
 pub struct Follow {
+    original: bool,
     previous_feet: Option<Vec3>,
     previous_eye: Option<Vec3>,
     arm: f32,
@@ -69,6 +140,13 @@ pub struct Solve {
 impl Follow {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn select_original(&mut self, original: bool) {
+        if self.original != original {
+            self.reset();
+            self.original = original;
+        }
     }
 
     pub fn update(
@@ -502,11 +580,78 @@ mod tests {
         assert_eq!(gameplay_up(Vec3::ZERO, Vec3::X, 0.), Vec3::Z);
         assert!(gameplay_up(Vec3::ZERO, Vec3::Z, 0.).cross(Vec3::Z).length() > 0.99);
         let aspect = 16. / 9.;
-        let dry = gameplay_fovy(aspect, false, 0.);
+        let dry = gameplay_fovy(aspect);
         assert!((dry.to_degrees() - 58.7155).abs() < 0.001);
-        assert_eq!(gameplay_fovy(aspect, true, 0.), dry);
-        assert!(gameplay_fovy(aspect, true, 0.625) < dry);
-        assert!(gameplay_fovy(aspect, true, 1.875) > dry);
+        assert_eq!(LensWave::Water.axes(dry, aspect, 0.).1, dry);
+        assert!(LensWave::Water.axes(dry, aspect, 0.625).1 < dry);
+        assert!(LensWave::Water.axes(dry, aspect, 1.875).1 > dry);
+    }
+
+    fn lens_degrees(camera: &Camera3D) -> (f32, f32) {
+        let x = 2. * ((camera.fovy * 0.5).tan() * camera.aspect.unwrap()).atan();
+        (x.to_degrees(), camera.fovy.to_degrees())
+    }
+
+    /// cgame 0x30026710: vertical from the unwarped 90-degree horizontal and
+    /// the aspect, then +1 degree horizontal and -1 degree vertical at the
+    /// 0.4 Hz crest (t = 0.625 s) and the reverse at the trough (t = 1.875 s).
+    #[test]
+    fn water_lens_derives_vertical_before_the_opposite_sign_wave() {
+        for (aspect, base_v) in [(4. / 3., 73.739_8), (960. / 544., 59.077_6)] {
+            let fovy = gameplay_fovy(aspect);
+            assert!((fovy.to_degrees() - base_v).abs() < 1e-3, "{aspect}: {}", fovy.to_degrees());
+            for (t, sign) in [(0.625, 1.), (1.875, -1.)] {
+                let mut camera = Camera3D { aspect: Some(aspect), fovy, ..Default::default() };
+                LensWave::Water.warp(&mut camera, t);
+                let (h, v) = lens_degrees(&camera);
+                assert!((h - (90. + sign)).abs() < 1e-3, "{aspect} t={t}: h {h}");
+                assert!((v - (base_v - sign)).abs() < 1e-3, "{aspect} t={t}: v {v}");
+                // The former order derived the vertical from the warped horizontal.
+                let warped_first = horizontal_to_fovy(90. + sign, aspect).to_degrees() - sign;
+                assert!((v - warped_first).abs() > 0.1, "{aspect} t={t}: order not distinguished");
+            }
+            let mut dry = Camera3D { aspect: Some(aspect), fovy, ..Default::default() };
+            LensWave::None.warp(&mut dry, 0.625);
+            assert_eq!((dry.fovy, dry.aspect), (fovy, Some(aspect)));
+        }
+    }
+
+    #[test]
+    fn invalid_and_extremely_narrow_viewports_use_one_finite_aspect() {
+        let zero = Vec2::ZERO;
+        for (raw, expected) in [(zero.x / zero.y, 4. / 3.), (0.05, 0.1)] {
+            let aspect = viewport_aspect(raw);
+            assert_eq!(aspect, expected);
+            let fovy = gameplay_fovy(raw);
+            let (h, v) = LensWave::None.axes(fovy, raw, 0.);
+            assert!((h.to_degrees() - 90.).abs() < 0.001);
+            assert_eq!(v, fovy);
+
+            let mut camera = Camera3D { aspect: Some(raw), fovy, ..Default::default() };
+            LensWave::None.warp(&mut camera, 0.);
+            assert_eq!(camera.aspect, Some(aspect));
+            assert!((lens_degrees(&camera).0 - 90.).abs() < 0.001);
+            camera.aspect = Some(raw);
+            LensWave::Water.warp(&mut camera, 0.625);
+            let (h, v) = lens_degrees(&camera);
+            assert!((h - 91.).abs() < 0.001);
+            assert!((v - (fovy.to_degrees() - 1.)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn drugview_wave_takes_precedence_over_the_water_wave() {
+        assert_eq!(LensWave::select(true, true), LensWave::Drug);
+        assert_eq!(LensWave::select(false, true), LensWave::Water);
+        assert_eq!(LensWave::select(false, false), LensWave::None);
+        let aspect = 960. / 544.;
+        let fovy = gameplay_fovy(aspect);
+        let t = 1. / (4. * 0.23);
+        let mut camera = Camera3D { aspect: Some(aspect), fovy, ..Default::default() };
+        LensWave::select(true, true).warp(&mut camera, t);
+        let (h, v) = lens_degrees(&camera);
+        assert!((h - 108.).abs() < 1e-3, "{h}");
+        assert!((v - (fovy.to_degrees() - 21. * 0.5_f32.sqrt())).abs() < 1e-3, "{v}");
     }
 
     #[test]

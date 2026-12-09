@@ -64,21 +64,11 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
-    /// cgamex86 30026710 modifies both axes using the game clock, not the
-    /// hit clock. An adjusted projection aspect preserves both independent FOVs.
-    pub(crate) fn warp_camera(self, camera: &mut Camera3D, game_seconds: f32) {
-        if !self.warp {
-            return;
-        }
-        let aspect = camera
-            .aspect
-            .unwrap_or_else(|| screen_width() / screen_height());
-        let a = std::f32::consts::TAU * 0.23 * game_seconds;
-        let x = 2. * ((camera.fovy * 0.5).tan() * aspect).atan();
-        let x = (x + (18. * a.sin()).to_radians()).clamp(0.01, 3.13);
-        let y = (camera.fovy - (21. * (a * 0.5).sin()).to_radians()).clamp(0.01, 3.13);
-        camera.fovy = y;
-        camera.aspect = Some((x * 0.5).tan() / (y * 0.5).tan());
+    /// Drugview is set: cgamex86 30026710 then warps the lens with the drug
+    /// wave, on the game clock, instead of any water wave
+    /// (`crate::camera::LensWave`).
+    pub(crate) fn drugview(self) -> bool {
+        self.warp
     }
 }
 
@@ -368,15 +358,12 @@ mod tests {
         let x =
             |c: &Camera3D| (2. * ((c.fovy * 0.5).tan() * c.aspect.unwrap()).atan()).to_degrees();
         let base_x = x(&camera);
-        State(Some(0.05))
-            .sample()
-            .unwrap()
-            .warp_camera(&mut camera, 1.);
+        let warp = |sample: Sample, camera: &mut Camera3D, t: f32| {
+            crate::camera::LensWave::select(sample.drugview(), false).warp(camera, t)
+        };
+        warp(State(Some(0.05)).sample().unwrap(), &mut camera, 1.);
         assert_eq!(camera.fovy, 65_f32.to_radians());
-        State(Some(1.))
-            .sample()
-            .unwrap()
-            .warp_camera(&mut camera, 1. / (4. * 0.23));
+        warp(State(Some(1.)).sample().unwrap(), &mut camera, 1. / (4. * 0.23));
         assert!((x(&camera) - (base_x + 18.)).abs() < 1e-4);
         assert!((camera.fovy.to_degrees() - (65. - 21. * 0.5_f32.sqrt())).abs() < 1e-4);
     }
