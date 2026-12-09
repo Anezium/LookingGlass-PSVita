@@ -1708,7 +1708,7 @@ pub async fn run(
                 assert!(pending.is_none(), "layout switch before retained presentation drained");
                 let map = $map;
                 let visit = $visit.id();
-                let listed = layout_config.sim_overlap_maps.iter().any(|name| name == map);
+                let listed = layout_config.active_sim_overlap_maps().iter().any(|name| name == map);
                 let layout = prepare_sim_layout_worker(&mut sim_worker, lazy_sim_layout, listed,
                     &mut lazy_spawn_failed, || blocked_step::Worker::new(&sim_audit));
                 let reserved = layout.reserved();
@@ -2482,7 +2482,7 @@ pub async fn run(
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     let mut pending_probe = crate::sim_maps::probe::StepRows::default();
     #[cfg(feature = "vita_renderer")]
-    let lag_maps = &crate::render::vita_renderer::config().sim_overlap_maps[..];
+    let lag_maps = crate::render::vita_renderer::config().active_sim_overlap_maps();
     #[cfg(not(feature = "vita_renderer"))]
     let lag_maps: &[String] = &[];
     // Ordinary play admits listed maps without a tape session. A tape keeps its own running

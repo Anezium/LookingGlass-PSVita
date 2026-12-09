@@ -867,9 +867,12 @@ pub struct Config {
     /// Select the CPU layout on map install. Legacy overlap diagnostics use a static layout.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sim_overlap_normal: bool,
-    /// Maps eligible for lag one during playback or an opted-in live chapter run.
+    /// Maps eligible for lag one during normal play, playback or an opted-in live chapter.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sim_overlap_maps: Vec<String>,
+    /// The private overlay may leave the ship's allowlist dormant when overlap is off.
+    #[serde(skip)]
+    pub(crate) sim_overlap_maps_inherited: bool,
     /// Start a live chapter without a tape. Lag one also needs sim_overlap and a map list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sim_overlap_live: bool,
@@ -1247,6 +1250,7 @@ impl Default for Config {
             sim_overlap: false,
             sim_overlap_normal: false,
             sim_overlap_maps: Vec::new(),
+            sim_overlap_maps_inherited: false,
             sim_overlap_live: false,
             sim_overlap_cap_30: false,
             cap_queue_depth: 2,
@@ -1340,6 +1344,9 @@ impl Config {
     pub(crate) fn timed_kernel_allocations(&self) -> bool {
         !self.sim_overlap
     }
+    pub(crate) fn active_sim_overlap_maps(&self) -> &[String] {
+        if self.sim_overlap_maps_inherited && !self.sim_overlap { &[] } else { &self.sim_overlap_maps }
+    }
     fn validate(&self) -> Result<()> {
         ensure!(!self.solid_actor_bodies || self.actor_query_masks,
             "solid_actor_bodies requires actor_query_masks for scripted monster fences");
@@ -1361,17 +1368,18 @@ impl Config {
         ), "sim_overlap_normal requires two overlapping skin workers, a sim_overlap map allowlist and buffered audio on CPU2, without legacy layout diagnostics");
         // sim_overlap_normal admits listed maps in ordinary play; without it a list needs a
         // replay tape or the live chapter diagnostic. Recording stays excluded above.
-        ensure!(self.sim_overlap_maps.is_empty()
+        let overlap_maps = self.active_sim_overlap_maps();
+        ensure!(overlap_maps.is_empty()
             || (self.sim_overlap && (!self.replay_play.is_empty() || self.sim_overlap_live
                 || self.sim_overlap_normal)),
-            if self.sim_overlap_live { "sim_overlap_maps requires sim_overlap in live play" }
-            else { "sim_overlap_maps requires sim_overlap and a replay tape, or sim_overlap_normal" });
+            "sim_overlap_maps requires sim_overlap with replay_play, sim_overlap_normal, or explicit sim_overlap_live (chapter:potears2)");
         if self.sim_overlap_live {
             ensure!(self.replay_play.is_empty() && self.replay_record.is_empty(),
                 "sim_overlap_live requires live input without playback or recording");
-            let start = crate::replay::parse_start(&self.replay_start)?;
+            let start = crate::replay::parse_start(&self.replay_start)
+                .context("sim_overlap_live requires replay_start=chapter:potears2")?;
             ensure!(start.kind == "chapter" && start.map == "potears2"
-                && self.sim_overlap_maps.iter().all(|map| map == "potears2"),
+                && overlap_maps.iter().all(|map| map == "potears2"),
                 "sim_overlap_live is available only with chapter:potears2");
             ensure!(!self.sim_overlap || !self.sim_overlap_maps.is_empty(),
                 "live lag one requires an explicit sim_overlap_maps allowlist");
@@ -1379,7 +1387,7 @@ impl Config {
         ensure!(self.sim_overlap_maps.iter().all(|map|
             matches!(map.as_str(), "potears2" | "skool1" | "centipede1")),
             "lag-one overlap is available on potears2, skool1 and centipede1");
-        ensure!(!self.sim_overlap_cap_30 || !self.sim_overlap_maps.is_empty(),
+        ensure!(!self.sim_overlap_cap_30 || !overlap_maps.is_empty(),
             "sim_overlap_cap_30 requires an explicit lag-one map allowlist");
         ensure!(matches!(self.cap_queue_depth, 1 | 2), "cap_queue_depth must be 1 or 2");
         ensure!(self.cap_queue_depth == 2 || (self.sim_overlap_cap_30 && !self.startup_splash),
@@ -5511,11 +5519,12 @@ mod tests {
             assert_eq!(record.replay_record, "test.lgtape");
             assert_eq!(record.replay_start, "chapter:potears2");
             assert_eq!(record.replay_stop_after, 2);
-            let mut keys = vec!["sim_overlap", "sim_overlap_normal", "sim_overlap_lazy_layout", "sim_overlap_maps"];
+            let mut keys = vec!["sim_overlap", "sim_overlap_normal", "sim_overlap_lazy_layout"];
             if index == 0 { keys.extend(["sim_overlap_cap_30", "cap_queue_depth"]); }
             assert_eq!(changes.iter().map(|change| change.key).collect::<Vec<_>>(), keys);
             assert!(!record.sim_overlap && !record.sim_overlap_normal && !record.sim_overlap_lazy_layout);
-            assert!(record.sim_overlap_maps.is_empty() && !record.sim_overlap_cap_30 && record.cap_queue_depth == 2);
+            assert_eq!(record.sim_overlap_maps, ["potears2"]);
+            assert!(record.active_sim_overlap_maps().is_empty() && !record.sim_overlap_cap_30 && record.cap_queue_depth == 2);
 
             let (play, warning, changes) = parse_private_config(
                 include_bytes!("../../configs/PL-v11-2-play.json"), release,
@@ -5532,7 +5541,56 @@ mod tests {
     }
 
     #[test]
-    fn private_renderer_repairs_in_both_directions_and_rejects_explicit_conflicts() {
+    fn private_renderer_narrows_inherited_overlap_without_removing_its_allowlist() {
+        for (capped, release) in [
+            (true, include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice()),
+            (false, include_bytes!("../../configs/PL-v13-ship.json").as_slice()),
+        ] {
+            let (serial, _, changes) = parse_private_config(br#"{"skin_workers":1}"#, release).unwrap();
+            assert_eq!(serial.skin_workers, 1);
+            assert_eq!(serial.sim_overlap_maps, ["potears2"]);
+            assert!(!serial.sim_overlap && !serial.sim_overlap_normal && serial.active_sim_overlap_maps().is_empty());
+            assert!(!changes.iter().any(|change| matches!(change.key, "sim_overlap_maps" | "skin_workers")));
+
+            let (play, _, changes) = parse_private_config(
+                br#"{"replay_play":"test.lgtape","sim_overlap_normal":false}"#, release,
+            ).unwrap();
+            assert_eq!(play.replay_play, "test.lgtape");
+            assert_eq!(play.skin_workers, 1);
+            assert!(play.sim_overlap && !play.sim_overlap_normal);
+            assert_eq!(play.active_sim_overlap_maps(), ["potears2"]);
+            assert_eq!((play.sim_overlap_cap_30, play.cap_queue_depth), (capped, if capped { 1 } else { 2 }));
+            assert_eq!(changes.iter().map(|change| change.key).collect::<Vec<_>>(),
+                ["sim_overlap_lazy_layout", "skin_workers"]);
+
+            // An empty private list is not an implicit request for unrestricted dispatch.
+            let sample = br#"{"sim_overlap_maps":[],"sim_overlap_normal":false,"skin_workers":1}"#;
+            assert!(!parse_private_config(sample, release).unwrap().0.sim_overlap);
+            let legacy = br#"{"sim_overlap_maps":[],"sim_overlap_normal":false,"skin_workers":1,"sim_overlap":true}"#;
+            let legacy = parse_private_config(legacy, release).unwrap().0;
+            assert!(legacy.sim_overlap && legacy.sim_overlap_maps.is_empty());
+        }
+    }
+
+    #[test]
+    fn private_renderer_names_live_chapter_in_rejection_and_requires_opt_in() {
+        for release in [include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice(),
+                        include_bytes!("../../configs/PL-v13-ship.json").as_slice()] {
+            let sample = br#"{"sim_overlap_maps":["potears2"],"sim_overlap_normal":false,"replay_start":"chapter:potears2","menu_thunder":false}"#;
+            let error = parse_private_config(sample, release).unwrap_err().to_string();
+            for name in ["replay_play", "sim_overlap_normal", "sim_overlap_live"] {
+                assert!(error.contains(name), "{error}");
+            }
+            let opted_in = br#"{"sim_overlap_maps":["potears2"],"sim_overlap_normal":false,"replay_start":"chapter:potears2","menu_thunder":false,"sim_overlap_live":true}"#;
+            let (config, _, edits) = parse_private_config(opted_in, release).unwrap();
+            assert!(config.sim_overlap && config.sim_overlap_live && !config.menu_thunder);
+            assert_eq!(config.replay_start, "chapter:potears2");
+            assert!(edits.iter().all(|edit| edit.key != "sim_overlap_live"));
+        }
+    }
+
+    #[test]
+    fn private_renderer_only_narrows_and_rejects_explicit_conflicts() {
         use crate::config_input::{MissingFile, TestDir};
         let dir = TestDir::new("reconciled-renderer");
         let path = dir.0.join("private.json");
@@ -5541,7 +5599,7 @@ mod tests {
             for (file, want) in [
                 (br#"{"sim_overlap_cap_30":false,"menu_thunder":false}"#.as_slice(),
                     serde_json::json!({"sim_overlap_cap_30":false,"cap_queue_depth":2,"menu_thunder":false})),
-                (br#"{"cap_queue_depth":1}"#, serde_json::json!({"sim_overlap_cap_30":true,"cap_queue_depth":1})),
+                (br#"{"sim_overlap_cap_30":true,"cap_queue_depth":1}"#, serde_json::json!({"sim_overlap_cap_30":true,"cap_queue_depth":1})),
                 (br#"{"actor_single_prepare":true,"skin_workers":0}"#, serde_json::Value::Null),
                 (br#"{"skin_workers":0}"#, serde_json::json!({"skin_workers":0,"skin_overlap":false,"actor_single_prepare":false,"sim_overlap":false})),
                 (br#"{"water_draw_join":true,"world_parameter_reuse":false}"#, serde_json::Value::Null),
@@ -5550,6 +5608,7 @@ mod tests {
                 (br#"{"replay_record":"test.lgtape","replay_play":"other.lgtape","replay_start":"chapter:potears2"}"#, serde_json::Value::Null),
                 (br#"{"replay_record":"test.lgtape","sim_overlap":true,"replay_start":"chapter:potears2"}"#, serde_json::Value::Null),
                 (br#"{"world_gxm":"live","world_state_cache":false}"#, serde_json::Value::Null),
+                (br#"{"diag_overlap_burn_ms":5}"#, serde_json::Value::Null),
                 (br#"{"msaa_samples":4}"#, serde_json::json!({"render_scale":1.0,"msaa_samples":4,"per_map_render_scale":false,"actor_glow_subset":false,"actor_fogfree_route":false,"actor_fogfree_gpu_gate":false})),
             ] {
                 let result = parse_private_config(file, release);
@@ -5575,6 +5634,8 @@ mod tests {
                 }
             }
         }
+        let uncapped = include_bytes!("../../configs/PL-v13-ship.json");
+        assert!(parse_private_config(br#"{"cap_queue_depth":1}"#, uncapped).is_err());
     }
 
     #[test]

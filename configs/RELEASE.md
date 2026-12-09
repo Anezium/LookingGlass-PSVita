@@ -229,8 +229,10 @@ per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
 Both ship profiles enable DXT5 world mipmaps, the streamed front-end and
 post-game credits soundtrack, and thunder on the Settings mirror. A private
 `vita_renderer.json` must be a JSON object. Its supplied keys override the
-build's embedded capped or uncapped profile, and omitted keys keep that
-profile's settings. To disable only thunder on Vita, a file containing
+build's embedded capped or uncapped profile. Omitted settings normally inherit
+that profile's values, but incompatible inherited settings can change to honor
+the supplied keys. The startup log lists each such adjustment. To disable only
+thunder on Vita, a file containing
 `{"menu_thunder":false}` is enough. Likewise, set `world_dxt5_mipmaps`,
 `frontend_music`, or `post_game_credits_music` to `false` to disable that
 feature. Turning off `frontend_music` also turns off credits music. These
