@@ -77,6 +77,7 @@ fn main() {
         assert!(reads_sce_headroom(&text), "{} has no __sce_headroom: the RW placement needs it", script.display());
         println!("cargo:rustc-link-arg=-Wl,--defsym=__sce_headroom=0x10000");
         if std::env::var_os("CARGO_FEATURE_VITA_RENDERER").is_some() {
+            println!("cargo:rustc-link-arg=-Wl,--wrap=vglReserveUniformCircularPoolBuffer");
             println!("cargo:rustc-link-arg=-Wl,--wrap=invoke_splashscreen");
             println!("cargo:rustc-link-arg=-Wl,--wrap=_write_r");
             println!("cargo:rustc-link-arg=-Wl,--wrap=_exit");

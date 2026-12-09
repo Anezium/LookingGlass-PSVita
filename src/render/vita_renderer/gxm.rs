@@ -404,17 +404,42 @@ impl Shadow {
     }
 }
 
+/// The pinned vitaGL allocator uses one 2 MiB circular pool for GL and direct draws.
+/// Its debug outage test (disabled in the release archive) allows one wrap per vitaGL frame.
+#[cfg(any(target_os = "vita", test))]
+#[derive(Clone, Copy)]
+struct UniformPoolWraps {
+    previous_end: usize,
+    last_wrap_epoch: Option<u32>,
+    second_wraps: u32,
+}
+#[cfg(any(target_os = "vita", test))]
+impl UniformPoolWraps {
+    const EMPTY: Self = Self { previous_end: 0, last_wrap_epoch: None, second_wraps: 0 };
+
+    fn reserve(&mut self, address: usize, size: u32, epoch: u32) {
+        if address == 0 || size == 0 { return; }
+        let wrapped = address < self.previous_end;
+        self.previous_end = address.saturating_add(size as usize);
+        if wrapped && self.last_wrap_epoch.replace(epoch) == Some(epoch) {
+            self.second_wraps = self.second_wraps.saturating_add(1);
+        }
+    }
+}
+
 #[cfg(target_os = "vita")]
 pub(crate) mod vita {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     extern "C" {
         static gxm_context: *mut c_void;
         static mut dirty_shader_vert_unifs: u8;
         static mut dirty_shader_frag_unifs: u8;
         static mut vgl_def_vert_buf: *mut c_void;
         static mut vgl_def_frag_buf: *mut c_void;
+        static vgl_framecount: u32;
         fn vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
+        fn __real_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
         fn __real_sceGxmSetFragmentTexture(context: *mut c_void, unit: u32, texture: *const c_void) -> i32;
         fn __real_sceGxmSetVertexStream(context: *mut c_void, index: u32, data: *const c_void) -> i32;
         fn __real_sceGxmSetVertexProgram(context: *mut c_void, program: *const c_void);
@@ -431,6 +456,27 @@ pub(crate) mod vita {
         fn glFinish();
         fn sceGxmFinish(context: *mut c_void);
     }
+    static TRACK_POOL: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        // Graphics thread, cumulative across renderer rebuilds. No event allocation or logging.
+        static POOL: std::cell::Cell<UniformPoolWraps> = const { std::cell::Cell::new(UniformPoolWraps::EMPTY) };
+    }
+    pub(crate) fn enable_uniform_pool_count() { TRACK_POOL.store(true, Relaxed); }
+    pub(crate) fn uniform_pool_second_wraps() -> u32 { POOL.with(|pool| pool.get().second_wraps) }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn __wrap_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void {
+        if !TRACK_POOL.load(Relaxed) { return __real_vglReserveUniformCircularPoolBuffer(size); }
+        let ptr = __real_vglReserveUniformCircularPoolBuffer(size);
+        let epoch = std::ptr::read_volatile(std::ptr::addr_of!(vgl_framecount));
+        POOL.with(|pool| {
+            let mut wraps = pool.get();
+            wraps.reserve(ptr as usize, size, epoch);
+            pool.set(wraps);
+        });
+        ptr
+    }
+
     // Zero when disarmed. World keeps the S22 capture width; actor skin needs up to 16 streams.
     static CAPTURE_STREAMS: AtomicU32 = AtomicU32::new(0);
     /// Non-zero returns on the direct path. vitaGL ignores them too, but this path has no other signal.
@@ -730,6 +776,23 @@ mod tests {
         assert_eq!(native_lookup(native_sampler_name("texture")), Some(2));
         assert_eq!(native_lookup(native_sampler_name("Diffuse")), Some(0));
     }
+    #[test]
+    fn uniform_pool_counts_only_second_and_later_wraps_in_one_vitagl_frame() {
+        let mut pool = UniformPoolWraps::EMPTY;
+        for (addr, size, epoch) in [(0x100, 8, 10), (0x200, 8, 10), (0x100, 8, 10),
+                                   (0x108, 8, 10), (0x200, 8, 11), (0x100, 8, 11),
+                                   (0x108, 8, 11), (0, 8, 11), (0x100, 0, 11)] {
+            pool.reserve(addr, size, epoch);
+            assert_eq!(pool.second_wraps, 0);
+        }
+        pool.reserve(0x100, 8, 11);
+        assert_eq!(pool.second_wraps, 1);
+        pool.reserve(0x100, 8, 11);
+        assert_eq!(pool.second_wraps, 2);
+        pool.reserve(0x100, 8, 12);
+        assert_eq!(pool.second_wraps, 2);
+    }
+
     #[test]
     fn only_a_whole_draw_on_one_buffer_is_learnable() {
         assert!(capture(10, 500, 600, 12).learnable());

@@ -1261,6 +1261,8 @@ fn ring_reuse_exceeds_driver_busy_window_and_separates_finish_phases() {
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
+        #[cfg(target_os = "vita")]
+        gpu_skin::report_direct_teardown(self.skin.as_ref());
         let ctx = unsafe { get_internal_gl() }.quad_context;
         for b in &self.buffers {
             ctx.delete_buffer(b.vertex);

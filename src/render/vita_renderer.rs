@@ -1700,7 +1700,10 @@ pub fn config() -> &'static Config {
         #[cfg(target_os = "vita")]
         apply_startup_clocks(c.clocks);
         #[cfg(target_os = "vita")]
-        if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
+        {
+            if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
+            if c.gpu_skin_gxm { gxm::vita::enable_uniform_pool_count(); }
+        }
         apply_gpu_experiment(&c);
         c
     })

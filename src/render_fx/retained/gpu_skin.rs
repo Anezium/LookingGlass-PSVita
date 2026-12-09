@@ -383,9 +383,9 @@ mod direct {
     }
 
     impl<G: Copy + Eq + std::hash::Hash, T: Copy + Eq + std::hash::Hash> DirectGxm<G, T> {
-        pub(super) fn new() -> Self {
+        pub(super) fn new(enabled: bool) -> Self {
             Self {
-                fields: gxm::field_table(&meta()),
+                fields: if enabled { gxm::field_table(&meta()) } else { Vec::new() },
                 layouts: std::array::from_fn(|_| None),
                 layout_refused: [false; VARIANTS.len()],
                 geo: std::collections::HashMap::new(),
@@ -441,14 +441,15 @@ mod direct {
                 #[cfg(target_os = "vita")]
                 gxm::vita::wait_for_gpu();
             }
-            if self.direct_draws > 0 || self.disabled || self.draw_errors > 0 {
-                println!(
-                    "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} gxm_errors={} draw_errors={} disabled={}",
-                    self.direct_draws, self.vitagl_draws, self.vert_skips, self.frag_skips,
-                    self.tex_skips, self.stream_skips, self.geo.len(), self.textures.len(),
-                    self.gxm_errors, self.draw_errors, self.disabled
-                );
-            }
+        }
+
+        pub(super) fn teardown_counters(&self, enabled: bool, second_wraps: u32) -> Option<String> {
+            enabled.then(|| format!(
+                "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} gxm_errors={} draw_errors={} disabled={} pool_second_wraps={second_wraps}",
+                self.direct_draws, self.vitagl_draws, self.vert_skips, self.frag_skips,
+                self.tex_skips, self.stream_skips, self.geo.len(), self.textures.len(),
+                self.gxm_errors, self.draw_errors, self.disabled
+            ))
         }
 
         #[inline]
@@ -725,7 +726,7 @@ impl Gpu {
         if active { AVAILABLE.with(|v|v.set(v.get()+1)); }
         println!("[lg/gpu-skin] READY programs={}",shaders.iter().flatten().count());
         let uniforms=std::array::from_fn(|_|Uniforms {fields:crate::render::uniform_fields::Cache::new(meta()),locations:None,occurrence:None,eye:None});
-        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),direct:direct::DirectGxm::new(),active,
+        Ok(Self {shaders,pipelines:BTreeMap::new(),buffers:BTreeMap::new(),uniforms,state:State::default(),direct:direct::DirectGxm::new(cfg!(target_os = "vita") && crate::render::vita_renderer::config().gpu_skin_gxm),active,
             texture_pins:std::collections::HashMap::new()})
     }
     pub(super) fn activate(&mut self) {
@@ -988,6 +989,18 @@ impl Gpu {
         bytes
     }
 }
+/// A renderer that could not start the skin shaders still reports zero direct submissions.
+#[cfg(target_os = "vita")]
+pub(super) fn report_direct_teardown(skin: Option<&Gpu>) {
+    if !crate::render::vita_renderer::config().gpu_skin_gxm { return; }
+    let wraps = crate::render::vita_renderer::gxm::vita::uniform_pool_second_wraps();
+    let line = match skin {
+        Some(skin) => skin.direct.teardown_counters(true, wraps),
+        None => direct::DirectGxm::<(BufferId, BufferId, i32), TextureId>::new(false).teardown_counters(true, wraps),
+    };
+    if let Some(line) = line { println!("{line}"); }
+}
+
 impl Drop for Gpu {fn drop(&mut self) {
     self.direct.wait_for_gpu_if_used();
     // Only now, with the GPU idle, may the pinned textures go.
@@ -1242,7 +1255,7 @@ mod tests {
         };
         assert!(vlayout.valid());
         let flayout = Layout { slots: vec![FieldSlot { first: 39, words: 4, offset: 0 }], size: 16 };
-        let mut d: direct::DirectGxm<(u32, u32, i32), u32> = direct::DirectGxm::new();
+        let mut d: direct::DirectGxm<(u32, u32, i32), u32> = direct::DirectGxm::new(true);
         d.layouts[2] = Some(direct::ProgramLayout { vertex: vlayout, fragment: flayout, diffuse_unit: 0 });
         let (buf, ibuf, tex1, tex2) = (1u32, 2u32, 10u32, 20u32);
         d.geo.insert((2, (buf, ibuf, 0)), direct::GeoRecord { stream: 0x1000, index_ptr: 0x2000, streams: 9, primitive: 0, format: 0 });
@@ -1332,7 +1345,7 @@ mod tests {
         let vertex = direct::VertexLayout { size: 2048, projection: Some(0), bones: Some(64), origin: Some(1984),
             eye: Some(2000), cube_a: Some(2016), cube_b: Some(2032) };
         let fragment = Layout { slots: vec![FieldSlot { first: 39, words: 4, offset: 0 }], size: 16 };
-        let mut d = TestDirect::new();
+        let mut d = TestDirect::new(true);
         d.layouts[2] = Some(direct::ProgramLayout { vertex, fragment, diffuse_unit: 0 });
         d.geo.insert((2, GEO), direct::GeoRecord { stream: 0x1000, index_ptr: 0x2000, streams: 9, primitive: 0, format: 0 });
         d.textures.insert(10, 0x3000);
@@ -1400,6 +1413,15 @@ mod tests {
         two_draws.draws = 2;
         assert!(!TestDirect::capture_usable(&two_draws, &layout));
     }
+    #[test]
+    fn teardown_reports_enabled_arm3_with_no_direct_draws() {
+        let direct = TestDirect::new(false);
+        let line = direct.teardown_counters(true, 3).unwrap();
+        assert!(line.starts_with("[lg/gpu-skin-gxm] direct_draws=0 vitagl_draws=0 "));
+        assert!(line.ends_with("disabled=false pool_second_wraps=3"));
+        assert!(direct.teardown_counters(false, 0).is_none());
+    }
+
     #[test]
     fn a_failed_vitagl_actor_call_invalidates_an_otherwise_complete_seed() {
         use crate::render::vita_renderer::gxm::{Capture, Layout, MAX_STREAMS};
