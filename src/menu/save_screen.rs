@@ -421,14 +421,15 @@ impl Menu {
             println!("{line}");
             self.probe.line = line;
         }
-        // What the frame just drawn showed in the Settings mirror, once per change.
+        // What the frame just drawn showed in the Settings mirror, once per change. `frame`
+        // numbers the menu frames, so two lines from adjacent frames are visible as such.
         let mirror = &self.mirror_state;
         let line = format!(
-            "MENU_MIRROR state={state} controls={} drawn={} cue={} loads={} failed={}",
-            page.layout() == "controls", mirror.drawn, mirror.cue_drawn, mirror.loads, mirror.failed
+            "state={state} controls={} drawn={} cue={} loads={} failed={} drained={}",
+            page.layout() == "controls", mirror.drawn, mirror.cue_drawn, mirror.loads, mirror.failed, mirror.drained
         );
         if line != self.probe.mirror_line {
-            println!("{line}");
+            println!("MENU_MIRROR frame={} {line}", mirror.frame);
             self.probe.mirror_line = line;
         }
         if state != self.probe.state {
