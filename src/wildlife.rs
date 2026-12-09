@@ -215,6 +215,9 @@ pub struct Creature {
     memory: f32,
     #[serde(default)]
     perception: combat::perception::Perception,
+    /// A sleeping Jabberspawn that has woken idles in `IDLE_AWAKE`, not `IDLE_SLEEP`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awake: bool,
 }
 impl Creature {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -251,6 +254,7 @@ impl Creature {
             last_seen: None,
             memory: 0.,
             perception: combat::perception::Perception::seeded(seed),
+            awake: false,
         }
     }
     pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
@@ -348,7 +352,7 @@ impl Creature {
         }
         match self.phase {
             Phase::Idle => {
-                if self.kind.sleeping() {
+                if self.asleep() {
                     "idle_sleep"
                 } else {
                     "idle_base"
@@ -356,7 +360,7 @@ impl Creature {
             }
             Phase::SleepAlert => "alert_sleep",
             Phase::Wake => {
-                if self.kind.sleeping() {
+                if self.asleep() {
                     "idle_sleep_2_ready"
                 } else {
                     "idle_base_2_ready"
@@ -436,6 +440,25 @@ impl Creature {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.random >> 16) as usize
     }
+    /// A state-map `CHANCE`: one draw, uniform in [0, 1).
+    fn chance(&mut self, p: f32) -> bool {
+        (self.random() as f32 / 65536.) < p
+    }
+    /// Still in the authored sleep states, before the first wake-up completes.
+    fn asleep(&self) -> bool {
+        self.kind.sleeping() && !self.awake
+    }
+    /// `ATTACK_MELEE`: tail at 0.333, else claw at 0.666, else snap (`ai/c_jabberspawn.st:195-203`).
+    fn jabber_melee(&mut self) {
+        self.variant = if self.chance(0.333) {
+            0
+        } else if self.chance(0.666) {
+            1
+        } else {
+            2
+        };
+        self.set(Phase::Melee);
+    }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
         if !self.vulnerable() || !hit.damage.is_finite() || hit.damage <= 0. {
             return None;
@@ -446,8 +469,17 @@ impl Creature {
         if self.health > 0. {
             self.perception.pain_noise(self.target(0).center);
         }
-        self.variant = self.random() % 3;
+        // A Jabberspawn's variant selects its active melee clip and damage frame. Stock
+        // tail, claw and snap states run to completion, so only a pain or death
+        // transition picks a new one.
+        let jabber = self.kind.jabber();
+        if !jabber {
+            self.variant = self.random() % 3;
+        }
         if self.health == 0. {
+            if jabber {
+                self.variant = self.random() % 3;
+            }
             self.frozen = hit.kind.means() == DamageKind::Ice;
             self.velocity = Vec3::ZERO;
             self.set(if self.kind == Kind::Phantom && !self.frozen {
@@ -466,6 +498,9 @@ impl Creature {
                     30.
                 }
         {
+            if jabber {
+                self.variant = self.random() % 3;
+            }
             self.pain = 0.4;
             self.set(Phase::Pain);
         } else {
@@ -558,23 +593,25 @@ impl Creature {
             // if the roll fails or current cover disqualifies the shot.
             self.time = self.time.rem_euclid(duration);
         }
-        if self.phase == Phase::Walk && range < 130. && visible && self.random() % 5 == 0 {
-            self.variant = self.random() % 3;
-            self.set(Phase::Melee);
-        } else if clip_done && (self.phase == Phase::Run || range >= 250.)
-            && visible && self.random() % 2 == 0
-        {
+        // Predicates run in authored order and stop at the first failure, so a
+        // CHANCE is drawn exactly when every predicate before it has passed
+        // (`ai/c_jabberspawn.st:170-173,190-191`). `visible` is the cached
+        // CAN_SEE_ENEMY, which includes FOV.
+        let walk = self.phase == Phase::Walk;
+        if walk && range < 130. && self.chance(0.2) && visible {
+            self.jabber_melee();
+        } else if clip_done && self.chance(0.5) && (!walk || range >= 250.) && visible {
             if range < 600. && self.jabber_can_pounce(world, target_feet) {
                 self.leap(target_feet - self.feet, false);
             } else {
                 self.charge = 0.6 + (self.random() % 901) as f32 / 1000.;
                 self.set(Phase::Windup);
             }
-        } else if self.phase == Phase::Walk && range >= 500. {
+        } else if walk && range >= 500. {
             self.set(Phase::Run);
-        } else if self.phase == Phase::Run && clip_done && range < 450. {
+        } else if !walk && clip_done && range < 450. {
             self.set(Phase::Walk);
-        } else if self.phase == Phase::Walk && clip_done && range < 120. {
+        } else if walk && clip_done && range < 120. {
             self.set(Phase::Ready);
         }
     }
@@ -595,9 +632,10 @@ impl Creature {
         (feet.z - target.z).abs() <= combat::retail_walk::STEP
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn jabber_release(
         &mut self, world: &World, eye: Vec3, aim: Option<Vec3>, muzzle: Vec3,
-        difficulty: Difficulty, out: &mut Feedback,
+        difficulty: Difficulty, bodies: &[Target], own: Option<usize>, out: &mut Feedback,
     ) {
         // The frame event is spent even with no enemy, a miss or a solid muzzle.
         self.cues = 1;
@@ -621,13 +659,18 @@ impl Creature {
             center: eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT + crate::collision::PLAYER_CENTER,
             half: crate::collision::PLAYER_HALF,
         });
-        let hit = [alice, self.opponents.summon].into_iter().flatten().filter_map(|target| {
+        // The retail trace passes its owner and stops on the first body, before the
+        // damage call checks whether that entity can take damage. Another actor's hull
+        // therefore shields Alice. Damage to that actor is not applied: the victim side
+        // of actor-on-actor beam damage was not recovered (S71 report).
+        let others = bodies.iter().copied().filter(|t| Some(t.id) != own);
+        let hit = [alice, self.opponents.summon].into_iter().flatten().chain(others).filter_map(|target| {
             let at = combat::segment_box(muzzle, end, target.center, target.half)?;
             (at < wall.fraction).then_some((target.id, at))
         }).min_by(|a, b| a.1.total_cmp(&b.1));
         let impact = hit.map_or(wall.fraction, |(_, at)| at);
         self.jabber_beam = Some((muzzle, muzzle.lerp(end, impact)));
-        if let Some((id, _)) = hit {
+        if let Some((id, _)) = hit.filter(|&(id, _)| id == crate::dice::ALICE || id == crate::dice::SUMMON) {
             out.strike(id, 5., Vec3::ZERO, DamageKind::Other);
         }
     }
@@ -638,6 +681,16 @@ impl Creature {
 
     pub(crate) fn step_with_difficulty(
         &mut self, world: &World, eye: Vec3, data: &impl Rig, difficulty: Difficulty, out: &mut Feedback,
+    ) {
+        self.step_with_bodies(world, eye, data, difficulty, &[], None, out);
+    }
+
+    /// `bodies` are the other live actor hulls a Jabberspawn beam can stop on. The
+    /// entry whose id is `own` is this actor and is skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_with_bodies(
+        &mut self, world: &World, eye: Vec3, data: &impl Rig, difficulty: Difficulty,
+        bodies: &[Target], own: Option<usize>, out: &mut Feedback,
     ) {
         crate::sim_maps::count("wildlife_steps", 1);
         crate::sim_maps::count("wildlife_dead_steps", u64::from(self.health == 0.));
@@ -709,15 +762,18 @@ impl Creature {
             self.rock_step(world, delta, visible, data);
             return;
         }
-        if jabber && matches!(self.phase, Phase::Windup | Phase::Ranged) {
-            // Argumentless Watch can turn up to 360 degrees per actor evaluation.
+        if jabber && matches!(self.phase, Phase::Windup | Phase::Ranged | Phase::Melee) {
+            // Head charge, head fire, tail, claw and snap all run argumentless Watch,
+            // which can turn up to 360 degrees per actor evaluation.
             if let Some((_, point)) = jabber_enemy.filter(|_| jabber_think) {
                 let to = point - self.feet;
                 if to.truncate() != Vec2::ZERO {
                     self.yaw = to.y.atan2(to.x).rem_euclid(std::f32::consts::TAU);
                 }
             }
-        } else if pursuing
+        } else if (pursuing
+            // GetCloseToEnemy steers toward a held enemy even while it is outside the FOV.
+            || (jabber && jabber_enemy.is_some() && matches!(self.phase, Phase::Walk | Phase::Run)))
             && matches!(
                 self.phase,
                 Phase::Idle | Phase::Wake | Phase::Walk | Phase::Run | Phase::Windup
@@ -737,7 +793,7 @@ impl Creature {
             Phase::Idle => {
                 if visible {
                     self.set(Phase::Wake);
-                } else if self.kind.sleeping() && seen.noise.is_some() {
+                } else if self.asleep() && seen.noise.is_some() {
                     self.set(Phase::SleepAlert);
                 }
             }
@@ -761,12 +817,11 @@ impl Creature {
             Phase::Ready if jabber_think => {
                 if let Some((_, point)) = jabber_enemy {
                     let range = b.center.distance(point);
-                    if range < 130. && self.random() % 3 == 0
-                        && combat::perception::clear_shot(world, b.center, point)
-                    {
-                        self.variant = self.random() % 3;
-                        self.set(Phase::Melee);
-                    } else if range >= 130. || !vision.in_fov(point - b.center, self.yaw) {
+                    // READY: CHANCE, then RANGE, then cached CAN_SEE_ENEMY
+                    // (`ai/c_jabberspawn.st:151`).
+                    if self.chance(0.333) && range < 130. && visible {
+                        self.jabber_melee();
+                    } else if !vision.in_fov(point - b.center, self.yaw) || range >= 130. {
                         self.set(Phase::Walk);
                     } else if self.time >= duration {
                         self.time = self.time.rem_euclid(duration);
@@ -777,6 +832,8 @@ impl Creature {
             }
             Phase::Wake | Phase::Pain if jabber => {
                 if self.time >= duration {
+                    // Enemy loss now returns to IDLE_AWAKE (`ai/c_jabberspawn.st:150,169,189`).
+                    self.awake = true;
                     self.set(Phase::Ready);
                 }
             }
@@ -790,8 +847,7 @@ impl Creature {
                 if jabber_think {
                     if let Some((feet, point)) = jabber_enemy {
                         let range = b.center.distance(point);
-                        let clear = range < 1000. && combat::perception::clear_shot(world, b.center, point);
-                        self.jabber_approach(world, feet, range, clear, duration);
+                        self.jabber_approach(world, feet, range, visible, duration);
                     } else {
                         self.set(Phase::Idle);
                     }
@@ -950,7 +1006,8 @@ impl Creature {
                 if self.cues == 0 && before < frame && self.time >= frame {
                     let muzzle = self.feet + Quat::from_rotation_z(self.yaw)
                         * data.tag(self.clip(), frame, "tag_beam").translation * self.scale;
-                    self.jabber_release(world, eye, jabber_enemy.map(|(_, center)| center), muzzle, difficulty, out);
+                    self.jabber_release(world, eye, jabber_enemy.map(|(_, center)| center), muzzle,
+                        difficulty, bodies, own, out);
                 }
                 if self.time >= frame + 0.5 {
                     self.jabber_beam = None;
@@ -1084,7 +1141,8 @@ impl Creature {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.detour.valid() && self.perception.valid()
-                && (self.kind.sleeping() || self.phase != Phase::SleepAlert)
+                && (self.asleep() || self.phase != Phase::SleepAlert)
+                && (!self.awake || self.kind.jabber())
                 && self.memory.is_finite() && (0. ..=3.).contains(&self.memory)
                 && self.last_seen.is_none_or(|p| p.is_finite() && p.abs().max_element() < 100_000.)
                 && self.feet.is_finite()
@@ -1148,6 +1206,8 @@ impl Creature {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod retail_ai_tests;
 
 #[cfg(test)]
 mod hearing_tests {

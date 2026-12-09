@@ -912,7 +912,19 @@ impl LevelController for Encounter {
                 &self.data,
                 &mut out,
             );
-            for w in &mut self.saved.waves {
+            // Live hulls a Jabberspawn beam stops on, as `targets` publishes them. Each wave's
+            // entry follows it as it steps, so later shooters see where it moved this tick.
+            let base = self.saved.kind.base();
+            let mut bodies = Vec::new();
+            if self.saved.waves.iter().any(|w| w.launch >= 1.5 && w.actor.vulnerable()) {
+                if self.saved.boss.health > 0. {
+                    bodies.push(self.saved.boss.target(base));
+                }
+                bodies.extend(self.saved.waves.iter().enumerate()
+                    .filter(|(_, w)| w.launch >= 1.5 && w.actor.vulnerable())
+                    .map(|(i, w)| w.actor.target(base + 100 + i)));
+            }
+            for (i, w) in self.saved.waves.iter_mut().enumerate() {
                 if c.stats.powers.stopped > 0. {
                     continue;
                 }
@@ -941,7 +953,16 @@ impl LevelController for Encounter {
                     ) {
                         out.cue_sounds.push((cue.path, w.actor.feet));
                     }
-                    w.actor.step_with_difficulty(c.world, c.player.eye(), &self.data, c.stats.difficulty, &mut out);
+                    let own = base + 100 + i;
+                    w.actor.step_with_bodies(c.world, c.player.eye(), &self.data, c.stats.difficulty,
+                        &bodies, Some(own), &mut out);
+                    if let Some(at) = bodies.iter().position(|b| b.id == own) {
+                        if w.actor.vulnerable() {
+                            bodies[at] = w.actor.target(own);
+                        } else {
+                            bodies.remove(at);
+                        }
+                    }
                 }
             }
         }

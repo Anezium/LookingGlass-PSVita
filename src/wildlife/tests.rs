@@ -431,7 +431,7 @@ fn jabber_ranged_entry_respects_clip_range_sight_and_jump_priority() {
     let try_at = |phase, range, time, clear, world: &World| {
         let mut g = make(Kind::Jabber);
         g.set(phase);
-        g.random = (0..100).find(|seed| { let mut p = g.clone(); p.random = *seed; p.random() % 2 == 0 }).unwrap();
+        g.random = (0..100_000).find(|seed| { let mut p = g.clone(); p.random = *seed; p.chance(0.5) }).unwrap();
         g.time = time;
         g.jabber_approach(world, vec3(range, 0., 0.), range, clear, 0.8);
         g.phase
@@ -454,7 +454,7 @@ fn missed_run_roll_is_not_retried_until_the_next_clip_end() {
     let world = floor();
     let mut g = make(Kind::Jabber);
     g.set(Phase::Run);
-    g.random = (0..100).find(|seed| { let mut p = g.clone(); p.random = *seed; p.random() % 2 == 1 }).unwrap();
+    g.random = (0..100_000).find(|seed| { let mut p = g.clone(); p.random = *seed; !p.chance(0.5) }).unwrap();
     let first = g.random;
     g.time = 0.805;
     g.jabber_approach(&world, Vec3::X * 700., 700., true, 0.8);
@@ -482,7 +482,7 @@ fn jabber_spread_only_applies_to_high_skill_and_elevation_uses_target_center() {
         let mut out = Feedback::default();
         g.notarget = true;
         let seed = g.random;
-        g.jabber_release(&world, Vec3::ZERO, Some(target), muzzle, skill, &mut out);
+        g.jabber_release(&world, Vec3::ZERO, Some(target), muzzle, skill, &[], None, &mut out);
         let ray = g.jabber_beam.unwrap().1 - muzzle;
         assert_eq!(out.damage, 0.);
         assert!((ray.x - expected.x).abs() < 0.001);

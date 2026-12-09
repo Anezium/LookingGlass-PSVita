@@ -35,6 +35,9 @@ const ACTOR_MASK: i32 = 0x0202_0001;
 // trace mask, the melee sweep `0x0618_0001`, holds neither clip bit (assumed to extend to
 // `MASK_OPAQUE` and `MASK_SHOT`, which were not read in the binary).
 const ACTOR_SHOT_MASK: i32 = 0x0200_0001;
+/// Retail `MASK_SHOT` as the Jabberspawn beam helper passes it (`fgamex86.dll 0x100fbfb4`):
+/// solid, weapon clip, shootable-only, body and corpse.
+const RETAIL_SHOT_MASK: i32 = 0x0618_0001;
 /// The contents a static query collides with. The map world holds the player's hulls and,
 /// beside them, the monster-only clips; an actor query skips the player-only clips and adds
 /// the monster clips. Every entry point is a player query unless it says otherwise. The
@@ -2291,8 +2294,15 @@ impl World {
         self.sweep_mask_with_navigation(start, end, half, None, self.shot_mask())
     }
     /// The Jabberspawn's frame event is a point shot, not a player or actor hull trace.
+    /// Its retail mask `0x06180001` also stops on weapon-clip and shootable-only world
+    /// brushes, which the actor `Shot` query skips when they carry no solid, monster-clip
+    /// or body bit (the `0x000d0000` clip brushes of jlair1, hedge3 and facade).
     pub(crate) fn jabberspawn_beam_trace(&self, start: Vec3, end: Vec3) -> Trace {
-        self.sweep_mask_with_navigation(start, end, Vec3::ZERO, None, QueryMask::Shot)
+        let mut result = self.sweep_mask_with_navigation(start, end, Vec3::ZERO, None, QueryMask::Shot);
+        let query = SweepBounds::new(start, end, Vec3::ZERO);
+        merge_separate_trace(&mut result, self.static_geometry.trace_masked(
+            start, end, Vec3::ZERO, &query, RETAIL_SHOT_MASK & !ACTOR_MASK));
+        result
     }
     /// `sweep_except` for an actor's damage line, under the same mask as `shot_sweep`.
     pub(crate) fn shot_sweep_except(&self, start: Vec3, end: Vec3, half: Vec3, ignore: Option<usize>) -> Trace {
