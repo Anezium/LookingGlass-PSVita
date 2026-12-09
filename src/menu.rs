@@ -436,21 +436,26 @@ fn game_header_art() -> Rect {
     Rect::new(82., 10., 192., 48.)
 }
 
-fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
+// Inside the printed border of the controls.urc parchment, in the 640×480
+// reference canvas. The torn edge and the Apply/Cancel footer are not part of it.
+const GAME_PARCHMENT: Rect = Rect::new(60., 68., 237., 303.);
+
+fn game_rows(vita: bool) -> &'static [GameRow] {
     if vita {
-        &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
-          (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
-          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.),
-          (ControlStyle, 352.), (HudTimers, 376.)]
+        &[
+            Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch,
+            Deadzone, Language, FrameLimit, PromptDisplay, ControlStyle, HudTimers,
+        ]
     } else {
-        &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
-          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.),
-          (ControlStyle, 321.), (HudTimers, 348.)]
+        &[
+            Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Language, ControlStyle,
+            HudTimers,
+        ]
     }
 }
 
 fn adjust_game(draft: &mut Preferences, vita: bool, row: usize, delta: f32, available: &[PackLanguage], startup_cap_30: bool) {
-    let row = game_rows(vita)[row].0;
+    let row = game_rows(vita)[row];
     if matches!(row, FrameLimit) && draft.vita_cap_30.is_none() {
         draft.vita_cap_30 = Some(startup_cap_30);
     }
@@ -557,15 +562,33 @@ fn displayed_language<'a>(choice: &'a LanguageChoice, available: &[PackLanguage]
 
 fn game_buttons(vita: bool, draft: &Preferences, available: &[PackLanguage], startup_cap_30: bool) -> Vec<Button> {
     let language = displayed_language(&draft.language, available);
-    let mut buttons: Vec<_> = game_rows(vita).iter().enumerate().map(|(i, &(row, y))| Button {
-        // A one-unit gap keeps adjacent Vita touch hitboxes disjoint at their edges.
-        rect: Rect::new(65., y, 226., if vita { 23. } else if row.slider(draft, vita).is_some() { 45. } else { 26. }),
-        text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
-        art: String::new(),
-        hover: String::new(),
-        click: Click::Row(i),
-        sound: ButtonSound::default(),
-    }).collect();
+    // Vita's inline controls fit at a uniform 21-unit pitch. Desktop keeps
+    // the taller stacked slider rows with the same gap between each pair.
+    let gap = if vita { 1. } else { 2. };
+    let mut y = 0.;
+    let mut buttons = Vec::with_capacity(game_rows(vita).len() + 2);
+    for (i, &row) in game_rows(vita).iter().enumerate() {
+        let height = if vita {
+            20.
+        } else if row.slider(draft, vita).is_some() {
+            45.
+        } else {
+            26.
+        };
+        buttons.push(Button {
+            rect: Rect::new(65., y, 226., height),
+            text: row.label(vita, draft, language, draft.vita_cap_30.unwrap_or(startup_cap_30)),
+            art: String::new(),
+            hover: String::new(),
+            click: Click::Row(i),
+            sound: ButtonSound::default(),
+        });
+        y += height + gap;
+    }
+    let top = GAME_PARCHMENT.y + (GAME_PARCHMENT.h - (y - gap)) * 0.5;
+    for button in &mut buttons {
+        button.rect.y += top;
+    }
     buttons.push(settings_button(50., "Apply", Click::Apply));
     buttons.push(settings_button(200., "Cancel", Click::Cancel));
     buttons
@@ -636,8 +659,16 @@ fn settings_saved(startup_language: &LanguageChoice, saved: &LanguageChoice, fra
 }
 
 fn slider_bar(inline: bool, row: Rect) -> Rect {
-    if inline { Rect::new(207., row.y + 7., 67., 8.) }
+    if inline { Rect::new(207., row.center().y - 5., 67., 8.) }
     else { Rect::new(88., row.y + 30., 200., 8.) }
+}
+
+fn slider_indicator(bar: Rect, value: f32) -> Rect {
+    Rect::new(bar.x - 4. + value * bar.w, bar.y - 5., 12., 20.)
+}
+
+fn checkbox_art(inline: bool, row: Rect) -> Rect {
+    Rect::new(260., if inline { row.center().y - 8. } else { row.y + 5. }, 16., 16.)
 }
 
 fn slider_pointer(inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
@@ -1160,7 +1191,7 @@ impl Menu {
     fn toggle(&self, page: Page, row: usize) -> Option<bool> {
         match (page, row) {
             (Page::Audio, 2) => Some(self.draft_audio.muted),
-            (Page::Game, i) => game_rows(self.vita)[i].0.toggle(&self.draft, self.vita),
+            (Page::Game, i) => game_rows(self.vita)[i].toggle(&self.draft, self.vita),
             (Page::Controls, row) if row == BINDINGS.len() + 1 => Some(self.draft.invert_pad),
             _ => None,
         }
@@ -1174,7 +1205,7 @@ impl Menu {
             (Page::Video, row) => video_slider(&self.draft, row),
             (Page::Audio, 0) => Some(self.draft_audio.music),
             (Page::Audio, 1) => Some(self.draft_audio.effects),
-            (Page::Game, i) => game_rows(self.vita)[i].0.slider(&self.draft, self.vita),
+            (Page::Game, i) => game_rows(self.vita)[i].slider(&self.draft, self.vita),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 Some((self.draft.pad_sensitivity - 0.2) / 2.8)
             }
@@ -1190,7 +1221,7 @@ impl Menu {
             (Page::Video, row) => drag_video(&mut self.draft, row, v),
             (Page::Audio, 0) => self.draft_audio.music = v,
             (Page::Audio, 1) => self.draft_audio.effects = v,
-            (Page::Game, i) => game_rows(self.vita)[i].0.drag(&mut self.draft, self.vita, v),
+            (Page::Game, i) => game_rows(self.vita)[i].drag(&mut self.draft, self.vita, v),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 self.draft.pad_sensitivity = 0.2 + v * 2.8
             }
@@ -1569,6 +1600,7 @@ impl Menu {
             );
         }
         let hint = self.ui.prompt(self.draft.show_prompt_icons(self.vita));
+        let inline_game = page == Page::Game && self.vita;
         for (i, b) in buttons.iter().enumerate() {
             let selected = i == self.selected;
             self.art(
@@ -1597,7 +1629,7 @@ impl Menu {
                     }
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 48., 26.)
                 } else if matches!(b.click, Click::Row(_)) {
-                    Rect::new(b.rect.x, b.rect.y, b.rect.w, if page == Page::Game && self.vita { 24. } else { 26. })
+                    Rect::new(b.rect.x, b.rect.y, b.rect.w, if inline_game { b.rect.h } else { 26. })
                 } else if b.art == "ui/buttons/apply" {
                     Rect::new(b.rect.x + 24., b.rect.y, b.rect.w - 30., b.rect.h)
                 } else {
@@ -1628,7 +1660,7 @@ impl Menu {
                     } else if page != Page::Video {
                         let width = if self.toggle(page, row).is_some() {
                             r.w - 38.
-                        } else if page == Page::Game && self.vita && self.slider(page, row).is_some() {
+                        } else if inline_game && self.slider(page, row).is_some() {
                             129.
                         } else {
                             r.w
@@ -1637,7 +1669,7 @@ impl Menu {
                             canvas,
                             &b.text,
                             Rect::new(r.x, r.y, width, r.h),
-                            if page == Page::Game && self.vita { 22. } else { 24. },
+                            if inline_game { 22. } else { 24. },
                             dark,
                         );
                     } else {
@@ -1656,12 +1688,12 @@ impl Menu {
                         } else {
                             "ui/control/checkbox_unchecked"
                         },
-                        Rect::new(260., b.rect.y + 5., 16., 16.),
+                        checkbox_art(inline_game, b.rect),
                         1.,
                     );
                 }
                 if let Some(value) = self.slider(page, row) {
-                    let bar = slider_bar(page == Page::Game && self.vita, b.rect);
+                    let bar = slider_bar(inline_game, b.rect);
                     self.art(
                         canvas,
                         "ui/control/hslider_bar",
@@ -1671,7 +1703,7 @@ impl Menu {
                     self.art(
                         canvas,
                         "ui/control/hslider_indicator",
-                        Rect::new(bar.x - 4. + value * bar.w, bar.y - 5., 12., 20.),
+                        slider_indicator(bar, value),
                         1.,
                     );
                 }
@@ -2168,28 +2200,75 @@ mod tests {
             assert!(buttons.iter().any(|b| b.click == Click::ControlsPage(-1)));
             assert!(buttons.iter().any(|b| b.click == Click::ControlsPage(1)));
         }
-        for (i, (row, _)) in game_rows(true).iter().enumerate() {
+        for (i, row) in game_rows(true).iter().enumerate() {
             if row.slider(&draft, true).is_none() { continue; }
             let rect = game[i].rect;
             let bar = slider_bar(true, rect);
-            assert!(rect.contains(vec2(bar.x, bar.y)) && rect.contains(vec2(bar.right() + 8., bar.y + 15.)));
+            let end = slider_indicator(bar, 1.);
+            assert!(rect.contains(vec2(bar.x, bar.y)));
+            assert!(end.right() <= rect.right() && end.bottom() <= rect.bottom());
             assert_eq!(slider_pointer(true, rect, vec2(bar.right(), bar.center().y)), Some(1.));
             assert_eq!(slider_pointer(true, rect, rect.center()), None);
         }
     }
 
     #[test]
-    fn game_layout_keeps_all_buttons_clear_of_one_another_and_the_header() {
-        for (vita, controls_y, timers_y, height) in [(false, 321., 348., 26.), (true, 352., 376., 23.)] {
-            let buttons = game_buttons(vita, &Preferences::default(), &[], false);
-            let controls = buttons.iter().find(|b| b.text == "Controls: Modern").unwrap();
-            let timers = buttons.iter().find(|b| b.text == "HUD Timers").unwrap();
-            assert_eq!(controls.rect, Rect::new(65., controls_y, 226., height));
-            assert_eq!(timers.rect, Rect::new(65., timers_y, 226., height));
+    fn game_layout_keeps_all_rows_and_widgets_inside_the_parchment() {
+        let draft = Preferences::default();
+        for (vita, width, height, count, gap) in [
+            (false, 1920., 1080., 9, 2.),
+            (true, 960., 544., 14, 1.),
+        ] {
+            let canvas = Canvas::new(width, height);
+            let parchment = canvas.rect(GAME_PARCHMENT);
+            let inside = |outer: Rect, inner: Rect| {
+                outer.x <= inner.x && outer.y <= inner.y
+                    && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+            };
+            let buttons = game_buttons(vita, &draft, &[], false);
+            let (rows, footer) = buttons.split_at(count);
+            assert_eq!(rows.len(), game_rows(vita).len());
+            assert_eq!(rows[0].text, if vita { "Stick Sensitivity" } else { "Sensitivity" });
+            assert_eq!(rows[count - 2].text, "Controls: Modern");
+            assert_eq!(rows[count - 1].text, "HUD Timers");
+            assert_eq!(footer.len(), 2);
+            assert_eq!((footer[0].click, footer[0].rect), (Click::Apply, Rect::new(50., 400., 100., 35.)));
+            assert_eq!((footer[1].click, footer[1].rect), (Click::Cancel, Rect::new(200., 400., 100., 35.)));
+            let top = rows[0].rect.y - GAME_PARCHMENT.y;
+            let bottom = GAME_PARCHMENT.bottom() - rows[count - 1].rect.bottom();
+            assert!(top > 0. && top == bottom, "Vita={vita}: margins {top}, {bottom}");
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].rect.y - pair[0].rect.bottom(), gap, "Vita={vita}");
+            }
+
+            for (i, (button, row)) in rows.iter().zip(game_rows(vita)).enumerate() {
+                assert_eq!(button.click, Click::Row(i));
+                let check = |part, rect| {
+                    assert!(inside(parchment, canvas.rect(rect)),
+                        "Vita={vita}: {} {part} leaves the parchment: {rect:?}", button.text);
+                    assert!(!buttons.iter().enumerate().any(|(j, b)| j != i && b.rect.overlaps(&rect)),
+                        "Vita={vita}: {} {part} overlaps another hitbox", button.text);
+                };
+                check("hitbox", button.rect);
+                if vita {
+                    assert_eq!(button.rect.h, 20., "{}", button.text);
+                }
+                if row.toggle(&draft, vita).is_some() {
+                    check("checkbox", checkbox_art(vita, button.rect));
+                }
+                if row.slider(&draft, vita).is_some() {
+                    let bar = slider_bar(vita, button.rect);
+                    check("bar", bar);
+                    // Both endpoints bound the indicator's full sweep.
+                    check("minimum indicator", slider_indicator(bar, 0.));
+                    check("maximum indicator", slider_indicator(bar, 1.));
+                }
+            }
+
             let rects: Vec<_> = std::iter::once(("Game header artwork", game_header_art()))
                 .chain(buttons.iter().map(|b| (b.text.as_str(), b.rect))).collect();
             for (i, (name, rect)) in rects.iter().enumerate() {
-                assert!(rect.x >= 0. && rect.y >= 0. && rect.right() <= 640. && rect.bottom() <= 480.);
+                assert!(inside(Rect::new(0., 0., 640., 480.), *rect));
                 for (other_name, other) in &rects[..i] {
                     assert!(!other.overlaps(rect), "Vita={vita}: {name} overlaps {other_name}");
                 }
@@ -2222,8 +2301,8 @@ mod tests {
     fn button_prompt_style_is_vita_only_and_updates_the_settings_draft() {
         let mut draft = Preferences::default();
         assert!(!game_buttons(false, &draft, &[], false).iter().any(|b| b.text.starts_with("Button Prompts")));
-        let index = game_rows(true).iter().position(|(row, _)| matches!(row, PromptDisplay)).unwrap();
-        let row = game_rows(true)[index].0;
+        let index = game_rows(true).iter().position(|row| matches!(row, PromptDisplay)).unwrap();
+        let row = game_rows(true)[index];
         for (direction, expected) in [(1., "Text"), (-1., "Icons")] {
             row.adjust(&mut draft, true, direction, &[]);
             assert_eq!(game_buttons(true, &draft, &[], false)[index].text, format!("Button Prompts: {expected}"));
@@ -2234,7 +2313,7 @@ mod tests {
     fn game_controls_choice_cycles_in_both_layouts() {
         for vita in [false, true] {
             let mut draft = Preferences::default();
-            let index = game_rows(vita).iter().position(|(row, _)| matches!(row, ControlStyle)).unwrap();
+            let index = game_rows(vita).iter().position(|row| matches!(row, ControlStyle)).unwrap();
             assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Modern");
             ControlStyle.adjust(&mut draft, vita, 1., &[]);
             assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Original");
@@ -2311,8 +2390,8 @@ mod tests {
     fn game_subtitle_font_follows_subtitles_and_cycles_in_both_layouts() {
         for vita in [false, true] {
             let mut draft = Preferences::default();
-            let index = game_rows(vita).iter().position(|(row, _)| matches!(row, SubtitleStyle)).unwrap();
-            let row = game_rows(vita)[index].0;
+            let index = game_rows(vita).iter().position(|row| matches!(row, SubtitleStyle)).unwrap();
+            let row = game_rows(vita)[index];
             let buttons = game_buttons(vita, &draft, &[], false);
             assert_eq!(buttons[index - 1].text, "Subtitles");
             assert_eq!(buttons[index].text, "Subtitle Font: Original");
