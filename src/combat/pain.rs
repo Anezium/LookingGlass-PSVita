@@ -1,8 +1,6 @@
 //! Full-pain flag for an accepted hit, independent of previous hit damage.
 use macroquad::prelude::Vec3;
 
-const MAX_PENDING_HITS: usize = 64;
-
 /// Only the decision inputs are retained. The health and recoil changes already
 /// happened at contact. For Heart/Spade the impact point feeds their pain noise.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -12,35 +10,9 @@ pub(crate) struct PendingHit {
     at: Option<Vec3>,
 }
 
-#[derive(Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Pending(Vec<PendingHit>);
-
-impl<'de> serde::Deserialize<'de> for Pending {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BoundedHits;
-        impl<'de> serde::de::Visitor<'de> for BoundedHits {
-            type Value = Pending;
-
-            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(out, "at most {MAX_PENDING_HITS} pending guard hits")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Pending, A::Error> {
-                let mut hits = Vec::new();
-                for _ in 0..MAX_PENDING_HITS {
-                    let Some(hit) = seq.next_element()? else { return Ok(Pending(hits)); };
-                    hits.push(hit);
-                }
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(MAX_PENDING_HITS + 1, &self));
-                }
-                Ok(Pending(hits))
-            }
-        }
-        deserializer.deserialize_seq(BoundedHits)
-    }
-}
 
 impl Pending {
     pub(crate) fn is_empty(&self) -> bool {
@@ -48,10 +20,10 @@ impl Pending {
     }
 
     pub(crate) fn push(&mut self, damage: f32, kind: super::DamageKind, at: Option<Vec3>) {
-        // Keep the earliest decisions under pathological contact bursts.
-        if self.0.len() < MAX_PENDING_HITS {
-            self.0.push(PendingHit { damage, kind, at });
-        }
+        // The next think drains the window. Every accepted hit keeps its decision,
+        // including when the window is saved and restored before that think.
+        // Save-file input already has a whole-file byte limit.
+        self.0.push(PendingHit { damage, kind, at });
     }
 
     pub(crate) fn clear(&mut self) {
@@ -59,7 +31,7 @@ impl Pending {
     }
 
     pub(crate) fn valid(&self, alive: bool, noise: bool) -> bool {
-        self.is_empty() || (alive && self.0.len() <= MAX_PENDING_HITS && self.0.iter().all(|hit| {
+        self.is_empty() || (alive && self.0.iter().all(|hit| {
             hit.damage.is_finite() && hit.damage > 0.
                 && hit.at.is_some() == noise && hit.at.is_none_or(Vec3::is_finite)
         }))
@@ -101,17 +73,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_queue_is_bounded_in_memory_and_on_restore() {
+    fn pending_queue_preserves_every_hit_in_order_through_restore() {
         let mut pending = Pending::default();
-        for n in 1..=MAX_PENDING_HITS + 1 {
+        for n in 1..=96 {
             pending.push(n as f32, super::super::DamageKind::Other, None);
         }
-        let mut json = serde_json::to_value(&pending).unwrap();
-        let hits = json.as_array_mut().unwrap();
-        assert_eq!(hits.len(), MAX_PENDING_HITS);
-        assert_eq!(hits[MAX_PENDING_HITS - 1]["damage"], MAX_PENDING_HITS as f32);
-        hits.push(hits[0].clone());
-        assert!(serde_json::from_value::<Pending>(json).is_err());
+        let bytes = serde_json::to_vec(&pending).unwrap();
+        let mut restored: Pending = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.valid(true, false));
+        let mut decisions = Vec::new();
+        assert!(restored.consume(|damage, at| {
+            assert_eq!(at, None);
+            decisions.push(damage as u32);
+            damage == 65.
+        }));
+        assert_eq!(decisions, (1..=96).collect::<Vec<_>>());
+        assert!(restored.is_empty());
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub(crate) mod tier2;
 mod tests;
 
 use anyhow::{ensure, Context, Result};
+use confined::ConfinedRoot;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -92,9 +93,9 @@ impl PinnedFile {
     }
 
     /// Open under the fixture root and hash only the confined file handle.
-    fn read(&self, base: &Path, max: usize) -> Result<Vec<u8>> {
+    fn read(&self, root: &ConfinedRoot, max: usize) -> Result<Vec<u8>> {
         self.validate()?;
-        let source = confined::open_confined_file(base, &self.relative_path()?)
+        let source = root.open_file(&self.relative_path()?)
             .with_context(|| format!("open confined pinned file {}", self.path))?;
         let bytes = read_open_file(source, max).with_context(|| format!("read {}", self.path))?;
         ensure!(sha256_hex(&bytes) == self.sha256, "pinned file {} changed", self.path);
@@ -162,7 +163,12 @@ fn publish(out: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn run_to(manifest: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
     let base = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = manifest.file_name().context("missing bench manifest filename")?;
-    let raw = confined::open_confined_file(base, Path::new(name))
+    let root = ConfinedRoot::open(base).with_context(|| format!("open fixture root {}", base.display()))?;
+    run_in_root(&root, Path::new(name), out_dir)
+}
+
+fn run_in_root(root: &ConfinedRoot, manifest: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
+    let raw = root.open_file(manifest)
         .and_then(|file| read_open_file(file, MAX_MANIFEST_BYTES))
         .with_context(|| format!("read {}", manifest.display()))?;
     let manifest = serde_json::from_slice::<Manifest>(&raw).context("bench manifest")?;
@@ -170,8 +176,8 @@ pub(crate) fn run_to(manifest: &Path, out_dir: &Path) -> Result<(PathBuf, String
     let (name, report) = match manifest {
         Manifest::SceneAnchored(m) => {
             m.validate()?;
-            m.snapshot.read(base, MAX_SNAPSHOT_BYTES)?;
-            let track = tier1::PoseTrack::decode(&m.pose_track.read(base, tier1::MAX_TRACK_BYTES)?)?;
+            m.snapshot.read(root, MAX_SNAPSHOT_BYTES)?;
+            let track = tier1::PoseTrack::decode(&m.pose_track.read(root, tier1::MAX_TRACK_BYTES)?)?;
             let player = tier1::Player::from_validated(&m, &track)?;
             (m.name.clone(), serde_json::to_value(player.play_headless())?)
         }

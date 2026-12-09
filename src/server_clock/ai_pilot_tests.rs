@@ -94,7 +94,7 @@ pub(super) fn heart_spade_trace(
     }
 }
 
-fn timing() -> combat::Timing {
+pub(crate) fn timing() -> combat::Timing {
     combat::Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. }
 }
 
@@ -498,6 +498,58 @@ fn key_off_saves_carry_no_server_think_fields() {
     assert_eq!(Cadence::configured(), Cadence::Step);
 }
 
+
+#[test]
+fn server_clock_legacy_reserved_pain_fires_without_a_new_roll() {
+    let world = floor();
+    let eye = vec3(500., 0., 48.);
+    for kind in [cards::Kind::Heart, cards::Kind::Spade] {
+        let mut guard = cards::Guard::new(kind, Vec3::Z, 0., 1., 7);
+        guard.notarget = true;
+        guard.set(cards::Phase::Melee);
+        let step = |g: &mut cards::Guard| {
+            let mut out = Feedback::default();
+            g.step_cadence(&world, eye, &Clips, &mut out, Cadence::Server);
+            out
+        };
+        step(&mut guard);
+        let mut old = serde_json::to_value(&guard).unwrap();
+        old["pending_pain"] = true.into();
+        let mut restored: cards::Guard = serde_json::from_value(old.clone()).unwrap();
+        restored.validate().unwrap();
+        restored.restore_cadence(Cadence::Server);
+        for n in 2..=6 {
+            let out = step(&mut restored);
+            assert_eq!(restored.phase == cards::Phase::Pain, n == 6);
+            assert_eq!(out.sounds.len(), usize::from(n == 6));
+            let saved = serde_json::to_value(&restored).unwrap();
+            assert_eq!(saved["random"], old["random"]);
+            assert_eq!(saved["perception"]["hearing"]["rng"], old["perception"]["hearing"]["rng"]);
+            assert_eq!(saved.get("pending_pain").is_some(), n < 6);
+        }
+    }
+
+    for ranged in [false, true] {
+        let guard = if ranged { combat::Guard::diamond(Vec3::Z, 0., 1.) } else { combat::Guard::new(Vec3::Z, 0., 1.) };
+        let mut old = serde_json::to_value(guard).unwrap();
+        old["pain_rng"] = 7.into();
+        old["server_think"] = serde_json::json!({
+            "clock": {"now_ms": 0, "pending": {"secs": 0, "nanos": 8_333_334}},
+            "aware": false, "visible": false, "pending_pain": true
+        });
+        let mut restored: combat::Guard = serde_json::from_value(old.clone()).unwrap();
+        restored.validate_save().unwrap();
+        restored.restore_cadence(Cadence::Server);
+        for n in 2..=6 {
+            let out = restored.advance_cadence(1. / 120., &world, eye, eye, timing(), Cadence::Server);
+            assert_eq!(restored.state == combat::State::Pain, n == 6);
+            assert_eq!(out.sounds.len(), usize::from(n == 6));
+            let saved = serde_json::to_value(&restored).unwrap();
+            assert_eq!(saved["pain_rng"], old["pain_rng"]);
+            assert_eq!(saved["server_think"].get("pending_pain").is_some(), n < 6);
+        }
+    }
+}
 
 #[test]
 fn server_clock_subthreshold_hits_round_trip_in_order_without_contact_rng() {

@@ -1,4 +1,5 @@
 //! Explicit school-two movers and quest state. Original assets are read, not executed.
+use crate::server_clock::Cadence;
 use crate::{
     assets::Assets,
     bsp::Bsp,
@@ -483,6 +484,8 @@ pub struct School2 {
     pub boojums: Vec<Boojum>,
     pub guards: Vec<Guard>,
     guard_angry: [bool; 2],
+    pending_rescue_anger: [bool; 2],
+    rescue_notarget: bool,
     reinforcements: Vec<Guard>,
     dice_guards: bool,
     boojum_timing: BoojumTiming,
@@ -494,8 +497,13 @@ pub struct School2 {
     items: BTreeMap<String, Vec3>,
     pub age: f32,
 }
+fn no_pending_rescue_anger(pending: &[bool; 2]) -> bool {
+    *pending == [false; 2]
+}
+
 impl School2 {
     pub fn notarget(&mut self, value: bool) {
+        self.rescue_notarget = value;
         for b in &mut self.boojums {
             b.notarget = value;
         }
@@ -654,6 +662,8 @@ impl School2 {
             boojums,
             guards,
             guard_angry: [false; 2],
+            pending_rescue_anger: [false; 2],
+            rescue_notarget: false,
             reinforcements,
             dice_guards: false,
             boojum_timing: BoojumTiming::load(assets)?,
@@ -890,6 +900,10 @@ impl School2 {
         })
     }
     pub fn hit_attack(&mut self, hit: crate::combat::Hit) -> Option<&'static str> {
+        self.hit_attack_cadence(hit, Cadence::configured())
+    }
+
+    fn hit_attack_cadence(&mut self, hit: crate::combat::Hit, cadence: Cadence) -> Option<&'static str> {
         if self.cinematic() {
             return None;
         }
@@ -899,8 +913,14 @@ impl School2 {
             return self.boojums[index].hit_attack(hit);
         }
         if self.quest.stage == Stage::Rescue && (100..102).contains(&index) {
-            self.guard_angry[index - 100] = true;
-            return self.guards[index - 100].hit(hit);
+            let i = index - 100;
+            let guard = &mut self.guards[i];
+            if cadence == Cadence::Step {
+                self.guard_angry[i] = true;
+            } else if !self.guard_angry[i] && guard.health > 0. && hit.damage.is_finite() && hit.damage > 0. {
+                self.pending_rescue_anger[i] = hit.damage < guard.health;
+            }
+            return guard.hit_cadence(hit, cadence);
         }
         if self.dice_guards && (200..204).contains(&index) {
             return self.reinforcements[index - 200].hit(hit);
@@ -934,6 +954,10 @@ impl School2 {
         feet: Vec3,
         paused: bool,
     ) -> (Events, Feedback) {
+        self.update_cadence(dt, world, feet, paused, Cadence::configured())
+    }
+
+    fn update_cadence(&mut self, dt: f32, world: &World, feet: Vec3, paused: bool, cadence: Cadence) -> (Events, Feedback) {
         let _census = crate::phase_census::span(crate::phase_census::Region::Npc);
         let _owner = crate::phase_census::owner(crate::phase_census::Owner::Npc);
         let _sweep_memo = world.sweep_memo_scope();
@@ -995,7 +1019,7 @@ impl School2 {
         // Otherwise the last rescued guard freezes upright across the exchange.
         for g in &mut self.guards {
             if g.health <= 0. {
-                g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
+                g.advance_cadence(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing, cadence);
             }
         }
         if paused || self.cinematic() {
@@ -1021,14 +1045,27 @@ impl School2 {
                 if g.health <= 0. {
                     continue;
                 }
-                let target = if self.guard_angry[i] {
-                    feet + Vec3::Z * 48.
-                } else {
-                    self.lab + Vec3::Z * 48.
-                };
+                let captive = self.lab + Vec3::Z * 48.;
+                let alice = feet + Vec3::Z * 48.;
                 let id = ENEMY_BASE + 100 + i;
                 let mover = world.body_mover_scope(id);
-                let f = g.advance_aimed(dt, world, target, feet, self.guard_timing);
+                let angry = &mut self.guard_angry[i];
+                let pending = &mut self.pending_rescue_anger[i];
+                let f = match cadence {
+                    Cadence::Step => g.advance_cadence(
+                        dt, world, if *angry { alice } else { captive }, feet, self.guard_timing, cadence,
+                    ),
+                    Cadence::Server => g.advance_with_aim(dt, world, feet, self.guard_timing, cadence, |think| {
+                        if think {
+                            *angry |= std::mem::take(pending);
+                        }
+                        crate::combat::GuardAim {
+                            eye: if *angry { alice } else { captive },
+                            notarget: *angry && self.rescue_notarget,
+                            damage_alice: *angry,
+                        }
+                    }),
+                };
                 drop(mover);
                 world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
@@ -1046,7 +1083,7 @@ impl School2 {
             for (i, g) in self.reinforcements.iter_mut().enumerate() {
                 let id = ENEMY_BASE + 200 + i;
                 let mover = (g.health > 0.).then(|| world.body_mover_scope(id));
-                let f = g.advance_aimed(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing);
+                let f = g.advance_cadence(dt, world, feet + Vec3::Z * 48., feet, self.guard_timing, cadence);
                 drop(mover);
                 world.sync_target_body(id, || (g.health > 0.).then(|| g.target(id)));
                 feedback.summon_hits.extend(f.summon_hits);
@@ -1266,6 +1303,8 @@ pub struct Snapshot {
     boojums: Vec<Boojum>,
     guards: Vec<Guard>,
     guard_angry: [bool; 2],
+    #[serde(default, skip_serializing_if = "no_pending_rescue_anger")]
+    pending_rescue_anger: [bool; 2],
     reinforcements: Vec<Guard>,
     dice_guards: bool,
     age: f32,
@@ -1300,6 +1339,7 @@ impl School2 {
             boojums: self.boojums.clone(),
             guards: self.guards.clone(),
             guard_angry: self.guard_angry,
+            pending_rescue_anger: self.pending_rescue_anger,
             reinforcements: self.reinforcements.clone(),
             dice_guards: self.dice_guards,
             age: self.age,
@@ -1307,6 +1347,10 @@ impl School2 {
         }
     }
     pub fn restore(&mut self, s: &Snapshot, map: &Bsp) -> Result<()> {
+        self.restore_cadence(s, map, Cadence::configured())
+    }
+
+    fn restore_cadence(&mut self, s: &Snapshot, map: &Bsp, cadence: Cadence) -> Result<()> {
         if let Some(hint) = &s.rage_hint { hint.validate()?; }
         if let Some(c) = &s.cinema {
             c.validate(s.quest.stage)?;
@@ -1327,6 +1371,10 @@ impl School2 {
         }
         for g in s.guards.iter().chain(&s.reinforcements) {
             g.validate_save()?;
+        }
+        for (i, pending) in s.pending_rescue_anger.into_iter().enumerate() {
+            anyhow::ensure!(!pending || (s.quest.stage == Stage::Rescue && !s.guard_angry[i]
+                && s.guards.get(i).is_some_and(|g| g.health > 0.)), "Invalid pending rescue guard hostility");
         }
         for (o, v) in self.objects.iter_mut().zip(&s.objects) {
             anyhow::ensure!(
@@ -1360,7 +1408,7 @@ impl School2 {
         self.guards = s.guards.clone();
         self.guard_angry = s.guard_angry;
         self.reinforcements = s.reinforcements.clone();
-        let cadence = crate::server_clock::Cadence::configured();
+        self.pending_rescue_anger = if cadence == Cadence::Server { s.pending_rescue_anger } else { [false; 2] };
         for g in self.guards.iter_mut().chain(&mut self.reinforcements) {
             g.restore_cadence(cadence);
         }
@@ -2077,4 +2125,85 @@ fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn server_clock_school_rescue_anger_and_damage_change_at_saved_boundary() {
+    use crate::{combat::{DamageKind, Hit, State}, server_clock::ai_pilot_tests::timing};
+
+    let map = crate::interaction::tests::fixture();
+    let world = World::fixture(&[(vec3(-1000., -1000., -30.), vec3(1000., 1000., 0.))]);
+    let alice = vec3(60., 0., 0.);
+    let mut school = School2 {
+        cinema_data: std::sync::Arc::new(cinema::Data::fixture()),
+        cinema: None,
+        rage_hint: None,
+        rage_pose: Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY },
+        objects: vec![],
+        quest: Quest::default(),
+        boojums: (0..3).map(|_| Boojum::new(vec3(0., 900., 48.), 0.)).collect(),
+        guards: vec![Guard::new(Vec3::Z, 0., 1.), Guard::new(vec3(0., 500., 1.), 0., 1.)],
+        guard_angry: [false; 2],
+        pending_rescue_anger: [false; 2],
+        rescue_notarget: false,
+        reinforcements: vec![],
+        dice_guards: false,
+        boojum_timing: BoojumTiming { frame: 0.05, attack: 1., pain: 1., death: 1. },
+        guard_timing: timing(),
+        gnome: Vec3::ZERO,
+        lab: vec3(65., 0., 0.),
+        gnome_yaw: 0.,
+        placed: true,
+        items: ["jumbo_shelf1", "ig_lollypop", "shrink_potion", "lucky_star"]
+            .into_iter().map(|name| (name.into(), vec3(-900., 0., 0.))).collect(),
+        age: 0.,
+    };
+    school.quest.enter(Stage::Rescue);
+    for b in &mut school.boojums { b.active = false; }
+    let step = |school: &mut School2, cadence| {
+        school.update_cadence(1. / 120., &world, alice, false, cadence).1
+    };
+    let hit = Hit { id: ENEMY_BASE + 100, kind: DamageKind::Other, damage: 0.001, knockback: Vec3::ZERO };
+    let set_contact = |school: &mut School2| {
+        let g = &mut school.guards[0];
+        let mut state = serde_json::to_value(&*g).unwrap();
+        state["state"] = serde_json::to_value(State::Attack).unwrap();
+        state["time"] = (timing().hit.legacy() - 0.5 / 120.).into();
+        state["hit"] = false.into();
+        state["pain_rng"] = 7.into();
+        *g = serde_json::from_value(state).unwrap();
+    };
+
+    let mut key_off = school.clone();
+    key_off.hit_attack_cadence(hit, Cadence::Step);
+    assert_eq!(key_off.guard_angry, [true, false]);
+    assert!(serde_json::to_value(key_off.snapshot()).unwrap().get("pending_rescue_anger").is_none());
+
+    for _ in 0..6 { step(&mut school, Cadence::Server); }
+    assert_eq!(school.guards[0].think_ms(), 50);
+    set_contact(&mut school);
+    school.hit_attack_cadence(hit, Cadence::Server);
+    let bytes = serde_json::to_vec(&school.snapshot()).unwrap();
+    let saved: Snapshot = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.guard_angry, [false; 2]);
+    assert_eq!(saved.pending_rescue_anger, [true, false]);
+    let mut downgraded = school.clone();
+    downgraded.restore_cadence(&saved, &map, Cadence::Step).unwrap();
+    assert_eq!(downgraded.guard_angry, [false; 2]);
+    assert_eq!(downgraded.pending_rescue_anger, [false; 2]);
+    school.restore_cadence(&saved, &map, Cadence::Server).unwrap();
+
+    assert_eq!(step(&mut school, Cadence::Server).damage, 0., "captive contact cannot hurt Alice");
+    assert_eq!(serde_json::to_value(&school.guards[0]).unwrap()["hit"], true);
+    for _ in 0..4 {
+        step(&mut school, Cadence::Server);
+        assert_eq!(school.guard_angry, [false; 2]);
+    }
+    assert_eq!(school.guards[0].think_ms(), 50);
+    set_contact(&mut school);
+    assert_eq!(step(&mut school, Cadence::Server).damage, 12., "the boundary contact targets Alice");
+    assert_eq!(school.guards[0].think_ms(), 100);
+    assert_eq!(school.guard_angry, [true, false]);
+    assert_eq!(school.pending_rescue_anger, [false; 2]);
 }

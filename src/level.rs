@@ -406,6 +406,8 @@ pub trait LevelController: Any + Send {
     fn hit_outcome(&mut self, contact: &crate::combat::Contact) -> crate::combat::HitOutcome {
         crate::combat::HitOutcome::from_sound(contact.damage, self.hit(contact.hit()))
     }
+    /// Pilot guards keep the source kind in their saved contact decisions.
+    fn retains_summon_damage_kind(&self) -> bool { false }
     /// Alice's Demon Dice summon struck this target's id.
     fn provoke_summon(&mut self, _id: usize) {}
     fn combat(&mut self, _combat: &mut Combat<'_>) -> Feedback {
@@ -594,7 +596,15 @@ pub fn hit_owner(slots: &[Slot], id: usize) -> Option<usize> {
 /// Typed dispatch for the registered controllers, in `hit_owner` order.
 pub fn hit_outcome(slots: &mut [Slot], contact: &crate::combat::Contact) -> Option<crate::combat::HitOutcome> {
     let owner = hit_owner(slots, contact.victim)?;
-    Some(slots[owner].ctl.hit_outcome(contact))
+    let ctl = &mut slots[owner].ctl;
+    let contact = if contact.kind.is_demon() && !(ctl.retains_summon_damage_kind()
+        && crate::server_clock::Cadence::configured() == crate::server_clock::Cadence::Server)
+    {
+        crate::combat::Contact { kind: contact.kind.means(), ..*contact }
+    } else {
+        *contact
+    };
+    Some(ctl.hit_outcome(&contact))
 }
 
 /// Targets a controller publishes, restricted to its own range so a stray id can never be

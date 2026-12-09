@@ -19,6 +19,7 @@ use crate::{
     level::spec::ExitSpec,
     level::{LevelArt, LevelController, TriggerInfo},
     movement::Player,
+    server_clock::Cadence,
     skeletal::Transform,
     story::{BeatSpec, Story},
 };
@@ -113,6 +114,28 @@ impl Default for Saved {
             scene: None,
             spawned: vec![],
             exit: ExitState::default(),
+        }
+    }
+}
+impl Saved {
+    fn guard_mut(&mut self, id: usize) -> Option<&mut Spawned> {
+        let entity = id.checked_sub(BASE)?;
+        self.spawned.iter_mut().find(|a| a.entity == entity)
+    }
+
+    fn hit_guard(&mut self, hit: Hit, cadence: Cadence) -> Option<&'static str> {
+        let actor = self.guard_mut(hit.id)?;
+        if hit.kind.means() == crate::combat::DamageKind::Electric {
+            actor.electric = crate::electric::LIFE;
+        }
+        actor.guard.hit_cadence(hit, cadence)
+    }
+
+    fn provoke_guard(&mut self, id: usize, cadence: Cadence) {
+        if cadence == Cadence::Server {
+            if let Some(actor) = self.guard_mut(id) {
+                actor.guard.provoke_cadence(cadence);
+            }
         }
     }
 }
@@ -583,16 +606,11 @@ impl LevelController for Keep {
         Some(self.saved.spawned.iter().find(|a| BASE + a.entity == id)?.guard.model())
     }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
-        self.saved
-            .spawned
-            .iter_mut()
-            .find(|a| BASE + a.entity == h.id)
-            .and_then(|a| {
-                if h.kind.means() == crate::combat::DamageKind::Electric {
-                    a.electric = crate::electric::LIFE;
-                }
-                a.guard.hit(h)
-            })
+        self.saved.hit_guard(h, Cadence::configured())
+    }
+    fn retains_summon_damage_kind(&self) -> bool { true }
+    fn provoke_summon(&mut self, id: usize) {
+        self.saved.provoke_guard(id, Cadence::configured());
     }
     fn combat(&mut self, c: &mut crate::level::Combat<'_>) -> crate::combat::Feedback {
         self.combat_guards(c)
@@ -778,3 +796,54 @@ pub static REGISTRATION: Registration = Registration {
 };
 
 pub(crate) use check::drive as drive_route;
+
+
+#[cfg(test)]
+#[test]
+fn server_clock_keep_provocation_and_damage_kind_survive_save() {
+    use crate::{cards, combat::{DamageKind, Feedback}, server_clock::ai_pilot_tests::{timing, Clips}};
+
+    let world = World::fixture(&[(vec3(-1000., -1000., -30.), vec3(1000., 1000., 0.))]);
+    let eye = vec3(60., 0., 48.);
+    let summon = Target { id: crate::dice::SUMMON, center: vec3(500., 0., 48.), half: Vec3::splat(12.) };
+    let mut saved = Saved {
+        spawned: vec![
+            Spawned { entity: 25, guard: guards::Body::Basic(Guard::new(Vec3::Z, 0., 1.)), accumulator: 0., electric: 0. },
+            Spawned { entity: 31, guard: guards::Body::Card(cards::Guard::new(cards::Kind::Heart, Vec3::Z, 0., 1., 7)), accumulator: 0., electric: 0. },
+        ],
+        ..Default::default()
+    };
+    for (entity, body, payload) in [(25, "Basic", "/server_think"), (31, "Card", "")] {
+        let id = BASE + entity;
+        saved.provoke_guard(id, Cadence::Step);
+        assert!(serde_json::to_value(&saved.guard_mut(id).unwrap().guard).unwrap()[body]
+            .pointer(&format!("{payload}/pending_provocation")).is_none());
+        saved.provoke_guard(id, Cadence::Server);
+        let value = serde_json::to_value(&saved.guard_mut(id).unwrap().guard).unwrap();
+        assert_eq!(*value[body].pointer(&format!("{payload}/pending_provocation")).unwrap(), true);
+        saved.hit_guard(Hit { id, damage: 1., kind: DamageKind::DemonElectric, knockback: Vec3::ZERO }, Cadence::Server);
+        let value = serde_json::to_value(&saved.guard_mut(id).unwrap().guard).unwrap();
+        assert_eq!(*value[body].pointer(&format!("{payload}/pending_hits/0/kind")).unwrap(), "DemonElectric");
+        assert_eq!(saved.guard_mut(id).unwrap().electric, crate::electric::LIFE);
+    }
+
+    let mut restored: Saved = state::load(&state::save(&saved), state::Visit { returning: false }).unwrap();
+    for actor in &mut restored.spawned {
+        actor.guard.restore_cadence(Cadence::Server);
+        for n in 1..=6 {
+            let hostile = match &mut actor.guard {
+                guards::Body::Basic(g) => {
+                    g.opponents.summon = Some(summon);
+                    g.advance_cadence(cards::STEP, &world, eye, eye, timing(), Cadence::Server);
+                    g.opponents.demon
+                }
+                guards::Body::Card(g) => {
+                    g.opponents.summon = Some(summon);
+                    g.step_cadence(&world, eye, &Clips, &mut Feedback::default(), Cadence::Server);
+                    g.opponents.demon
+                }
+            };
+            assert_eq!(hostile, n == 6, "guard {} at step {n}", actor.entity);
+        }
+    }
+}

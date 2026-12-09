@@ -357,6 +357,13 @@ pub struct Timing {
     pub pain: crate::server_clock::ClipDeadline,
     pub death: f32,
 }
+/// The target chosen by an owner for one fixed step.
+pub(crate) struct GuardAim {
+    pub eye: Vec3,
+    pub notarget: bool,
+    pub damage_alice: bool,
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, all(feature="sim_maps_probe", not(target_os="vita"))), derive(serde::Serialize))]
 pub struct Feedback {
@@ -551,6 +558,9 @@ struct ServerThink {
     exact_clock: bool,
     #[serde(default, skip_serializing_if = "pain::Pending::is_empty")]
     pending_hits: pain::Pending,
+    // An older pilot already rolled successfully for this boundary event.
+    #[serde(default, rename = "pending_pain", skip_serializing_if = "std::ops::Not::not")]
+    reserved_pain: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pending_provocation: bool,
 }
@@ -570,6 +580,7 @@ impl Guard {
                 && pilot.victim.is_none_or(|id| matches!(id, crate::dice::ALICE | crate::dice::SUMMON)
                     && pilot.clock.elapsed_secs() > 0.)
                 && pilot.pending_hits.valid(self.health > 0., false)
+                && (!pilot.reserved_pain || (self.health > 0. && self.state != State::Pain))
                 && (!pilot.pending_provocation || self.health > 0.)
                 && (pilot.exact_clock || (pilot.pending_hits.is_empty() && !pilot.pending_provocation)),
             "Invalid saved guard server think"
@@ -723,6 +734,7 @@ impl Guard {
         }
         if self.health == 0. {
             self.server_think.pending_hits.clear();
+            self.server_think.reserved_pain = false;
             self.server_think.pending_provocation = false;
             let means = if cadence == crate::server_clock::Cadence::Server { kind.means() } else { kind };
             self.frozen = means == DamageKind::Ice;
@@ -826,6 +838,16 @@ impl Guard {
         &mut self, dt: f32, world: &World, aim: Vec3, alice_feet: Vec3, timing: Timing,
         cadence: crate::server_clock::Cadence,
     ) -> Feedback {
+        let notarget = self.notarget;
+        self.advance_with_aim(dt, world, alice_feet, timing, cadence, |_| GuardAim {
+            eye: aim, notarget, damage_alice: true,
+        })
+    }
+
+    pub(crate) fn advance_with_aim(
+        &mut self, dt: f32, world: &World, alice_feet: Vec3, timing: Timing,
+        cadence: crate::server_clock::Cadence, mut aim: impl FnMut(bool) -> GuardAim,
+    ) -> Feedback {
         self.restore_cadence(cadence);
         self.place(world);
         let mut out = Feedback::default();
@@ -835,7 +857,18 @@ impl Guard {
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(1. / 120., world, aim, alice_feet, timing, cadence, &mut out);
+            let think = cadence == crate::server_clock::Cadence::Step || self.server_think.clock.next_step_thinks();
+            let aim = aim(think);
+            self.notarget = aim.notarget;
+            let (damage, impulse, hits) = (out.damage, out.impulse, out.player_hits.len());
+            self.step(1. / 120., world, aim.eye, alice_feet, timing, cadence, &mut out);
+            if !aim.damage_alice {
+                // Scripted captive contacts must not hurt Alice. Keep feedback
+                // already emitted by earlier fixed steps in this update.
+                out.damage = damage;
+                out.impulse = impulse;
+                out.player_hits.truncate(hits);
+            }
         }
         out
     }
@@ -945,9 +978,11 @@ impl Guard {
             let provoked = std::mem::take(&mut self.server_think.pending_provocation);
             self.opponents.demon |= provoked && self.opponents.summon.is_some();
             let threshold = self.pain_threshold();
-            if self.server_think.pending_hits.consume(|damage, _| {
+            let reserved = std::mem::take(&mut self.server_think.reserved_pain);
+            let rolled = self.server_think.pending_hits.consume(|damage, _| {
                 pain::roll(self.pain_rng.get_or_insert_with(|| pain::placement_seed(self.home)), damage, threshold)
-            }) {
+            });
+            if reserved || rolled {
                 out.sounds.push(self.enter_pain());
                 return;
             }

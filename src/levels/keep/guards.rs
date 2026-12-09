@@ -42,10 +42,16 @@ impl Body {
             Self::Card(g) => g.feet,
         }
     }
-    pub fn hit(&mut self, h: Hit) -> Option<&'static str> {
+    pub(super) fn hit_cadence(&mut self, h: Hit, cadence: crate::server_clock::Cadence) -> Option<&'static str> {
         match self {
-            Self::Basic(g) => g.hit(h),
-            Self::Card(g) => g.hit(h),
+            Self::Basic(g) => g.hit_cadence(h, cadence),
+            Self::Card(g) => g.hit_cadence(h, cadence),
+        }
+    }
+    pub(super) fn provoke_cadence(&mut self, cadence: crate::server_clock::Cadence) {
+        match self {
+            Self::Basic(g) => g.provoke_cadence(cadence),
+            Self::Card(g) => g.provoke_cadence(cadence),
         }
     }
     pub fn target(&self, id: usize) -> Target {

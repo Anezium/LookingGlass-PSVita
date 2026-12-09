@@ -17,6 +17,7 @@ use crate::{
     inventory::Stats,
     level::{LevelArt, LevelController, TriggerInfo},
     movement::Player,
+    server_clock::Cadence,
     skeletal::Transform,
     story::Story,
 };
@@ -43,6 +44,26 @@ impl Saved {
             actor.body.restore_cadence(cadence);
         }
         Ok(saved)
+    }
+
+    fn guard_mut(&mut self, id: usize) -> Option<&mut waves::Actor> {
+        self.actors.get_mut(id.checked_sub(BASE)?).filter(|a| a.spawned)
+    }
+
+    fn hit_guard(&mut self, hit: Hit, cadence: Cadence) -> Option<&'static str> {
+        let actor = self.guard_mut(hit.id)?;
+        if hit.kind.means() == crate::combat::DamageKind::Electric {
+            actor.electric = crate::electric::LIFE;
+        }
+        actor.body.hit_cadence(hit, cadence)
+    }
+
+    fn provoke_guard(&mut self, id: usize, cadence: Cadence) {
+        if cadence == Cadence::Server {
+            if let Some(actor) = self.guard_mut(id) {
+                actor.body.provoke_cadence(cadence);
+            }
+        }
     }
 }
 impl state::State for Saved {
@@ -375,14 +396,11 @@ impl LevelController for Royale {
         Some(self.saved.actors.get(id.checked_sub(BASE)?)?.body.kind.model())
     }
     fn hit(&mut self, h: Hit) -> Option<&'static str> {
-        let a = self.saved.actors.get_mut(h.id.checked_sub(BASE)?)?;
-        if !a.spawned {
-            return None;
-        }
-        if h.kind.means() == crate::combat::DamageKind::Electric {
-            a.electric = crate::electric::LIFE;
-        }
-        a.body.hit(h)
+        self.saved.hit_guard(h, Cadence::configured())
+    }
+    fn retains_summon_damage_kind(&self) -> bool { true }
+    fn provoke_summon(&mut self, id: usize) {
+        self.saved.provoke_guard(id, Cadence::configured());
     }
     fn loot_sources(&self) -> Vec<crate::loot::Source> {
         self.saved
@@ -496,10 +514,9 @@ pub(crate) use route::drive as drive_route;
 #[cfg(test)]
 mod server_clock_restore_tests {
     use super::*;
-    use crate::{cards, combat::Feedback, server_clock::Cadence};
+    use crate::{cards, combat::{DamageKind, Feedback}, server_clock::ai_pilot_tests::Clips};
 
-    #[test]
-    fn server_clock_royale_restore_aligns_legacy_phase_and_clears_pilot_on_key_off() {
+    fn live_company() -> Saved {
         let mut saved = Saved {
             version: 1, time: 22., done: true, initialized: true,
             groups: std::array::from_fn(|_| waves::Group::default()),
@@ -509,6 +526,37 @@ mod server_clock_restore_tests {
         saved.groups[0].started = true;
         saved.groups[0].count = 1;
         saved.actors[0].spawned = true;
+        saved
+    }
+
+    #[test]
+    fn server_clock_royale_provocation_and_damage_kind_survive_save() {
+        let mut saved = live_company();
+        let world = World::fixture(&[(vec3(-1000., -1000., -30.), vec3(1000., 1000., 0.))]);
+        let eye = vec3(60., 0., 48.);
+        let summon = Target { id: crate::dice::SUMMON, center: vec3(500., 0., 48.), half: Vec3::splat(12.) };
+        saved.provoke_guard(BASE, Cadence::Step);
+        assert!(state::save(&saved)["actors"][0]["body"].get("pending_provocation").is_none());
+        saved.provoke_guard(BASE + 1, Cadence::Server);
+        assert!(state::save(&saved)["actors"][1]["body"].get("pending_provocation").is_none());
+        saved.provoke_guard(BASE, Cadence::Server);
+        assert_eq!(state::save(&saved)["actors"][0]["body"]["pending_provocation"], true);
+        saved.hit_guard(Hit { id: BASE, damage: 1., kind: DamageKind::DemonElectric, knockback: Vec3::ZERO }, Cadence::Server);
+        let serialized = state::save(&saved);
+        assert_eq!(serialized["actors"][0]["body"]["pending_hits"][0]["kind"], "DemonElectric");
+        assert_eq!(saved.actors[0].electric, crate::electric::LIFE);
+        let mut restored = Saved::restore(&serialized, Cadence::Server).unwrap();
+        let g = &mut restored.actors[0].body;
+        g.opponents.summon = Some(summon);
+        for n in 1..=6 {
+            g.step_cadence(&world, eye, &Clips, &mut Feedback::default(), Cadence::Server);
+            assert_eq!(g.opponents.demon, n == 6, "step {n}");
+        }
+    }
+
+    #[test]
+    fn server_clock_royale_restore_aligns_legacy_phase_and_clears_pilot_on_key_off() {
+        let mut saved = live_company();
         let world = World::fixture(&[(vec3(-1000., -1000., -30.), vec3(1000., 1000., 0.))]);
         let eye = vec3(500., 0., 48.);
         let step = |g: &mut cards::Guard, cadence| {
@@ -553,6 +601,15 @@ mod server_clock_restore_tests {
         }
         let legacy_next = state::save(&Saved::restore(&state::save(&upgraded), Cadence::Step).unwrap());
         assert_eq!(legacy_next["actors"][0]["body"]["perception"]["clock"]["pending"]["nanos"], 6_000_004);
+
+        let mut carried = state::save(&on);
+        let phase_ns = (12_500_003 % 6) * 50_000_000 / 6;
+        let pilot = serde_json::json!({"now_ms": 104_166_650, "pending": {"secs": 0, "nanos": phase_ns}});
+        carried["actors"][0]["body"]["think_clock"] = pilot.clone();
+        carried["actors"][0]["body"]["perception"]["clock"] = pilot;
+        let downgraded = state::save(&Saved::restore(&carried, Cadence::Step).unwrap());
+        assert_eq!(downgraded["actors"][0]["body"]["perception"]["clock"],
+            serde_json::json!({"now_ms": 104_166_700, "pending": {"secs": 0, "nanos": 2}}));
 
         let on = state::save(&on);
         for (path, value) in [

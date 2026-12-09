@@ -175,16 +175,19 @@ pub struct Guard {
     /// advanced with the key off, so key-off saves keep their S22 bytes.
     #[serde(default, skip_serializing_if = "ServerClock::is_idle")]
     think_clock: ServerClock,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    legacy_clock_offset: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    legacy_clock_offset: i64,
     #[serde(default, skip_serializing_if = "combat::pain::Pending::is_empty")]
     pending_hits: combat::pain::Pending,
+    // Older pilot saves reserved a successful pain roll at contact.
+    #[serde(default, rename = "pending_pain", skip_serializing_if = "std::ops::Not::not")]
+    reserved_pain: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pending_provocation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_order: Option<Vec3>,
 }
-fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
 
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -222,6 +225,7 @@ impl Guard {
             think_clock: Default::default(),
             legacy_clock_offset: 0,
             pending_hits: Default::default(),
+            reserved_pain: false,
             pending_provocation: false,
             pending_order: None,
         }
@@ -437,6 +441,7 @@ impl Guard {
         self.recoil.hit(hit.knockback, 200.);
         if self.health == 0. {
             self.pending_hits.clear();
+            self.reserved_pain = false;
             self.pending_provocation = false;
             self.pending_order = None;
             self.variant = self.random() % 12;
@@ -462,7 +467,7 @@ impl Guard {
         self.provoke_cadence(Cadence::configured());
     }
 
-    fn provoke_cadence(&mut self, cadence: Cadence) {
+    pub(crate) fn provoke_cadence(&mut self, cadence: Cadence) {
         match cadence {
             Cadence::Step => self.opponents.demon = true,
             Cadence::Server if self.health > 0. => self.pending_provocation = true,
@@ -476,6 +481,10 @@ impl Guard {
 
     fn enter_pain(&mut self) -> Option<&'static str> {
         self.variant = self.random() % 12;
+        self.start_pain()
+    }
+
+    fn start_pain(&mut self) -> Option<&'static str> {
         self.set(Phase::Pain);
         self.cooldown = 0.35;
         self.sound()
@@ -488,12 +497,14 @@ impl Guard {
     pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
         if cadence == Cadence::Step {
             if self.has_pilot_clock() {
-                let legacy = self.think_clock.legacy_with_offset(self.legacy_clock_offset);
+                let legacy = self.think_clock.legacy_with_offset(self.legacy_clock_offset)
+                    .expect("validated pilot clock projects to a legacy timestamp");
                 self.perception.set_clock(legacy);
                 self.think_clock = ServerClock::default();
                 self.legacy_clock_offset = 0;
             }
             self.pending_hits.clear();
+            self.reserved_pain = false;
             self.pending_provocation = false;
             self.pending_order = None;
         } else if !self.has_pilot_clock() {
@@ -728,13 +739,17 @@ impl Guard {
         if think {
             let can_flinch = self.phase != Phase::Pain;
             let threshold = self.pain_threshold();
-            if self.pending_hits.consume(|damage, at| {
+            let reserved = std::mem::take(&mut self.reserved_pain);
+            let rolled = self.pending_hits.consume(|damage, at| {
                 if let Some(at) = at {
                     self.perception.pain_noise(at);
                 }
                 can_flinch && combat::pain::roll(&mut self.random, damage, threshold)
-            }) {
-                out.sounds.extend(self.enter_pain());
+            });
+            if rolled || reserved {
+                // A restored reservation already won. Reuse its saved variant
+                // unless a newly queued hit won a normal reaction this frame.
+                out.sounds.extend(if rolled { self.enter_pain() } else { self.start_pain() });
                 return;
             }
         }
@@ -984,11 +999,12 @@ impl Guard {
             self.detour.valid() && self.perception.valid() && self.perception.valid_guard_track()
                 && (if self.has_pilot_clock() {
                     self.think_clock.valid_fixed() && self.perception.clock() == &self.think_clock
-                        && ServerClock::valid_legacy_offset(self.legacy_clock_offset)
+                        && self.think_clock.legacy_with_offset(self.legacy_clock_offset).is_some()
                 } else {
                     self.perception.clock().valid_legacy()
                 })
                 && self.pending_hits.valid(self.health > 0., true)
+                && (!self.reserved_pain || (self.health > 0. && self.phase != Phase::Pain))
                 && (!self.pending_provocation || self.health > 0.)
                 && self.pending_order.is_none_or(|at| self.health > 0. && at.is_finite())
                 && self.feet.is_finite()

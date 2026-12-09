@@ -16,6 +16,8 @@ const FRAME: Duration = Duration::from_millis(FRAME_MS);
 const STEPS_PER_FRAME: u32 = 6;
 const FRAME_NS: u64 = 50_000_000;
 const LEGACY_STEP_NS: u64 = 8_333_334;
+// Six S22 steps total FRAME_NS + 4 ns.
+const LEGACY_FRAME_DRIFT_NS: i64 = (STEPS_PER_FRAME as u64 * LEGACY_STEP_NS - FRAME_NS) as i64;
 const FRAME_SECONDS: f32 = 0.05;
 // A server-cadence timer within this of zero has expired: repeated f32 debits of 0.05 can
 // leave a residue that would otherwise cost one extra 50 ms frame.
@@ -163,28 +165,35 @@ impl ServerClock {
         Self { now_ms: self.now_ms, pending: Self::phase_duration(phase) }
     }
 
-    /// Legacy sub-frame time included the ceiling on each delivery. Project
-    /// back from the actor-local step count and retain any migrated offset.
-    pub(crate) fn legacy_offset(&self, legacy: &Self) -> u64 {
-        (FRAME_NS + u64::from(legacy.pending.subsec_nanos()) - self.legacy_nanos()) % FRAME_NS
+    /// Legacy time included a ceiling on each delivery. A signed offset
+    /// preserves an upgraded clock's exact starting time even after drift
+    /// has already carried into a different legacy frame.
+    pub(crate) fn legacy_offset(&self, legacy: &Self) -> i64 {
+        i64::from(legacy.pending.subsec_nanos()) - self.legacy_nanos()
     }
 
-    pub(crate) fn valid_legacy_offset(offset: u64) -> bool {
-        offset < FRAME_NS
-    }
-
-    pub(crate) fn legacy_with_offset(&self, offset: u64) -> Self {
-        Self {
-            now_ms: self.now_ms,
-            pending: Duration::from_nanos((self.legacy_nanos() + offset) % FRAME_NS),
+    pub(crate) fn legacy_with_offset(&self, offset: i64) -> Option<Self> {
+        // An aligned legacy phase can precede the rounded step by at most
+        // four ns, in addition to the accumulated drift at its upgrade point.
+        if !(-self.legacy_drift() - LEGACY_FRAME_DRIFT_NS..FRAME_NS as i64).contains(&offset) {
+            return None;
         }
+        let nanos = self.legacy_nanos() + offset;
+        let frames = nanos.div_euclid(FRAME_NS as i64);
+        let clock = Self {
+            now_ms: self.now_ms.checked_add_signed(frames * FRAME_MS as i64)?,
+            pending: Duration::from_nanos(nanos.rem_euclid(FRAME_NS as i64) as u64),
+        };
+        clock.valid_legacy().then_some(clock)
     }
 
-    fn legacy_nanos(&self) -> u64 {
-        let frames = self.now_ms / FRAME_MS;
-        // Six S22 steps total FRAME_NS + 4 ns. Reduce before multiplying.
-        let frame_drift = u64::from(STEPS_PER_FRAME) * LEGACY_STEP_NS - FRAME_NS;
-        ((frames % FRAME_NS) * frame_drift + u64::from(self.phase()) * LEGACY_STEP_NS) % FRAME_NS
+    fn legacy_nanos(&self) -> i64 {
+        self.legacy_drift() + i64::from(self.phase()) * LEGACY_STEP_NS as i64
+    }
+
+    fn legacy_drift(&self) -> i64 {
+        // Keep whole frames until projection, so they carry into the legacy timestamp.
+        (self.now_ms / FRAME_MS) as i64 * LEGACY_FRAME_DRIFT_NS
     }
 
     fn phase(&self) -> u32 {
@@ -193,6 +202,10 @@ impl ServerClock {
 
     fn phase_duration(phase: u32) -> Duration {
         Duration::from_nanos(u64::from(phase) * FRAME_NS / u64::from(STEPS_PER_FRAME))
+    }
+
+    pub(crate) fn next_step_thinks(&self) -> bool {
+        self.phase() + 1 == STEPS_PER_FRAME
     }
 
     /// Account one fixed actor step of `step` seconds. The step cadence leaves the clock
@@ -265,6 +278,33 @@ mod tests {
             assert_eq!(clock.pending, ServerClock::phase_duration(step % 6));
         }
         assert_eq!(clock.now_ms, 104_166_750);
+    }
+
+    #[test]
+    fn legacy_projection_carries_rounding_into_the_timestamp() {
+        let deliveries = 12_500_003;
+        let mut clock = ServerClock::default();
+        for _ in 0..deliveries {
+            clock.think(Cadence::Server, 1. / 120.);
+        }
+        let s22_nanos = deliveries * 8_333_334_u64;
+        let expected = ServerClock {
+            now_ms: s22_nanos / 50_000_000 * 50,
+            pending: Duration::from_nanos(s22_nanos % 50_000_000),
+        };
+        assert_eq!((expected.now_ms, expected.pending), (104_166_700, Duration::from_nanos(2)));
+        assert_eq!(clock.legacy_with_offset(0), Some(expected.clone()));
+
+        let upgraded = expected.aligned();
+        let offset = upgraded.legacy_offset(&expected);
+        assert!(offset < 0);
+        assert_eq!(upgraded.legacy_with_offset(offset), Some(expected));
+        let mut upgraded = upgraded;
+        for _ in 0..6 {
+            upgraded.think(Cadence::Server, 1. / 120.);
+        }
+        let later = upgraded.legacy_with_offset(offset).unwrap();
+        assert_eq!((later.now_ms, later.pending), (104_166_750, Duration::from_nanos(6)));
     }
 
     #[test]

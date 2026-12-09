@@ -138,6 +138,17 @@ pub struct Data {
     boojums: Spline,
 }
 impl Data {
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            tracks: BTreeMap::new(),
+            points: BTreeMap::new(),
+            lengths: BTreeMap::new(),
+            walk_time: 1.,
+            boojums: Spline::new(vec![(Vec3::ZERO, Quat::IDENTITY, 1.)], false),
+        }
+    }
+
     pub fn load(assets: &mut Assets, map: &Bsp) -> Result<Self> {
         let mut tracks = BTreeMap::new();
         for name in [

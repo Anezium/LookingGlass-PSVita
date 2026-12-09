@@ -1641,8 +1641,8 @@ pub(super) fn step_b_in_place(
             use crate::combat::HitOutcome;
             let mut hit = contact.hit();
             hit.damage = sim.stats.weapon_hit_amount(hit);
-            // The dispatch below normalizes summoned damage kinds to their
-            // means of death. The contact keeps the original attacker for scoring.
+            // Keep the original contact for scoring and for level controllers
+            // that queue typed summon hits. Legacy receivers get means of death.
             let contact = crate::combat::Contact { damage: hit.damage, ..contact };
             if sim.alice.hit_ice(hit) {
                 continue;
@@ -1684,7 +1684,6 @@ pub(super) fn step_b_in_place(
                 }
                 hit.kind = hit.kind.means();
             }
-            let delivered = crate::combat::Contact { kind: hit.kind, ..contact };
             // Only a live, traceable victim bleeds: a corpse is not in `targets`.
             // Every owner names the stock model behind the id; NPCs carry it parsed.
             let spray = targets.iter().any(|t| t.id == hit.id).then(|| {
@@ -1720,7 +1719,7 @@ pub(super) fn step_b_in_place(
             // Same order as `Interactions::hit_level`: Pool's ants, then the registry.
             let level = match sim.interactions.pool.as_mut().and_then(|p| p.hit(hit)) {
                 Some(sound) => Some(HitOutcome::from_sound(hit.damage, sound)),
-                None => crate::level::hit_outcome(&mut sim.interactions.levels, &delivered),
+                None => crate::level::hit_outcome(&mut sim.interactions.levels, &contact),
             };
             if let Some(outcome) = level {
                 score(sim.alice, audio_step, &outcome);

@@ -386,14 +386,15 @@ fn bench_fixture_pins_require_normal_confined_regular_files() {
     std::fs::create_dir_all(root.join("nested")).unwrap();
     let sample = b"fixture pin control";
     std::fs::write(root.join("nested/ok.pose"), sample).unwrap();
+    let confined = super::ConfinedRoot::open(&root).unwrap();
     for allowed in ["nested/ok.pose", r"nested\ok.pose"] {
-        assert_eq!(pin(allowed, sample).read(&root, 32).unwrap(), sample);
+        assert_eq!(pin(allowed, sample).read(&confined, 32).unwrap(), sample);
     }
     for bad in ["/absolute", r"\rooted", "C:relative", r"C:\absolute", r"\\server\share",
         "../parent", r"nested\..\parent", "./dot", "nested//empty", "nested/.", "nested/"] {
-        assert!(pin(bad, sample).read(&root, 32).is_err(), "{bad}");
+        assert!(pin(bad, sample).read(&confined, 32).is_err(), "{bad}");
     }
-    assert!(pin("nested", sample).read(&root, 32).is_err(), "directory is not a regular file");
+    assert!(pin("nested", sample).read(&confined, 32).is_err(), "directory is not a regular file");
     #[cfg(all(unix, not(target_os = "vita")))]
     {
         let outside = dir.join("outside");
@@ -403,10 +404,45 @@ fn bench_fixture_pins_require_normal_confined_regular_files() {
         std::os::unix::fs::symlink(outside.join("ok.pose"), root.join("outside-link")).unwrap();
         std::os::unix::fs::symlink(root.join("nested/ok.pose"), root.join("inside-link")).unwrap();
         for link in ["outside-dir/ok.pose", "outside-link", "inside-link"] {
-            assert!(pin(link, sample).read(&root, 32).is_err(), "{link}");
+            assert!(pin(link, sample).read(&confined, 32).is_err(), "{link}");
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_os = "vita"))]
+#[test]
+fn one_fixture_root_serves_manifest_snapshot_and_track() {
+    use std::{fs, path::Path};
+
+    let dir = temp_dir("single-root");
+    let base = dir.join("fixture");
+    let out = dir.join("out");
+    fs::create_dir_all(base.join("nested")).unwrap();
+    let track = recorded(30).encode();
+    fs::write(base.join("nested/hall.lgpose"), &track).unwrap();
+    fs::write(base.join("nested/hall.save"), b"original snapshot").unwrap();
+    let mut scene = serde_json::to_value(scene_manifest(30,
+        pin("nested/hall.save", b"original snapshot"),
+        pin("nested/hall.lgpose", &track))).unwrap();
+    scene["tier"] = "scene_anchored".into();
+    let name = Path::new("scene.json");
+    fs::write(base.join(name), serde_json::to_vec(&scene).unwrap()).unwrap();
+
+    let root = super::ConfinedRoot::open(&base).unwrap();
+    let expected = super::run_to(&base.join(name), &out).unwrap();
+    #[cfg(unix)]
+    {
+        fs::rename(&base, dir.join("renamed")).unwrap();
+        fs::create_dir_all(base.join("nested")).unwrap();
+        for path in [name, Path::new("nested/hall.save"), Path::new("nested/hall.lgpose")] {
+            fs::write(base.join(path), b"replacement").unwrap();
+        }
+        assert!(super::run_to(&base.join(name), &out).is_err());
+    }
+    assert_eq!(super::run_in_root(&root, name, &out).unwrap(), expected);
+    drop(root);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

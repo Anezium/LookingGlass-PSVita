@@ -116,20 +116,25 @@ fn open_at(parent: &File, part: &OsStr, directory: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(in crate::bench_fixture) fn open_confined_file(base: &Path, relative: &Path) -> Result<File> {
-    let mut dir = OpenOptions::new()
+pub(super) fn open_root(base: &Path) -> Result<File> {
+    let dir = OpenOptions::new()
         .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(base)?;
     verify(&dir, true)?;
+    Ok(dir)
+}
+
+pub(super) fn open_relative(root: &File, relative: &Path) -> Result<File> {
+    let mut child: Option<File> = None;
     let mut parts = relative.iter().peekable();
     while let Some(part) = parts.next() {
         let directory = parts.peek().is_some();
-        let file = open_at(&dir, part, directory)?;
+        let file = open_at(child.as_ref().unwrap_or(root), part, directory)?;
         if !directory {
             return Ok(file);
         }
-        dir = file;
+        child = Some(file);
     }
     anyhow::bail!("missing pinned file name")
 }
