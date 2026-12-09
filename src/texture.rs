@@ -395,9 +395,31 @@ fn limit_rgba8<'a>(
     (w, h, current)
 }
 
+/// The size cap `upload_rgba8` applies to an immutable image on this platform.
+pub(crate) fn immutable_upload_cap() -> Option<u16> {
+    #[cfg(feature = "vita_renderer")]
+    let cap = crate::render::vita_renderer::config().max_texture_dimension;
+    #[cfg(not(feature = "vita_renderer"))]
+    let cap = None;
+    upload_cap(true, cap, cfg!(target_os = "vita"))
+}
+
+/// The level-0 size `limit_rgba8` stores for a `width` x `height` image under `cap`.
+pub(crate) fn stored_size(width: u16, height: u16, cap: Option<u16>) -> (u16, u16) {
+    let Some(cap) = cap else { return (width, height) };
+    let (mut w, mut h) = (width, height);
+    if w == 0 || h == 0 {
+        return (w, h);
+    }
+    while (w > cap || h > cap) && (w > 1 || h > 1) {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    (w, h)
+}
+
 /// Average each 2x2 block into one pixel. Edges of odd sizes repeat the last texel.
-#[cfg(any(test, target_os = "vita", feature = "vita_renderer"))]
-fn downsample_2x(width: u16, height: u16, rgba: &[u8]) -> (u16, u16, Vec<u8>) {
+pub(crate) fn downsample_2x(width: u16, height: u16, rgba: &[u8]) -> (u16, u16, Vec<u8>) {
     let nw = (width / 2).max(1);
     let nh = (height / 2).max(1);
     let w = width as usize;
@@ -822,6 +844,19 @@ mod tests {
         let (w, h, out) = limit_rgba8(8, 4, &pixels, VITA_TEXTURE_MAX_DIM);
         assert_eq!((w, h), (8, 4));
         assert_eq!(out.as_ref(), pixels.as_slice());
+    }
+
+    #[test]
+    fn stored_size_matches_the_pixels_limit_rgba8_returns() {
+        for (w, h) in [(8u16, 4u16), (512, 512), (1024, 256), (2048, 8), (638, 479), (1, 4096), (64, 64), (8, 1024)] {
+            let pixels = vec![3u8; usize::from(w) * usize::from(h) * 4];
+            assert_eq!(stored_size(w, h, None), (w, h));
+            for cap in [16u16, 128, 256, 512] {
+                let (lw, lh, out) = limit_rgba8(w, h, &pixels, cap);
+                assert_eq!(stored_size(w, h, Some(cap)), (lw, lh), "{w}x{h} cap {cap}");
+                assert_eq!(out.len(), usize::from(lw) * usize::from(lh) * 4);
+            }
+        }
     }
 
     #[test]

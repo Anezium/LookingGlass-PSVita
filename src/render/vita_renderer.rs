@@ -685,6 +685,15 @@ pub struct Config {
     pub fx_add_max_area: f32,
     pub flat_actor_light: bool,
     pub max_texture_dimension: Option<u16>,
+    /// A01: give each power-of-two DXT5 world image (BSP and decoration stages that ask for
+    /// mipmaps) an explicit box-filtered mip chain down to the 4 x 4 block floor, derived from
+    /// the capped level 0. vitaGL refuses `glGenerateMipmap` on DXT5 (0x502), so the level-0
+    /// upload installs the chain itself: from the texture worker, from a
+    /// `vitaGL-swizzled-DXT5-chain-v2` cache entry, or level by level (`render/mipmap.rs`).
+    /// `nomipmaps` stages, RGBA fallbacks, samplers and the LOD bias are unchanged. About a
+    /// third more memory for those images. Default off; absent from serialized defaults.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_dxt5_mipmaps: bool,
     pub draw_distance_cap: Option<f32>,
     /// DR-16: on a map with an active far plane whose `farplane_cull` is on, skip world groups
     /// that lie wholly beyond the plane along the view axis. The planar fog is complete there and
@@ -1166,7 +1175,7 @@ impl Default for Config {
             fast_frustum: true,
             packet_frustum_cull: false, prop_frustum_cull: false, packet_min_pixels: 0., world_min_pixels: 0., world_texture_sort: false,
             water_stage_merge: "off".into(), world_alpha_lite: false, water_draw_join: false, alpha_model_pvs: false, fx_lite: false, fx_unlit_exact: false, fx_add_lean: false, fx_add_fog_free: false, fx_add_zero_alpha_cut: false, fx_add_max_area: 0.,
-            flat_actor_light: false, max_texture_dimension: None,
+            flat_actor_light: false, max_texture_dimension: None, world_dxt5_mipmaps: false,
             draw_distance_cap: None, world_farplane_cull: false, simple_fog: false, simple_dynamic_lights: false,
             gpu_state_probe: false,
             gpu_index_dedupe: false, gpu_uniform_dedupe: false,
@@ -5446,6 +5455,32 @@ mod tests {
         let config = parse_runtime_config(br#"{"load_fast_r2":true}"#).unwrap().0;
         assert!(config.load_fast_r2);
         assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r2"], true);
+    }
+    #[test]
+    fn world_dxt5_mipmaps_defaults_off_and_ship_profiles_leave_it_off() {
+        let defaults = Config::default();
+        assert!(!defaults.world_dxt5_mipmaps);
+        assert!(serde_json::to_value(&defaults).unwrap().get("world_dxt5_mipmaps").is_none(),
+            "default configs publish the same bytes as before");
+        for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v13-ship.json"),
+                      include_bytes!("../../configs/PL-v13-ship-cap30.json"), RELEASE_RENDERER_PROFILE] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(!config.world_dxt5_mipmaps);
+            assert!(serde_json::to_value(&config).unwrap().get("world_dxt5_mipmaps").is_none());
+            // An explicit `false` is the same config as the profile without the key.
+            let mut explicit: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            explicit["world_dxt5_mipmaps"] = false.into();
+            let explicit = parse_runtime_config(explicit.to_string().as_bytes()).unwrap().0;
+            assert_eq!(serde_json::to_value(&explicit).unwrap(), serde_json::to_value(&config).unwrap());
+        }
+        let (on, rejected) = parse_runtime_config(br#"{"world_dxt5_mipmaps":true}"#).unwrap();
+        assert!(rejected.is_none() && on.world_dxt5_mipmaps && on.validate().is_ok());
+        let mut on = serde_json::to_value(&on).unwrap();
+        assert_eq!(on.as_object_mut().unwrap().remove("world_dxt5_mipmaps"), Some(true.into()));
+        assert_eq!(on, serde_json::to_value(parse_runtime_config(b"{}").unwrap().0).unwrap(), "the key changes nothing else");
+        assert!(parse_runtime_config(br#"{"world_dxt5_mipmaps":"on"}"#).is_err());
+        assert!(parse_runtime_config(br#"{"world_dxt5_mipmaps":1}"#).is_err());
     }
     #[test]
     fn v13_release_profiles_change_only_device_proven_keys() {

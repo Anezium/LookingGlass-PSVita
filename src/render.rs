@@ -57,6 +57,7 @@ pub(crate) use camera_portal::{MirrorAlice, MirrorCull};
 #[cfg(not(target_os = "vita"))]
 pub(crate) use camera_portal::check_mirror_alice;
 mod texture_prep;
+pub(crate) mod mipmap;
 mod room_sky;
 #[cfg(feature = "vita_renderer")]
 pub(crate) mod vita_renderer;
@@ -612,7 +613,12 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
     upload_sampled(image, true)
 }
 fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
-    let t = crate::texture::upload_rgba8(image.width, image.height, &image.pixels);
+    // `world_dxt5_mipmaps`: a POT DXT5 world image gets its explicit mip chain inside the level-0
+    // upload, because vitaGL refuses glGenerateMipmap on DXT5. Key off: no request, same path.
+    let request = if mipmaps { mipmap::request(image.width, image.height) } else { None };
+    let (t, chained) = mipmap::upload(request, || {
+        crate::texture::upload_rgba8(image.width, image.height, &image.pixels)
+    });
     t.set_filter(FilterMode::Linear);
     // World UVs tile. Use the sampler's wrap instead of fract() in the shader:
     // fract introduces derivative discontinuities and incorrect mip levels.
@@ -623,7 +629,7 @@ fn upload_sampled(image: texture::RgbaImage, mipmaps: bool) -> Texture2D {
             macroquad::miniquad::TextureWrap::Repeat,
             macroquad::miniquad::TextureWrap::Repeat,
         );
-        if mipmaps {
+        if mipmaps && !chained {
             gl.quad_context.texture_generate_mipmaps(t.raw_miniquad_id());
         }
         gl.quad_context.texture_set_min_filter(
@@ -1986,6 +1992,7 @@ impl Scene {
         Self::from_parts_selected(assets, name, Arc::new(map), world, true)
     }
     fn from_parts_selected(assets: &mut Assets, name: &str, map: Arc<Bsp>, world: World, allow_retained: bool) -> Result<Loaded> {
+        let _mipmap_report = mipmap::LoadReport::begin();
         let _r13_memory = crate::allocation_census::Scope::new(1);
         #[cfg(not(feature = "vita_renderer"))]
         let _ = allow_retained;
