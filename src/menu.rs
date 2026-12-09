@@ -277,6 +277,85 @@ pub(crate) fn update_menu_audio(
 }
 
 /// Menu art keeps its authored colours; additive stages draw with their own blend (fx.rs).
+/// `menu_mirror_deferred`: the Settings mirror puppet waits for the first Settings page.
+fn menu_mirror_deferred() -> bool {
+    #[cfg(feature = "vita_renderer")]
+    { crate::render::vita_renderer::config().menu_mirror_deferred }
+    #[cfg(not(feature = "vita_renderer"))]
+    { false }
+}
+
+/// The Settings mirror: Alice in her idle pose, attachments hidden.
+#[inline(never)]
+#[cold]
+fn load_mirror(assets: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<crate::npc::Puppet> {
+    // Host proof only: `LOOKING_GLASS_MIRROR_FAIL=1` makes the deferred load fail.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if std::env::var_os("LOOKING_GLASS_MIRROR_FAIL").is_some() {
+        anyhow::bail!("LOOKING_GLASS_MIRROR_FAIL");
+    }
+    // Host proof only: `LOOKING_GLASS_MIRROR_DELAY_MS=<ms>` stretches the load to a Vita-like
+    // length, so scripted keys can land while the menu is blocked.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if let Some(ms) = std::env::var("LOOKING_GLASS_MIRROR_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let mut mirror = crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], specs)?;
+    mirror.show_attachments(false);
+    Ok(mirror)
+}
+
+/// What the menu does about the deferred mirror puppet before drawing a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorStep {
+    Nothing,
+    /// A Settings-family page needs the puppet that is not there yet: show this frame with a
+    /// loading cue, then load before the next one.
+    Cue,
+    /// The cue frame has been presented: load before drawing.
+    Load,
+}
+
+/// The deferred mirror puppet's progress in one menu.
+#[derive(Default)]
+struct MirrorState {
+    /// The deferred load failed; the mirror stays empty for this menu instead of retrying.
+    failed: bool,
+    /// The loading cue was presented for the page now waiting on the puppet.
+    cue_shown: bool,
+    /// The frame after a load: input sampled while the load blocked is dropped.
+    drain: bool,
+    /// Completed load attempts, successful or not.
+    loads: u32,
+    /// Frames whose input was dropped after a load.
+    drained: u32,
+    /// The last drawn frame showed the puppet in the mirror.
+    drawn: bool,
+    /// The last drawn frame showed the loading cue.
+    cue_drawn: bool,
+    /// Menu frames since the menu was built, for the host probe.
+    frame: u64,
+}
+impl MirrorState {
+    /// True once, on the first frame after a load: that frame's pad, key and touch edges were
+    /// sampled while the menu was blocked and must not act on the page now shown.
+    fn take_drain(&mut self) -> bool {
+        std::mem::take(&mut self.drain)
+    }
+}
+
+/// The deferred puppet loads only when a Settings-family page (the direct Audio entry included)
+/// is entered: never while a menu that looks ready for input is waiting for a press.
+fn mirror_step(waiting: bool, cue_shown: bool, page: Page) -> MirrorStep {
+    if !waiting || page.layout() != "controls" {
+        MirrorStep::Nothing
+    } else if cue_shown {
+        MirrorStep::Load
+    } else {
+        MirrorStep::Cue
+    }
+}
+
 fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
     let im = texture::decode(assets, path)?;
     let tex = crate::texture::upload_rgba8(im.width, im.height, &im.pixels);
@@ -675,6 +754,16 @@ fn slider_pointer(inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
     let hit = if inline { pos.x >= bar.x - 8. } else { pos.y >= row.y + 26. };
     (row.contains(pos) && hit).then(|| (pos.x - bar.x) / bar.w)
 }
+/// The value a held pointer sets on the slider in `row` this frame. `held` is
+/// `Input::pointer_held`: a contact the post-load drain blocked moves nothing until it is
+/// released and pressed again.
+fn slider_drag(pointer_input: bool, held: bool, inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
+    if pointer_input && held { slider_pointer(inline, row, pos) } else { None }
+}
+/// F12 saves a menu capture, except on the frame the post-load drain discards.
+fn capture_requested(focused: bool, drained: bool, pressed: bool) -> bool {
+    focused && !drained && pressed
+}
 
 pub struct Menu {
     pub page: Option<Page>,
@@ -718,7 +807,10 @@ pub struct Menu {
     credits: credits::Credits,
     /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
     thunder: Option<thunder::Thunder>,
-    mirror: crate::npc::Puppet,
+    /// The Settings mirror puppet. Under `menu_mirror_deferred` it is `None` until a
+    /// Settings-family page is first entered and loads it (`mirror_frame`).
+    mirror: Option<crate::npc::Puppet>,
+    mirror_state: MirrorState,
     mirror_target: RenderTarget,
     material: crate::character::SkinMaterial,
 }
@@ -881,9 +973,12 @@ impl Menu {
         }
         let save_film = save_screen::Film::load(assets, &sounds)?;
         timing.mark("textures");
-        let mut mirror =
-            crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], &specs)?;
-        mirror.show_attachments(false);
+        let mirror = if menu_mirror_deferred() {
+            eprintln!("[lg/menu] mirror_actor deferred to the first Settings page");
+            None
+        } else {
+            Some(load_mirror(assets, &specs)?)
+        };
         timing.mark("mirror_actor");
         let menu = Self {
             page: None,
@@ -923,6 +1018,7 @@ impl Menu {
             credits,
             thunder,
             mirror,
+            mirror_state: MirrorState::default(),
             mirror_target: render_target_ex(
                 384,
                 480,
@@ -1400,6 +1496,63 @@ impl Menu {
             Some(Action::Resume)
         }
     }
+    /// The deferred mirror puppet, before this frame is drawn: a Settings-family page that
+    /// needs it presents one frame with a loading cue, and the puppet loads before the next.
+    /// Returns true when this frame should carry the cue.
+    fn mirror_frame(&mut self, page: Page, assets: &mut Assets) -> bool {
+        let state = &mut self.mirror_state;
+        if page.layout() != "controls" {
+            state.cue_shown = false;
+        }
+        let waiting = self.mirror.is_none() && !state.failed && menu_mirror_deferred();
+        match mirror_step(waiting, state.cue_shown, page) {
+            MirrorStep::Nothing => false,
+            MirrorStep::Cue => {
+                state.cue_shown = true;
+                true
+            }
+            MirrorStep::Load => {
+                self.load_deferred_mirror(assets);
+                false
+            }
+        }
+    }
+    /// The menu build's own phase and texture scope are long closed, so the deferred load gets
+    /// its own: the timing line prices it, and its reads use the load-time read window.
+    #[inline(never)]
+    #[cold]
+    fn load_deferred_mirror(&mut self, assets: &mut Assets) {
+        let _share = crate::texture::load_scope();
+        let mut timing = crate::startup::Phase::new("menu_mirror_load");
+        let loaded = texture::read_materials(assets).and_then(|specs| load_mirror(assets, &specs));
+        timing.mark("mirror_actor");
+        drop(timing);
+        self.mirror_state.loads += 1;
+        // The menu sampled no input while it was blocked here; the next frame drops what it
+        // finds instead of applying it to the page that frame shows.
+        self.mirror_state.drain = true;
+        match loaded {
+            Ok(mirror) => {
+                eprintln!("[lg/menu] mirror_actor loaded");
+                self.mirror = Some(mirror);
+            }
+            // At boot this failure stopped the menu build. Here a level may be running, so the
+            // mirror stays empty and the pages and their thunder keep working.
+            Err(error) => {
+                eprintln!("[lg/menu] mirror_actor failed: {error:#}");
+                self.mirror_state.failed = true;
+            }
+        }
+    }
+    /// The loading cue over the empty mirror, for the one frame presented before a deferred load.
+    #[inline(never)]
+    #[cold]
+    fn draw_mirror_cue(&self) {
+        let canvas = Canvas::new(screen_width(), screen_height());
+        let mirror = Rect::new(356., 105., 231., 289.);
+        self.ui.font.draw(canvas, "Loading...", Rect::new(mirror.x, mirror.center().y - 12., mirror.w, 24.), 20.,
+            Color::new(0.85, 0.85, 0.85, 1.));
+    }
     fn draw_mirror(&mut self) {
         let eye = vec3(125., 0., 38.);
         set_camera(&Camera3D {
@@ -1416,7 +1569,8 @@ impl Menu {
         self.material
             .atmosphere(&crate::environment::Atmosphere::default(), eye);
         self.material.bind();
-        self.mirror.draw_filtered(
+        self.mirror_state.drawn = self.mirror.is_some();
+        if let Some(mirror) = &mut self.mirror { mirror.draw_filtered(
             "idle_stand_rocktoes",
             get_time() as f32,
             true,
@@ -1427,7 +1581,7 @@ impl Menu {
             1.,
             false,
             &["material15", "material16", "material17"],
-        );
+        ); }
         gl_use_default_material();
         set_default_camera();
     }
@@ -1815,6 +1969,14 @@ impl Menu {
             let mut action = None;
             let focused = crate::look::window_focused();
             input.update(prefs, focused);
+            self.mirror_state.frame += 1;
+            // After the deferred mirror load: edges sampled while the menu was blocked are
+            // dropped, and keys still held stay blocked until released.
+            let drained = self.mirror_state.take_drain();
+            if drained {
+                input.suppress();
+                self.mirror_state.drained += 1;
+            }
             self.using_pad = input.desktop_pad();
             self.save_film.update_audio(audio.settings, focused);
             let buttons = self.buttons(page);
@@ -1841,7 +2003,7 @@ impl Menu {
             let hit = buttons
                 .iter()
                 .position(|b| b.rect.contains(canvas.pointer(mouse)));
-            if focused {
+            if focused && !drained {
                 if let Some(row) = self.binding {
                     if is_key_pressed(KeyCode::Escape) || input.pad_pressed("Start") {
                         self.binding = None;
@@ -1869,15 +2031,14 @@ impl Menu {
                             self.selected = i;
                         }
                     }
-                    if pointer_input && is_mouse_button_down(MouseButton::Left) {
-                        if let Some(i) = hit {
-                            if let Click::Row(row) = buttons[i].click {
-                                let p = canvas.pointer(mouse);
-                                if let Some(value) = slider_pointer(page == Page::Game && self.vita, buttons[i].rect, p)
-                                    .filter(|_| self.slider(page, row).is_some())
-                                {
-                                    self.drag_slider(page, row, value);
-                                }
+                    if let Some(i) = hit {
+                        if let Click::Row(row) = buttons[i].click {
+                            let p = canvas.pointer(mouse);
+                            let inline = page == Page::Game && self.vita;
+                            if let Some(value) = slider_drag(pointer_input, input.pointer_held(), inline, buttons[i].rect, p)
+                                .filter(|_| self.slider(page, row).is_some())
+                            {
+                                self.drag_slider(page, row, value);
                             }
                         }
                     }
@@ -2124,13 +2285,19 @@ impl Menu {
             let page = self.page.unwrap_or(Page::Main);
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
+            let cue = self.mirror_frame(page, assets);
+            self.mirror_state.drawn = false;
             self.draw(page, &buttons);
+            self.mirror_state.cue_drawn = cue;
+            if cue {
+                self.draw_mirror_cue();
+            }
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             self.probe_menu(page);
             if focused {
                 self.ui.cursor();
             }
-            if focused && is_key_pressed(KeyCode::F12) {
+            if capture_requested(focused, drained, is_key_pressed(KeyCode::F12)) {
                 let path = std::path::PathBuf::from(format!(
                     "private/screenshots/menu-{}.png",
                     (get_time() * 1000.) as u64
@@ -2146,6 +2313,78 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // S83 finding 1: F3 opens Audio, a touch lands on Music Volume (108, 200) while the first
+    // puppet load runs and stays put. Frame 3 is the drained frame: it sees the touch start and
+    // discards it. Frames 4 and 5 see the same contact still held and no new press: the volume
+    // stays 0.50. Touch ends on frame 6. A fresh touch on frame 7 drags as usual.
+    #[test]
+    fn a_touch_held_through_the_mirror_load_moves_no_slider_until_a_fresh_press() {
+        use crate::replay::input::Frame;
+        let row = Rect::new(80., 168., 220., 40.);
+        let at = (108., 200.);
+        let touch = |down: bool, pressed: bool, released: bool| Frame {
+            mouse_down: down as u8, mouse_pressed: pressed as u8, mouse_released: released as u8,
+            mouse: at, ..Frame::default()
+        };
+        // (frame, sample, drained frame)
+        let frames = [
+            (3, touch(true, true, false), true),
+            (4, touch(true, false, false), false),
+            (5, touch(true, false, false), false),
+            (6, touch(false, false, true), false),
+            (7, touch(true, true, false), false),
+            (8, touch(true, false, false), false),
+        ];
+        let mut input = crate::input::Input::default();
+        let mut music = 0.5_f32;
+        let mut seen = Vec::new();
+        for (frame, sample, drained) in frames {
+            let held_by_backend = sample.mouse_button(MouseButton::Left, false);
+            input.test_sample(sample);
+            if drained {
+                input.suppress_captured();
+            } else if let Some(value) = slider_drag(true, input.test_pointer_held(), false, row, Vec2::from(at)) {
+                music = value.clamp(0., 1.);
+            }
+            seen.push((frame, held_by_backend, music));
+        }
+        assert_eq!(&seen[..4], &[(3, true, 0.5), (4, true, 0.5), (5, true, 0.5), (6, false, 0.5)],
+            "the contact from the load moves nothing: {seen:?}");
+        assert!((seen[4].2 - 0.1).abs() < 1e-6 && seen[5].2 == seen[4].2, "a fresh press drags: {seen:?}");
+    }
+    // S83 finding 3: the F12 capture is user input too, and the drained frame drops it.
+    #[test]
+    fn the_drained_frame_takes_no_menu_capture() {
+        assert!(capture_requested(true, false, true));
+        assert!(!capture_requested(true, true, true), "drained frame");
+        assert!(!capture_requested(false, false, true), "unfocused");
+        assert!(!capture_requested(true, false, false));
+    }
+    // The deferred mirror loads only on a Settings-family page, the direct Audio entry
+    // included: one frame with the loading cue, then the load. No other page loads it, however
+    // long it idles. The frame after the load drops its input once.
+    #[test]
+    fn the_deferred_mirror_loads_only_on_a_settings_page_after_one_cue_frame() {
+        use MirrorStep::*;
+        for page in [Page::Main, Page::Settings, Page::Audio] {
+            assert_eq!(mirror_step(false, false, page), Nothing, "loaded, failed or eager");
+        }
+        for page in [Page::Settings, Page::Video, Page::Audio, Page::Game, Page::Controls] {
+            assert_eq!(mirror_step(true, false, page), Cue, "{page:?}");
+            assert_eq!(mirror_step(true, true, page), Load, "{page:?}");
+            assert_eq!(page.layout(), "controls", "{page:?} draws the mirror");
+        }
+        for page in [Page::Main, Page::LoadSave, Page::NewGame, Page::Quit, Page::Credits] {
+            assert_eq!(mirror_step(true, false, page), Nothing, "{page:?}");
+            assert_eq!(mirror_step(true, true, page), Nothing, "{page:?}");
+            assert_ne!(page.layout(), "controls", "{page:?}");
+        }
+        let mut state = MirrorState::default();
+        assert!(!state.take_drain(), "no load, nothing to drop");
+        state.drain = true;
+        assert!(state.take_drain(), "the frame after a load drops its input");
+        assert!(!state.take_drain(), "only that one frame");
+    }
     #[test]
     fn safe_footing_is_offered_on_the_vita_while_a_level_runs() -> Result<()> {
         assert!(recover_button(false, true).is_none(), "desktop keeps R");

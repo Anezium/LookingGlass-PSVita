@@ -629,6 +629,24 @@ impl Input {
     pub fn pad_held(&self, name: &str) -> bool {
         self.focused && self.pad.down & pad_mask(name) != 0
     }
+    /// The primary pointer (Mouse 1; Vita front touch drives it too) is held by a contact that
+    /// started after the last [`Input::suppress`]. A contact already held then stays blocked
+    /// until it is released, so a slider drag needs a fresh press after a drained frame.
+    pub fn pointer_held(&self) -> bool {
+        self.pointer_held_with(|name| physical(name, false))
+    }
+    fn pointer_held_with(&self, held: impl Fn(&str) -> bool) -> bool {
+        self.focused && !self.blocked.contains("Mouse 1") && held("Mouse 1")
+    }
+    /// Test stand-ins for one menu frame: sample `frame` focused, then read the pointer from it.
+    #[cfg(test)]
+    pub(crate) fn test_sample(&mut self, frame: Frame) {
+        self.update_from(frame, &Preferences::default(), true);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_pointer_held(&self) -> bool {
+        self.pointer_held_with(|name| captured_binding(&self.frame, name, false))
+    }
     pub fn ui(&self, key: KeyCode) -> bool {
         #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
         if self.recovery_key.get() == Some(key) {
