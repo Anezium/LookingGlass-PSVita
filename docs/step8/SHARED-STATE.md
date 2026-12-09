@@ -149,7 +149,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/electric.rs:24` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/frame_phases.rs:29` | `TRACE` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 36. |
 | `src/frame_phases.rs:29` | `thread_local!` | diagnostic | TLS block. Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. |
-| `src/frame_phases.rs:67` | `SWAPS` | state | The native graphics owner increments this counter only after vitaGL returns from swapping. The viewer reads it on that owner to decide when deferred thumbnail pixels can be read without waiting on the GPU. |
+| `src/save_preview.rs:224` | `TRACK_ENQUEUES` | state | The graphics owner enables display retirement tracking only with GPU thumbnails enabled. The native display enqueue wrapper checks this switch. |
+| `src/save_preview.rs:228` | `ENQUEUES` | state | Per-thread accepted and rejected display queue calls after the actual GXM result. The viewer compares a graphics-thread snapshot before deciding whether thumbnail readback needs GPU synchronization. |
 | `src/frame_profile.rs:9` | `ROUTE_PUFFS` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 23. |
 | `src/frame_profile.rs:11` | `ROUTE_FX_DRAWS` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 25. |
 | `src/frame_profile.rs:13` | `ROUTE_SKIN_TOTAL` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 27. |
@@ -357,9 +358,12 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render/vita_renderer/gxm.rs:359` | `dirty_shader_frag_unifs` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 443. |
 | `src/render/vita_renderer/gxm.rs:360` | `vgl_def_vert_buf` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 435. |
 | `src/render/vita_renderer/gxm.rs:361` | `vgl_def_frag_buf` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 436. |
-| `src/render/vita_renderer/gxm.rs:426` | `CAPTURE_STREAMS` | state | The graphics owner opens and closes native capture around one vitaGL draw. The capacity is zero when disarmed, eight for world capture and sixteen for actor capture. |
+| `src/render/vita_renderer/gxm.rs:440` | `vgl_framecount` | diagnostic | Foreign vitaGL frame epoch advanced by its swaps. The pool observer reads it during reservations on the graphics owner. |
+| `src/render/vita_renderer/gxm.rs:459` | `TRACK_POOL` | diagnostic | On only for the native arm 3 configuration. The linked allocator wrapper branches on this setting. |
+| `src/render/vita_renderer/gxm.rs:462` | `POOL` | counter | Per-graphics-thread uniform allocator history, shared by vitaGL and direct draws through the wrapper. The arm 3 teardown record reads its cumulative second-wrap count. |
+| `src/render/vita_renderer/gxm.rs:481` | `CAPTURE_STREAMS` | state | The graphics owner opens and closes native capture around one vitaGL draw. The capacity is zero when disarmed, eight for world capture and sixteen for actor capture. |
 | `src/render/vita_renderer/gxm.rs:380` | `ERRORS` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 381. |
-| `src/render/vita_renderer/gxm.rs:384` | `CAPTURED` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 385. |
+| `src/render/vita_renderer/gxm.rs:491` | `CAPTURED` | state | Single-draw GXM capture, reset, recorded and read on the graphics owner. An armed actor capture retains the first failing return code and cannot seed direct draws. |
 | `src/render/vita_renderer/scale/gamma.rs:6` | `thread_local!` | cache | The render owner prepares the gamma material at startup or when applying settings. Presentation only reads the result. |
 | `src/render/vita_renderer/scale/gamma.rs:10` | `MATERIAL` | cache | The render thread owns the process-lived material and remembers a shader refusal for the rest of the session. |
 | `src/render/vita_renderer/scale.rs:10` | `MAP` | state | World/HUD submit, graphics setup or swap instrumentation. Keep GL dispatch, render targets and mutable view state on graphics owner. See line 18. |
