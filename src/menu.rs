@@ -754,6 +754,16 @@ fn slider_pointer(inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
     let hit = if inline { pos.x >= bar.x - 8. } else { pos.y >= row.y + 26. };
     (row.contains(pos) && hit).then(|| (pos.x - bar.x) / bar.w)
 }
+/// The value a held pointer sets on the slider in `row` this frame. `held` is
+/// `Input::pointer_held`: a contact the post-load drain blocked moves nothing until it is
+/// released and pressed again.
+fn slider_drag(pointer_input: bool, held: bool, inline: bool, row: Rect, pos: Vec2) -> Option<f32> {
+    if pointer_input && held { slider_pointer(inline, row, pos) } else { None }
+}
+/// F12 saves a menu capture, except on the frame the post-load drain discards.
+fn capture_requested(focused: bool, drained: bool, pressed: bool) -> bool {
+    focused && !drained && pressed
+}
 
 pub struct Menu {
     pub page: Option<Page>,
@@ -797,8 +807,8 @@ pub struct Menu {
     credits: credits::Credits,
     /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
     thunder: Option<thunder::Thunder>,
-    /// The Settings mirror puppet. Under `menu_mirror_deferred` it is `None` until the main page
-    /// has idled for `MIRROR_IDLE_SECONDS` or a Settings-family page needs it (`mirror_frame`).
+    /// The Settings mirror puppet. Under `menu_mirror_deferred` it is `None` until a
+    /// Settings-family page is first entered and loads it (`mirror_frame`).
     mirror: Option<crate::npc::Puppet>,
     mirror_state: MirrorState,
     mirror_target: RenderTarget,
@@ -2021,15 +2031,14 @@ impl Menu {
                             self.selected = i;
                         }
                     }
-                    if pointer_input && is_mouse_button_down(MouseButton::Left) {
-                        if let Some(i) = hit {
-                            if let Click::Row(row) = buttons[i].click {
-                                let p = canvas.pointer(mouse);
-                                if let Some(value) = slider_pointer(page == Page::Game && self.vita, buttons[i].rect, p)
-                                    .filter(|_| self.slider(page, row).is_some())
-                                {
-                                    self.drag_slider(page, row, value);
-                                }
+                    if let Some(i) = hit {
+                        if let Click::Row(row) = buttons[i].click {
+                            let p = canvas.pointer(mouse);
+                            let inline = page == Page::Game && self.vita;
+                            if let Some(value) = slider_drag(pointer_input, input.pointer_held(), inline, buttons[i].rect, p)
+                                .filter(|_| self.slider(page, row).is_some())
+                            {
+                                self.drag_slider(page, row, value);
                             }
                         }
                     }
@@ -2288,7 +2297,7 @@ impl Menu {
             if focused {
                 self.ui.cursor();
             }
-            if focused && is_key_pressed(KeyCode::F12) {
+            if capture_requested(focused, drained, is_key_pressed(KeyCode::F12)) {
                 let path = std::path::PathBuf::from(format!(
                     "private/screenshots/menu-{}.png",
                     (get_time() * 1000.) as u64
@@ -2304,6 +2313,53 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // S83 finding 1: F3 opens Audio, a touch lands on Music Volume (108, 200) while the first
+    // puppet load runs and stays put. Frame 3 is the drained frame: it sees the touch start and
+    // discards it. Frames 4 and 5 see the same contact still held and no new press: the volume
+    // stays 0.50. Touch ends on frame 6. A fresh touch on frame 7 drags as usual.
+    #[test]
+    fn a_touch_held_through_the_mirror_load_moves_no_slider_until_a_fresh_press() {
+        use crate::replay::input::Frame;
+        let row = Rect::new(80., 168., 220., 40.);
+        let at = (108., 200.);
+        let touch = |down: bool, pressed: bool, released: bool| Frame {
+            mouse_down: down as u8, mouse_pressed: pressed as u8, mouse_released: released as u8,
+            mouse: at, ..Frame::default()
+        };
+        // (frame, sample, drained frame)
+        let frames = [
+            (3, touch(true, true, false), true),
+            (4, touch(true, false, false), false),
+            (5, touch(true, false, false), false),
+            (6, touch(false, false, true), false),
+            (7, touch(true, true, false), false),
+            (8, touch(true, false, false), false),
+        ];
+        let mut input = crate::input::Input::default();
+        let mut music = 0.5_f32;
+        let mut seen = Vec::new();
+        for (frame, sample, drained) in frames {
+            let held_by_backend = sample.mouse_button(MouseButton::Left, false);
+            input.test_sample(sample);
+            if drained {
+                input.suppress_captured();
+            } else if let Some(value) = slider_drag(true, input.test_pointer_held(), false, row, Vec2::from(at)) {
+                music = value.clamp(0., 1.);
+            }
+            seen.push((frame, held_by_backend, music));
+        }
+        assert_eq!(&seen[..4], &[(3, true, 0.5), (4, true, 0.5), (5, true, 0.5), (6, false, 0.5)],
+            "the contact from the load moves nothing: {seen:?}");
+        assert!((seen[4].2 - 0.1).abs() < 1e-6 && seen[5].2 == seen[4].2, "a fresh press drags: {seen:?}");
+    }
+    // S83 finding 3: the F12 capture is user input too, and the drained frame drops it.
+    #[test]
+    fn the_drained_frame_takes_no_menu_capture() {
+        assert!(capture_requested(true, false, true));
+        assert!(!capture_requested(true, true, true), "drained frame");
+        assert!(!capture_requested(false, false, true), "unfocused");
+        assert!(!capture_requested(true, false, false));
+    }
     // The deferred mirror loads only on a Settings-family page, the direct Audio entry
     // included: one frame with the loading cue, then the load. No other page loads it, however
     // long it idles. The frame after the load drops its input once.
