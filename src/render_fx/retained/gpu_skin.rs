@@ -1386,7 +1386,7 @@ mod tests {
             let mut textures = [0; MAX_TEXTURES];
             textures[1] = 0x3000;
             Capture { vertex_program: 7, fragment_program: 8, textures, stream_mask: mask, streams: [0x1000; MAX_STREAMS],
-                vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1 }
+                vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1, actor_error: 0 }
         };
         assert!(TestDirect::capture_usable(&capture(0b1_1111_1111), &layout), "nine skin streams 0..8");
         assert!(TestDirect::capture_usable(&capture(u16::MAX), &layout));
@@ -1399,6 +1399,30 @@ mod tests {
         let mut two_draws = capture(0b111);
         two_draws.draws = 2;
         assert!(!TestDirect::capture_usable(&two_draws, &layout));
+    }
+    #[test]
+    fn a_failed_vitagl_actor_call_invalidates_an_otherwise_complete_seed() {
+        use crate::render::vita_renderer::gxm::{Capture, Layout, MAX_STREAMS};
+        let layout = direct::ProgramLayout {
+            vertex: direct::VertexLayout { size: 64, projection: Some(0), bones: None, origin: None, eye: None, cube_a: None, cube_b: None },
+            fragment: Layout::default(), diffuse_unit: 1,
+        };
+        let good = Capture { vertex_program: 7, fragment_program: 8, textures: [0, 0x3000, 0, 0], stream_mask: 0b111,
+            streams: [0x1000; MAX_STREAMS], primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1,
+            ..Capture::EMPTY };
+        assert!(TestDirect::capture_usable(&good, &layout));
+        // Texture, stream, vertex uniforms, fragment uniforms or draw can return an error.
+        for failed in 0..5 {
+            let mut capture = good;
+            for call in 0..5 {
+                capture.record_actor_result(if call == failed { -4 } else { 0 });
+            }
+            // Later successful calls (including a draw) cannot validate the stale binding.
+            assert_eq!(capture.record_actor_result(-5), -5);
+            assert_eq!(capture.actor_error, -4);
+            assert!(!TestDirect::capture_usable(&capture, &layout), "failed call {failed}");
+        }
+        assert!(TestDirect::capture_usable(&good, &layout), "the next clean capture may seed");
     }
     #[test]
     fn direct_gxm_pre_draw_setter_failure_aborts_before_draw_and_falls_back() {
