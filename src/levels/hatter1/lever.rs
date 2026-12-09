@@ -551,7 +551,7 @@ mod tests {
         let at = o.levers[0];
         let anchor = use_anchor(at);
         let forward = at.rotation * Vec3::X;
-        let wall = |distance| {
+        let wall = |distance: f32| {
             let face = anchor + forward * (PLAYER_HALF.x + distance);
             let back = face + forward * 16.;
             Collider::box_bounds(
