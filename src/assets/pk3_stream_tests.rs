@@ -210,7 +210,7 @@ fn a_suspend_mid_member_reopens_at_the_compressed_offset_and_resumes_exactly() {
 }
 
 #[test]
-fn a_lost_mount_fails_the_read_and_the_next_read_recovers() {
+fn a_lost_mount_latches_the_error_and_a_new_stream_recovers() {
     let f = fixture("stream-lost-mount");
     let mut assets = mount(&f, true);
     let plan = faults::install(&f.pack);
@@ -227,10 +227,13 @@ fn a_lost_mount_fails_the_read_and_the_next_read_recovers() {
         }
     };
     assert_eq!(error.raw_os_error(), Some(super::super::ENODEV));
-    // The mount is back: the reader resumes where it stopped.
+    // The failed stream cannot publish more bytes or rewind after media returns.
     plan.persistent.store(false, SeqCst);
-    out.extend(drain(&mut s).unwrap());
-    assert_eq!(out, f.deflated);
+    assert_eq!(s.read(&mut chunk).unwrap_err().raw_os_error(), error.raw_os_error());
+    assert_eq!(s.seek(SeekFrom::Start(0)).unwrap_err().raw_os_error(), error.raw_os_error());
+    assert_eq!(out, f.deflated[..out.len()]);
+    let mut recovered = assets.open_member_stream(DEFLATED).unwrap();
+    assert_eq!(drain(&mut recovered).unwrap(), f.deflated);
 }
 
 #[test]
@@ -260,7 +263,55 @@ fn enodev_without_the_reopen_key_or_on_a_changed_pack_is_an_error() {
 }
 
 #[test]
-fn a_corrupt_payload_fails_the_crc_check() {
+fn a_bit_three_member_reopen_checks_the_central_crc() {
+    let dir = TestDir::new("stream-data-descriptor");
+    let pack = dir.0.join("pak2.pk3");
+    let data = noise(100_000, 13);
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    writer.start_file(STORED, zip::write::FileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)).unwrap();
+    writer.write_all(&data).unwrap();
+    let mut bytes = writer.finish().unwrap().into_inner();
+
+    let data_start = 30 + STORED.len();
+    let mut central = data_start + data.len();
+    assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+    bytes[6] |= 8;
+    bytes[14..26].fill(0);
+    bytes[central + 8] |= 8;
+    let descriptor = [b"PK\x07\x08".as_slice(), &bytes[central + 16..central + 28]].concat();
+    bytes.splice(central..central, descriptor.iter().copied());
+    central += descriptor.len();
+    let footer = bytes.len() - 22;
+    bytes[footer + 16..footer + 20].copy_from_slice(&(central as u32).to_le_bytes());
+    fs::write(&pack, &bytes).unwrap();
+
+    let mut assets = Assets::open_with(&dir.0, true).unwrap();
+    assert_eq!(assets.read(STORED).unwrap(), data);
+    let plan = faults::install(&pack);
+    let mut stream = assets.open_member_stream(STORED).unwrap();
+
+    let local_header = bytes[..data_start].to_vec();
+    let len = bytes.len();
+    bytes[data_start + 10] ^= 0x55;
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes[data_start..data_start + data.len()]);
+    let crc = crc.sum().to_le_bytes();
+    bytes[central + 16..central + 20].copy_from_slice(&crc);
+    let descriptor_crc = central - descriptor.len() + 4;
+    bytes[descriptor_crc..descriptor_crc + 4].copy_from_slice(&crc);
+    assert_eq!(bytes.len(), len);
+    assert_eq!(bytes[..data_start], local_header);
+    fs::write(&pack, &bytes).unwrap();
+
+    plan.suspend();
+    let error = stream.read(&mut [0; 100]).unwrap_err();
+    assert!(error.to_string().contains("changed on disk"), "{error}");
+    assert_eq!(stream.produced, 0, "no replacement payload was read");
+}
+
+#[test]
+fn a_crc_error_never_exposes_rejected_history_or_clean_eof() {
     let f = fixture("stream-crc");
     let mut assets = mount(&f, false);
     let mut bytes = fs::read(&f.pack).unwrap();
@@ -270,6 +321,107 @@ fn a_corrupt_payload_fails_the_crc_check() {
     let mut s = assets.open_member_stream(STORED).unwrap();
     let error = drain(&mut s).unwrap_err();
     assert!(error.to_string().contains("CRC-32"), "{error}");
+    assert_eq!(s.read(&mut [0; 100]).unwrap_err().to_string(), error.to_string());
+    assert_eq!(s.seek(SeekFrom::End(0)).unwrap_err().to_string(), error.to_string());
+    assert_eq!(s.seek(SeekFrom::Start(0)).unwrap_err().to_string(), error.to_string());
+}
+
+#[test]
+fn a_stored_rewind_to_zero_checks_crc_on_the_second_pass() {
+    let f = fixture("stream-stored-crc-rewind");
+    let mut s = mount(&f, false).open_member_stream(STORED).unwrap();
+    assert_eq!(drain(&mut s).unwrap(), f.stored);
+    let at = s.body.staged_ref().raw.placement.data_start + 1000;
+    let mut file = fs::OpenOptions::new().write(true).open(&f.pack).unwrap();
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&[f.stored[1000] ^ 0x55]).unwrap();
+    drop(file);
+    s.seek(SeekFrom::Start(0)).unwrap();
+    assert!(drain(&mut s).unwrap_err().to_string().contains("CRC-32"));
+    assert_eq!(s.stats().restarts.load(SeqCst), 1);
+}
+
+/// A raw Deflate block carrying "abc", followed by an empty final block when complete.
+const NON_FINAL_BLOCK: &[u8] = &[0, 3, 0, 252, 255, b'a', b'b', b'c'];
+const FINAL_EMPTY_BLOCK: &[u8] = &[1, 0, 0, 255, 255];
+
+fn raw_member(path: &Path, codec: Codec, packed: &[u8], size: u64, crc: u32) -> MemberStream {
+    fs::write(path, packed).unwrap();
+    MemberStream::open(Placement {
+        path: path.into(), codec, header_start: 0, data_start: 0, packed: packed.len() as u64,
+        size, crc: Some(crc), central: None,
+    }, false).unwrap()
+}
+
+#[test]
+fn the_deflate_final_block_is_required_even_after_all_expected_output() {
+    let dir = TestDir::new("stream-no-final-block");
+    let path = dir.0.join("member");
+    let mut stream = raw_member(&path, Codec::Deflated, NON_FINAL_BLOCK, 3, 0x3524_41c2);
+    assert_eq!(stream.read(&mut [0; 3]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn deflate_excess_output_and_trailing_compressed_bytes_are_rejected() {
+    let dir = TestDir::new("stream-extra-bytes");
+    let path = dir.0.join("member");
+    let mut packed = [NON_FINAL_BLOCK, FINAL_EMPTY_BLOCK].concat();
+    let mut short = raw_member(&path, Codec::Deflated, &packed, 2, 0x9e83_486d);
+    assert!(drain(&mut short).unwrap_err().to_string().contains("declared size"));
+    drop(short);
+    packed.push(0);
+    let mut trailing = raw_member(&path, Codec::Deflated, &packed, 3, 0x3524_41c2);
+    assert!(drain(&mut trailing).unwrap_err().to_string().contains("trailing bytes"));
+}
+
+#[test]
+fn empty_members_require_a_zero_crc() {
+    let dir = TestDir::new("stream-empty-crc");
+    let path = dir.0.join("member");
+    for (codec, packed) in [(Codec::Stored, &[][..]), (Codec::Deflated, FINAL_EMPTY_BLOCK)] {
+        let mut good = raw_member(&path, codec, packed, 0, 0);
+        assert!(drain(&mut good).unwrap().is_empty());
+        assert!(good.verified_end);
+        drop(good);
+        let mut bad = raw_member(&path, codec, packed, 0, 1);
+        assert!(drain(&mut bad).unwrap_err().to_string().contains("CRC-32"));
+        assert!(bad.read(&mut [0]).is_err());
+    }
+}
+
+#[test]
+fn oversized_members_and_overflowing_payload_ranges_are_rejected() {
+    let f = fixture("stream-metadata-limits");
+    let mut bytes = fs::read(&f.pack).unwrap();
+    let footer = bytes.len() - 22;
+    let central = u32::from_le_bytes(bytes[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+    let too_large = crate::assets::MAX_ENTRY as u32 + 1;
+    bytes[central + 24..central + 28].copy_from_slice(&too_large.to_le_bytes());
+    fs::write(&f.pack, &bytes).unwrap();
+    let error = mount(&f, false).open_member_stream(DEFLATED).err().unwrap();
+    assert!(format!("{error:#}").contains("128 MiB"));
+
+    let error = MemberStream::open(Placement {
+        path: f.pack, codec: Codec::Deflated, header_start: 0, data_start: 1,
+        packed: u64::MAX, size: 1, crc: Some(0), central: None,
+    }, false).err().unwrap();
+    assert!(error.to_string().contains("outside its file"));
+}
+
+#[test]
+fn large_skip_steps_stay_nonzero_and_a_stalled_skip_is_rejected() {
+    let dir = TestDir::new("stream-stalled-skip");
+    let path = dir.0.join("member");
+    let mut stream = raw_member(&path, Codec::Stored, b"abc", 3, 0x3524_41c2);
+    // Bypass the entry cap to exercise a gap that would truncate to zero on 32-bit Vita.
+    stream.size = 1 << 32;
+    assert_eq!(stream.produce(1 << 32).unwrap(), 3);
+
+    stream.restart();
+    stream.history = Box::new([]);
+    // Fault-inject a producer with no room to make progress while a gap remains.
+    assert!(stream.skip_to(3).unwrap_err().to_string().contains("no progress"));
 }
 
 #[test]

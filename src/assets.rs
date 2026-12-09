@@ -494,6 +494,7 @@ impl Assets {
             packed: entry.compressed_size(),
             size,
             crc: Some(crc),
+            central: Some((i, entry.central_header_start())),
         };
         drop(entry);
         MemberStream::open(placement, self.reopen).with_context(|| format!("Streaming {name}"))
@@ -732,24 +733,30 @@ impl Read for EntryReader {
         }
     }
 }
-/// Host tests: the private retail `pak2.pk3` (`ALICE_BASE_DIR`, else the usual host copy),
-/// mounted alone through a symlink so a fault plan keyed by that path touches nothing else.
-/// `None` where the data is absent.
-#[cfg(all(test, unix))]
+/// Host tests: mount only the private retail pack so fault injection is isolated from the
+/// installation. Return `None` if no test data is configured or found.
+#[cfg(test)]
 pub(crate) fn retail_pak2(label: &str, reopen: bool) -> Option<(crate::config_input::TestDir, PathBuf, Assets)> {
-    let base = std::env::var_os("ALICE_BASE_DIR").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|home| Path::new(&home).join("vita-work/alice-data/Alice1/bin/base"))
-    })?;
-    let real = base.join("pak2.pk3");
-    if !real.is_file() {
-        eprintln!("skipping retail pak2.pk3 check: {} absent", real.display());
+    let real = ["LOOKING_GLASS_TEST_DATA", "ALICE_BASE_DIR"].into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os)
+            .map(|home| Path::new(&home).join("vita-work/alice-data/Alice1/bin/base")))
+        .chain(["E:/Tools/Alice/Alice1_2011_vanilla/Alice1/bin/base",
+            "/mnt/e/Tools/Alice/Alice1_2011_vanilla/Alice1/bin/base"].into_iter()
+            .map(PathBuf::from))
+        .map(|base| base.join("pak2.pk3"))
+        .find(|pack| pack.is_file());
+    let Some(real) = real else {
+        eprintln!("skipping retail pak2.pk3 check: set LOOKING_GLASS_TEST_DATA to the retail base directory");
         return None;
-    }
+    };
     let dir = crate::config_input::TestDir::new(label);
-    let link = dir.0.join("pak2.pk3");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let pack = dir.0.join("pak2.pk3");
+    // A copy also works on Windows accounts without permission to create symlinks.
+    fs::copy(&real, &pack).unwrap();
     let assets = Assets::open_with(&dir.0, reopen).unwrap();
-    Some((dir, link, assets))
+    Some((dir, pack, assets))
 }
 /// Host tests outside this module: simulated PS-button suspends for descriptors opened on
 /// `path` after this call (see `pk3::faults`).
@@ -762,6 +769,9 @@ impl Suspender {
     }
     pub(crate) fn suspend(&self) {
         self.0.suspend()
+    }
+    pub(crate) fn set_unavailable(&self, unavailable: bool) {
+        self.0.persistent.store(unavailable, Ordering::SeqCst);
     }
     /// Suspends so far.
     pub(crate) fn count(&self) -> u64 {

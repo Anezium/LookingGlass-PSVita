@@ -123,12 +123,19 @@ impl Sink {
         S::Item: rodio::Sample,
         f32: rodio::cpal::FromSample<S::Item>,
     {
+        self.append_with_settings(source, block::settings());
+    }
+    pub(super) fn append_with_settings<S>(&self, source: S, config: block::Settings)
+    where
+        S: Source + Send + 'static,
+        S::Item: rodio::Sample,
+        f32: rodio::cpal::FromSample<S::Item>,
+    {
         let _api = ApiTimer::new();
         if !self.controls.alive.load(Ordering::Acquire) {
             return;
         }
         let mut source: SourceBox = Box::new(source.convert_samples::<f32>());
-        let config = block::settings();
         if config.music_thread && config.mix && self.controls.music.load(Ordering::Relaxed) {
             source = super::music::decode_ahead(source, config.music_priority, config.affinity);
         }

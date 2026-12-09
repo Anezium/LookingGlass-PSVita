@@ -22,9 +22,9 @@ use super::{Handle, ENODEV};
 use flate2::bufread::DeflateDecoder;
 use std::{
     fs,
-    io::{self, BufRead, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Arc},
 };
 
 /// Compressed bytes staged per file read.
@@ -53,6 +53,29 @@ pub(crate) struct Placement {
     pub size: u64,
     /// Central-directory CRC-32 of the inflated bytes, when known.
     pub crc: Option<u32>,
+    /// Index and central header offset in the mounted archive. Loose files have neither.
+    pub central: Option<(usize, u64)>,
+}
+
+impl Placement {
+    /// Resolve the entry anew from the fresh descriptor's footer and central directory.
+    /// The local header may have zero sizes and CRC when ZIP uses a data descriptor.
+    fn matches_directory(&self, file: &mut fs::File) -> zip::result::ZipResult<bool> {
+        let Some((index, central_start)) = self.central else { return Ok(true) };
+        let mut archive = zip::ZipArchive::new(BufReader::with_capacity(INPUT_BUFFER, file))?;
+        let entry = archive.by_index_raw(index)?;
+        let method = match self.codec {
+            Codec::Stored => zip::CompressionMethod::Stored,
+            Codec::Deflated => zip::CompressionMethod::Deflated,
+        };
+        Ok(entry.central_header_start() == central_start
+            && entry.header_start() == self.header_start
+            && entry.data_start() == self.data_start
+            && entry.compressed_size() == self.packed
+            && entry.size() == self.size
+            && entry.compression() == method
+            && Some(entry.crc32()) == self.crc)
+    }
 }
 
 /// Counters a test or a log line can read while the stream lives on the mixer side.
@@ -96,7 +119,7 @@ impl Raw {
             placement.data_start.saturating_sub(placement.header_start)
         };
         if placement.data_start < placement.header_start || anchor_len > 30 + 2 * u16::MAX as u64
-            || placement.data_start + placement.packed > file_len {
+            || placement.data_start.checked_add(placement.packed).is_none_or(|end| end > file_len) {
             return Err(invalid("member lies outside its file"));
         }
         let mut anchor = vec![0; anchor_len as usize].into_boxed_slice();
@@ -122,7 +145,7 @@ impl Raw {
         self.file_pos += count as u64;
         Ok(count)
     }
-    /// A fresh descriptor on the same pack: same length and the same anchor bytes.
+    /// A fresh descriptor on the same pack and member, or the same loose file.
     fn reopen_same(&mut self) -> io::Result<()> {
         let changed = || invalid("pack changed on disk since the stream opened; relaunch to use it");
         let mut fresh = Handle::open(&self.placement.path)?;
@@ -133,6 +156,15 @@ impl Raw {
         fresh.seek(self.placement.header_start)?;
         read_full(&mut fresh, &mut check)?;
         if *check != *self.anchor {
+            return Err(changed());
+        }
+        let same_member = self.placement.matches_directory(&mut fresh.file).map_err(|error| {
+            match error {
+                zip::result::ZipError::Io(error) => error,
+                _ => changed(),
+            }
+        })?;
+        if !same_member {
             return Err(changed());
         }
         self.file = fresh;
@@ -233,6 +265,26 @@ impl Body {
     }
 }
 
+/// Enough information to return the same failure on every later operation.
+enum StreamError {
+    Os(i32),
+    Other(io::ErrorKind, String),
+}
+impl StreamError {
+    fn capture(error: &io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(code) => Self::Os(code),
+            None => Self::Other(error.kind(), error.to_string()),
+        }
+    }
+    fn to_io(&self) -> io::Error {
+        match self {
+            Self::Os(code) => io::Error::from_raw_os_error(*code),
+            Self::Other(kind, message) => io::Error::new(*kind, message.clone()),
+        }
+    }
+}
+
 /// A seekable, bounded view of one inflated member. `Send + Sync`, so rodio's decoder can own it.
 pub(crate) struct MemberStream {
     body: Body,
@@ -247,6 +299,9 @@ pub(crate) struct MemberStream {
     crc: Option<u32>,
     /// Running CRC of a pass that started at byte 0; `None` after a stored jump.
     running: Option<flate2::Crc>,
+    verified_end: bool,
+    failure: Option<StreamError>,
+    failed: Arc<AtomicBool>,
     stats: Arc<StreamStats>,
 }
 impl MemberStream {
@@ -255,6 +310,9 @@ impl MemberStream {
         let stats = Arc::new(StreamStats::default());
         let codec = placement.codec;
         let (size, crc) = (placement.size, placement.crc);
+        if size > crate::assets::MAX_ENTRY {
+            return Err(invalid("member exceeds the 128 MiB entry limit"));
+        }
         if codec == Codec::Stored && placement.packed != size {
             return Err(invalid("stored member sizes disagree"));
         }
@@ -271,7 +329,8 @@ impl MemberStream {
         Ok(Self {
             body, size, pos: 0, produced: 0,
             history: vec![0; HISTORY].into_boxed_slice(), filled: 0,
-            crc, running: crc.map(|_| flate2::Crc::new()), stats,
+            crc, running: crc.map(|_| flate2::Crc::new()),
+            verified_end: false, failure: None, failed: Arc::new(AtomicBool::new(false)), stats,
         })
     }
     /// Stream a loose file on disk as a stored member. The engine resolves every asset through
@@ -281,8 +340,15 @@ impl MemberStream {
         let size = fs::metadata(path)?.len();
         Self::open(Placement {
             path: path.to_path_buf(), codec: Codec::Stored, header_start: 0, data_start: 0,
-            packed: size, size, crc: None,
+            packed: size, size, crc: None, central: None,
         }, reopen)
+    }
+    /// Playback may distinguish a failed read from a clean loop wrap without a lock.
+    pub(crate) fn error_status(&self) -> Arc<AtomicBool> {
+        self.failed.clone()
+    }
+    fn check_failure(&self) -> io::Result<()> {
+        self.failure.as_ref().map_or(Ok(()), |error| Err(error.to_io()))
     }
     pub(crate) fn size(&self) -> u64 {
         self.size
@@ -307,14 +373,15 @@ impl MemberStream {
     /// Inflate up to `limit` bytes straight into the history ring.
     fn produce(&mut self, limit: u64) -> io::Result<usize> {
         let at = (self.produced % HISTORY as u64) as usize;
-        let want = (HISTORY - at).min(limit.min(self.size - self.produced) as usize);
+        let want = (self.history.len() - at) as u64;
+        let want = want.min(limit).min(self.size - self.produced) as usize;
         if want == 0 {
             return Ok(0);
         }
         let slot = &mut self.history[at..at + want];
         let count = match &mut self.body {
-            Body::Stored(staged) => staged.read(slot)?,
-            Body::Deflated(decoder) => decoder.read(slot)?,
+            Body::Stored(staged) => read_retrying_interrupts(staged, slot)?,
+            Body::Deflated(decoder) => read_retrying_interrupts(decoder, slot)?,
         };
         if count == 0 {
             return Err(invalid(&format!(
@@ -326,20 +393,39 @@ impl MemberStream {
         self.produced += count as u64;
         self.filled = (self.filled + count).min(HISTORY);
         if self.produced == self.size {
-            if let (Some(expected), Some(running)) = (self.crc, self.running.take()) {
-                if running.sum() != expected {
-                    return Err(invalid("member CRC-32 mismatch"));
-                }
-            }
+            self.verify_end()?;
         }
         Ok(count)
+    }
+    fn verify_end(&mut self) -> io::Result<()> {
+        if self.verified_end {
+            return Ok(());
+        }
+        if let Body::Deflated(decoder) = &mut self.body {
+            // The declared output length is not proof the inflater saw a final block.
+            if read_retrying_interrupts(decoder, &mut [0])? != 0 {
+                return Err(invalid("deflate member expands beyond its declared size"));
+            }
+            if decoder.total_in() != decoder.get_ref().raw.placement.packed {
+                return Err(invalid("trailing bytes after the deflate stream"));
+            }
+        }
+        if let (Some(expected), Some(running)) = (self.crc, self.running.take()) {
+            if running.sum() != expected {
+                return Err(invalid("member CRC-32 mismatch"));
+            }
+        }
+        self.verified_end = true;
+        Ok(())
     }
     /// Produce and discard until `target` (clamped to the member's size).
     fn skip_to(&mut self, target: u64) -> io::Result<()> {
         let target = target.min(self.size);
         let from = self.produced;
         while self.produced < target {
-            self.produce(target - self.produced)?;
+            if self.produce(target - self.produced)? == 0 {
+                return Err(invalid("member made no progress toward seek target"));
+            }
         }
         self.stats.skipped.fetch_add(target.saturating_sub(from), Relaxed);
         Ok(())
@@ -353,6 +439,7 @@ impl MemberStream {
         }
         self.produced = 0;
         self.filled = 0;
+        self.verified_end = false;
         self.running = self.crc.map(|_| flate2::Crc::new());
     }
 }
@@ -372,7 +459,26 @@ impl Drop for MemberStream {
 }
 impl Read for MemberStream {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() || self.pos >= self.size {
+        self.check_failure()?;
+        match self.read_member(output) {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                self.failure = Some(StreamError::capture(&error));
+                self.failed.store(true, Relaxed);
+                Err(error)
+            }
+        }
+    }
+}
+impl MemberStream {
+    fn read_member(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.size == 0 {
+            self.verify_end()?;
+        }
+        if self.pos >= self.size {
             return Ok(0);
         }
         self.position()?;
@@ -387,19 +493,19 @@ impl Read for MemberStream {
         self.pos += count as u64;
         Ok(count)
     }
-}
-impl MemberStream {
     /// Bring the inflater to where a read at `pos` can be served: from the history, by
     /// inflating forward, or after a restart. Seeks only record the target, so an
     /// `End(0)` length probe followed by a seek back costs nothing.
     fn position(&mut self) -> io::Result<()> {
         if self.pos < self.produced - self.filled as u64 {
             self.restart();
-            if let Body::Stored(staged) = &mut self.body {
-                // A stored member jumps straight to the target.
-                staged.rewind(self.pos);
-                self.produced = self.pos;
-                self.running = None;
+            if self.pos != 0 {
+                if let Body::Stored(staged) = &mut self.body {
+                    // A stored member jumps straight to a nonzero target, skipping the CRC prefix.
+                    staged.rewind(self.pos);
+                    self.produced = self.pos;
+                    self.running = None;
+                }
             }
         }
         if self.pos > self.produced {
@@ -410,6 +516,7 @@ impl MemberStream {
 }
 impl Seek for MemberStream {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.check_failure()?;
         let target = match from {
             SeekFrom::Start(pos) => pos as i128,
             SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
@@ -427,6 +534,15 @@ impl Seek for MemberStream {
         }
         self.pos = target;
         Ok(target)
+    }
+}
+
+fn read_retrying_interrupts(reader: &mut impl Read, output: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(output) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 

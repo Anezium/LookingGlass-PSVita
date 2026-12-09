@@ -2918,9 +2918,9 @@ impl Audio {
         }
     }
     /// Stops the front-end soundtrack with interrupt semantics: no fade, nothing left in
-    /// `retiring`, the sink dropped and the streamed reader closed before this returns. Level
-    /// loads, films and every menu exit call it. If an earlier stop timed out with the reader
-    /// still alive, this waits on it again, so `release_level` re-checks it before a load.
+    /// `retiring`, and the sink dropped immediately. Reader release is bounded by the stop
+    /// timeout. Level loads, films and menu exits call this. If an earlier stop timed out with
+    /// the reader still alive, this waits on it again.
     pub fn stop_frontend_music(&mut self) {
         if let Some(stopped) = self.frontend.stop(frontend::RELEASE_WAIT) {
             for old in self.retiring.drain(..) {

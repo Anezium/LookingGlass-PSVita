@@ -9,14 +9,14 @@
 //! [`open_track`] streams it through a bounded member reader (about 96 KiB of buffers plus the
 //! inflater state) instead of holding the inflated file, so the title screen and the post-game
 //! credits (which run on top of a resident qlair) pay about 0.14 MiB rather than 8.53 MiB.
-//! [`FrontEnd::stop`] still drops the sink and waits until the mixer has released the decoder,
-//! its reader and the pack descriptor. Callers stop the track before any level load or film starts.
+//! [`FrontEnd::stop`] drops the sink and waits up to a deadline for the mixer to release the
+//! decoder, its reader and the pack descriptor. Callers stop the track before level loads and films.
 use super::{sink::Sink, Music};
 use crate::assets::Assets;
 use anyhow::{Context, Result};
 use rodio::{Decoder, Source};
 use std::{
-    sync::{Arc, Weak},
+    sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -28,23 +28,43 @@ pub(super) const MOOD: &str = "normal";
 /// so the release normally takes a few milliseconds.
 pub(super) const RELEASE_WAIT: Duration = Duration::from_millis(500);
 
-/// A source that keeps `token` alive exactly as long as the decoder, and so the member reader
-/// it owns, is alive. The track holds only a `Weak` of the token.
+/// Shared by the decoder wrapper and playback owner. The owner keeps only a weak reference
+/// so it can also tell when the decoder and reader have been dropped.
+pub(super) struct TrackLifetime {
+    failed: Option<Arc<AtomicBool>>,
+}
+impl TrackLifetime {
+    fn failed(&self) -> bool {
+        self.failed.as_ref().is_some_and(|flag| flag.load(Relaxed))
+    }
+}
+
 pub(super) struct Held<S> {
     inner: S,
-    _token: Arc<()>,
+    // Drop the decoder and its reader before the token.
+    token: Arc<TrackLifetime>,
 }
 impl<S> Held<S> {
-    pub(super) fn new(inner: S) -> (Self, Weak<()>) {
-        let token = Arc::new(());
+    #[cfg(test)]
+    pub(super) fn new(inner: S) -> (Self, Weak<TrackLifetime>) {
+        Self::with_status(inner, None)
+    }
+    fn with_status(inner: S, failed: Option<Arc<AtomicBool>>) -> (Self, Weak<TrackLifetime>) {
+        let token = Arc::new(TrackLifetime { failed });
         let weak = Arc::downgrade(&token);
-        (Self { inner, _token: token }, weak)
+        (Self { inner, token }, weak)
     }
 }
 impl<S: Iterator> Iterator for Held<S> {
     type Item = S::Item;
     fn next(&mut self) -> Option<S::Item> {
-        self.inner.next()
+        if self.token.failed() {
+            return None;
+        }
+        let sample = self.inner.next();
+        // Rodio may treat an I/O error as EOF or substitute a silent sample. Neither
+        // is a clean loop wrap. Suppress the result of the call that saw the error.
+        if self.token.failed() { None } else { sample }
     }
 }
 impl<S: Source> Source for Held<S>
@@ -69,7 +89,7 @@ where
 pub(super) struct Opened {
     pub cue: Music,
     pub source: Box<dyn Source<Item = i16> + Send>,
-    pub held: Weak<()>,
+    pub held: Weak<TrackLifetime>,
     /// Inflated length of the track.
     pub size: u64,
     /// What the reader holds instead of the inflated file.
@@ -88,11 +108,12 @@ pub(super) fn open_track(assets: &mut Assets) -> Result<Opened> {
     let (size, buffers, codec) = (stream.size(), stream.buffer_bytes(), stream.codec());
     #[cfg(test)]
     let stats = stream.stats();
+    let failed = stream.error_status();
     let (source, held): (Box<dyn Source<Item = i16> + Send>, _) = if cue.looping {
-        let (source, held) = Held::new(Decoder::new_looped(stream)?);
+        let (source, held) = Held::with_status(Decoder::new_looped(stream)?, Some(failed));
         (Box::new(source), held)
     } else {
-        let (source, held) = Held::new(Decoder::new(stream)?);
+        let (source, held) = Held::with_status(Decoder::new(stream)?, Some(failed));
         (Box::new(source), held)
     };
     Ok(Opened {
@@ -107,7 +128,7 @@ struct Track {
     volume: f32,
     fade: f32,
     started: Instant,
-    held: Weak<()>,
+    held: Weak<TrackLifetime>,
 }
 
 /// What [`FrontEnd::stop`] did.
@@ -124,23 +145,24 @@ pub(super) struct FrontEnd {
     /// The handle of a stopped track whose release timed out. The mixer may still hold its
     /// decoder and buffer, so the next [`FrontEnd::stop`] waits on it again and no new track
     /// starts until it is gone.
-    unreleased: Option<Weak<()>>,
+    unreleased: Option<Weak<TrackLifetime>>,
     /// Tracks started since creation; only a start that found no live track counts.
     pub(super) starts: u32,
 }
 impl FrontEnd {
     pub(super) fn playing(&self) -> bool {
-        self.track.is_some()
+        self.track.as_ref().and_then(|track| track.held.upgrade()).is_some_and(|life| !life.failed())
     }
-    /// A stopped track's buffer that the mixer had not dropped when its wait ended.
+    /// A stopped or failed track whose decoder is still held by the mixer or worker.
     pub(super) fn release_pending(&self) -> bool {
         self.unreleased.as_ref().is_some_and(|held| held.strong_count() > 0)
+            || self.track.as_ref().and_then(|track| track.held.upgrade()).is_some_and(|life| life.failed())
     }
     /// Starts `sink` as the front-end track unless one is already live. The cue is the `.mus`
     /// row: its `volume` (0.6) and `fadetime` (5 s) apply; the music setting is the caller's.
     /// A start while an earlier buffer is still resident is refused, so two copies never coexist.
-    pub(super) fn start(&mut self, sink: Sink, cue: &Music, held: Weak<()>, now: Instant) -> bool {
-        if self.track.is_some() || self.release_pending() {
+    pub(super) fn start(&mut self, sink: Sink, cue: &Music, held: Weak<TrackLifetime>, now: Instant) -> bool {
+        if self.playing() || self.release_pending() {
             return false;
         }
         self.unreleased = None;
@@ -152,7 +174,8 @@ impl FrontEnd {
     }
     /// The cue gain at `now`: `volume × fade-in`, before the music setting and mute.
     pub(super) fn gain(&self, now: Instant) -> Option<f32> {
-        self.track.as_ref().map(|t| t.volume * fade_in(t.fade, now.saturating_duration_since(t.started)))
+        self.track.as_ref().filter(|_| self.playing())
+            .map(|t| t.volume * fade_in(t.fade, now.saturating_duration_since(t.started)))
     }
     /// Applies `scale × gain` and keeps the track playing whatever the menu's pause state.
     pub(super) fn update(&self, scale: f32, now: Instant) {
@@ -163,8 +186,8 @@ impl FrontEnd {
     }
     /// Interrupt semantics: no fade and no retirement. The sink is stopped and dropped at once,
     /// then this waits up to `wait` for the mixer to drop the decoder and its buffer. When the
-    /// wait times out the handle is kept, and the next call waits on it again (`released` stays
-    /// false until the buffer is gone). `None` when no track was live and none is pending.
+    /// wait times out, `released` is false and stays false on subsequent calls until the mixer
+    /// or music worker drains and drops the decoder. `None` when there is no track or pending release.
     pub(super) fn stop(&mut self, wait: Duration) -> Option<Stopped> {
         let held = match self.track.take() {
             Some(Track { sink, held, .. }) => {
@@ -224,7 +247,7 @@ mod tests {
         (run, worker)
     }
 
-    fn looped_track() -> (Held<rodio::source::Repeat<rodio::buffer::SamplesBuffer<f32>>>, Weak<()>) {
+    fn looped_track() -> (Held<rodio::source::Repeat<rodio::buffer::SamplesBuffer<f32>>>, Weak<TrackLifetime>) {
         Held::new(rodio::buffer::SamplesBuffer::new(2, 44100, vec![0.1f32; 4096]).repeat_infinite())
     }
 
@@ -295,7 +318,7 @@ mod tests {
     }
 
     /// An `Audio` with no device, holding a live front-end track that a stand-in mixer plays.
-    fn audio_with_track() -> (super::super::Audio, Weak<()>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    fn audio_with_track() -> (super::super::Audio, Weak<TrackLifetime>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let mut audio = super::super::Audio::new(true, None);
         let (sink, output) = Sink::new_idle();
         let (source, held) = looped_track();
@@ -430,6 +453,76 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[test]
+    fn looped_track_stops_on_failed_reopen_and_restarts_with_returned_media() {
+        use std::io::{Cursor, Write};
+
+        let dir = crate::config_input::TestDir::new("frontend-lost-media");
+        let pack = dir.0.join("pak2.pk3");
+        let cue = intro_cue();
+        let mut wav = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut wav, hound::WavSpec {
+            channels: 2, sample_rate: 44_100, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        }).unwrap();
+        // A nonzero prefix and body kept distinct so an unexpected wrap is observable.
+        for n in 0..100_000 {
+            writer.write_sample(if n < 512 { 16_384i16 } else { -16_384i16 }).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(SOUNDTRACK, options).unwrap();
+        writer.write_all(b"path sound/music/final\nnormal alice.mp3\n!normal loop\n").unwrap();
+        // The soundtrack parser expects .mp3, but the decoder probes the contents.
+        writer.start_file(&cue.path, options).unwrap();
+        writer.write_all(wav.get_ref()).unwrap();
+        writer.finish().unwrap();
+
+        let mut assets = Assets::open_with(&dir.0, true).unwrap();
+        let plan = crate::assets::Suspender::install(&pack);
+        let mut front = FrontEnd::default();
+        let start = Instant::now();
+        let opened = open_track(&mut assets).unwrap();
+        let stats = opened.stats.clone();
+        let (sink, mut output) = Sink::new_idle();
+        sink.append(opened.source);
+        assert!(front.start(sink, &opened.cue, opened.held, start));
+        front.update(1., start);
+        for _ in 0..512 {
+            assert_eq!(output.next(), Some(0.5));
+        }
+
+        plan.suspend();
+        plan.set_unavailable(true);
+        for _ in 0..50_000 {
+            let sample = output.next();
+            if !front.playing() {
+                assert_eq!(sample, Some(0.));
+                break;
+            }
+            assert_eq!(sample, Some(-0.5), "the looped source replayed or replaced part of the track");
+        }
+        assert!(!front.playing() && !front.release_pending());
+        assert_eq!(stats.reopens.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.restarts.load(Ordering::SeqCst), 0, "no wrap after a failed reopen");
+
+        plan.set_unavailable(false);
+        for _ in 0..512 {
+            assert_eq!(output.next(), Some(0.), "the old decoder must stay stopped");
+        }
+        let recovered = open_track(&mut assets).unwrap();
+        let (sink, mut output) = Sink::new_idle();
+        sink.append(recovered.source);
+        assert!(front.start(sink, &recovered.cue, recovered.held, start));
+        front.update(1., start);
+        assert!(front.playing());
+        assert_eq!(front.starts, 2);
+        assert_eq!(output.next(), Some(0.5));
+    }
+
     /// The retail soundtrack through the member stream against the same file held in memory:
     /// `(streamed, resident, stats)`. `None` where the host has no retail data.
     /// With `suspends`, the mount arms ENODEV recovery and the stream's own descriptor is
@@ -543,7 +636,12 @@ mod tests {
         let probe = opened.held.clone();
         let mut front = FrontEnd::default();
         let (sink, output) = Sink::new_idle();
-        sink.append(opened.source);
+        sink.set_music();
+        // Exercise the shipped route even on hosts where the default profile disables it.
+        let mut settings = super::super::block::settings();
+        settings.mix = true;
+        settings.music_thread = true;
+        sink.append_with_settings(opened.source, settings);
         let (run, worker) = mixer(output);
         assert!(front.start(sink, &opened.cue, opened.held, Instant::now()));
         // Let the stand-in mixer decode real audio for a while.
