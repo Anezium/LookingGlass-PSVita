@@ -456,7 +456,9 @@ impl Boss {
             match self.action {
                 // IDLE_TWITCH: STATE_TIME "12" ANIM_DONE CHANCE "0.2" (`ai/c_jabberwock.st:14`).
                 Action::LairIdle if self.time >= duration => {
-                    if now.saturating_sub(self.lair_idle_since) >= 12_000 && self.rand() < 0.2 {
+                    // STATE_TIME is strict: current time > entry time + 12 s
+                    // (`fgamex86.dll 0x1000d785-0x1000d7ae`).
+                    if now.saturating_sub(self.lair_idle_since) > 12_000 && self.rand() < 0.2 {
                         self.set(Action::LairTwitch);
                     } else {
                         self.set(Action::LairIdle);
@@ -1089,8 +1091,23 @@ mod tests {
             b.time += 0.05;
         }
         let first = clips.iter().find(|c| c.1 == "twitch").map(|c| c.0);
-        assert!(first.is_some_and(|t| t >= 12_000), "first twitch at {first:?}");
+        assert!(first.is_some_and(|t| t > 12_000), "first twitch at {first:?}");
         assert!(clips.iter().all(|c| matches!(c.1, "idle1" | "twitch")));
+    }
+
+    #[test]
+    fn lair_idle_state_time_is_strictly_greater_than_twelve_seconds() {
+        let mut b = boss(Kind::Lair);
+        b.lair_think(0, 1.5, Vec3::X * 100.);
+        assert_eq!(b.action, Action::LairIdle);
+        let seed = b.random;
+        // A clip that ends exactly 12 s after entering IDLE does not draw the twitch CHANCE.
+        b.time = 1.5;
+        b.lair_think(12_000, 1.5, Vec3::X * 100.);
+        assert_eq!((b.action, b.random), (Action::LairIdle, seed));
+        b.time = 1.5;
+        b.lair_think(12_050, 1.5, Vec3::X * 100.);
+        assert_eq!(b.random, drawn(seed, 1), "one CHANCE once STATE_TIME 12 has passed");
     }
 
     #[test]

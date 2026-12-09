@@ -80,6 +80,50 @@ fn run_head_fire_needs_cached_fov_sight_not_a_fresh_clear_ray() {
     assert_eq!(g.random, spent, "the clip-end CHANCE is still drawn before CAN_SEE_ENEMY fails");
 }
 
+/// S76 case: the held enemy moves from in front of the spawn to behind it, on open ground
+/// with clear LOS. GetCloseToEnemy chases the held enemy's current origin
+/// (`fgamex86.dll 0x10036318`, `0x10036369-0x1003637c`, `0x100ede13-0x100ede53`), so the
+/// spawn turns back, sees Alice again and attacks. Steering to the last-seen point
+/// instead left it running at x=349 with no attack for 40 s.
+#[test]
+fn a_held_enemy_behind_the_spawn_is_chased_and_attacked_again() {
+    let world = floor();
+    let vision = combat::perception::Vision::new(1000., 220.);
+    for (side, attacks) in [(350., &[Phase::Melee][..]), (700., &[Phase::Windup, Phase::Leap][..])] {
+        let behind = vec3(-side, 0., 48.);
+        let mut g = retained_behind(vec3(side, 0., 48.), behind);
+        let (mut approach, mut in_view, mut attack) = (None, None, None);
+        for step in 1..=4800 {
+            run(&mut g, &world, behind, 1);
+            if approach.is_none() && matches!(g.phase, Phase::Walk | Phase::Run) {
+                approach = Some(step);
+            }
+            if approach.is_some() && in_view.is_none()
+                && vision.in_fov(behind - g.target(0).center, g.yaw)
+            {
+                in_view = Some(step);
+            }
+            if matches!(g.phase, Phase::Windup | Phase::Ranged | Phase::Melee | Phase::Leap | Phase::Air) {
+                attack = Some(step);
+                break;
+            }
+        }
+        let approach = approach.expect("Wake and Ready hand over to APPROACH");
+        let seconds = |s: Option<usize>| s.map(|s| (s - approach) as f32 * DT);
+        let (in_view, attack) = (seconds(in_view), seconds(attack));
+        println!("S76 pursuit {side}: APPROACH at {:.3} s; Alice in the FOV {in_view:?} s and {:?} {attack:?} s \
+            later at range {:.1}", approach as f32 * DT, g.phase, g.target(0).center.distance(behind));
+        // From APPROACH, Alice enters the 220-degree FOV within a 70-degree turn: 0.49 s
+        // at 2.5 rad/s.
+        assert!(in_view.is_some_and(|t| t <= 0.5), "{side}: Alice back in the FOV {in_view:?} s after APPROACH");
+        // Then the 0.2-0.3 s sight cache, at most one 1.5 s clip to the next clip-end
+        // CHANCE, and a few such clips while closing the distance.
+        assert!(attack.is_some_and(|t| t <= 8.), "{side}: first attack {attack:?} s after APPROACH, {:?} at {}",
+            g.phase, g.feet);
+        assert!(attacks.contains(&g.phase), "{side}: {:?}", g.phase);
+    }
+}
+
 #[test]
 fn ready_melee_needs_cached_fov_sight_and_an_unseen_close_enemy_starts_approach() {
     let world = floor();
@@ -208,6 +252,24 @@ fn a_woken_sleeper_returns_to_awake_idle_and_wakes_without_the_sleep_clips() {
         assert_eq!((g.phase, g.clip()), (Phase::Wake, "idle_base_2_ready"));
     }
     assert_eq!(serde_json::to_value(&g).unwrap(), serde_json::to_value(&restored).unwrap());
+}
+
+/// S76 legacy follow-up: a pre-S71 save of a woken sleeper in a combat phase has no
+/// `awake` field. On enemy loss it still returns to IDLE_AWAKE.
+#[test]
+fn a_legacy_woken_sleeper_without_the_awake_field_returns_to_awake_idle() {
+    let world = floor();
+    let eye = vec3(200., 0., 48.);
+    let mut g = spawn(Kind::Sleeping);
+    run(&mut g, &world, eye, 192);
+    assert!(matches!(g.phase, Phase::Ready | Phase::Walk), "{:?}", g.phase);
+    let mut legacy = serde_json::to_value(&g).unwrap();
+    assert!(legacy.as_object_mut().unwrap().remove("awake").is_some());
+    let mut legacy: Creature = serde_json::from_value(legacy).unwrap();
+    legacy.validate().unwrap();
+    legacy.notarget = true;
+    run(&mut legacy, &world, eye, 6);
+    assert_eq!((legacy.phase, legacy.clip()), (Phase::Idle, "idle_base"), "IDLE_AWAKE, not IDLE_SLEEP");
 }
 
 #[test]

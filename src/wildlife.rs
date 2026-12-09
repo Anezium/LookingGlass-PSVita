@@ -426,6 +426,13 @@ impl Creature {
         }
     }
     pub fn set(&mut self, phase: Phase) {
+        // A sleeping variant only reaches these phases after waking. Saves from before
+        // `awake` existed record only the phase, so keep that fact before leaving it.
+        if self.kind.sleeping() && matches!(self.phase, Phase::Ready | Phase::Walk | Phase::Run
+            | Phase::Windup | Phase::Melee | Phase::Ranged | Phase::Leap | Phase::Air | Phase::Land)
+        {
+            self.awake = true;
+        }
         self.phase = phase;
         self.time = 0.;
         self.contacts = 0;
@@ -752,7 +759,13 @@ impl Creature {
         self.memory = if self.notarget { 0. } else { (self.memory - DT).max(0.) };
         if self.notarget { self.detour.clear(); }
         let retained = seen.last_seen.or(self.last_seen.filter(|_| self.memory > 0.));
-        let delta = if visible { aim } else { retained.unwrap_or(b.center) } - b.center;
+        // A Jabberspawn's APPROACH and APPROACH_FAST run GetCloseToEnemy, which chases the
+        // held enemy's current origin even while cached FOV sight is false
+        // (`ai/c_jabberspawn.st:164,184`; `fgamex86.dll 0x10036318`, `0x10036369-0x1003637c`,
+        // `0x100ede13-0x100ede53`). Only attack entry waits for cached sight.
+        let chase = jabber_enemy.filter(|_| matches!(self.phase, Phase::Walk | Phase::Run))
+            .map(|(_, point)| point);
+        let delta = chase.unwrap_or(if visible { aim } else { retained.unwrap_or(b.center) }) - b.center;
         let distance = delta.length();
         crate::sim_maps::count("wildlife_visible", u64::from(visible));
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
