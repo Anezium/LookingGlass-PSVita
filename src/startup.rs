@@ -70,6 +70,12 @@ impl Drop for Phase {
         self.mark("end");
         #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
         if STATE.with(|s| s.borrow().0 == 1) { crate::log_card::flush(); }
-        STATE.with(|s| s.borrow_mut().0 -= 1);
+        let outermost = STATE.with(|s| { let mut s = s.borrow_mut(); s.0 -= 1; s.0 == 0 });
+        // The pack reads of this load slice, then the read window goes unless a loading
+        // screen still holds the load open.
+        if outermost {
+            crate::assets::read_stats::report(self.scope);
+            if !crate::loading_screen::is_active() { crate::assets::release_read_window(); }
+        }
     }
 }

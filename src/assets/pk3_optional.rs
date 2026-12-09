@@ -182,7 +182,7 @@ fn validate(reader: &mut PackReader, dir: &Directory, catalog: bool) -> Result<O
                 entries_ref.push(Metadata {
                     name: String::from_utf8_lossy(raw).into_owned(), size, crc: u32_at(&central, 16),
                     #[cfg(test)] compressed_size: compressed,
-                    #[cfg(test)] header_start: header_at,
+                    header_start: header_at,
                     #[cfg(test)] central_start: central_at,
                 });
             } else {

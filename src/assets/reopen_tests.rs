@@ -3,17 +3,17 @@ use super::pk3::{self, faults::{self, Op, Plan}};
 use super::*;
 use std::{fs::File, io::Write, sync::atomic::Ordering::SeqCst};
 
-const STORED: &str = "maps/stored.bsp";
-const DEFLATED: &str = "sound/deflated.wav";
-const OTHER: &str = "other.txt";
-const SHARED: &str = "shared.txt";
-const FILM: &str = "video/film.roq";
+pub(super) const STORED: &str = "maps/stored.bsp";
+pub(super) const DEFLATED: &str = "sound/deflated.wav";
+pub(super) const OTHER: &str = "other.txt";
+pub(super) const SHARED: &str = "shared.txt";
+pub(super) const FILM: &str = "video/film.roq";
 
-fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+pub(super) fn noise(len: usize, mut seed: u32) -> Vec<u8> {
     (0..len).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as u8 }).collect()
 }
 /// Deflates well but still spans many 32 KiB inflate refills.
-fn words(len: usize, seed: u32) -> Vec<u8> {
+pub(super) fn words(len: usize, seed: u32) -> Vec<u8> {
     let noise = noise(len / 16 + 1, seed);
     let mut out = Vec::with_capacity(len);
     let mut i = 0;
@@ -26,11 +26,11 @@ fn words(len: usize, seed: u32) -> Vec<u8> {
     out
 }
 
-struct Corpus { dir: PathBuf, pak0: PathBuf, pak1: PathBuf, files: BTreeMap<&'static str, Vec<u8>> }
+pub(super) struct Corpus { pub dir: PathBuf, pub pak0: PathBuf, pub pak1: PathBuf, pub files: BTreeMap<&'static str, Vec<u8>> }
 impl Drop for Corpus {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
 }
-fn write_pack(path: &Path, entries: &[(&str, &[u8], bool)]) {
+pub(super) fn write_pack(path: &Path, entries: &[(&str, &[u8], bool)]) {
     let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
     for &(name, bytes, deflate) in entries {
         let method = if deflate { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
@@ -41,7 +41,7 @@ fn write_pack(path: &Path, entries: &[(&str, &[u8], bool)]) {
 }
 /// Two packs; pak1 overrides `shared.txt`. Trailing padding keeps every tested local header
 /// and payload outside the reader's cached 64 KiB tail.
-fn corpus(tag: &str) -> Corpus {
+pub(super) fn corpus(tag: &str) -> Corpus {
     let dir = std::env::temp_dir().join(format!("lg-pk3-reopen-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -57,14 +57,14 @@ fn corpus(tag: &str) -> Corpus {
     Corpus { dir, pak0, pak1, files }
 }
 /// Bitwise CRC-32 (IEEE), independent of the zip crate's own check.
-fn crc(bytes: &[u8]) -> u32 {
+pub(super) fn crc(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0u32, |mut c, &b| {
         c ^= b as u32;
         for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 }; }
         c
     })
 }
-fn read_exact(assets: &mut Assets, corpus: &Corpus, name: &str) {
+pub(super) fn read_exact(assets: &mut Assets, corpus: &Corpus, name: &str) {
     let bytes = assets.read(name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
     assert_eq!(bytes.len(), corpus.files[name].len(), "{name}");
     assert!(bytes == corpus.files[name], "{name} bytes differ");
@@ -84,8 +84,8 @@ fn stream_exact(assets: &mut Assets, corpus: &Corpus, name: &str, plan: &Plan, s
     assert!(suspended);
     assert!(bytes == corpus.files[name], "{name} streamed bytes differ");
 }
-fn reopens(plan: &Plan) -> Vec<(&'static str, u64, bool)> { plan.reopens.lock().unwrap().clone() }
-fn failures(plan: &Plan) -> Vec<(Op, u64)> { plan.failures.lock().unwrap().clone() }
+pub(super) fn reopens(plan: &Plan) -> Vec<(&'static str, u64, bool)> { plan.reopens.lock().unwrap().clone() }
+pub(super) fn failures(plan: &Plan) -> Vec<(Op, u64)> { plan.failures.lock().unwrap().clone() }
 
 #[test]
 fn stored_and_deflated_reads_recover_at_the_failed_seek_or_read_offset() {

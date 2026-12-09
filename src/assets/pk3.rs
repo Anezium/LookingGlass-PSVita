@@ -1,7 +1,15 @@
 //! Cache the ZIP directory, not the pack's contents. zip remains the authority
 //! for validation and decompression; ordinary ZIP32 metadata needs no local I/O.
+//!
+//! `load_read_window_kib` adds one bounded sequential read window per thread. During a load,
+//! a payload read that misses it refills it from the current position, never past the end of
+//! the member that holds that position (the next member's local header, or the central
+//! directory). The local header and the inflater's 32 KiB refills of one member then cost one
+//! card read instead of four or more. The window only changes how bytes reach zip: zip still
+//! parses the local header, bounds the payload, inflates and checks the CRC.
 use anyhow::{ensure, Result};
-use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}, time::SystemTime};
+use std::{cell::RefCell, fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf},
+    sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock}, time::SystemTime};
 use zip::ZipArchive;
 #[path = "pk3_optional.rs"]
 mod optional;
@@ -50,9 +58,11 @@ impl Handle {
             let at = self.file.stream_position()?;
             plan.check(faults::Op::Read, *generation, at)?;
         }
+        #[cfg(test)]
+        let at = if self.fault.is_some() { self.file.stream_position()? } else { 0 };
         let count = self.file.read(bytes)?;
         #[cfg(test)]
-        if let Some((plan, _)) = &self.fault { plan.after_read(); }
+        if let Some((plan, _)) = &self.fault { plan.record_read(at, count); plan.after_read(); }
         Ok(count)
     }
 }
@@ -65,6 +75,92 @@ struct ReadAhead {
     start: u64,
     len: usize,
     bytes: Box<[u8]>,
+}
+
+/// Largest `load_read_window_kib` the renderer config accepts.
+#[cfg_attr(not(feature = "vita_renderer"), allow(dead_code))]
+pub(crate) const MAX_READ_WINDOW_KIB: u32 = 1024;
+
+/// The bounded read window. One per thread, shared by every mounted pack on it: only the
+/// most recent fill is kept, tagged with the reader that made it.
+#[derive(Default)]
+struct Window {
+    /// `PackReader::id` of the fill; 0 when the window holds nothing.
+    owner: u64,
+    start: u64,
+    fill: usize,
+    bytes: Vec<u8>,
+}
+thread_local! {
+    static WINDOW: RefCell<Window> = RefCell::new(Window::default());
+}
+static NEXT_READER: AtomicU64 = AtomicU64::new(1);
+
+/// Fills happen only while a load is running: a startup phase or a loading screen is open
+/// on this thread. Reads during play take the original path and allocate nothing.
+fn window_allowed() -> bool {
+    crate::startup::in_phase() || crate::loading_screen::is_active()
+}
+
+/// Free the window's buffer. Called when the last load phase or loading screen of this thread
+/// closes, and by any windowed reader that finds no load running.
+pub(crate) fn release_read_window() {
+    let _ = WINDOW.try_with(|cell| {
+        if let Ok(mut window) = cell.try_borrow_mut() {
+            if window.bytes.capacity() > 0 || window.owner != 0 {
+                *window = Window::default();
+            }
+        }
+    });
+}
+
+/// Bytes the window buffer holds on this thread, for tests and the memory line.
+pub(crate) fn read_window_bytes() -> usize {
+    WINDOW.try_with(|cell| cell.borrow().bytes.capacity()).unwrap_or(0)
+}
+
+/// Per-thread pack read accounting: one bounded `load_read` line per outermost load phase or
+/// loading screen. `elapsed_ms` is time spent inside pack file reads only.
+pub(crate) mod read_stats {
+    use std::cell::Cell;
+    #[derive(Clone, Copy, Default)]
+    struct Snapshot { calls: u64, bytes: u64, micros: u64, seeks: u64 }
+    thread_local! {
+        static IO: Cell<Snapshot> = const { Cell::new(Snapshot { calls: 0, bytes: 0, micros: 0, seeks: 0 }) };
+        static REPORTED: Cell<Snapshot> = const { Cell::new(Snapshot { calls: 0, bytes: 0, micros: 0, seeks: 0 }) };
+    }
+    pub(super) fn note_read(bytes: usize, micros: u64) {
+        let _ = IO.try_with(|cell| {
+            let mut s = cell.get();
+            s.calls += 1;
+            s.bytes += bytes as u64;
+            s.micros += micros;
+            cell.set(s);
+        });
+    }
+    pub(super) fn note_seek() {
+        let _ = IO.try_with(|cell| {
+            let mut s = cell.get();
+            s.seeks += 1;
+            cell.set(s);
+        });
+    }
+    /// Pack file reads on this thread so far: (calls, bytes).
+    #[cfg(test)]
+    pub(crate) fn totals() -> (u64, u64) {
+        IO.try_with(|cell| { let s = cell.get(); (s.calls, s.bytes) }).unwrap_or_default()
+    }
+    /// The reads since the previous report, then the running byte total. Nothing is printed
+    /// for a slice without reads.
+    pub(crate) fn report(scope: &str) {
+        let Ok(now) = IO.try_with(Cell::get) else { return };
+        let before = REPORTED.try_with(|cell| cell.replace(now)).unwrap_or_default();
+        let calls = now.calls.saturating_sub(before.calls);
+        if calls == 0 { return; }
+        eprintln!("[lg/startup] load_read scope={scope} calls={calls} bytes={} seeks={} elapsed_ms={:.3} total_bytes={} window_kib={}",
+            now.bytes.saturating_sub(before.bytes), now.seeks.saturating_sub(before.seeks),
+            now.micros.saturating_sub(before.micros) as f64 / 1000., now.bytes, super::read_window_bytes() / 1024);
+    }
 }
 
 pub(super) struct PackReader {
@@ -80,6 +176,13 @@ pub(super) struct PackReader {
     directory_start: u64,
     directory: Vec<u8>,
     read_ahead: Option<ReadAhead>,
+    /// Tags this reader's fills of the shared window.
+    id: u64,
+    /// Largest window fill in bytes; 0 keeps the original read path.
+    window_size: usize,
+    /// Sorted local-header offsets of every member, set once the mount has resolved them.
+    /// Each member's extent ends at the next start, the last one at `directory_start`.
+    member_starts: Arc<OnceLock<Box<[u64]>>>,
     #[cfg(test)]
     pub reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -101,6 +204,9 @@ impl PackReader {
             tail_start: len.saturating_sub(TAIL),
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
             read_ahead: None,
+            id: NEXT_READER.fetch_add(1, Relaxed),
+            window_size: 0,
+            member_starts: Arc::default(),
             #[cfg(test)]
             reads: Default::default(),
         };
@@ -130,12 +236,15 @@ impl PackReader {
     fn file_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         #[cfg(test)]
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
         let count = self.file.read(bytes)?;
+        read_stats::note_read(count, started.elapsed().as_micros() as u64);
         self.file_pos += count as u64;
         Ok(count)
     }
     fn seek_file(&mut self, pos: u64) -> io::Result<()> {
         if self.file_pos != pos {
+            read_stats::note_seek();
             self.file.seek(pos)?;
             self.file_pos = pos;
         }
@@ -178,6 +287,11 @@ impl Read for PackReader {
 }
 impl PackReader {
     fn read_payload(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.window_size > 0 {
+            if let Some(count) = self.read_windowed(output)? {
+                return Ok(count);
+            }
+        }
         // A short hit must not split a large inflater refill into tiny reads.
         if output.len() > SMALL_READ {
             return self.read_physical(output);
@@ -205,21 +319,88 @@ impl PackReader {
         self.read_physical(output)
     }
 
+    /// The end of the member whose local record holds `pos`, when the mount resolved the
+    /// members and `pos` lies inside one.
+    fn member_end(&self, pos: u64) -> Option<u64> {
+        let starts = self.member_starts.get()?;
+        let next = starts.partition_point(|&start| start <= pos);
+        if next == 0 {
+            return None;
+        }
+        let end = starts.get(next).copied().unwrap_or(self.directory_start).min(self.len);
+        (pos < end).then_some(end)
+    }
+
+    /// Serve `output` from the window, refilling it first when that is worth a read. `None`
+    /// sends the request down the original path: no load running, no known member at this
+    /// position, or a request that one direct read covers as well.
+    fn read_windowed(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
+        if !window_allowed() {
+            release_read_window();
+            return Ok(None);
+        }
+        let (id, pos) = (self.id, self.pos);
+        let copy = |window: &Window, output: &mut [u8]| {
+            let offset = pos.checked_sub(window.start).filter(|&o| window.owner == id && o < window.fill as u64)?;
+            let offset = offset as usize;
+            let count = output.len().min(window.fill - offset);
+            output[..count].copy_from_slice(&window.bytes[offset..offset + count]);
+            Some(count)
+        };
+        if let Some(count) = WINDOW.with(|cell| copy(&cell.borrow(), output)) {
+            return Ok(Some(count));
+        }
+        if output.len() >= self.window_size {
+            return Ok(None);
+        }
+        let Some(end) = self.member_end(pos) else { return Ok(None) };
+        let want = (self.window_size as u64).min(end - pos) as usize;
+        if want <= output.len() {
+            return Ok(None);
+        }
+        // Take the buffer out while the pack reads into it; it keeps its allocation.
+        let mut bytes = WINDOW.with(|cell| std::mem::take(&mut *cell.borrow_mut()).bytes);
+        if bytes.len() < self.window_size {
+            bytes = vec![0; self.window_size];
+        }
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < want {
+            match self.read_physical_at(pos + done as u64, &mut bytes[done..want]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) => { result = Err(e); break; }
+            }
+        }
+        let window = Window { owner: if result.is_ok() { id } else { 0 }, start: pos, fill: done, bytes };
+        let count = WINDOW.with(|cell| {
+            *cell.borrow_mut() = window;
+            copy(&cell.borrow(), output)
+        });
+        result?;
+        Ok(count)
+    }
+
     fn read_physical(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        match self.physical_read(output) {
+        self.read_physical_at(self.pos, output)
+    }
+
+    fn read_physical_at(&mut self, at: u64, output: &mut [u8]) -> io::Result<usize> {
+        match self.physical_read(at, output) {
             Ok(count) => Ok(count),
-            Err((op, error)) => self.reopen_and_retry(output, op, error),
+            Err((op, error)) => self.reopen_and_retry(at, output, op, error),
         }
     }
 
-    fn physical_read(&mut self, output: &mut [u8]) -> Result<usize, (&'static str, io::Error)> {
-        self.seek_file(self.pos).map_err(|e| ("seek", e))?;
+    fn physical_read(&mut self, at: u64, output: &mut [u8]) -> Result<usize, (&'static str, io::Error)> {
+        self.seek_file(at).map_err(|e| ("seek", e))?;
         self.file_read(output).map_err(|e| ("read", e))
     }
     /// One recovery per failing read: a stale descriptor (ENODEV) is replaced by a fresh one on
     /// the same, unchanged pack, then the seek and read are repeated once at the same offset.
     /// Any other error, a second failure or a changed pack is returned to the caller.
-    fn reopen_and_retry(&mut self, output: &mut [u8], op: &'static str, error: io::Error)
+    fn reopen_and_retry(&mut self, at: u64, output: &mut [u8], op: &'static str, error: io::Error)
         -> io::Result<usize> {
         if self.reopen.is_none() || error.raw_os_error() != Some(ENODEV) {
             return Err(error);
@@ -227,10 +408,10 @@ impl PackReader {
         // The kernel cursor of the failed descriptor is unknown: force the next seek.
         self.file_pos = u64::MAX;
         let path = self.reopen.clone().unwrap();
-        let offset = self.pos;
+        let offset = at;
         let started = std::time::Instant::now();
         let result = self.reopen_same_pack(&path)
-            .and_then(|()| self.physical_read(output).map_err(|(_, e)| e));
+            .and_then(|()| self.physical_read(at, output).map_err(|(_, e)| e));
         // The reopen rereads the pack's tail and central directory: `ms` prices the hitch and
         // `thread` tells the mounted readers from the film stream worker.
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -310,7 +491,7 @@ pub(super) struct Metadata {
     pub crc: u32,
     #[cfg(test)]
     pub compressed_size: u64,
-    #[cfg(test)]
+    /// Local header offset in the file, including any bytes prepended to the archive.
     pub header_start: u64,
     #[cfg(test)]
     pub central_start: u64,
@@ -346,7 +527,7 @@ fn metadata(reader: &PackReader) -> Option<Vec<Metadata>> {
         entries.push(Metadata {
             name, size: size as u64, crc: u32_at(bytes, 16),
             #[cfg(test)] compressed_size: compressed_size as u64,
-            #[cfg(test)] header_start: offset as u64,
+            header_start: offset as u64,
             #[cfg(test)] central_start: reader.directory_start + (reader.directory.len() - bytes.len()) as u64,
         });
         bytes = &bytes[len..];
@@ -361,12 +542,16 @@ pub(super) fn open(file: File) -> Result<(ZipArchive<PackReader>, Vec<Metadata>)
 #[cfg(test)]
 pub(super) fn open_mounted(file: Handle, path: &Path, reopen: bool)
     -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
-    open_mounted_configured(file, path, reopen, false)
+    open_mounted_configured(file, path, reopen, false, 0)
 }
 
-pub(super) fn open_mounted_configured(file: Handle, path: &Path, reopen: bool, buffered: bool)
+/// `window` is the largest read-window fill in bytes (`load_read_window_kib`); 0 keeps the
+/// original read path. With a window, `buffered` (`load_pk3_buffer`) still applies to the
+/// reads the window declines.
+pub(super) fn open_mounted_configured(file: Handle, path: &Path, reopen: bool, buffered: bool, window: usize)
     -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
     let mut reader = PackReader::with(file, reopen.then(|| path.to_path_buf()))?;
+    reader.window_size = window;
     if buffered {
         reader.read_ahead = Some(ReadAhead { start: 0, len: 0, bytes: vec![0; READ_AHEAD].into_boxed_slice() });
     }
@@ -393,19 +578,20 @@ fn entry_metadata(e: &zip::read::ZipFile<'_>) -> Metadata {
     Metadata {
         name: e.name().to_owned(), size: e.size(), crc: e.crc32(),
         #[cfg(test)] compressed_size: e.compressed_size(),
-        #[cfg(test)] header_start: e.header_start(),
+        header_start: e.header_start(),
         #[cfg(test)] central_start: e.central_header_start(),
     }
 }
 
 fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metadata>)> {
+    let window = reader.window_size > 0;
+    let (directory_empty, directory_start) = (reader.directory.is_empty(), reader.directory_start);
+    let member_starts = Arc::clone(&reader.member_starts);
     let cached = metadata(&reader);
     let mut pack = ZipArchive::new(reader)?;
     let entries = if let Some(mut entries) = cached.filter(|e| e.len() == pack.len()) {
-        #[cfg(test)]
+        // The central directory's offsets are relative to the archive, not the file.
         for entry in &mut entries { entry.header_start += pack.offset(); }
-        #[cfg(not(test))]
-        let _ = &mut entries;
         entries
     } else {
         (0..pack.len()).map(|i| {
@@ -414,6 +600,14 @@ fn open_reader(reader: PackReader) -> Result<(ZipArchive<PackReader>, Vec<Metada
         }).collect::<Result<Vec<_>>>()?
     };
     ensure!(entries.len() == pack.len(), "PK3 metadata count mismatch");
+    // Only a pack whose central directory is cached has a known end for its last member.
+    if window && !directory_empty {
+        let mut starts = entries.iter().map(|entry| entry.header_start)
+            .filter(|&start| start < directory_start).collect::<Vec<_>>();
+        starts.sort_unstable();
+        starts.dedup();
+        let _ = member_starts.set(starts.into_boxed_slice());
+    }
     Ok((pack, entries))
 }
 
@@ -580,6 +774,8 @@ pub(super) mod faults {
         pub reads: AtomicUsize,
         pub failures: Mutex<Vec<(Op, u64)>>,
         pub reopens: Mutex<Vec<(&'static str, u64, bool)>>,
+        /// Offset and length of every successful descriptor read.
+        pub reads_at: Mutex<Vec<(u64, usize)>>,
     }
     static PLANS: Mutex<Vec<(PathBuf, Arc<Plan>)>> = Mutex::new(Vec::new());
     pub fn install(path: &Path) -> Arc<Plan> {
@@ -589,6 +785,7 @@ pub(super) mod faults {
             persistent: AtomicBool::new(false), suspend_after_reads: AtomicUsize::new(0),
             opens: AtomicUsize::new(0), seeks: AtomicUsize::new(0), reads: AtomicUsize::new(0),
             failures: Mutex::new(Vec::new()), reopens: Mutex::new(Vec::new()),
+            reads_at: Mutex::new(Vec::new()),
         });
         let mut plans = PLANS.lock().unwrap();
         plans.retain(|(p, _)| p != path);
@@ -627,6 +824,9 @@ pub(super) mod faults {
                     Err(actual) => left = actual,
                 }
             }
+        }
+        pub(super) fn record_read(&self, at: u64, count: usize) {
+            self.reads_at.lock().unwrap().push((at, count));
         }
         pub(super) fn record_reopen(&self, op: &'static str, offset: u64, ok: bool) {
             self.reopens.lock().unwrap().push((op, offset, ok));

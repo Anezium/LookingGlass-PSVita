@@ -41,6 +41,7 @@ fn gate_enter_is_default(v: &f32) -> bool { v.to_bits() == GATE_ENTER_MS.to_bits
 fn gate_exit_is_default(v: &f32) -> bool { v.to_bits() == GATE_EXIT_MS.to_bits() }
 fn gate_hold_is_default(v: &u32) -> bool { *v == GATE_HOLD_FRAMES }
 fn is_zero_u8(v: &u8) -> bool { *v == 0 }
+fn is_zero_u32(v: &u32) -> bool { *v == 0 }
 fn is_on(v: &bool) -> bool { *v }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -950,6 +951,12 @@ pub struct Config {
     /// Reuse small override-resolved asset bytes within one level-art install.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub load_art_read_cache: bool,
+    /// KiB of one bounded sequential PK3 read window, used only while a load phase or loading
+    /// screen is open and freed when it closes. A fill never crosses the member being read;
+    /// the bytes zip receives are unchanged. 0 (default) keeps one file read per request.
+    /// Read before the mount.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub load_read_window_kib: u32,
 }
 // The remote derive keeps one strict field schema while letting us distinguish
 // omitted actor preparation from an explicit request before applying defaults.
@@ -1279,6 +1286,7 @@ impl Default for Config {
             pk3_reopen_on_enodev: false,
             load_pk3_buffer: false,
             load_art_read_cache: false,
+            load_read_window_kib: 0,
         }
     }
 }
@@ -1348,6 +1356,8 @@ impl Config {
         if self.sim_overlap_maps_inherited && !self.sim_overlap { &[] } else { &self.sim_overlap_maps }
     }
     fn validate(&self) -> Result<()> {
+        ensure!(self.load_read_window_kib <= crate::assets::MAX_READ_WINDOW_KIB,
+            "load_read_window_kib must be 0 to {}", crate::assets::MAX_READ_WINDOW_KIB);
         ensure!(!self.solid_actor_bodies || self.actor_query_masks,
             "solid_actor_bodies requires actor_query_masks for scripted monster fences");
         ensure!(!self.solid_actor_bodies || self.retail_npc_nav,
@@ -7484,6 +7494,30 @@ mod tests {
             on.as_object_mut().unwrap().remove(key);
         }
         assert_eq!(on, off, "the A6 pair differs only in the four load keys");
+    }
+    #[test]
+    fn load_wave1_keys_are_off_by_default_strict_and_bounded() {
+        let default = Config::default();
+        assert_eq!(default.load_read_window_kib, 0);
+        let empty = serde_json::from_str::<Config>("{}").unwrap();
+        assert_eq!(empty.load_read_window_kib, 0);
+        let on = serde_json::from_str::<Config>(r#"{"load_read_window_kib":256}"#).unwrap();
+        assert_eq!(on.load_read_window_kib, 256);
+        on.validate().unwrap();
+        for bad in [r#"{"load_read_window_kib":"on"}"#, r#"{"load_read_window_kib":-1}"#,
+                    r#"{"load_read_window_kib":1.5}"#] {
+            assert!(serde_json::from_str::<Config>(bad).is_err(), "{bad}");
+        }
+        let mut largest = Config::default();
+        largest.load_read_window_kib = crate::assets::MAX_READ_WINDOW_KIB;
+        largest.validate().unwrap();
+        largest.load_read_window_kib += 1;
+        assert!(largest.validate().is_err(), "a window above 1 MiB is not a bounded setting");
+        // Off is the absent key: configs written before these keys serialize unchanged.
+        let written = serde_json::to_value(Config::default()).unwrap();
+        assert!(written.get("load_read_window_kib").is_none());
+        let written = serde_json::to_value(&on).unwrap();
+        assert_eq!(written["load_read_window_kib"], serde_json::json!(256));
     }
     #[test]
     fn load_texture_share_is_off_by_default_and_a_strict_boolean() {

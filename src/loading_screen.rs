@@ -61,8 +61,18 @@ impl Drop for Load {
         if let Some(a) = ACTIVE.with(|a| a.borrow_mut().take()) {
             eprintln!("[lg/loading] end kind={} destination={} steps={}/{STEPS} presents={} present_ms={:.3} wall_ms={:.3}",
                 a.kind, a.destination, a.done, a.presents, a.present_ms, a.started.elapsed().as_secs_f64() * 1000.);
+            // Pack reads since the last phase report, then play starts without the read window.
+            if !crate::startup::in_phase() {
+                crate::assets::read_stats::report("loading_screen");
+                crate::assets::release_read_window();
+            }
         }
     }
+}
+
+/// True while a loading screen is up on this thread.
+pub(crate) fn is_active() -> bool {
+    ACTIVE.try_with(|a| a.try_borrow().map(|a| a.is_some()).unwrap_or(true)).unwrap_or(false)
 }
 
 /// Start a load when the key is on. A second begin while one is active keeps the first.
@@ -90,6 +100,15 @@ fn begin_counted(kind: &'static str, destination: &str) -> Option<Load> {
 
 #[cfg(test)]
 fn active() -> bool { ACTIVE.with(|a| a.borrow().is_some()) }
+
+/// A loading screen without art, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn begin_for_test(kind: &'static str) -> Option<Load> {
+    set_enabled_for_test(Some(true));
+    let load = begin_counted(kind, "test");
+    set_enabled_for_test(None);
+    load
+}
 
 /// Steps done and frames presented by the active load.
 #[cfg(all(feature = "vita_renderer", not(target_os = "vita")))]

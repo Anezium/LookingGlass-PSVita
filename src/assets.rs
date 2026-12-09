@@ -12,11 +12,17 @@ use zip::ZipArchive;
 #[path = "assets/pk3.rs"]
 mod pk3;
 pub(crate) use pk3::{Codec, MemberStream};
+#[cfg(feature = "vita_renderer")]
+pub(crate) use pk3::MAX_READ_WINDOW_KIB;
+pub(crate) use pk3::{read_stats, release_read_window};
 #[cfg(test)]
 pub(crate) use pk3::StreamStats;
 #[cfg(test)]
 #[path = "assets/reopen_tests.rs"]
 mod reopen_tests;
+#[cfg(test)]
+#[path = "assets/read_window_tests.rs"]
+mod read_window_tests;
 
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 
@@ -290,7 +296,7 @@ impl Assets {
                 }
                 // Check the central directory without reading any payloads.
                 let file = pk3::Handle::open(&path).ok()?;
-                pk3::open_mounted_configured(file, &path, false, false).ok()?;
+                pk3::open_mounted_configured(file, &path, false, false, 0).ok()?;
                 Some(language)
             })
             .collect::<Vec<_>>();
@@ -315,6 +321,18 @@ impl Assets {
         base: &Path,
         reopen: bool,
         buffered: bool,
+        language: Option<PackLanguage>,
+    ) -> Result<Self> {
+        Self::open_windowed(base, reopen, buffered, 0, language)
+    }
+
+    /// `open_configured` plus `load_read_window_kib`, as bytes: the largest sequential fill of
+    /// the per-thread read window during a load. 0 keeps the original read path.
+    pub fn open_windowed(
+        base: &Path,
+        reopen: bool,
+        buffered: bool,
+        read_window: usize,
         language: Option<PackLanguage>,
     ) -> Result<Self> {
         let reopen = reopen && cfg!(any(target_os = "vita", test));
@@ -363,7 +381,7 @@ impl Assets {
                 let file = pk3::Handle::open(&path)?;
                 eprintln!("[lg/startup] pk3_open done elapsed_ms={:.3}; central_directory begin",start.elapsed().as_secs_f64()*1000.);
                 if mount {
-                    pk3::open_mounted_configured(file, &path, reopen, buffered)
+                    pk3::open_mounted_configured(file, &path, reopen, buffered, read_window)
                         .map(|(pack, metadata)| (Some(pack), metadata))
                 } else {
                     pk3::optional_metadata(file).map(|metadata| (None, metadata))
@@ -411,6 +429,10 @@ impl Assets {
         let content_fingerprint = content_fingerprint
             .unwrap_or_else(|| corpus_fingerprint(save_entries.as_ref().unwrap_or(&entries)));
         eprintln!("[lg/startup] pk3_mount done packs={} names={} elapsed_ms={:.3}",packs.len(),entries.len(),mount_start.elapsed().as_secs_f64()*1000.);
+        if read_window > 0 {
+            eprintln!("[lg/startup] pk3_read_window kib={}", read_window / 1024);
+        }
+        pk3::read_stats::report("pk3_mount");
         Ok(Self {
             packs,
             paths: mounted_paths,
@@ -561,6 +583,8 @@ impl Assets {
         if data.len() as u64 > limit {
             bail!("Expanded asset exceeds limit: {name}");
         }
+        #[cfg(not(target_os = "vita"))]
+        read_digest::note(name, &data);
         Ok(data)
     }
     pub fn maps(&self) -> Vec<String> {
@@ -572,6 +596,26 @@ impl Assets {
                     .to_owned()
             })
             .collect()
+    }
+}
+/// Host proof only: `LOOKING_GLASS_ASSET_READ_DIGEST=<file>` appends one line per pack entry
+/// read through `read_limited`: the normalized name, the byte count and the SHA-256 of the bytes
+/// returned. Two runs that differ only in a read setting can then be compared line by line.
+#[cfg(not(target_os = "vita"))]
+mod read_digest {
+    use std::{io::Write, sync::{Mutex, OnceLock}};
+    static OUT: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    pub(super) fn note(name: &str, data: &[u8]) {
+        let out = OUT.get_or_init(|| {
+            let path = std::env::var_os("LOOKING_GLASS_ASSET_READ_DIGEST")?;
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                .expect("LOOKING_GLASS_ASSET_READ_DIGEST must name a writable file");
+            Some(Mutex::new(file))
+        });
+        let Some(out) = out else { return };
+        use sha2::{Digest, Sha256};
+        let line = format!("{}\t{}\t{:x}\n", super::normalize(name), data.len(), Sha256::digest(data));
+        out.lock().unwrap().write_all(line.as_bytes()).expect("asset read digest write");
     }
 }
 // zip 0.6.6's ZipFile erases Send on its borrowed reader. Keep it entirely on
