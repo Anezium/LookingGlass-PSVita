@@ -443,13 +443,16 @@ mod direct {
             }
         }
 
-        pub(super) fn teardown_counters(&self, enabled: bool, second_wraps: u32) -> Option<String> {
-            enabled.then(|| format!(
+        pub(super) fn teardown_counters(&self, enabled: bool, second_wraps: Option<u32>) -> Option<String> {
+            enabled.then(|| {
+                let second_wraps = second_wraps.map_or_else(|| "untracked".into(), |count| count.to_string());
+                format!(
                 "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} gxm_errors={} draw_errors={} disabled={} pool_second_wraps={second_wraps}",
                 self.direct_draws, self.vitagl_draws, self.vert_skips, self.frag_skips,
                 self.tex_skips, self.stream_skips, self.geo.len(), self.textures.len(),
                 self.gxm_errors, self.draw_errors, self.disabled
-            ))
+                )
+            })
         }
 
         #[inline]
@@ -1000,11 +1003,14 @@ impl Gpu {
         bytes
     }
 }
-/// A renderer that could not start the skin shaders still reports zero direct submissions.
-#[cfg(target_os = "vita")]
+/// A renderer with no FX or skin shaders still reports zero direct submissions.
+#[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
 pub(super) fn report_direct_teardown(skin: Option<&Gpu>) {
     if !crate::render::vita_renderer::config().gpu_skin_gxm { return; }
-    let wraps = crate::render::vita_renderer::gxm::vita::uniform_pool_second_wraps();
+    #[cfg(all(target_os = "vita", feature = "arm3_pool_observer"))]
+    let wraps = Some(crate::render::vita_renderer::gxm::vita::uniform_pool_second_wraps());
+    #[cfg(not(all(target_os = "vita", feature = "arm3_pool_observer")))]
+    let wraps = None;
     let line = match skin {
         Some(skin) => skin.direct.teardown_counters(true, wraps),
         None => direct::DirectGxm::<(BufferId, BufferId, i32), TextureId>::new(false).teardown_counters(true, wraps),
@@ -1427,10 +1433,11 @@ mod tests {
     #[test]
     fn teardown_reports_enabled_arm3_with_no_direct_draws() {
         let direct = TestDirect::new(false);
-        let line = direct.teardown_counters(true, 3).unwrap();
+        let line = direct.teardown_counters(true, Some(3)).unwrap();
         assert!(line.starts_with("[lg/gpu-skin-gxm] direct_draws=0 vitagl_draws=0 "));
         assert!(line.ends_with("disabled=false pool_second_wraps=3"));
-        assert!(direct.teardown_counters(false, 0).is_none());
+        assert!(direct.teardown_counters(true, None).unwrap().ends_with("pool_second_wraps=untracked"));
+        assert!(direct.teardown_counters(false, None).is_none());
     }
 
     #[test]

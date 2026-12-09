@@ -406,14 +406,14 @@ impl Shadow {
 
 /// The pinned vitaGL allocator uses one 2 MiB circular pool for GL and direct draws.
 /// Its debug outage test (disabled in the release archive) allows one wrap per vitaGL frame.
-#[cfg(any(target_os = "vita", test))]
+#[cfg(any(all(target_os = "vita", feature = "arm3_pool_observer"), test))]
 #[derive(Clone, Copy)]
 struct UniformPoolWraps {
     previous_end: usize,
     last_wrap_epoch: Option<u32>,
     second_wraps: u32,
 }
-#[cfg(any(target_os = "vita", test))]
+#[cfg(any(all(target_os = "vita", feature = "arm3_pool_observer"), test))]
 impl UniformPoolWraps {
     const EMPTY: Self = Self { previous_end: 0, last_wrap_epoch: None, second_wraps: 0 };
 
@@ -430,15 +430,19 @@ impl UniformPoolWraps {
 #[cfg(target_os = "vita")]
 pub(crate) mod vita {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    #[cfg(feature = "arm3_pool_observer")]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
     extern "C" {
         static gxm_context: *mut c_void;
         static mut dirty_shader_vert_unifs: u8;
         static mut dirty_shader_frag_unifs: u8;
         static mut vgl_def_vert_buf: *mut c_void;
         static mut vgl_def_frag_buf: *mut c_void;
+        #[cfg(feature = "arm3_pool_observer")]
         static vgl_framecount: u32;
         fn vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
+        #[cfg(feature = "arm3_pool_observer")]
         fn __real_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
         fn __real_sceGxmSetFragmentTexture(context: *mut c_void, unit: u32, texture: *const c_void) -> i32;
         fn __real_sceGxmSetVertexStream(context: *mut c_void, index: u32, data: *const c_void) -> i32;
@@ -456,14 +460,19 @@ pub(crate) mod vita {
         fn glFinish();
         fn sceGxmFinish(context: *mut c_void);
     }
+    #[cfg(feature = "arm3_pool_observer")]
     static TRACK_POOL: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "arm3_pool_observer")]
     thread_local! {
         // Graphics thread, cumulative across renderer rebuilds. No event allocation or logging.
         static POOL: std::cell::Cell<UniformPoolWraps> = const { std::cell::Cell::new(UniformPoolWraps::EMPTY) };
     }
+    #[cfg(feature = "arm3_pool_observer")]
     pub(crate) fn enable_uniform_pool_count() { TRACK_POOL.store(true, Relaxed); }
+    #[cfg(feature = "arm3_pool_observer")]
     pub(crate) fn uniform_pool_second_wraps() -> u32 { POOL.with(|pool| pool.get().second_wraps) }
 
+    #[cfg(feature = "arm3_pool_observer")]
     #[no_mangle]
     pub unsafe extern "C" fn __wrap_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void {
         if !TRACK_POOL.load(Relaxed) { return __real_vglReserveUniformCircularPoolBuffer(size); }
@@ -499,28 +508,46 @@ pub(crate) mod vita {
     pub(crate) fn take() -> Capture { CAPTURE_STREAMS.store(0, Relaxed); unsafe { *captured!() } }
 
     #[inline(always)]
-    unsafe fn captured_result(streams: u32, rc: i32) -> i32 {
-        if streams == MAX_STREAMS as u32 && rc != 0 { captured!().record_actor_result(rc); }
+    unsafe fn captured_result(rc: i32) -> i32 {
+        if rc != 0 && CAPTURE_STREAMS.load(Relaxed) == MAX_STREAMS as u32 {
+            captured!().record_actor_result(rc);
+        }
         rc
     }
 
-    // Test one atomic and tail-call when disarmed. While armed, also record the real result
-    // of each fallible actor call (program setters are void).
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetFragmentTexture(context: *mut c_void, unit: u32, texture: *const c_void) -> i32 {
-        let streams = CAPTURE_STREAMS.load(Relaxed);
-        if streams == 0 { return __real_sceGxmSetFragmentTexture(context, unit, texture); }
-        if (unit as usize) < MAX_TEXTURES { captured!().textures[unit as usize] = texture as usize; }
-        captured_result(streams, __real_sceGxmSetFragmentTexture(context, unit, texture))
+    // Keep result handling in the out-of-line capture path so the disarmed wrapper has no
+    // register saves. Its two callees have the same C ABI, including the draw's stack arguments.
+    macro_rules! wrap_fallible {
+        ($wrap:ident, $real:ident, $armed:ident, ($($arg:ident: $ty:ty),+), $record:block) => {
+            #[no_mangle]
+            pub unsafe extern "C" fn $wrap($($arg: $ty),+) -> i32 {
+                if CAPTURE_STREAMS.load(Relaxed) == 0 {
+                    $real($($arg),+)
+                } else {
+                    $armed($($arg),+)
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            unsafe extern "C" fn $armed($($arg: $ty),+) -> i32 {
+                $record
+                captured_result($real($($arg),+))
+            }
+        };
     }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexStream(context: *mut c_void, index: u32, data: *const c_void) -> i32 {
-        let streams = CAPTURE_STREAMS.load(Relaxed);
-        if streams == 0 { return __real_sceGxmSetVertexStream(context, index, data); }
-        if index < streams {
+
+    wrap_fallible!(__wrap_sceGxmSetFragmentTexture, __real_sceGxmSetFragmentTexture, capture_texture,
+        (context: *mut c_void, unit: u32, texture: *const c_void), {
+        if (unit as usize) < MAX_TEXTURES { captured!().textures[unit as usize] = texture as usize; }
+    });
+    wrap_fallible!(__wrap_sceGxmSetVertexStream, __real_sceGxmSetVertexStream, capture_stream,
+        (context: *mut c_void, index: u32, data: *const c_void), {
+        if index < CAPTURE_STREAMS.load(Relaxed) {
             captured!().streams[index as usize] = data as usize;
             captured!().stream_mask |= 1 << index;
         }
-        captured_result(streams, __real_sceGxmSetVertexStream(context, index, data))
-    }
+    });
     #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexProgram(context: *mut c_void, program: *const c_void) {
         if CAPTURE_STREAMS.load(Relaxed) != 0 { captured!().vertex_program = program as usize; }
         __real_sceGxmSetVertexProgram(context, program)
@@ -529,25 +556,19 @@ pub(crate) mod vita {
         if CAPTURE_STREAMS.load(Relaxed) != 0 { captured!().fragment_program = program as usize; }
         __real_sceGxmSetFragmentProgram(context, program)
     }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexDefaultUniformBuffer(context: *mut c_void, buffer: *const c_void) -> i32 {
-        let streams = CAPTURE_STREAMS.load(Relaxed);
-        if streams == 0 { return __real_sceGxmSetVertexDefaultUniformBuffer(context, buffer); }
+    wrap_fallible!(__wrap_sceGxmSetVertexDefaultUniformBuffer, __real_sceGxmSetVertexDefaultUniformBuffer,
+        capture_vertex_uniforms, (context: *mut c_void, buffer: *const c_void), {
         captured!().vertex_uniforms = buffer as usize;
-        captured_result(streams, __real_sceGxmSetVertexDefaultUniformBuffer(context, buffer))
-    }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetFragmentDefaultUniformBuffer(context: *mut c_void, buffer: *const c_void) -> i32 {
-        let streams = CAPTURE_STREAMS.load(Relaxed);
-        if streams == 0 { return __real_sceGxmSetFragmentDefaultUniformBuffer(context, buffer); }
+    });
+    wrap_fallible!(__wrap_sceGxmSetFragmentDefaultUniformBuffer, __real_sceGxmSetFragmentDefaultUniformBuffer,
+        capture_fragment_uniforms, (context: *mut c_void, buffer: *const c_void), {
         captured!().fragment_uniforms = buffer as usize;
-        captured_result(streams, __real_sceGxmSetFragmentDefaultUniformBuffer(context, buffer))
-    }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmDrawInstanced(context: *mut c_void, primitive: u32, format: u32, index: *const c_void, count: u32, wrap: u32) -> i32 {
-        let streams = CAPTURE_STREAMS.load(Relaxed);
-        if streams == 0 { return __real_sceGxmDrawInstanced(context, primitive, format, index, count, wrap); }
+    });
+    wrap_fallible!(__wrap_sceGxmDrawInstanced, __real_sceGxmDrawInstanced, capture_draw,
+        (context: *mut c_void, primitive: u32, format: u32, index: *const c_void, count: u32, wrap: u32), {
         let c = captured!();
         c.primitive = primitive; c.format = format; c.index = index as usize; c.count = count; c.wrap = wrap; c.draws += 1;
-        captured_result(streams, __real_sceGxmDrawInstanced(context, primitive, format, index, count, wrap))
-    }
+    });
 
     /// The real thing. Reserves and pointers are what `vglReserve*UniformBuffer` does inline, so
     /// `vglRestore*UniformBuffer` after a clear still points at live memory.
@@ -568,13 +589,13 @@ pub(crate) mod vita {
     /// vitaGL keeps uniform storage it believes the GPU has. A direct draw moved the default buffer
     /// pointers behind its back, so its next draw must reserve and copy whatever it believes.
     #[inline] pub(crate) fn uniforms_are_stale() { unsafe { dirty_shader_vert_unifs = 1; dirty_shader_frag_unifs = 1; } }
-    /// End active work via vitaGL, then wait even if glFinish did nothing because
-    /// the work was already flushed. Used before releasing direct buffers and reading a thumbnail.
+    /// Keep the established world-renderer teardown barrier.
+    pub(crate) fn finish_vitagl() { unsafe { glFinish(); } }
+
+    /// The opt-in actor and thumbnail paths also wait for already-flushed GPU work.
     pub(crate) fn wait_for_gpu() {
-        unsafe {
-            glFinish();
-            sceGxmFinish(gxm_context);
-        }
+        finish_vitagl();
+        unsafe { sceGxmFinish(gxm_context); }
     }
     /// What the direct path needs of the program pair a capture holds, or None if a field is not
     /// plain 32-bit floats, a slot falls outside its buffer, or the diffuse sampler is out of range.

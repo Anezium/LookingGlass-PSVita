@@ -1700,10 +1700,9 @@ pub fn config() -> &'static Config {
         #[cfg(target_os = "vita")]
         apply_startup_clocks(c.clocks);
         #[cfg(target_os = "vita")]
-        {
-            if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
-            if c.gpu_skin_gxm { gxm::vita::enable_uniform_pool_count(); }
-        }
+        if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
+        #[cfg(all(target_os = "vita", feature = "arm3_pool_observer"))]
+        if c.gpu_skin_gxm { gxm::vita::enable_uniform_pool_count(); }
         apply_gpu_experiment(&c);
         c
     })
@@ -4785,8 +4784,10 @@ impl Renderer {
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+        crate::render_fx::retained::report_direct_teardown(self.fx_gpu.as_deref());
         #[cfg(target_os = "vita")]
-        if self.gxm.direct_used() { gxm::vita::wait_for_gpu(); }
+        if self.gxm.direct_used() { gxm::vita::finish_vitagl(); }
         gxm::withdraw(&mut self.gxm);
         let gl = unsafe { get_internal_gl() };
         let ctx = gl.quad_context;

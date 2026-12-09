@@ -1259,10 +1259,13 @@ fn ring_reuse_exceeds_driver_busy_window_and_separates_finish_phases() {
         }
     }
 }
+/// Report at world-renderer teardown, including when retained FX was never needed.
+#[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+pub(crate) fn report_direct_teardown(gpu: Option<&Gpu>) {
+    gpu_skin::report_direct_teardown(gpu.and_then(|gpu| gpu.skin.as_ref()));
+}
 impl Drop for Gpu {
     fn drop(&mut self) {
-        #[cfg(target_os = "vita")]
-        gpu_skin::report_direct_teardown(self.skin.as_ref());
         let ctx = unsafe { get_internal_gl() }.quad_context;
         for b in &self.buffers {
             ctx.delete_buffer(b.vertex);
