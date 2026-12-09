@@ -285,8 +285,7 @@ fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
 }
 
 /// Thunder on the Settings mirror (thunder.rs). Its three WAVs stay resident with the menu
-/// (about 350 KB), so the Vita needs `menu_thunder` until a console session measures the menu
-/// heap with them. Host builds play it.
+/// (about 350 KB). It plays by default. On Vita, `menu_thunder: false` disables it.
 fn menu_thunder_enabled() -> bool {
     #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
     { crate::render::vita_renderer::config().menu_thunder }

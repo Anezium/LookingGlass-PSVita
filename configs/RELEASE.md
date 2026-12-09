@@ -223,7 +223,14 @@ per-map 3D-target tiers (DR-25), with `render_scale` 0.75 as their floor.
 `vita_camera_portals` (DR-18) is on in both since the D41b device run
 (fortress1, skool2, hatter1 and keep under the shipping sky).
 
+Both ship profiles enable DXT5 world mipmaps, the streamed front-end and
+post-game credits soundtrack, and thunder on the Settings mirror. These four
+keys also default to on when omitted from a private renderer file. On Vita,
+set `world_dxt5_mipmaps`, `frontend_music`, `post_game_credits_music`, or
+`menu_thunder` to `false` to disable the corresponding feature. Turning off
+`frontend_music` also turns off credits music. These are config keys, not menu
+checkboxes. Desktop keeps its native mipmap and menu audio paths.
+
 On Vita, the selected embedded profile is used when the private renderer
-file is missing, rejected, or unreadable. Host missing-file defaults,
-valid supplied full and partial files, per-key recovery and simulation
-configuration are unchanged. The renderer never writes the private file.
+file is missing, rejected, or unreadable. The renderer never writes the
+private file.

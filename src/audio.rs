@@ -3130,8 +3130,7 @@ impl Audio {
         Ok(())
     }
 }
-/// The front-end soundtrack. Host builds always play it. On the Vita it is opt-in
-/// (`frontend_music`) until a console session measures the menu-to-level memory peak.
+/// The front-end soundtrack plays by default. On Vita, `frontend_music: false` disables it.
 pub(crate) fn frontend_music_enabled() -> bool {
     #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
     { crate::render::vita_renderer::config().frontend_music }
@@ -3140,9 +3139,8 @@ pub(crate) fn frontend_music_enabled() -> bool {
 }
 /// Music under the post-game credits. Those credits run with qlair still loaded
 /// (`viewer.rs`, "Continue replays the final encounter"), so the track plays on top of a
-/// resident level. It streams (about 0.14 MiB, not the 8.53 MiB inflated file), but no console
-/// run has measured that case yet, so the Vita needs a second opt-in (`post_game_credits_music`,
-/// on top of `frontend_music`) and stays silent there by default. Host builds play it.
+/// resident level. It streams (about 0.14 MiB, not the 8.53 MiB inflated file). On Vita,
+/// either `frontend_music: false` or `post_game_credits_music: false` disables it.
 pub(crate) fn post_game_music_enabled() -> bool {
     #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
     {

@@ -702,8 +702,7 @@ pub struct Config {
     /// upload installs the chain itself: from the texture worker, from a
     /// `vitaGL-swizzled-DXT5-chain-v2` cache entry, or level by level (`render/mipmap.rs`).
     /// `nomipmaps` stages, RGBA fallbacks, samplers and the LOD bias are unchanged. About a
-    /// third more memory for those images. Default off; absent from serialized defaults.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// third more memory for those images. On by default.
     pub world_dxt5_mipmaps: bool,
     pub draw_distance_cap: Option<f32>,
     /// DR-16: on a map with an active far plane whose `farplane_cull` is on, skip world groups
@@ -759,18 +758,14 @@ pub struct Config {
     /// ignores both) and move Brightness to the first row. Default off: unchanged menu.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_pc_video_options: bool,
-    /// Vita: play the front-end soundtrack (`sound/music/intro.mus`, `alice.mp3`, 8.95 MB held
-    /// in memory) in the menus outside a level. The track is stopped and freed before any level
-    /// load or film. Default off until a console session measures the menu-to-level peak.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Vita: stream the front-end soundtrack (`sound/music/intro.mus`, `alice.mp3`) in the
+    /// menus outside a level. It stops before any level load or film. On by default.
     pub frontend_music: bool,
     /// Vita: also play it under the post-game credits, where qlair stays loaded. Needs
-    /// `frontend_music`. Default off: silent credits until the qlair headroom is measured.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// `frontend_music`. On by default.
     pub post_game_credits_music: bool,
     /// Vita: thunder cracks on the Settings mirror (`sound/ui/thunder_1..3.wav`, about 350 KB
-    /// resident with the menu). Default off until a console session measures the menu heap.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// resident with the menu). On by default.
     pub menu_thunder: bool,
     /// Vita: resident enemy families walk under the retail ground rule (step 31, floor normal
     /// above 0.7, half-extent bottom check, shallow water; V12 plan Wave 3). Boss owners keep
@@ -1189,7 +1184,7 @@ impl Default for Config {
             fast_frustum: true,
             packet_frustum_cull: false, prop_frustum_cull: false, packet_min_pixels: 0., world_min_pixels: 0., world_texture_sort: false,
             water_stage_merge: "off".into(), world_alpha_lite: false, water_draw_join: false, alpha_model_pvs: false, fx_lite: false, fx_unlit_exact: false, fx_add_lean: false, fx_add_fog_free: false, fx_add_zero_alpha_cut: false, fx_add_max_area: 0.,
-            flat_actor_light: false, max_texture_dimension: None, world_dxt5_mipmaps: false,
+            flat_actor_light: false, max_texture_dimension: None, world_dxt5_mipmaps: true,
             draw_distance_cap: None, world_farplane_cull: false, simple_fog: false, simple_dynamic_lights: false,
             gpu_state_probe: false,
             gpu_index_dedupe: false, gpu_uniform_dedupe: false,
@@ -1207,9 +1202,9 @@ impl Default for Config {
             potears1_rope_strand: false,
             gamma_option: false,
             hide_pc_video_options: false,
-            frontend_music: false,
-            post_game_credits_music: false,
-            menu_thunder: false,
+            frontend_music: true,
+            post_game_credits_music: true,
+            menu_thunder: true,
             retail_npc_nav: false,
             solid_actor_bodies: false,
             solid_actor_tops: true,
@@ -5395,6 +5390,9 @@ mod tests {
         println!("{config}");
         println!("{cadence}");
         let expected = value(expected);
+        for key in PARITY_DEFAULT_KEYS {
+            assert_eq!(expected[key], true, "{key} must stay on in the embedded fallback");
+        }
         println!("expected profile {expected}");
         assert_eq!(value(fallback), expected);
         assert_eq!(value(read_runtime_config(&missing, MissingFile::OriginalDefaults).unwrap()), value(Config::default()));
@@ -5418,7 +5416,8 @@ mod tests {
         assert_eq!(recovered.log_frame_time_every, Config::default().log_frame_time_every);
         assert!(recovered.world_list_submit);
         assert_eq!(std::fs::read(&supplied).unwrap(), bad_cadence);
-        for bytes in [b"{".as_slice(), br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#] {
+        for bytes in [b"{".as_slice(), br#"{"unknown_release_key":true}"#, br#"{"render_scale":0}"#,
+                      br#"{"frontend_music":"off"}"#] {
             std::fs::write(&supplied, bytes).unwrap();
             for policy in [MissingFile::OriginalDefaults, MissingFile::CompiledRelease] {
                 assert_eq!(value(read_runtime_config(&supplied, policy).unwrap()), expected);
@@ -5480,31 +5479,47 @@ mod tests {
         assert!(config.load_fast_r2);
         assert_eq!(serde_json::to_value(config).unwrap()["load_fast_r2"], true);
     }
+    const PARITY_DEFAULT_KEYS: [&str; 4] = [
+        "world_dxt5_mipmaps", "frontend_music", "post_game_credits_music", "menu_thunder",
+    ];
+
     #[test]
-    fn world_dxt5_mipmaps_defaults_off_and_ship_profiles_leave_it_off() {
-        let defaults = Config::default();
-        assert!(!defaults.world_dxt5_mipmaps);
-        assert!(serde_json::to_value(&defaults).unwrap().get("world_dxt5_mipmaps").is_none(),
-            "default configs publish the same bytes as before");
-        for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v13-ship.json"),
-                      include_bytes!("../../configs/PL-v13-ship-cap30.json"), RELEASE_RENDERER_PROFILE] {
-            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+    fn parity_keys_default_on_and_allow_strict_opt_out() {
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        for (bytes, ship) in [
+            (b"{}".as_slice(), false),
+            (include_bytes!("../../configs/PL-release.json").as_slice(), false),
+            (include_bytes!("../../configs/PL-v13-ship.json").as_slice(), true),
+            (include_bytes!("../../configs/PL-v13-ship-cap30.json").as_slice(), true),
+            (RELEASE_RENDERER_PROFILE, true),
+        ] {
+            let (on, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
-            assert!(!config.world_dxt5_mipmaps);
-            assert!(serde_json::to_value(&config).unwrap().get("world_dxt5_mipmaps").is_none());
-            // An explicit `false` is the same config as the profile without the key.
-            let mut explicit: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-            explicit["world_dxt5_mipmaps"] = false.into();
-            let explicit = parse_runtime_config(explicit.to_string().as_bytes()).unwrap().0;
-            assert_eq!(serde_json::to_value(&explicit).unwrap(), serde_json::to_value(&config).unwrap());
+            let on = serde_json::to_value(on).unwrap();
+            let raw: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            for key in PARITY_DEFAULT_KEYS {
+                assert_eq!(defaults[key], true, "{key}");
+                assert_eq!(on[key], true, "{key}");
+                if ship {
+                    assert_eq!(raw[key], true, "ship profile must write {key} explicitly");
+                }
+                let mut off = raw.clone();
+                off[key] = false.into();
+                let (off, rejected) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+                assert!(rejected.is_none());
+                let off = serde_json::to_value(off).unwrap();
+                let mut expected = on.clone();
+                expected[key] = false.into();
+                assert_eq!(off, expected, "only {key} changes and false is preserved");
+                let (round_trip, _) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+                assert_eq!(serde_json::to_value(round_trip).unwrap(), expected);
+            }
         }
-        let (on, rejected) = parse_runtime_config(br#"{"world_dxt5_mipmaps":true}"#).unwrap();
-        assert!(rejected.is_none() && on.world_dxt5_mipmaps && on.validate().is_ok());
-        let mut on = serde_json::to_value(&on).unwrap();
-        assert_eq!(on.as_object_mut().unwrap().remove("world_dxt5_mipmaps"), Some(true.into()));
-        assert_eq!(on, serde_json::to_value(parse_runtime_config(b"{}").unwrap().0).unwrap(), "the key changes nothing else");
-        assert!(parse_runtime_config(br#"{"world_dxt5_mipmaps":"on"}"#).is_err());
-        assert!(parse_runtime_config(br#"{"world_dxt5_mipmaps":1}"#).is_err());
+        for key in PARITY_DEFAULT_KEYS {
+            for bad in ["1", r#""on""#, "null"] {
+                assert!(parse_runtime_config(format!(r#"{{"{key}":{bad}}}"#).as_bytes()).is_err());
+            }
+        }
     }
     #[test]
     fn v13_release_profiles_change_only_device_proven_keys() {
@@ -5817,9 +5832,9 @@ mod tests {
         }
     }
     #[test]
-    fn frontend_music_keys_are_opt_in_strict_and_omitted_when_off() {
+    fn actor_collision_keys_are_opt_in_strict_and_omitted_when_off() {
         let off = serde_json::to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap();
-        for key in ["frontend_music", "post_game_credits_music", "menu_thunder", "retail_npc_nav", "actor_query_masks", "solid_actor_bodies"] {
+        for key in ["retail_npc_nav", "actor_query_masks", "solid_actor_bodies"] {
             assert!(off.get(key).is_none());
             let mut on: Config = serde_json::from_str(&format!(r#"{{"{key}":true}}"#)).unwrap();
             if key == "solid_actor_bodies" {
@@ -5831,13 +5846,13 @@ mod tests {
             assert!(serde_json::from_str::<Config>(&format!(r#"{{"{key}":1}}"#)).is_err());
         }
         let c = Config::default();
-        assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks);
+        assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.retail_npc_nav && !c.actor_query_masks);
         for bytes in [&include_bytes!("../../configs/PL-release.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship.json")[..],
                       &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
-            assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.frontend_music && !c.post_game_credits_music && !c.menu_thunder && !c.retail_npc_nav && !c.actor_query_masks, "shipped configs predate the keys");
+            assert!(!c.solid_actor_bodies && c.solid_actor_tops && !c.retail_npc_nav && !c.actor_query_masks, "shipped configs keep the actor options off");
         }
     }
     #[test]
@@ -6442,10 +6457,9 @@ mod tests {
     // The two actor keys arrived after every frozen era file, so those files stay valid
     // unchanged and their omitted opt-in must read as an explicit off.
     fn round5_key(k: &str) -> bool { matches!(k, "gpu_skin_ants" | "gpu_skin_actors" | "gpu_skin_capture" | "diag_actor_timing" | "skin_vector" | "skin_pose_reuse" | "skin_duplicate_reuse") || k.starts_with("diag_skip_") || matches!(k, "diag_snapshot" | "diag_overlap" | "diag_overlap_burn_ms" | "sim_flight_memo" | "spike_log_first_frame" | "spike_log_last_frame" | "ant_corpse_triangle_cull" | "ant_corpse_opaque_shader" | "fx_add_lean" | "fx_add_fog_free" | "actor_cutout_discard_free" | "actor_frontface_cull" | "actor_discard_free_shader" | "actor_opaque_shader" | "actor_consumer_frustum_cull") }
-    /// Keys added after every frozen era file. Those files stay valid unchanged; an
-    /// omitted opt-in reads as an explicit off, and `audio_stats_log` keeps its
-    /// default-on release behaviour until a config turns it off.
-    fn later_opt_in_key(k: &str) -> bool { matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "frontend_music" | "post_game_credits_music" | "menu_thunder" | "retail_npc_nav" | "actor_query_masks" | "solid_actor_bodies" | "solid_actor_tops") }
+    /// Exclude keys added after the frozen era files when checking their historical schema.
+    /// The current runtime applies each key's own default when an older file omits it.
+    fn later_config_key(k: &str) -> bool { PARITY_DEFAULT_KEYS.contains(&k) || matches!(k, "gpu_skin_shared_streams" | "shader_cache_namespace" | "water_draw_join" | "alpha_model_pvs" | "fx_unlit_exact" | "sim_snark_move_skip" | "sim_snark_sight_blocked" | "sim_pool_name_match" | "audio_stats_log" | "audio_loop_resident" | "audio_cue_prefetch" | "audio_level_cues_extra" | "audio_voice_prefetch" | "audio_named_prefetch" | "audio_player_prefetch" | "capture_frames" | "capture_tag" | "sky_live" | "sky_live_alpha" | "sky_live_scale" | "sky_live_lite" | "actor_lean_shader" | "actor_zero_glow" | "actor_glow_subset" | "actor_light_cull" | "actor_lean_lights" | "low_fog_skip" | "low_fog_cheaper" | "low_fog_per_vertex" | "mover_shape_reuse" | "phase_census_window" | "finale_checkpoint_background" | "eager_level_gpu" | "nav_sweep_cache" | "play_log_buffer" | "voice_wav_cap_1_25" | "wav_direct_decode" | "emitter_fast" | "actor_fogfree_route" | "autosprite_live" | "save_delete" | "save_pages" | "hide_pc_video_options" | "retail_npc_nav" | "actor_query_masks" | "solid_actor_bodies" | "solid_actor_tops") }
     #[test]
     fn gpu_skin_keys_are_explicitly_default_off_and_strict_booleans() {
         let c=Config::default();assert!(!c.gpu_skin_ants && !c.gpu_skin_actors && !c.gpu_skin_capture);
@@ -6526,7 +6540,7 @@ mod tests {
         assert!(v.get("world_adjacent_batch").is_none_or(|on| on == false));
         assert!(v.get("sim_sweep_any").is_none_or(|on| on == false));
         let mut keys = v.as_object().unwrap().keys().filter(|k| *k != "world_adjacent_batch" && *k != "sim_sweep_any"
-            && !later_opt_in_key(k) && !round5_key(k)).cloned().collect::<Vec<_>>();
+            && !later_config_key(k) && !round5_key(k)).cloned().collect::<Vec<_>>();
         keys.sort();
         keys
     }
@@ -7269,7 +7283,7 @@ mod tests {
             let defaults = serde_json::to_value(Config::default()).unwrap();
             assert!(!parse_runtime_config(bytes).unwrap().0.sim_sweep_any);
             let keys = |v: &serde_json::Value| v.as_object().unwrap().keys()
-                .filter(|k| *k != "sim_sweep_any" && !later_opt_in_key(k) && !round5_key(k)).cloned().collect::<Vec<_>>();
+                .filter(|k| *k != "sim_sweep_any" && !later_config_key(k) && !round5_key(k)).cloned().collect::<Vec<_>>();
             assert_eq!(keys(&raw), keys(&defaults));
             let (c, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none()); c.validate().unwrap();
@@ -7658,7 +7672,7 @@ mod tests {
         assert!(!c.sim_sweep_any);
         written["sim_sweep_any"] = false.into();
         for (key,value) in serde_json::to_value(Config::default()).unwrap().as_object().unwrap() {
-            if round5_key(key) || later_opt_in_key(key) { written[key] = value.clone(); }
+            if round5_key(key) || later_config_key(key) { written[key] = value.clone(); }
         }
         assert_eq!(written, serde_json::to_value(Config::default()).unwrap());
     }
@@ -7732,7 +7746,7 @@ mod tests {
             let mut all: Vec<_> = defaults.as_object().unwrap().keys()
                 .filter(|k| !k.starts_with("replay_") && !A5.contains(&k.as_str()) && *k != "water_normals" && *k != "low_fog" && *k != "fog_sky" && *k != "exact_blends" && *k != "detail_layers"
                     && !k.starts_with("sky_cube") && *k != "sky_depth" && !A5_FIGHT.contains(&k.as_str()) && *k != "world_adjacent_batch" && *k != "sim_sweep_any"
-                    && !later_opt_in_key(k) && !round5_key(k)).cloned().collect();
+                    && !later_config_key(k) && !round5_key(k)).cloned().collect();
             written.sort(); all.sort();
             assert_eq!(written, all, "an RC1 config must write every runtime key");
             let (c, rejected) = parse_runtime_config(bytes).unwrap();

@@ -4422,8 +4422,7 @@ pub async fn run(
             escape_menu.post_game = true;
             escape_menu.open(crate::menu::Page::Credits, &preferences, audio.settings);
             // Retail returns to the menus after the ending, so intro.mus plays under the credits.
-            // qlair stays loaded here; on the Vita this needs its own opt-in (audio.rs,
-            // `post_game_music_enabled`) until the headroom is measured.
+            // qlair stays loaded here. On Vita the credits stream has its own opt-out.
             if crate::menu::frontend_music_wanted(escape_menu.frontend, escape_menu.post_game) {
                 audio.start_frontend_music(&mut assets);
             }

@@ -1,5 +1,5 @@
 //! Explicit DXT5 mip chains for power-of-two world images on the Vita (`world_dxt5_mipmaps`,
-//! default off). With the key off nothing here runs and every upload is the level-0 path.
+//! on by default). With the key off nothing here runs and every upload is the level-0 path.
 //!
 //! vitaGL facts this rests on (pinned vitaGL `dca4b9d`):
 //! - `glGenerateMipmap` (`source/textures.c:2179`) stores `GL_INVALID_OPERATION` (0x502) and
@@ -485,13 +485,13 @@ mod tests {
 
     #[cfg(feature = "vita_renderer")]
     #[test]
-    fn key_follows_world_dxt5_mipmaps_and_defaults_off() {
+    fn key_follows_world_dxt5_mipmaps_and_defaults_on() {
         use crate::render::vita_renderer::{with_config, with_ship_profile};
-        assert!(!with_config(|_| (), enabled));
-        assert!(!with_ship_profile(enabled));
-        assert!(with_config(|c| c.world_dxt5_mipmaps = true, enabled));
+        assert!(with_config(|_| (), enabled));
+        assert!(with_ship_profile(enabled));
+        assert!(!with_config(|c| c.world_dxt5_mipmaps = false, enabled));
         // Key off: no request, so the upload runs untouched and keeps glGenerateMipmap.
-        with_config(|_| (), || {
+        with_config(|c| c.world_dxt5_mipmaps = false, || {
             assert!(request(256, 256).is_none());
             assert_eq!(upload(request(256, 256), || 1), (1, false));
         });

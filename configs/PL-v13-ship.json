@@ -300,5 +300,9 @@
   "world_detail_single_pass": true,
   "per_map_render_scale": true,
   "vita_camera_portals": true,
+  "world_dxt5_mipmaps": true,
+  "frontend_music": true,
+  "post_game_credits_music": true,
+  "menu_thunder": true,
   "world_lightmap_mode": "pc_lm"
 }
