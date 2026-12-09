@@ -668,7 +668,13 @@ mod tests {
     #[test]
     fn a_deferred_thumbnail_becomes_due_after_two_frames() {
         let (pixels, receiver) = std::sync::mpsc::sync_channel(1);
-        let mut deferred = DeferredThumb { pixels, slot: 0, frames_left: THUMB_DEFER_FRAMES };
+        let mut deferred = DeferredThumb {
+            pixels,
+            slot: 0,
+            frames_left: THUMB_DEFER_FRAMES,
+            #[cfg(target_os = "vita")]
+            enqueues_at_capture: ENQUEUES.with(std::cell::Cell::get),
+        };
         // Loop tops of frames N+1 and N+2 wait; N+3 reads.
         assert!(!deferred.tick());
         assert!(!deferred.tick());
