@@ -15,6 +15,7 @@ const FRAME_MS: u64 = 50;
 const FRAME: Duration = Duration::from_millis(FRAME_MS);
 const STEPS_PER_FRAME: u32 = 6;
 const FRAME_NS: u64 = 50_000_000;
+const LEGACY_STEP_NS: u64 = 8_333_334;
 const FRAME_SECONDS: f32 = 0.05;
 // A server-cadence timer within this of zero has expired: repeated f32 debits of 0.05 can
 // leave a residue that would otherwise cost one extra 50 ms frame.
@@ -39,18 +40,71 @@ pub(crate) enum Cadence {
 }
 
 impl Cadence {
-    /// Quantize server-owned clip deadlines to the fixed-step grid without changing
-    /// animation/contact time. Short clip ages can drift by ulps, not half a step.
-    pub(crate) fn clip_done(self, age: f32, duration: f32) -> bool {
-        let age = match self {
-            Self::Step => age,
-            Self::Server => (age * 120.).round() / 120.,
-        };
-        age >= duration
+    /// Animation age still advances as before. Compare the recovered step count
+    /// against the authored duration in nanoseconds for server decisions only.
+    pub(crate) fn clip_done(self, age: f32, duration: ClipDeadline) -> bool {
+        match self {
+            Self::Step => age >= duration.legacy,
+            Self::Server => {
+                let steps = (f64::from(age) * 120.).round() as u64;
+                steps.saturating_mul(1_000_000_000) >= duration.nanos.saturating_mul(120)
+            }
+        }
     }
 
     pub(crate) fn configured() -> Self {
         if crate::vita_sim::effective().ai_server_clock { Self::Server } else { Self::Step }
+    }
+}
+
+/// Keep the original f32 expression for S22 and a separate authored deadline
+/// for pilot comparisons. Multiply the frame count only after decoding the rate.
+#[derive(Clone, Copy)]
+pub struct ClipDeadline {
+    legacy: f32,
+    nanos: u64,
+}
+
+fn authored_seconds(seconds: f32) -> f64 {
+    let exact = f64::from(seconds);
+    // Only recover authored values with the exact same binary32 encoding.
+    // In particular, do not snap a genuinely off-grid deadline to a think.
+    for rate in [120., 60., 30., 24.] {
+        let nominal = (exact * rate).round() / rate;
+        if nominal as f32 == seconds {
+            return nominal;
+        }
+    }
+    let decimal = (exact * 1_000_000.).round() / 1_000_000.;
+    if decimal as f32 == seconds { decimal } else { exact }
+}
+
+impl From<f32> for ClipDeadline {
+    fn from(seconds: f32) -> Self {
+        Self { legacy: seconds, nanos: (authored_seconds(seconds) * 1_000_000_000.).round() as u64 }
+    }
+}
+
+impl ClipDeadline {
+    pub(crate) const HALF_SECOND: Self = Self { legacy: 0.5, nanos: 500_000_000 };
+
+    pub(crate) fn frames(count: usize, frame_seconds: f32) -> Self {
+        Self {
+            legacy: count as f32 * frame_seconds,
+            nanos: (authored_seconds(frame_seconds) * count as f64 * 1_000_000_000.).round() as u64,
+        }
+    }
+
+    pub(crate) fn legacy_only(seconds: f32) -> Self {
+        Self { legacy: seconds, nanos: 0 }
+    }
+
+    pub(crate) fn legacy(self) -> f32 {
+        self.legacy
+    }
+
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self { legacy: self.legacy.max(other.legacy), nanos: self.nanos.max(other.nanos) }
     }
 }
 
@@ -87,22 +141,54 @@ impl ServerClock {
         *self == Self::default()
     }
 
-    /// Guard clocks never carry whole frames of debt. The timestamp must be reachable
-    /// by counting completed 50 ms frames from zero.
-    pub(crate) fn valid_fixed(&self) -> bool {
+    /// S22 perception and pre-modulo-six pilot saves used a duration accumulator.
+    pub(crate) fn valid_legacy(&self) -> bool {
         self.now_ms % FRAME_MS == 0 && self.now_ms.checked_add(FRAME_MS).is_some() && self.pending < FRAME
     }
 
-    /// The saved duration is an encoding of the integer phase, not accumulated time.
-    /// Round old fixed-step remainders to the nearest phase when upgrading from S22.
+    pub(crate) fn valid_fixed(&self) -> bool {
+        self.valid_legacy() && self.pending == Self::phase_duration(self.phase())
+    }
+
+    pub(crate) fn valid_legacy_actor(&self) -> bool {
+        self.valid_legacy()
+            && ((self.now_ms % LEGACY_STEP_NS) * 1_000_000 + u64::from(self.pending.subsec_nanos()))
+                % LEGACY_STEP_NS == 0
+    }
+
+    /// Keep the number of deliveries remaining until the next legacy boundary.
     pub(crate) fn aligned(&self) -> Self {
-        let phase = self.phase();
+        let remaining = (FRAME_NS - u64::from(self.pending.subsec_nanos())).div_ceil(LEGACY_STEP_NS);
+        let phase = STEPS_PER_FRAME - remaining as u32;
         Self { now_ms: self.now_ms, pending: Self::phase_duration(phase) }
     }
 
+    /// Legacy sub-frame time included the ceiling on each delivery. Project
+    /// back from the actor-local step count and retain any migrated offset.
+    pub(crate) fn legacy_offset(&self, legacy: &Self) -> u64 {
+        (FRAME_NS + u64::from(legacy.pending.subsec_nanos()) - self.legacy_nanos()) % FRAME_NS
+    }
+
+    pub(crate) fn valid_legacy_offset(offset: u64) -> bool {
+        offset < FRAME_NS
+    }
+
+    pub(crate) fn legacy_with_offset(&self, offset: u64) -> Self {
+        Self {
+            now_ms: self.now_ms,
+            pending: Duration::from_nanos((self.legacy_nanos() + offset) % FRAME_NS),
+        }
+    }
+
+    fn legacy_nanos(&self) -> u64 {
+        let frames = self.now_ms / FRAME_MS;
+        // Six S22 steps total FRAME_NS + 4 ns. Reduce before multiplying.
+        let frame_drift = u64::from(STEPS_PER_FRAME) * LEGACY_STEP_NS - FRAME_NS;
+        ((frames % FRAME_NS) * frame_drift + u64::from(self.phase()) * LEGACY_STEP_NS) % FRAME_NS
+    }
+
     fn phase(&self) -> u32 {
-        ((self.pending.subsec_nanos() as u64 * u64::from(STEPS_PER_FRAME) + FRAME_NS / 2)
-            / FRAME_NS).min(u64::from(STEPS_PER_FRAME - 1)) as u32
+        (u64::from(self.pending.subsec_nanos()) * u64::from(STEPS_PER_FRAME)).div_ceil(FRAME_NS) as u32
     }
 
     fn phase_duration(phase: u32) -> Duration {

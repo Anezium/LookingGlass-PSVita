@@ -3,7 +3,7 @@ use macroquad::prelude::*;
 use tier1::{CameraKey, CameraSpline, LivePose, PoseTrack, Recorder};
 use tier2::{CountingClock, Fixture, Goal, GuardKind, GuardSpec, Snapshot};
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
+pub(super) fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("lg-bench-fixture-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -25,18 +25,28 @@ fn recorded(frames: u32) -> PoseTrack {
     let mut r = Recorder::default();
     for n in 0..frames {
         let t = n as f32 / 60.;
+        let bone_overrides = [tier1::BoneOverride { bone: 1, origin: vec3(t, 0., 1.), rotation: Quat::from_rotation_y(t) }];
+        let attachments = [tier1::LiveAttachment { tag: "tag_weapon", model: "staff", origin: vec3(1., 2., t),
+            rotation: Quat::from_rotation_x(t), scale: 1.2, time: 0.1 }];
         let mut actors = vec![
-            LivePose { actor: 77, model: "cardguard_heart", origin: vec3(100. + t * 40., 0., 0.), yaw: t, scale: 1.,
+            LivePose { actor: 77, model: "cardguard_heart", origin: vec3(100. + t * 40., 0., 0.), rotation: Quat::from_rotation_z(t), scale: 1.,
                 clip: "run", time: t % 1.25, blend: None, flags: tier1::VISIBLE, render: Default::default() },
-            LivePose { actor: 12, model: "alice", origin: vec3(0., 20., 0.), yaw: 0.5, scale: 1.,
-                clip: "idle", time: t % 2., blend: Some(("walk", t % 1., 0.25)), flags: tier1::VISIBLE,
-                render: tier1::LiveRender { mouth: 0.4, bone_scales: &[0.8, 1.1],
-                    hidden_surfaces: &["eyelid", "body_extra"], attachments: &[("tag_weapon", "staff", 1.2, 0.1)] } },
+            LivePose { actor: 12, model: "alice", origin: vec3(0., 20., 0.), rotation: Quat::from_rotation_x(0.35) * Quat::from_rotation_y(0.2) * Quat::from_rotation_z(0.5), scale: 1.,
+                clip: "idle", time: t % 2., blend: Some(("walk", t % 1., 0.25)), flags: tier1::VISIBLE | tier1::GHOST,
+                render: tier1::LiveRender {
+                    mouth: 0.4, mouth_angle: Some(0.2 + t), publication_time: Some(t + 0.1),
+                    dissolve: t * 0.2, power: t * 0.5,
+                    bone_scales: &[0.8, 1.1],
+                    bone_overrides: &bone_overrides,
+                    hidden_surfaces: &["eyelid", "body_extra"], materials: &[("eye", "eye_closed")],
+                    attachments: &attachments,
+                } },
         ];
         if n % 3 == 0 {
-            actors.push(LivePose { actor: 5, model: "cardguard_club", origin: vec3(-50., 0., 0.), yaw: 3., scale: 1.2,
+            actors.push(LivePose { actor: 5, model: "cardguard_club", origin: vec3(-50., 0., 0.), rotation: Quat::from_rotation_z(3.), scale: 1.2,
                 clip: "die", time: 1.0, blend: None, flags: tier1::VISIBLE | tier1::DEAD, render: Default::default() });
         }
+        if n % 2 == 1 { actors.swap(0, 1); }
         r.frame(actors).unwrap();
     }
     r.finish().unwrap()
@@ -90,9 +100,19 @@ fn pose_track_round_trips_and_rejects_damage() {
     assert_eq!(render.hidden_surfaces.len(), 2);
     assert_eq!(track.strings[render.attachments[0].model as usize], "staff");
     assert_eq!(track.frames[0].iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 1, 2]);
-    assert_eq!(track.frames[1][1].blend_clip().map(|c| track.strings[c as usize].as_str()), Some("walk"));
+    assert_eq!(track.frames[1].iter().map(|p| p.slot).collect::<Vec<_>>(), [1, 0]);
+    assert_eq!(track.frames[1][0].blend_clip().map(|c| track.strings[c as usize].as_str()), Some("walk"));
     let bytes = track.encode();
-    assert_eq!(PoseTrack::decode(&bytes).unwrap(), track);
+    let decoded = PoseTrack::decode(&bytes).unwrap();
+    assert_eq!(decoded, track);
+    let alice = &decoded.frames[1][0];
+    assert_eq!(alice.rotation, Quat::from_rotation_x(0.35) * Quat::from_rotation_y(0.2) * Quat::from_rotation_z(0.5));
+    assert_ne!(alice.rotation * Vec3::Z, Vec3::Z, "pitch and roll survive encoding");
+    assert_ne!(alice.render.dissolve, render.dissolve);
+    assert_ne!(alice.render.power, render.power);
+    assert_ne!(alice.render.bone_overrides, render.bone_overrides);
+    assert_ne!(alice.render.attachments, render.attachments);
+    assert_eq!(track.strings[alice.render.materials[0].material as usize], "eye_closed");
     assert_eq!(track.encode(), bytes, "encoding is stable");
 
     let mut flipped = bytes.clone();
@@ -106,7 +126,7 @@ fn pose_track_round_trips_and_rejects_damage() {
     wrong.frames[3][0].clip = 99;
     assert!(PoseTrack::decode(&wrong.encode()).is_err());
     wrong = track.clone();
-    wrong.frames[3].swap(0, 1);
+    wrong.frames[3][0].rotation = Quat::from_xyzw(0., 0., 0., 0.);
     assert!(PoseTrack::decode(&wrong.encode()).is_err());
     wrong = track.clone();
     wrong.frames[3][0].origin.x = f32::NAN;
@@ -121,10 +141,14 @@ fn pose_track_round_trips_and_rejects_damage() {
 #[test]
 fn recorder_keeps_one_model_per_actor() {
     let mut r = Recorder::default();
-    let pose = |model| LivePose { actor: 1, model, origin: Vec3::ZERO, yaw: 0., scale: 1., clip: "idle", time: 0.,
+    let pose = |model| LivePose { actor: 1, model, origin: Vec3::ZERO, rotation: Quat::IDENTITY, scale: 1., clip: "idle", time: 0.,
         blend: None, flags: 0, render: Default::default() };
-    r.frame([pose("alice")]).unwrap();
+    r.frame([pose("alice"), pose("alice")]).unwrap();
     assert!(r.frame([pose("cardguard_heart")]).is_err());
+    let track = r.finish().unwrap();
+    let decoded = PoseTrack::decode(&track.encode()).unwrap();
+    assert_eq!(decoded.slots.len(), 1);
+    assert_eq!(decoded.frames[0].iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 0]);
 }
 
 #[test]
@@ -206,7 +230,7 @@ fn tier2_same_seed_same_digest_whatever_the_clock() {
     eprintln!("tier2 step cadence: {}", serde_json::to_string(&counted).unwrap());
     assert_eq!(counted.digest, wall.digest);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    assert_eq!(counted.digest, "365eb76256df5abf482b8808fe74e3f20b1b4a49285ece5cee5780726a992d02");
+    assert_eq!(counted.digest, "c9f69f707b40dd0cea611b2c1bf3a2ae5f002e6945f1140e71e6c9ec028c9843");
     assert_eq!((counted.bot_health, counted.bot_dealt, counted.guards_alive),
         (wall.bot_health, wall.bot_dealt, wall.guards_alive));
     assert!(counted.bot_dealt > 0., "the bot never landed a strike");
@@ -370,15 +394,17 @@ fn bench_fixture_pins_require_normal_confined_regular_files() {
         assert!(pin(bad, sample).read(&root, 32).is_err(), "{bad}");
     }
     assert!(pin("nested", sample).read(&root, 32).is_err(), "directory is not a regular file");
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "vita")))]
     {
-        let outside = dir.join("outside.pose");
-        std::fs::write(&outside, sample).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("outside-link")).unwrap();
-        let error = pin("outside-link", b"unrelated").read(&root, 32).unwrap_err().to_string();
-        assert!(error.contains("outside") && !error.contains(&sha256_hex(sample)));
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("ok.pose"), sample).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("outside-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("ok.pose"), root.join("outside-link")).unwrap();
         std::os::unix::fs::symlink(root.join("nested/ok.pose"), root.join("inside-link")).unwrap();
-        assert_eq!(pin("inside-link", sample).read(&root, 32).unwrap(), sample);
+        for link in ["outside-dir/ok.pose", "outside-link", "inside-link"] {
+            assert!(pin(link, sample).read(&root, 32).is_err(), "{link}");
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

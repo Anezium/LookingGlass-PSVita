@@ -5,6 +5,9 @@ use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 pub trait Timing {
     fn duration(&self, model: &str, clip: &str) -> f32;
+    fn clip_deadline(&self, model: &str, clip: &str) -> crate::server_clock::ClipDeadline {
+        self.duration(model, clip).into()
+    }
     fn frame(&self, model: &str, clip: &str) -> f32;
     fn speed(&self, model: &str, clip: &str) -> f32;
 }

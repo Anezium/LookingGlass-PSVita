@@ -505,6 +505,10 @@ impl Animation {
     pub fn duration(&self) -> f32 {
         self.frames.len() as f32 * self.frame_time
     }
+    pub(crate) fn clip_deadline(&self) -> crate::server_clock::ClipDeadline {
+        crate::server_clock::ClipDeadline::frames(self.frames.len(), self.frame_time)
+    }
+
     /// Match animation travel to collision-resolved displacement. Per-frame
     /// authored travel weights preserve the cadence within each stride.
     pub fn advance_distance(&self, time: f32, distance: f32, vertical: bool) -> f32 {

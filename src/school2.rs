@@ -922,9 +922,9 @@ impl School2 {
         if i < self.boojums.len() {
             self.boojums[i].opponents.demon = true;
         } else if (100..100 + self.guards.len()).contains(&i) {
-            self.guards[i - 100].opponents.demon = true;
+            self.guards[i - 100].provoke_summon();
         } else if (200..200 + self.reinforcements.len()).contains(&i) {
-            self.reinforcements[i - 200].opponents.demon = true;
+            self.reinforcements[i - 200].provoke_summon();
         }
     }
     pub fn update(
@@ -2059,7 +2059,7 @@ fn s8_fix_school2_clubs_use_alices_collider_at_two_elevations() -> Result<()> {
             g.place(&world);
             // Stage the stock contact cue, independent of the preceding alert clip.
             g.state = crate::combat::State::Attack;
-            g.time = (s.guard_timing.hit - 0.5 / 120.).max(0.);
+            g.time = (s.guard_timing.hit.legacy() - 0.5 / 120.).max(0.);
             let alice = g.feet + vec3(60., 0., -lower);
             if rescue_guard {
                 s.quest.enter(Stage::Rescue);

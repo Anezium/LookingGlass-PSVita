@@ -427,7 +427,7 @@ fn a_guard_saved_mid_ramp_resumes_exactly() {
 }
 
 fn timing() -> Timing {
-    Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. }
+    Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. }
 }
 
 const OVERLAP_WALKER: Vec3 = Vec3::new(10., 10., 20.);

@@ -13,6 +13,7 @@
 //! `private/bench/<name>.json`. Tier 1 there validates and plays the inputs; the viewer hook
 //! that consumes them (camera through `bench_camera`, poses at NPC publication) is the next
 //! step and is described in `tier1`.
+mod confined;
 pub(crate) mod tier1;
 pub(crate) mod tier2;
 #[cfg(test)]
@@ -30,9 +31,7 @@ use std::{
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
-fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
-    ensure!(fs::metadata(path)?.is_file(), "fixture input must be a regular file");
-    let source = File::open(path)?;
+fn read_open_file(source: File, max: usize) -> Result<Vec<u8>> {
     let meta = source.metadata()?;
     ensure!(meta.is_file(), "fixture input must be a regular file");
     ensure!(meta.len() <= max as u64, "fixture input exceeds {max} bytes");
@@ -92,16 +91,12 @@ impl PinnedFile {
         Ok(())
     }
 
-    /// Check confinement and type before opening or hashing any dependency.
+    /// Open under the fixture root and hash only the confined file handle.
     fn read(&self, base: &Path, max: usize) -> Result<Vec<u8>> {
         self.validate()?;
-        let root = base.canonicalize().context("resolve fixture folder")?;
-        ensure!(root.is_dir(), "fixture root is not a directory");
-        let target = root.join(self.relative_path()?).canonicalize()
-            .with_context(|| format!("resolve pinned file {}", self.path))?;
-        ensure!(target != root && target.starts_with(&root), "pinned file is outside the fixture folder");
-        ensure!(target.is_file(), "pinned input must be a regular file");
-        let bytes = read_bounded(&target, max).with_context(|| format!("read {}", self.path))?;
+        let source = confined::open_confined_file(base, &self.relative_path()?)
+            .with_context(|| format!("open confined pinned file {}", self.path))?;
+        let bytes = read_open_file(source, max).with_context(|| format!("read {}", self.path))?;
         ensure!(sha256_hex(&bytes) == self.sha256, "pinned file {} changed", self.path);
         Ok(bytes)
     }
@@ -165,9 +160,11 @@ fn publish(out: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Run one fixture and write its report into `out_dir`. Returns the report path and digest.
 pub(crate) fn run_to(manifest: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
-    let raw = read_bounded(manifest, MAX_MANIFEST_BYTES)
-        .with_context(|| format!("read {}", manifest.display()))?;
     let base = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = manifest.file_name().context("missing bench manifest filename")?;
+    let raw = confined::open_confined_file(base, Path::new(name))
+        .and_then(|file| read_open_file(file, MAX_MANIFEST_BYTES))
+        .with_context(|| format!("read {}", manifest.display()))?;
     let manifest = serde_json::from_slice::<Manifest>(&raw).context("bench manifest")?;
     drop(raw);
     let (name, report) = match manifest {

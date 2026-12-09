@@ -395,7 +395,7 @@ impl Placed {
     #[cfg(test)]
     pub(super) fn pending(&self) -> bool { self.hulls.get().is_none() && self.candidates.get().is_none() }
     pub(super) fn hulls(&self) -> &[Hull] {
-        lazy_shape(&self.hulls, LazyShape::Hulls, || {
+        lazy_shape::<Vec<Hull>>(&self.hulls, LazyShape::Hulls, || {
                 #[cfg(target_os = "vita")]
                 let _profile = crate::frame_profile::span("collider_lazy_build");
                 #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]

@@ -118,6 +118,7 @@ impl Data {
             );
         }
         let mut clips = BTreeMap::new();
+        let mut deadlines = BTreeMap::new();
         for (model, names) in [
             ("alice", ALICE),
             ("c_cheshire", CAT),
@@ -133,20 +134,21 @@ impl Data {
                     .animations
                     .get(*n)
                     .with_context(|| format!("Missing {model}/{n}"))?;
-                clips.insert(
-                    format!("{model}/{n}"),
-                    Animation::parse(&a.read(&format!("{}/{path}", d.path))?, sk.bones.len())?
-                        .duration(),
-                );
+                let clip = Animation::parse(&a.read(&format!("{}/{path}", d.path))?, sk.bones.len())?;
+                let key = format!("{model}/{n}");
+                if model == "cardguard_diamond" {
+                    deadlines.insert(key.clone(), clip.clip_deadline());
+                }
+                clips.insert(key, clip.duration());
             }
         }
         let guard = crate::npc::guard_timing(a)?;
         let diamond = crate::combat::Timing {
             sever: None,
-            alert: clips["cardguard_diamond/alert1"],
-            attack: clips["cardguard_diamond/stand_attack"],
-            hit: 0.35,
-            pain: clips["cardguard_diamond/pain1"],
+            alert: deadlines["cardguard_diamond/alert1"],
+            attack: deadlines["cardguard_diamond/stand_attack"],
+            hit: 0.35.into(),
+            pain: deadlines["cardguard_diamond/pain1"],
             death: clips["cardguard_diamond/death_1"],
         };
         let mut spawns = vec![];

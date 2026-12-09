@@ -222,7 +222,7 @@ fn actor_sight_and_shots_cross_both_clips_and_stop_on_solid() {
 /// across a monster-only fence and across a player-only clip. A solid wall hides her.
 #[test]
 fn a_diamond_shoots_alice_across_either_clip_but_not_through_a_wall() {
-    let timing = crate::combat::Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
+    let timing = crate::combat::Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. };
     let fence = (Vec3::new(100., -200., 0.), Vec3::new(110., 200., 200.));
     for (name, kind) in [("monster clip", 0), ("player clip", 1), ("solid wall", 2)] {
         for sah in [false, true] {

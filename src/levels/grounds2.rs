@@ -514,26 +514,64 @@ mod server_clock_restore_tests {
         let step = |g: &mut cards::Guard, cadence| {
             g.step_cadence(&world, eye, &crate::server_clock::ai_pilot_tests::Clips, &mut Feedback::default(), cadence);
         };
-        for _ in 0..5 { step(&mut saved.actors[0].body, Cadence::Step); }
-        let legacy = state::save(&saved);
-        assert!(legacy["actors"][0]["body"].get("think_clock").is_none());
-        let mut restored = Saved::restore(&legacy, Cadence::Server).unwrap();
-        step(&mut restored.actors[0].body, Cadence::Server);
-        let mut on = state::save(&restored);
-        let actor = &on["actors"][0]["body"];
-        assert_eq!(actor["think_clock"]["now_ms"], 50);
-        assert_eq!(actor["perception"]["clock"], actor["think_clock"]);
-        let off = state::save(&Saved::restore(&on, Cadence::Step).unwrap());
-        assert!(off["actors"][0]["body"].get("think_clock").is_none());
-        assert_eq!(off["actors"][0]["body"]["perception"], actor["perception"]);
+        saved.actors[0].body.notarget = true;
+        let fresh = saved.clone();
+        let genesis = state::save(&fresh);
+        let mut on = Saved::restore(&genesis, Cadence::Server).unwrap();
+        let mut s22 = fresh.clone();
+        use sha2::{Digest, Sha256};
+        let mut trace = Sha256::new();
+        // Compare the whole save against the step path, and pin the serialized
+        // trace from an independent run of S22 e8870228 with the same fixture.
+        for n in 1..=7 {
+            step(&mut s22.actors[0].body, Cadence::Step);
+            step(&mut on.actors[0].body, Cadence::Server);
+            let restored = Saved::restore(&state::save(&on), Cadence::Step).unwrap();
+            let bytes = serde_json::to_vec(&restored).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&s22).unwrap(), "step {n}");
+            trace.update((bytes.len() as u64).to_le_bytes());
+            trace.update(&bytes);
+            if n == 1 {
+                let actor = &state::save(&restored)["actors"][0]["body"];
+                assert_eq!(actor["perception"]["clock"]["pending"]["nanos"], 8_333_334);
+            }
+        }
+        let trace = format!("{:x}", trace.finalize());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(trace, "17030c7153714d67f3123ccf1d9b8da36178526e025539183cc0b53110a75ab7");
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let _ = trace;
 
-        on["actors"][0]["body"]["think_clock"]["now_ms"] = 51.into();
-        assert!(Saved::restore(&on, Cadence::Step).is_err());
-        on["actors"][0]["body"]["think_clock"]["now_ms"] = 50.into();
-        on["actors"][0]["body"]["think_clock"]["pending"]["nanos"] = 50_000_000.into();
-        assert!(Saved::restore(&on, Cadence::Server).is_err());
-        on["actors"][0]["body"]["think_clock"]["pending"]["nanos"] = 0.into();
-        on["actors"][0]["body"]["perception"]["track"]["id"] = 7.into();
-        assert!(Saved::restore(&on, Cadence::Server).is_err());
+        let mut legacy = genesis;
+        legacy["actors"][0]["body"]["perception"]["clock"] = serde_json::json!({
+            "now_ms": 0, "pending": {"secs": 0, "nanos": 6_000_000}
+        });
+        let mut upgraded = Saved::restore(&legacy, Cadence::Server).unwrap();
+        for n in 1..=6 {
+            step(&mut upgraded.actors[0].body, Cadence::Server);
+            assert_eq!(upgraded.actors[0].body.think_ms(), if n == 6 { 50 } else { 0 });
+        }
+        let legacy_next = state::save(&Saved::restore(&state::save(&upgraded), Cadence::Step).unwrap());
+        assert_eq!(legacy_next["actors"][0]["body"]["perception"]["clock"]["pending"]["nanos"], 6_000_004);
+
+        let on = state::save(&on);
+        for (path, value) in [
+            ("/think_clock/now_ms", 51),
+            ("/think_clock/pending/nanos", 50_000_000),
+            ("/think_clock/pending/nanos", 1),
+            ("/perception/clock/pending/nanos", 16_666_666),
+            ("/perception/clock/now_ms", 100),
+        ] {
+            let mut bad = on.clone();
+            *bad["actors"][0]["body"].pointer_mut(path).unwrap() = value.into();
+            for cadence in [Cadence::Step, Cadence::Server] {
+                assert!(Saved::restore(&bad, cadence).is_err(), "{path}={value}");
+            }
+        }
+        // Even a matched pair is invalid if neither clock can emit that phase.
+        let mut bad = on;
+        bad["actors"][0]["body"]["think_clock"]["pending"]["nanos"] = 1.into();
+        bad["actors"][0]["body"]["perception"]["clock"]["pending"]["nanos"] = 1.into();
+        assert!(Saved::restore(&bad, Cadence::Server).is_err());
     }
 }

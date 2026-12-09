@@ -5,20 +5,21 @@
 //! [`Player::frame`] each presented frame, and replace each NPC's sampled clip pose with the
 //! track's [`ActorPose`] before body publication (`npc.rs` `draw_pose_with_overrides`). Gather,
 //! skin workers, submit and GPU then run live on identical inputs every build. The recorder
-//! adapter must source stable actor IDs, the mouth sample, resolved per-bone scales,
-//! hidden surfaces, and ordered enabled attachments at that hook. Verify blink/material
-//! overrides and any other unrecorded state in the School capture before claiming parity.
+//! adapter must source each occurrence in visit order, with stable actor IDs, the full
+//! placement, pose overrides, resolved surface state and enabled attachment draws.
 use super::{hash_bytes, PinnedFile, Sha256};
 use anyhow::{bail, ensure, Context, Result};
 use macroquad::prelude::*;
 use sha2::Digest;
 
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(super) const MAX_TRACK_BYTES: usize = 16 * 1024 * 1024;
 // Raw track + decoded track fit within 40 MiB, before the viewer's live assets.
 const MAX_DECODED_BYTES: usize = 24 * 1024 * 1024;
-const MAX_POSES: usize = 180_000;
-const MIN_POSE_BYTES: usize = 16 * 4;
+const MAX_POSES: usize = 100_000;
+const MIN_POSE_BYTES: usize = 25 * 4;
+const MAX_OCCURRENCES: usize = 4096;
+const NO_OVERRIDE: u32 = u32::MAX;
 const MAX_BONES: usize = 1024;
 const MAX_SURFACES: usize = 512;
 const MAX_ATTACHMENTS: usize = 128;
@@ -137,14 +138,18 @@ impl CameraSpline {
 pub(crate) const VISIBLE: u32 = 1;
 pub(crate) const FULLBRIGHT: u32 = 2;
 pub(crate) const DEAD: u32 = 4;
-const FLAGS: u32 = VISIBLE | FULLBRIGHT | DEAD;
+pub(crate) const GHOST: u32 = 8;
+pub(crate) const FROZEN: u32 = 16;
+pub(crate) const LATE_SKIN_OVERLAYS: u32 = 32;
+pub(crate) const AFTERIMAGE_NORMALS: u32 = 64;
+const FLAGS: u32 = VISIBLE | FULLBRIGHT | DEAD | GHOST | FROZEN | LATE_SKIN_OVERLAYS | AFTERIMAGE_NORMALS;
 
 /// One actor's recorded pose for one frame: placement plus clip sample (and optional blend).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ActorPose {
     pub slot: u32,
     pub origin: Vec3,
-    pub yaw: f32,
+    pub rotation: Quat,
     pub scale: f32,
     pub clip: u32,
     pub time: f32,
@@ -160,17 +165,49 @@ pub(crate) struct ActorPose {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RenderInputs {
     pub mouth: f32,
+    pub mouth_angle: Option<f32>,
+    // If distinct from the clip sample time, use the publication time for blink.
+    pub publication_time: Option<f32>,
+    pub dissolve: f32,
+    pub power: f32,
     pub bone_scales: Vec<f32>,
+    pub bone_overrides: Vec<BoneOverride>,
     pub hidden_surfaces: Vec<u32>,
+    // Resolved varying surface materials, including blink texture substitutions.
+    pub materials: Vec<SurfaceMaterial>,
     pub attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoneOverride {
+    pub bone: u32,
+    pub origin: Vec3,
+    pub rotation: Quat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SurfaceMaterial {
+    pub surface: u32,
+    pub material: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Attachment {
     pub tag: u32,
     pub model: u32,
+    pub origin: Vec3,
+    pub rotation: Quat,
     pub scale: f32,
     pub time: f32,
+}
+
+fn transform_words(origin: Vec3, rotation: Quat) -> [u32; 7] {
+    [origin.x, origin.y, origin.z, rotation.x, rotation.y, rotation.z, rotation.w].map(f32::to_bits)
+}
+
+fn valid_transform(origin: Vec3, rotation: Quat) -> bool {
+    let len = rotation.length_squared();
+    origin.is_finite() && len.is_finite() && len > 0.
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,41 +224,80 @@ impl ActorPose {
 
     fn write(&self, out: &mut impl FnMut(&[u8])) {
         let p = self;
-        for w in [p.slot, p.origin.x.to_bits(), p.origin.y.to_bits(), p.origin.z.to_bits(),
-            p.yaw.to_bits(), p.scale.to_bits(), p.clip, p.time.to_bits(), p.blend_clip,
-            p.blend_time.to_bits(), p.blend.to_bits(), p.flags, p.render.mouth.to_bits(),
-            p.render.bone_scales.len() as u32, p.render.hidden_surfaces.len() as u32,
-            p.render.attachments.len() as u32] {
-            out(&w.to_le_bytes());
+        let r = &p.render;
+        let mut word = |w: u32| out(&w.to_le_bytes());
+        word(p.slot);
+        transform_words(p.origin, p.rotation).into_iter().for_each(&mut word);
+        for w in [p.scale.to_bits(), p.clip, p.time.to_bits(), p.blend_clip,
+            p.blend_time.to_bits(), p.blend.to_bits(), p.flags, r.mouth.to_bits(),
+            r.mouth_angle.map_or(NO_OVERRIDE, f32::to_bits), r.publication_time.map_or(NO_OVERRIDE, f32::to_bits),
+            r.dissolve.to_bits(), r.power.to_bits(),
+            r.bone_scales.len() as u32, r.bone_overrides.len() as u32, r.hidden_surfaces.len() as u32,
+            r.materials.len() as u32, r.attachments.len() as u32] {
+            word(w);
         }
-        for scale in &p.render.bone_scales { out(&scale.to_bits().to_le_bytes()); }
-        for surface in &p.render.hidden_surfaces { out(&surface.to_le_bytes()); }
-        for a in &p.render.attachments {
-            for w in [a.tag, a.model, a.scale.to_bits(), a.time.to_bits()] { out(&w.to_le_bytes()); }
+        for scale in &r.bone_scales { word(scale.to_bits()); }
+        for b in &r.bone_overrides {
+            word(b.bone);
+            transform_words(b.origin, b.rotation).into_iter().for_each(&mut word);
+        }
+        for &surface in &r.hidden_surfaces { word(surface); }
+        for m in &r.materials {
+            word(m.surface);
+            word(m.material);
+        }
+        for a in &r.attachments {
+            for w in [a.tag, a.model, a.scale.to_bits(), a.time.to_bits()] { word(w); }
+            transform_words(a.origin, a.rotation).into_iter().for_each(&mut word);
         }
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         let slot = r.u32()?;
-        let origin = vec3(r.f32()?, r.f32()?, r.f32()?);
-        let (yaw, scale, clip, time) = (r.f32()?, r.f32()?, r.u32()?, r.f32()?);
+        let (origin, rotation) = r.transform()?;
+        let (scale, clip, time) = (r.f32()?, r.u32()?, r.f32()?);
         let (blend_clip, blend_time, blend, flags) = (r.u32()?, r.f32()?, r.f32()?, r.u32()?);
         let mouth = r.f32()?;
-        let (bones, hidden, attachments) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-        ensure!(bones <= MAX_BONES && hidden <= MAX_SURFACES && attachments <= MAX_ATTACHMENTS,
-            "too many pose render overrides");
-        r.reserve(bones * 4 + hidden * 4 + attachments * size_of::<Attachment>())?;
+        let mouth_angle = r.override_value()?;
+        let publication_time = r.override_value()?;
+        let (dissolve, power) = (r.f32()?, r.f32()?);
+        let (scales, bones, hidden, materials, attachments) =
+            (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+        ensure!(scales <= MAX_BONES && bones <= MAX_BONES && hidden <= MAX_SURFACES
+            && materials <= MAX_SURFACES && attachments <= MAX_ATTACHMENTS, "too many pose render overrides");
+        r.reserve(render_bytes(scales, bones, hidden, materials, attachments, true))?;
         let mut render = RenderInputs {
-            mouth, bone_scales: Vec::with_capacity(bones), hidden_surfaces: Vec::with_capacity(hidden),
+            mouth, mouth_angle, publication_time, dissolve, power,
+            bone_scales: Vec::with_capacity(scales), bone_overrides: Vec::with_capacity(bones),
+            hidden_surfaces: Vec::with_capacity(hidden), materials: Vec::with_capacity(materials),
             attachments: Vec::with_capacity(attachments),
         };
-        for _ in 0..bones { render.bone_scales.push(r.f32()?); }
-        for _ in 0..hidden { render.hidden_surfaces.push(r.u32()?); }
-        for _ in 0..attachments {
-            render.attachments.push(Attachment { tag: r.u32()?, model: r.u32()?, scale: r.f32()?, time: r.f32()? });
+        for _ in 0..scales { render.bone_scales.push(r.f32()?); }
+        for _ in 0..bones {
+            let bone = r.u32()?;
+            let (origin, rotation) = r.transform()?;
+            render.bone_overrides.push(BoneOverride { bone, origin, rotation });
         }
-        Ok(Self { slot, origin, yaw, scale, clip, time, blend_clip, blend_time, blend, flags, render })
+        for _ in 0..hidden { render.hidden_surfaces.push(r.u32()?); }
+        for _ in 0..materials {
+            render.materials.push(SurfaceMaterial { surface: r.u32()?, material: r.u32()? });
+        }
+        for _ in 0..attachments {
+            let (tag, model, scale, time) = (r.u32()?, r.u32()?, r.f32()?, r.f32()?);
+            let (origin, rotation) = r.transform()?;
+            render.attachments.push(Attachment { tag, model, scale, time, origin, rotation });
+        }
+        Ok(Self { slot, origin, rotation, scale, clip, time, blend_clip, blend_time, blend, flags, render })
     }
+}
+
+fn render_bytes(scales: usize, bones: usize, hidden: usize, materials: usize, attachments: usize, decoded: bool) -> usize {
+    let (bone, material, attachment) = if decoded {
+        (size_of::<BoneOverride>(), size_of::<SurfaceMaterial>(), size_of::<Attachment>())
+    } else {
+        (32, 8, 44)
+    };
+    (scales + hidden) * 4 + bones * bone + materials * material + attachments * attachment
 }
 
 /// Recorded actor poses for every fixture frame. Strings hold model and clip names.
@@ -248,6 +324,17 @@ impl Reader<'_> {
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn transform(&mut self) -> Result<(Vec3, Quat)> {
+        let origin = vec3(self.f32()?, self.f32()?, self.f32()?);
+        let rotation = Quat::from_xyzw(self.f32()?, self.f32()?, self.f32()?, self.f32()?);
+        Ok((origin, rotation))
+    }
+
+    fn override_value(&mut self) -> Result<Option<f32>> {
+        let w = self.u32()?;
+        Ok((w != NO_OVERRIDE).then(|| f32::from_bits(w)))
+    }
+
     fn reserve(&mut self, bytes: usize) -> Result<()> {
         self.decoded += bytes;
         ensure!(self.decoded <= MAX_DECODED_BYTES, "pose track decoded byte limit");
@@ -262,7 +349,7 @@ impl Reader<'_> {
 
 impl PoseTrack {
     #[cfg_attr(not(test), allow(dead_code))] // Recording side of the pending viewer hook; tests drive it today.
-    /// Little-endian LGPO v2 with a trailing SHA-256 of all preceding bytes.
+    /// Little-endian LGPO v3 with a trailing SHA-256 of all preceding bytes.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         self.write(|part| bytes.extend_from_slice(part));
@@ -318,7 +405,7 @@ impl PoseTrack {
         let mut poses = 0;
         for _ in 0..frames {
             let n = r.u32()? as usize;
-            ensure!(n <= slots, "frame lists more actors than slots");
+            ensure!(n <= MAX_OCCURRENCES, "too many frame occurrences");
             poses += n;
             ensure!(poses <= MAX_POSES, "pose track total pose limit");
             ensure!(n * MIN_POSE_BYTES <= body.len() - r.at, "pose track truncated");
@@ -348,33 +435,38 @@ impl PoseTrack {
         let mut encoded = 4 + 16 + 32 + self.slots.len() * 12 + self.frames.len() * 4
             + self.strings.iter().map(|s| 1 + s.len()).sum::<usize>();
         for frame in &self.frames {
-            ensure!(frame.len() <= self.slots.len(), "frame lists more actors than slots");
+            ensure!(frame.len() <= MAX_OCCURRENCES, "too many frame occurrences");
             poses += frame.len();
             ensure!(poses <= MAX_POSES, "pose track total pose limit");
             decoded += frame.len() * size_of::<ActorPose>();
             encoded += frame.len() * MIN_POSE_BYTES;
-            ensure!(frame.windows(2).all(|w| w[0].slot < w[1].slot), "frame slots must be unique and ordered");
             for p in frame {
                 ensure!((p.slot as usize) < self.slots.len(), "pose slot out of range");
                 ensure!(p.clip < names && (p.blend_clip == NO_CLIP || p.blend_clip < names), "pose clip out of range");
-                ensure!(p.origin.is_finite() && p.yaw.is_finite() && p.time.is_finite() && p.blend_time.is_finite(),
+                ensure!(valid_transform(p.origin, p.rotation) && p.time.is_finite() && p.blend_time.is_finite(),
                     "pose must be finite");
                 ensure!(p.scale > 0. && p.scale <= 16. && (0. ..=1.).contains(&p.blend) && p.time >= 0.
                     && p.blend_time >= 0., "pose scale, time or blend out of range");
                 ensure!(p.flags & !FLAGS == 0, "unknown pose flags");
                 let r = &p.render;
-                ensure!(r.mouth.is_finite() && r.bone_scales.len() <= MAX_BONES
-                    && r.hidden_surfaces.len() <= MAX_SURFACES && r.attachments.len() <= MAX_ATTACHMENTS,
-                    "invalid pose render overrides");
+                ensure!(r.mouth.is_finite() && r.mouth_angle.is_none_or(f32::is_finite)
+                    && r.publication_time.is_none_or(|t| t.is_finite() && t >= 0.)
+                    && r.dissolve.is_finite() && r.power.is_finite()
+                    && r.bone_scales.len() <= MAX_BONES && r.bone_overrides.len() <= MAX_BONES
+                    && r.hidden_surfaces.len() <= MAX_SURFACES && r.materials.len() <= MAX_SURFACES
+                    && r.attachments.len() <= MAX_ATTACHMENTS, "invalid pose render overrides");
                 ensure!(r.bone_scales.iter().all(|s| s.is_finite())
+                    && r.bone_overrides.iter().all(|b| (b.bone as usize) < MAX_BONES
+                        && valid_transform(b.origin, b.rotation))
                     && r.hidden_surfaces.iter().all(|&id| id < names)
-                    && r.hidden_surfaces.windows(2).all(|pair| pair[0] < pair[1])
+                    && r.materials.iter().all(|m| m.surface < names && m.material < names)
                     && r.attachments.iter().all(|a| a.tag < names && a.model < names && a.scale.is_finite()
-                        && a.scale > 0. && a.time.is_finite() && a.time >= 0.),
-                    "invalid pose render input");
-                let extra = r.bone_scales.len() * 4 + r.hidden_surfaces.len() * 4 + r.attachments.len() * 16;
-                decoded += extra;
-                encoded += extra;
+                        && a.scale > 0. && a.time.is_finite() && a.time >= 0.
+                        && valid_transform(a.origin, a.rotation)), "invalid pose render input");
+                let bytes = |decoded| render_bytes(r.bone_scales.len(), r.bone_overrides.len(),
+                    r.hidden_surfaces.len(), r.materials.len(), r.attachments.len(), decoded);
+                decoded += bytes(true);
+                encoded += bytes(false);
                 ensure!(decoded <= MAX_DECODED_BYTES && encoded <= MAX_TRACK_BYTES, "pose track byte limit");
             }
         }
@@ -399,7 +491,7 @@ pub(crate) struct LivePose<'a> {
     pub actor: u64,
     pub model: &'a str,
     pub origin: Vec3,
-    pub yaw: f32,
+    pub rotation: Quat,
     pub scale: f32,
     pub clip: &'a str,
     pub time: f32,
@@ -412,9 +504,25 @@ pub(crate) struct LivePose<'a> {
 #[derive(Default)]
 pub(crate) struct LiveRender<'a> {
     pub mouth: f32,
+    pub mouth_angle: Option<f32>,
+    pub publication_time: Option<f32>,
+    pub dissolve: f32,
+    pub power: f32,
     pub bone_scales: &'a [f32],
+    pub bone_overrides: &'a [BoneOverride],
     pub hidden_surfaces: &'a [&'a str],
-    pub attachments: &'a [(&'a str, &'a str, f32, f32)],
+    pub materials: &'a [(&'a str, &'a str)],
+    pub attachments: &'a [LiveAttachment<'a>],
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct LiveAttachment<'a> {
+    pub tag: &'a str,
+    pub model: &'a str,
+    pub origin: Vec3,
+    pub rotation: Quat,
+    pub scale: f32,
+    pub time: f32,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -455,25 +563,29 @@ impl Recorder {
                 None => (NO_CLIP, 0., 0.),
             };
             let live = a.render;
-            ensure!(frame.len() < MAX_SLOTS && self.poses < MAX_POSES
-                && live.bone_scales.len() <= MAX_BONES && live.hidden_surfaces.len() <= MAX_SURFACES
+            ensure!(frame.len() < MAX_OCCURRENCES && self.poses < MAX_POSES
+                && live.bone_scales.len() <= MAX_BONES && live.bone_overrides.len() <= MAX_BONES
+                && live.hidden_surfaces.len() <= MAX_SURFACES && live.materials.len() <= MAX_SURFACES
                 && live.attachments.len() <= MAX_ATTACHMENTS, "pose recorder limit");
             self.poses += 1;
-            self.pose_bytes += size_of::<ActorPose>() + 4 * (live.bone_scales.len() + live.hidden_surfaces.len())
-                + size_of::<Attachment>() * live.attachments.len();
+            self.pose_bytes += size_of::<ActorPose>() + render_bytes(live.bone_scales.len(),
+                live.bone_overrides.len(), live.hidden_surfaces.len(), live.materials.len(), live.attachments.len(), true);
             ensure!(self.pose_bytes <= MAX_DECODED_BYTES, "pose recorder byte limit");
-            let mut hidden_surfaces = live.hidden_surfaces.iter().map(|s| self.intern(s)).collect::<Result<Vec<_>>>()?;
-            hidden_surfaces.sort_unstable();
-            hidden_surfaces.dedup();
-            let attachments = live.attachments.iter().map(|&(tag, model, scale, time)| {
-                Ok(Attachment { tag: self.intern(tag)?, model: self.intern(model)?, scale, time })
+            let hidden_surfaces = live.hidden_surfaces.iter().map(|s| self.intern(s)).collect::<Result<Vec<_>>>()?;
+            let materials = live.materials.iter().map(|&(surface, material)| {
+                Ok(SurfaceMaterial { surface: self.intern(surface)?, material: self.intern(material)? })
             }).collect::<Result<Vec<_>>>()?;
-            let render = RenderInputs { mouth: live.mouth, bone_scales: live.bone_scales.to_vec(),
-                hidden_surfaces, attachments };
-            frame.push(ActorPose { slot, origin: a.origin, yaw: a.yaw, scale: a.scale, clip, time: a.time,
+            let attachments = live.attachments.iter().map(|a| {
+                Ok(Attachment { tag: self.intern(a.tag)?, model: self.intern(a.model)?,
+                    origin: a.origin, rotation: a.rotation, scale: a.scale, time: a.time })
+            }).collect::<Result<Vec<_>>>()?;
+            let render = RenderInputs { mouth: live.mouth, mouth_angle: live.mouth_angle,
+                publication_time: live.publication_time, dissolve: live.dissolve, power: live.power,
+                bone_scales: live.bone_scales.to_vec(),
+                bone_overrides: live.bone_overrides.to_vec(), hidden_surfaces, materials, attachments };
+            frame.push(ActorPose { slot, origin: a.origin, rotation: a.rotation, scale: a.scale, clip, time: a.time,
                 blend_clip, blend_time, blend, flags: a.flags, render });
         }
-        frame.sort_by_key(|p| p.slot);
         self.track.frames.push(frame);
         Ok(())
     }
@@ -541,7 +653,7 @@ impl<'a> Player<'a> {
 
     pub(crate) fn digest(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"lg-tier-1-digest-v2");
+        h.update(b"lg-tier-1-digest-v3");
         for label in [&self.manifest.snapshot.sha256, &self.manifest.pose_track.sha256, &self.manifest.map] {
             hash_bytes(&mut h, label.as_bytes());
         }
@@ -593,7 +705,7 @@ mod tests {
     #[test]
     fn bench_fixture_tier1_bounded_frames_do_not_bypass_the_total_pose_limit() {
         let pose = ActorPose {
-            slot: 0, origin: Vec3::ZERO, yaw: 0., scale: 1., clip: 0, time: 0.,
+            slot: 0, origin: Vec3::ZERO, rotation: Quat::IDENTITY, scale: 1., clip: 0, time: 0.,
             blend_clip: NO_CLIP, blend_time: 0., blend: 0., flags: 0, render: RenderInputs::default(),
         };
         let frame = (0..1000).map(|slot| ActorPose { slot, ..pose.clone() }).collect::<Vec<_>>();

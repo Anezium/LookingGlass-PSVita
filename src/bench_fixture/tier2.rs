@@ -25,9 +25,9 @@ use macroquad::prelude::*;
 use std::collections::BTreeMap;
 
 pub(crate) const VERSION: u32 = 1;
-pub(crate) const SNAPSHOT_VERSION: u32 = 2;
+pub(crate) const SNAPSHOT_VERSION: u32 = 3;
 const MOVER_ID: usize = usize::MAX;
-const DIGEST_VERSION: &[u8] = b"lg-tier-2-step-v2";
+const DIGEST_VERSION: &[u8] = b"lg-tier-2-step-v3";
 const STEP: f32 = 1. / 120.;
 pub(crate) const SUBCLOCKS: [&str; 5] = ["encounters", "movers", "collision", "nav", "body_queries"];
 const BOT_SPEED: f32 = 260.;
@@ -122,8 +122,12 @@ impl Manifest {
         ensure!(self.guards.iter().all(|g| Vec3::from(g.feet).is_finite() && g.yaw.is_finite()), "guard placement");
         if let Some(m) = &self.mover {
             let (min, max, travel) = (Vec3::from(m.min), Vec3::from(m.max), Vec3::from(m.travel));
-            ensure!(min.is_finite() && max.is_finite() && min.cmplt(max).all()
-                && travel.is_finite() && (min + travel).is_finite() && (max + travel).is_finite()
+            let valid_bounds = |min: Vec3, max: Vec3| {
+                min.is_finite() && max.is_finite() && min.cmplt(max).all()
+                    && (min + max).is_finite() && (max - min).is_finite()
+            };
+            ensure!(travel.is_finite() && valid_bounds(min, max)
+                && valid_bounds(min + travel, max + travel)
                 && m.period.is_finite() && m.period >= 0.1, "mover box, travel or period");
         }
         ensure!(Vec3::from(self.bot.feet).is_finite() && self.bot.goals.len() <= 256, "bot spec");
@@ -187,7 +191,7 @@ impl cards::Rig for FixtureRig {
 }
 
 fn timing() -> combat::Timing {
-    combat::Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. }
+    combat::Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. }
 }
 
 /// SplitMix64: tiny, stable across crate versions, serializable as one word.
@@ -273,6 +277,7 @@ pub(crate) struct Snapshot {
     pub rng: Rng,
     pub bot: Bot,
     pub guards: Vec<Actor>,
+    mover_position: Option<f32>,
     /// Running digest of steps `0..step`.
     pub chain: String,
 }
@@ -300,6 +305,7 @@ impl Snapshot {
             bot: Bot { feet: Vec3::from(m.bot.feet), health: BOT_HEALTH, goal: 0, goal_time: 0., swing: 0.,
                 strafe: 0., dealt: 0., blocked: 0 },
             guards,
+            mover_position: m.mover.as_ref().map(|_| 0.),
             chain: String::new(),
         })
     }
@@ -328,6 +334,9 @@ impl Snapshot {
         ensure!(valid_chain && b.feet.is_finite() && (0. ..=BOT_HEALTH).contains(&b.health)
             && [b.goal_time, b.swing, b.dealt].into_iter().all(|v| v.is_finite() && v >= 0.)
             && (-0.35..=0.35).contains(&b.strafe), "snapshot bot or chain");
+        ensure!(self.mover_position.is_some() == m.mover.is_some()
+            && self.mover_position.is_none_or(|position| (0. ..=1.).contains(&position)),
+            "snapshot mover position");
         for (g, spec) in self.guards.iter().zip(&m.guards) {
             ensure!(g.kind() == spec.kind, "snapshot guard kind changed");
             match g {
@@ -435,16 +444,14 @@ impl<'a> Fixture<'a> {
         Ok(fixture)
     }
 
-    fn mover_box(&self, step: u32) -> Option<(Vec3, Vec3)> {
+    fn mover_box(&self, position: f32) -> Option<(Vec3, Vec3)> {
         let m = self.manifest.mover.as_ref()?;
-        let phase = (step as f32 * STEP / m.period).fract();
-        let along = 1. - (2. * phase - 1.).abs();
-        let offset = Vec3::from(m.travel) * along;
+        let offset = Vec3::from(m.travel) * position;
         Some((Vec3::from(m.min) + offset, Vec3::from(m.max) + offset))
     }
 
     fn place_mover(&mut self) {
-        if let Some((min, max)) = self.mover_box(self.state.step) {
+        if let Some((min, max)) = self.state.mover_position.and_then(|position| self.mover_box(position)) {
             self.world.set_dynamic(vec![Collider::box_bounds(min, max)]);
         }
     }
@@ -455,19 +462,32 @@ impl<'a> Fixture<'a> {
     }
 
     fn advance_mover(&mut self) -> Option<((Vec3, Vec3), Trace)> {
-        let now = self.mover_box(self.state.step)?;
-        let next = self.mover_box(self.state.step + 1)?;
-        // This is the only dynamic collider. Exclude its old hull, sweep the
-        // translated box against static geometry and live bodies, then publish it.
+        let position = self.state.mover_position?;
+        let spec = self.manifest.mover.as_ref()?;
+        let now = self.mover_box(position)?;
+        let phase = ((self.state.step + 1) as f32 * STEP / spec.period).fract();
+        let desired = 1. - (2. * phase - 1.).abs();
+        let delta = Vec3::from(spec.travel) * (desired - position);
+        // Exclude the old hull, sweep against static geometry and live bodies,
+        // then publish and save the actual position for the next sweep or resume.
         self.world.set_dynamic(Vec::new());
         let center = (now.0 + now.1) * 0.5;
         let half = (now.1 - now.0) * 0.5;
         let tr = {
             let _scope = self.world.body_mover_scope(MOVER_ID);
-            self.world.mover_sweep(center, center + (next.0 - now.0), half)
+            self.world.mover_sweep(center, center + delta, half)
         };
-        self.world.set_dynamic(vec![Collider::box_bounds(next.0, next.1)]);
-        Some((next, tr))
+        let reached = if tr.start_solid || tr.all_solid {
+            position
+        } else if tr.fraction >= 1. {
+            desired
+        } else {
+            position + (desired - position) * tr.fraction
+        };
+        let bounds = self.mover_box(reached)?;
+        self.state.mover_position = Some(reached);
+        self.world.set_dynamic(vec![Collider::box_bounds(bounds.0, bounds.1)]);
+        Some((bounds, tr))
     }
 
     fn goal_point(&self) -> Option<Vec3> {
@@ -545,6 +565,7 @@ impl<'a> Fixture<'a> {
             }
             let side = vec3(-heading.y, heading.x, 0.) * bot.strafe;
             let delta = (heading + side).normalize_or_zero() * BOT_SPEED * STEP;
+            let _scope = self.world.player_body_scope();
             let mut at = feet;
             for axis in [delta, vec3(delta.x, 0., 0.), vec3(0., delta.y, 0.)] {
                 let t = self.world.body_trace(at, at + axis);
@@ -605,8 +626,9 @@ impl<'a> Fixture<'a> {
         h.update([u8::from(mover.is_some())]);
         if let Some(((min, max), sweep)) = mover {
             for at in [(min + max) * 0.5, min, max] { hash_vec(&mut h, at); }
+            h.update(self.state.mover_position.unwrap().to_bits().to_le_bytes());
             h.update(sweep.fraction.to_bits().to_le_bytes());
-            h.update([u8::from(sweep.start_solid)]);
+            h.update([u8::from(sweep.start_solid), u8::from(sweep.all_solid)]);
         }
         self.state.chain = format!("{:x}", h.finalize());
 
@@ -784,12 +806,61 @@ mod tests {
         assert_eq!(f.bot_trace(start, end).fraction, 1.);
         f.world.sync_target_body(id, || Some(guard));
         assert!(f.bot_trace(start, end).fraction < 1.);
-        let (_, blocked) = f.advance_mover().unwrap();
+        let (stopped, blocked) = f.advance_mover().unwrap();
         assert!(!blocked.start_solid && blocked.fraction < 1., "guard must block the mover");
+        assert!(stopped.1.x < 90., "blocked platform must not publish the scripted destination");
+        assert_eq!(f.mover_box(f.state.mover_position.unwrap()).unwrap(), stopped);
+        let mut f = Fixture::resume(&m, Snapshot::decode(&m, &f.state.encode().unwrap()).unwrap()).unwrap();
+        assert_eq!(f.mover_box(f.state.mover_position.unwrap()).unwrap(), stopped);
         f.world.set_actor_bodies([]);
         let (bounds, clear) = f.advance_mover().unwrap();
         assert!(!clear.start_solid && clear.fraction == 1., "isolated mover cannot hit itself");
-        assert_ne!(bounds, f.mover_box(0).unwrap());
+        assert_eq!(bounds, f.mover_box(1. - (2. * STEP - 1.).abs()).unwrap());
+    }
+
+    #[test]
+    fn bench_fixture_bot_slide_cannot_walk_through_a_live_guard() {
+        let mut m = crate::bench_fixture::tests::arena(2, 120, true);
+        m.bot.feet = [0., 0., 0.1];
+        m.guards.truncate(1);
+        m.guards[0].feet = [75., 0., 0.1];
+        m.guards[0].yaw = std::f32::consts::PI;
+        m.bot.goals = vec![Goal::MoveTo { at: [170., 0., 0.1], within: 1. }];
+        m.mover = None;
+        let mut live = Fixture::new(&m).unwrap();
+        let mut clear = Fixture::new(&m).unwrap();
+        let Actor::Card(g) = &mut clear.state.guards[0] else { panic!("expected Heart") };
+        g.health = 0.;
+        let mut clock = CountingClock::default();
+        for _ in 0..60 {
+            // Hold the blocking body steady independently of its AI.
+            let Actor::Card(g) = &mut live.state.guards[0] else { panic!("expected Heart") };
+            g.feet = Vec3::from(m.guards[0].feet);
+            g.set(cards::Phase::Pain);
+            live.state.bot.strafe = 0.;
+            clear.state.bot.strafe = 0.;
+            live.step(&mut clock);
+            clear.step(&mut clock);
+        }
+        let guard = BodyObstacle::from_target(live.state.guards[0].target(1));
+        let bot = BodyObstacle::alice(live.state.bot.feet);
+        assert!(live.state.bot.feet.x > 0. && bot.max.x <= guard.min.x + 0.001,
+            "the bot's body crossed the guard: bot={:?}, guard={:?}", bot.max, guard.min);
+        assert!(clear.state.bot.feet.x > guard.max.x, "unobstructed control did not pass the guard");
+    }
+
+    #[test]
+    fn bench_fixture_rejects_mover_center_and_extent_overflow() {
+        let mut m = crate::bench_fixture::tests::arena(2, 120, true);
+        for (min, max, travel) in [
+            (f32::MAX * 0.6, f32::MAX * 0.8, 0.),
+            (-f32::MAX, f32::MAX, 0.),
+            (0., f32::MAX * 0.1, f32::MAX * 0.6),
+        ] {
+            m.mover = Some(MoverSpec { min: [min, 0., 0.], max: [max, 1., 1.],
+                travel: [travel, 0., 0.], period: 1. });
+            assert!(m.validate().is_err(), "{min} {max} {travel}");
+        }
     }
 
     #[test]

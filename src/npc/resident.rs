@@ -396,9 +396,25 @@ impl Resident {
             _ => None,
         }
     }
+    pub(super) fn provoke_summon(&mut self) {
+        match &mut self.body {
+            Body::Diamond(g) => g.provoke_summon(),
+            Body::Card(g) => g.provoke_summon(),
+            _ => self.opponents().demon = true,
+        }
+    }
+
     pub fn hit(&mut self, hit: combat::Hit) -> Option<&'static str> {
         if !self.active {
             return None;
+        }
+        use crate::server_clock::Cadence;
+        if Cadence::configured() == Cadence::Server {
+            match &mut self.body {
+                Body::Diamond(g) => return g.hit(hit),
+                Body::Card(g) => return g.hit(hit),
+                _ => {}
+            }
         }
         self.opponents().demon |= hit.kind.is_demon();
         let hit = combat::Hit {
@@ -801,10 +817,10 @@ fn boo_timing(data: &ModelData) -> boojum::Timing {
 fn diamond_timing(data: &ModelData) -> combat::Timing {
     combat::Timing {
         sever: None,
-        alert: data.clips["alert1"].duration(),
-        attack: data.clips["stand_attack"].duration(),
-        hit: data.clips["stand_attack"].frame_time * 5.,
-        pain: data.clips["pain1"].duration(),
+        alert: data.clips["alert1"].clip_deadline(),
+        attack: data.clips["stand_attack"].clip_deadline(),
+        hit: crate::server_clock::ClipDeadline::frames(5, data.clips["stand_attack"].frame_time),
+        pain: data.clips["pain1"].clip_deadline(),
         death: data.clips["death_1"].duration(),
     }
 }

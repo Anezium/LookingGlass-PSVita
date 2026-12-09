@@ -175,11 +175,17 @@ pub struct Guard {
     /// advanced with the key off, so key-off saves keep their S22 bytes.
     #[serde(default, skip_serializing_if = "ServerClock::is_idle")]
     think_clock: ServerClock,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    legacy_clock_offset: u64,
+    #[serde(default, skip_serializing_if = "combat::pain::Pending::is_empty")]
+    pending_hits: combat::pain::Pending,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pending_pain: bool,
+    pending_provocation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_order: Option<Vec3>,
 }
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
         Self {
@@ -214,7 +220,9 @@ impl Guard {
             detour: Default::default(),
             held: false,
             think_clock: Default::default(),
-            pending_pain: false,
+            legacy_clock_offset: 0,
+            pending_hits: Default::default(),
+            pending_provocation: false,
             pending_order: None,
         }
     }
@@ -423,13 +431,13 @@ impl Guard {
             return None;
         }
         self.health = (self.health - hit.damage).max(0.);
-        self.opponents.demon |= hit.kind.is_demon();
-        self.recoil.hit(hit.knockback, 200.);
-        if self.health > 0. {
-            self.perception.pain_noise(self.target(0).center);
+        if hit.kind.is_demon() {
+            self.provoke_cadence(cadence);
         }
+        self.recoil.hit(hit.knockback, 200.);
         if self.health == 0. {
-            self.pending_pain = false;
+            self.pending_hits.clear();
+            self.pending_provocation = false;
             self.pending_order = None;
             self.variant = self.random() % 12;
             self.frozen = hit.kind.means() == DamageKind::Ice;
@@ -437,19 +445,33 @@ impl Guard {
             self.set(Phase::Dead);
             return self.sound();
         }
-        let threshold = if self.kind == Kind::Spade { 20. } else { 35. };
-        if self.phase != Phase::Pain && !self.pending_pain
-            && combat::pain::roll(&mut self.random, hit.damage, threshold)
-        {
-            if cadence == Cadence::Server {
-                // The first successful hit reserves Pain. Later contacts still
-                // apply damage and recoil, but do not roll through that reservation.
-                self.pending_pain = true;
-            } else {
+        let at = self.target(0).center;
+        if cadence == Cadence::Server {
+            self.pending_hits.push(hit.damage, hit.kind, Some(at));
+        } else {
+            self.perception.pain_noise(at);
+            let threshold = self.pain_threshold();
+            if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, threshold) {
                 return self.enter_pain();
             }
         }
         None
+    }
+
+    pub(crate) fn provoke_summon(&mut self) {
+        self.provoke_cadence(Cadence::configured());
+    }
+
+    fn provoke_cadence(&mut self, cadence: Cadence) {
+        match cadence {
+            Cadence::Step => self.opponents.demon = true,
+            Cadence::Server if self.health > 0. => self.pending_provocation = true,
+            Cadence::Server => {}
+        }
+    }
+
+    fn pain_threshold(&self) -> f32 {
+        if self.kind == Kind::Spade { 20. } else { 35. }
     }
 
     fn enter_pain(&mut self) -> Option<&'static str> {
@@ -459,15 +481,26 @@ impl Guard {
         self.sound()
     }
 
+    fn has_pilot_clock(&self) -> bool {
+        !self.think_clock.is_idle() || self.legacy_clock_offset != 0
+    }
+
     pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
         if cadence == Cadence::Step {
-            if !self.think_clock.is_idle() {
+            if self.has_pilot_clock() {
+                let legacy = self.think_clock.legacy_with_offset(self.legacy_clock_offset);
+                self.perception.set_clock(legacy);
                 self.think_clock = ServerClock::default();
+                self.legacy_clock_offset = 0;
             }
-            self.pending_pain = false;
+            self.pending_hits.clear();
+            self.pending_provocation = false;
             self.pending_order = None;
-        } else if self.think_clock.is_idle() {
-            self.think_clock = self.perception.clock().aligned();
+        } else if !self.has_pilot_clock() {
+            let legacy = self.perception.clock();
+            self.think_clock = legacy.aligned();
+            self.legacy_clock_offset = self.think_clock.legacy_offset(legacy);
+            self.perception.set_clock(self.think_clock.clone());
         }
     }
     fn fire(&mut self, rig: &impl Rig, aim: Vec3, frame: f32, victim: usize) {
@@ -681,6 +714,7 @@ impl Guard {
                     80. * self.scale
                 };
         if think {
+            self.opponents.demon |= std::mem::take(&mut self.pending_provocation);
             if let Some(eye) = self.pending_order.take().filter(|_| !self.notarget) {
                 self.apply_order(eye);
             }
@@ -691,9 +725,18 @@ impl Guard {
         let seen = self.perception.combat_sample(STEP, world, from, self.yaw,
             combat::perception::Vision::new(self.vision, fov),
             eye, self.notarget, &mut self.opponents, self.ordered, pilot);
-        if think && std::mem::take(&mut self.pending_pain) {
-            out.sounds.extend(self.enter_pain());
-            return;
+        if think {
+            let can_flinch = self.phase != Phase::Pain;
+            let threshold = self.pain_threshold();
+            if self.pending_hits.consume(|damage, at| {
+                if let Some(at) = at {
+                    self.perception.pain_noise(at);
+                }
+                can_flinch && combat::pain::roll(&mut self.random, damage, threshold)
+            }) {
+                out.sounds.extend(self.enter_pain());
+                return;
+            }
         }
         let visible = seen.visible;
         let pursuing = seen.last_seen.is_some() || (self.memory > 0. && !self.notarget);
@@ -720,7 +763,11 @@ impl Guard {
                 - std::f32::consts::PI;
             self.yaw += angle.clamp(-5. * STEP, 5. * STEP);
         }
-        let duration = rig.duration(self.kind.model(), self.clip());
+        let duration = match (cadence, think) {
+            (Cadence::Step, _) => crate::server_clock::ClipDeadline::legacy_only(rig.duration(self.kind.model(), self.clip())),
+            (Cadence::Server, true) => rig.clip_deadline(self.kind.model(), self.clip()),
+            (Cadence::Server, false) => crate::server_clock::ClipDeadline::legacy_only(0.),
+        };
         match self.phase {
             Phase::Idle => {
                 if think && visible {
@@ -899,7 +946,7 @@ impl Guard {
                 }
             }
             Phase::Charge => {
-                if think && cadence.clip_done(self.time, duration.max(0.5)) {
+                if think && cadence.clip_done(self.time, duration.max(crate::server_clock::ClipDeadline::HALF_SECOND)) {
                     self.enter(Phase::Fire, out);
                 }
             }
@@ -935,8 +982,14 @@ impl Guard {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.detour.valid() && self.perception.valid() && self.perception.valid_guard_track()
-                && self.think_clock.valid_fixed()
-                && (!self.pending_pain || (self.health > 0. && self.phase != Phase::Pain))
+                && (if self.has_pilot_clock() {
+                    self.think_clock.valid_fixed() && self.perception.clock() == &self.think_clock
+                        && ServerClock::valid_legacy_offset(self.legacy_clock_offset)
+                } else {
+                    self.perception.clock().valid_legacy()
+                })
+                && self.pending_hits.valid(self.health > 0., true)
+                && (!self.pending_provocation || self.health > 0.)
                 && self.pending_order.is_none_or(|at| self.health > 0. && at.is_finite())
                 && self.feet.is_finite()
                 && self.yaw.is_finite()

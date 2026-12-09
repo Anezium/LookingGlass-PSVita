@@ -236,10 +236,10 @@ impl Encounters {
         let attack = clip("stand_attack")?;
         let diamond = Timing {
             sever: None,
-            alert: clip("alert1")?.duration(),
-            attack: attack.duration(),
-            hit: attack.frame_time * 5.,
-            pain: clip("pain1")?.duration(),
+            alert: clip("alert1")?.clip_deadline(),
+            attack: attack.clip_deadline(),
+            hit: crate::server_clock::ClipDeadline::frames(5, attack.frame_time),
+            pain: clip("pain1")?.clip_deadline(),
             death: clip("death_1")?.duration(),
         };
         Ok(Self {
@@ -367,9 +367,12 @@ impl Encounters {
         }
     }
     pub fn provoke_summon(&mut self, id: usize) {
+        self.provoke_summon_cadence(id, crate::server_clock::Cadence::configured());
+    }
+    fn provoke_summon_cadence(&mut self, id: usize, cadence: crate::server_clock::Cadence) {
         if let Some(a) = id.checked_sub(BASE).and_then(|i| self.actors.get_mut(i)) {
             match &mut a.enemy {
-                Enemy::Guard(g) => g.opponents.demon = true,
+                Enemy::Guard(g) => g.provoke_cadence(cadence),
                 Enemy::Boojum(g) => g.opponents.demon = true,
                 Enemy::Ladybug(g) => g.opponents.demon = true,
             }
@@ -705,16 +708,23 @@ mod server_clock_restore_tests {
     use super::*;
     use crate::server_clock::Cadence;
 
-    #[test]
-    fn server_clock_encounter_restore_validates_then_downgrades_or_upgrades() {
-        let timings = Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
-        let mut encounter = Encounters {
+    fn encounter_fixture(ranged: bool) -> Encounters {
+        let timings = Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. };
+        let mut guard = Guard::new(Vec3::Z * 0.1, 0., 1.);
+        guard.ranged = ranged;
+        Encounters {
             identities: vec![], activated: BTreeSet::new(),
             actors: vec![Actor { enabled: true, active: true, name: "test guard".into(),
-                enemy: Enemy::Guard(Guard::new(Vec3::Z * 0.1, 0., 1.)) }],
+                enemy: Enemy::Guard(guard) }],
             club: timings, diamond: timings, ladybug: None,
             boojum: boojum::Timing { frame: 0.05, attack: 1., pain: 1., death: 1. },
-        };
+        }
+    }
+
+    #[test]
+    fn server_clock_encounter_restore_validates_then_downgrades_or_upgrades() {
+        let mut encounter = encounter_fixture(false);
+        let timings = encounter.club;
         let legacy = encounter.snapshot();
         encounter.restore_cadence(&legacy, Cadence::Server).unwrap();
         let Enemy::Guard(g) = &mut encounter.actors[0].enemy else { unreachable!() };
@@ -728,7 +738,7 @@ mod server_clock_restore_tests {
         assert_eq!(g.hit_cadence(hit, Cadence::Server), None);
         let on = encounter.snapshot();
         let saved = serde_json::to_value(&on).unwrap();
-        assert_eq!(saved["actors"][0]["enemy"]["Guard"]["server_think"]["pending_pain"], true);
+        assert_eq!(saved["actors"][0]["enemy"]["Guard"]["server_think"]["pending_hits"][0]["damage"], 30.);
         encounter.restore_cadence(&on, Cadence::Step).unwrap();
         let off = serde_json::to_value(encounter.snapshot()).unwrap();
         assert!(off["actors"][0]["enemy"]["Guard"].get("server_think").is_none());
@@ -736,6 +746,7 @@ mod server_clock_restore_tests {
         for (path, value) in [
             ("/clock/now_ms", serde_json::json!(51)),
             ("/clock/pending/nanos", serde_json::json!(50_000_000)),
+            ("/clock/pending/nanos", serde_json::json!(1)),
             ("/victim", serde_json::json!(7)),
             ("/victim", serde_json::Value::Null),
         ] {
@@ -749,6 +760,61 @@ mod server_clock_restore_tests {
             let bad: Snapshot = serde_json::from_value(bad).unwrap();
             assert!(encounter.restore_cadence(&bad, Cadence::Step).is_err(), "{path}");
             assert_eq!(serde_json::to_value(encounter.snapshot()).unwrap(), off);
+        }
+    }
+
+    #[test]
+    fn server_clock_encounter_loads_prior_club_and_diamond_sight_without_victim() {
+        for ranged in [false, true] {
+            let mut encounter = encounter_fixture(ranged);
+            let mut old = serde_json::to_value(encounter.snapshot()).unwrap();
+            old["actors"][0]["enemy"]["Guard"]["server_think"] = serde_json::json!({
+                "clock": {"now_ms": 50, "pending": {"secs": 0, "nanos": 4}},
+                "aware": true,
+                "visible": true
+            });
+            let old = serde_json::from_value(old).unwrap();
+            encounter.restore_cadence(&old, Cadence::Step).unwrap();
+            let off = serde_json::to_value(encounter.snapshot()).unwrap();
+            assert!(off["actors"][0]["enemy"]["Guard"].get("server_think").is_none());
+            encounter.restore_cadence(&old, Cadence::Server).unwrap();
+            let migrated = serde_json::to_value(encounter.snapshot()).unwrap();
+            let pilot = &migrated["actors"][0]["enemy"]["Guard"]["server_think"];
+            assert_eq!(pilot["clock"]["pending"]["nanos"], 0);
+            assert_eq!(pilot["visible"], false);
+            assert!(pilot.get("victim").is_none());
+            assert_eq!(pilot["exact_clock"], true);
+        }
+    }
+
+    #[test]
+    fn server_clock_encounter_provocation_survives_save_without_early_hostility() {
+        let mut encounter = encounter_fixture(false);
+        let timings = encounter.club;
+        let world = World::fixture(&[]);
+        let eye = vec3(200., 0., 48.);
+        let summon = Target { id: crate::dice::SUMMON, center: vec3(350., 0., 48.), half: Vec3::ONE };
+        let step = |encounter: &mut Encounters| {
+            let Enemy::Guard(g) = &mut encounter.actors[0].enemy else { unreachable!() };
+            g.advance_cadence(1. / 120., &world, eye, eye - Vec3::Z * 48., timings, Cadence::Server);
+        };
+        for _ in 0..7 { step(&mut encounter); }
+        encounter.summon(Some(summon));
+        encounter.provoke_summon_cadence(BASE, Cadence::Server);
+        let bytes = serde_json::to_vec(&encounter.snapshot()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let guard = &saved["actors"][0]["enemy"]["Guard"];
+        assert_eq!(guard["opponents"]["demon"], false);
+        assert_eq!(guard["server_think"]["pending_provocation"], true);
+        assert_eq!(guard["server_think"]["victim"], crate::dice::ALICE);
+        encounter.restore_cadence(&serde_json::from_slice(&bytes).unwrap(), Cadence::Server).unwrap();
+        encounter.summon(Some(summon));
+        for n in 8..=12 {
+            step(&mut encounter);
+            let saved = serde_json::to_value(encounter.snapshot()).unwrap();
+            let guard = &saved["actors"][0]["enemy"]["Guard"];
+            assert_eq!(guard["opponents"]["demon"], n == 12);
+            assert_eq!(guard["server_think"]["victim"], if n == 12 { crate::dice::SUMMON } else { crate::dice::ALICE });
         }
     }
 }

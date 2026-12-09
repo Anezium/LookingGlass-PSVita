@@ -95,7 +95,7 @@ pub(super) fn heart_spade_trace(
 }
 
 fn timing() -> combat::Timing {
-    combat::Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. }
+    combat::Timing { sever: None, alert: 0.3.into(), attack: 0.8.into(), hit: 0.4.into(), pain: 0.3.into(), death: 1. }
 }
 
 /// Club/Diamond scenario driven by variable render frames, as their owners do.
@@ -500,10 +500,14 @@ fn key_off_saves_carry_no_server_think_fields() {
 
 
 #[test]
-fn server_clock_pain_is_reserved_once_and_death_cancels_the_reservation() {
+fn server_clock_subthreshold_hits_round_trip_in_order_without_contact_rng() {
+    fn lcg(seed: u32) -> u32 {
+        seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    }
+
     let world = floor();
     let eye = vec3(500., 0., 48.);
-    for kind in [cards::Kind::Heart, cards::Kind::Spade] {
+    for (kind, first) in [(cards::Kind::Heart, 34.), (cards::Kind::Spade, 19.)] {
         let mut g = cards::Guard::new(kind, Vec3::Z * 0.1, 0., 1., 7);
         g.set(cards::Phase::Melee);
         let step = |g: &mut cards::Guard| {
@@ -512,92 +516,144 @@ fn server_clock_pain_is_reserved_once_and_death_cancels_the_reservation() {
             out
         };
         step(&mut g);
-        let health = g.health;
-        let feet = g.feet;
-        assert_eq!(g.hit_cadence(hit(35.), Cadence::Server), None);
+        let (health, feet) = (g.health, g.feet);
+        let before = serde_json::to_value(&g).unwrap();
+        let mut lethal_control = g.clone();
+        assert_eq!(g.hit_cadence(hit(first), Cadence::Server), None);
         step(&mut g);
         assert!(g.feet.x > feet.x, "recoil must not wait for Pain");
-        assert_eq!(g.hit_cadence(hit(1.), Cadence::Server), None);
-        assert_eq!(g.health, health - 36.);
+        assert_eq!(g.hit_cadence(Hit { kind: DamageKind::Knife, ..hit(1.) }, Cadence::Server), None);
+        assert_eq!(g.health, health - first - 1.);
         assert_eq!(g.phase, cards::Phase::Melee);
         let saved = serde_json::to_value(&g).unwrap();
-        assert_eq!(saved["cooldown"], 0.);
-        let mut reloaded: cards::Guard = serde_json::from_value(saved).unwrap();
+        assert_eq!(saved["random"], before["random"]);
+        assert_eq!(saved["perception"]["hearing"]["rng"], before["perception"]["hearing"]["rng"]);
+        assert_eq!(saved["pending_hits"][0]["damage"], first);
+        assert_eq!(saved["pending_hits"][1]["kind"], "Knife");
+        let mut reloaded: cards::Guard = serde_json::from_value(saved.clone()).unwrap();
         reloaded.validate().unwrap();
+        reloaded.restore_cadence(Cadence::Server);
+        assert_eq!(serde_json::to_value(&reloaded).unwrap(), saved);
+
         let mut lethal = reloaded.clone();
-        lethal.hit_cadence(hit(1000.), Cadence::Server);
+        assert_eq!(lethal.hit_cadence(hit(1000.), Cadence::Server),
+            lethal_control.hit_cadence(hit(1000.), Cadence::Server));
         assert_eq!(lethal.phase, cards::Phase::Dead);
-        assert!(serde_json::to_value(&lethal).unwrap().get("pending_pain").is_none());
+        assert!(serde_json::to_value(&lethal).unwrap().get("pending_hits").is_none());
         for _ in 3..=6 { assert!(step(&mut lethal).sounds.is_empty()); }
+        let dead = serde_json::to_value(&lethal).unwrap();
+        let control = serde_json::to_value(&lethal_control).unwrap();
+        assert_eq!(dead["random"], control["random"]);
+        assert_eq!(dead["perception"]["hearing"]["rng"], control["perception"]["hearing"]["rng"]);
 
         for n in 3..=6 {
             let out = step(&mut g);
             let restored = step(&mut reloaded);
             assert_eq!(out.sounds, restored.sounds);
-            assert_eq!(serde_json::to_vec(&g).unwrap(), serde_json::to_vec(&reloaded).unwrap());
+            let state = serde_json::to_value(&g).unwrap();
+            assert_eq!(state, serde_json::to_value(&reloaded).unwrap());
             assert_eq!(g.phase, if n == 6 { cards::Phase::Pain } else { cards::Phase::Melee });
             assert_eq!(out.sounds.len(), usize::from(n == 6));
+            let expected = if n == 6 { lcg(lcg(lcg(7))) } else { 7 };
+            assert_eq!(state["random"], expected, "both rolls precede variant selection");
         }
         let state = serde_json::to_value(&g).unwrap();
+        assert!(state.get("pending_hits").is_none());
         assert_eq!(state["cooldown"].as_f64().unwrap() as f32, 0.35);
         assert_eq!(g.time, 0.);
     }
 
-    for ranged in [false, true] {
-        let mut g = combat::Guard::new(Vec3::Z * 0.1, 0., 1.);
+    for (ranged, first) in [(false, 24.), (true, 34.)] {
+        let home = Vec3::Z * 0.1;
+        let mut g = combat::Guard::new(home, 0., 1.);
         g.ranged = ranged;
         g.state = combat::State::Attack;
         let step = |g: &mut combat::Guard| {
             g.advance_cadence(cards::STEP, &world, eye, eye - Vec3::Z * 48., timing(), Cadence::Server)
         };
         step(&mut g);
-        let health = g.health;
-        let feet = g.feet;
-        assert_eq!(g.hit_cadence(hit(35.), Cadence::Server), None);
+        let (health, feet) = (g.health, g.feet);
+        assert_eq!(g.hit_cadence(hit(first), Cadence::Server), None);
         step(&mut g);
         assert!(g.feet.x > feet.x);
-        assert_eq!(g.hit_cadence(hit(1.), Cadence::Server), None);
-        assert_eq!(g.health, health - 36.);
+        assert_eq!(g.hit_cadence(Hit { kind: DamageKind::Knife, ..hit(1.) }, Cadence::Server), None);
+        assert_eq!(g.health, health - first - 1.);
         assert_eq!(g.state, combat::State::Attack);
-        let mut reloaded: combat::Guard = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let saved = serde_json::to_value(&g).unwrap();
+        let placed_home = serde_json::from_value(saved["home"].clone()).unwrap();
+        assert!(saved.get("pain_rng").is_none());
+        assert_eq!(saved["server_think"]["pending_hits"][0]["damage"], first);
+        assert_eq!(saved["server_think"]["pending_hits"][1]["kind"], "Knife");
+        let mut reloaded: combat::Guard = serde_json::from_value(saved.clone()).unwrap();
         reloaded.validate_save().unwrap();
+        reloaded.restore_cadence(Cadence::Server);
+        assert_eq!(serde_json::to_value(&reloaded).unwrap(), saved);
+
         let mut lethal = reloaded.clone();
         assert!(lethal.hit_cadence(hit(1000.), Cadence::Server).unwrap().contains("/death"));
         assert_eq!(lethal.state, combat::State::Dead);
-        assert!(serde_json::to_value(&lethal).unwrap()["server_think"].get("pending_pain").is_none());
+        assert!(serde_json::to_value(&lethal).unwrap()["server_think"].get("pending_hits").is_none());
         for _ in 3..=6 { assert!(step(&mut lethal).sounds.is_empty()); }
+        assert!(serde_json::to_value(&lethal).unwrap().get("pain_rng").is_none());
         for n in 3..=6 {
             let out = step(&mut g);
             let restored = step(&mut reloaded);
             assert_eq!(out.sounds, restored.sounds);
-            assert_eq!(serde_json::to_vec(&g).unwrap(), serde_json::to_vec(&reloaded).unwrap());
+            let state = serde_json::to_value(&g).unwrap();
+            assert_eq!(state, serde_json::to_value(&reloaded).unwrap());
             assert_eq!(g.state, if n == 6 { combat::State::Pain } else { combat::State::Attack });
             assert_eq!(out.sounds.len(), usize::from(n == 6));
+            if n == 6 {
+                assert_eq!(state["pain_rng"], lcg(lcg(combat::pain::placement_seed(placed_home))));
+                assert!(state["server_think"].get("pending_hits").is_none());
+            } else {
+                assert!(state.get("pain_rng").is_none());
+            }
         }
     }
 }
 
 #[test]
 fn server_clock_clip_deadlines_land_on_exact_intended_steps() {
-    let world = floor();
-    let eye = vec3(500., 0., 48.);
-    for kind in [cards::Kind::Heart, cards::Kind::Spade] {
-        let mut g = cards::Guard::new(kind, Vec3::Z * 0.1, 0., 1., 7);
-        g.set(cards::Phase::Alert);
-        for n in 1..=150 {
-            g.step_cadence(&world, eye, &Clips, &mut Feedback::default(), Cadence::Server);
-            assert_eq!(g.phase, if n < 150 { cards::Phase::Alert } else { cards::Phase::Chase }, "step {n}");
+    use crate::server_clock::ClipDeadline;
+    struct Authored(f32);
+    impl crate::ant::Timing for Authored {
+        fn duration(&self, _: &str, _: &str) -> f32 { 9. * self.0 }
+        fn clip_deadline(&self, _: &str, _: &str) -> ClipDeadline { ClipDeadline::frames(9, self.0) }
+        fn frame(&self, _: &str, _: &str) -> f32 { self.0 }
+        fn speed(&self, _: &str, _: &str) -> f32 { 150. }
+    }
+    impl crate::clockwork::Rig for Authored {
+        fn tag(&self, _: &str, _: f32, _: &str) -> crate::skeletal::Transform {
+            crate::skeletal::Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY }
         }
     }
-    for ranged in [false, true] {
-        for (start, steps) in [(combat::State::Attack, 96), (combat::State::Alert, 150)] {
-            let mut g = combat::Guard::new(Vec3::Z * 0.1, 0., 1.);
-            g.ranged = ranged;
-            g.state = start;
-            let timings = combat::Timing { alert: 1.25, ..timing() };
-            for n in 1..=steps {
-                g.advance_cadence(cards::STEP, &world, eye, eye - Vec3::Z * 48., timings, Cadence::Server);
-                assert_eq!(g.state, if n < steps { start } else { combat::State::Chase }, "step {n}");
+    impl cards::Rig for Authored {
+        fn sever(&self) -> Option<&crate::dismember::Recipe> { None }
+    }
+
+    let world = floor();
+    let eye = vec3(500., 0., 48.);
+    assert!(9. * 0.05_f32 > 54. / 120.);
+    for (frame, finish) in [(0.05, 54), (0.050001, 60)] {
+        for kind in [cards::Kind::Heart, cards::Kind::Spade] {
+            let mut g = cards::Guard::new(kind, Vec3::Z * 0.1, 0., 1., 7);
+            g.set(cards::Phase::Alert);
+            for n in 1..=finish {
+                g.step_cadence(&world, eye, &Authored(frame), &mut Feedback::default(), Cadence::Server);
+                assert_eq!(g.phase, if n < finish { cards::Phase::Alert } else { cards::Phase::Chase }, "step {n}");
+            }
+        }
+        for ranged in [false, true] {
+            for (start, steps) in [(combat::State::Attack, 96), (combat::State::Alert, finish)] {
+                let mut g = combat::Guard::new(Vec3::Z * 0.1, 0., 1.);
+                g.ranged = ranged;
+                g.state = start;
+                let timings = combat::Timing { alert: ClipDeadline::frames(9, frame), ..timing() };
+                for n in 1..=steps {
+                    g.advance_cadence(cards::STEP, &world, eye, eye - Vec3::Z * 48., timings, Cadence::Server);
+                    assert_eq!(g.state, if n < steps { start } else { combat::State::Chase }, "step {n}");
+                }
             }
         }
     }
@@ -646,7 +702,7 @@ fn server_clock_aggro_orders_and_sight_are_boundary_owned() {
 #[test]
 fn server_clock_current_wall_blocks_cached_legacy_and_diamond_contacts() {
     let eye = vec3(70., 0., 48.);
-    let timings = combat::Timing { hit: 4. / 120., ..timing() };
+    let timings = combat::Timing { hit: (4. / 120.).into(), ..timing() };
     for ranged in [false, true] {
         let run = |blocked: bool| {
             let mut world = floor();

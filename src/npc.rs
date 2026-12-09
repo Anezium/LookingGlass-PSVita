@@ -610,10 +610,10 @@ impl ModelData {
         };
         let combat = (name == "cardguard_club").then(|| Timing {
             sever,
-            alert: clips["alert1"].duration(),
-            attack: clips["attack1"].duration(),
-            hit: clips["attack1"].frame_time * 14.,
-            pain: clips["pain1"].duration(),
+            alert: clips["alert1"].clip_deadline(),
+            attack: clips["attack1"].clip_deadline(),
+            hit: crate::server_clock::ClipDeadline::frames(14, clips["attack1"].frame_time),
+            pain: clips["pain1"].clip_deadline(),
             death: clips["death_1"].duration(),
         });
         let card_muzzle = if name == "cardguard_spade" {
@@ -4675,7 +4675,7 @@ impl NpcSim {
     }
     pub fn provoke_summon(&mut self, id: usize) {
         if let Some(p) = self.actors.get_mut(id).and_then(|a| a.resident.as_mut()) {
-            p.opponents().demon = true;
+            p.provoke_summon();
         }
         if let Some(p) = self.actors.get_mut(id).and_then(|a| a.clock.as_mut()) {
             p.opponents.demon = true;
@@ -4690,7 +4690,7 @@ impl NpcSim {
             a.opponents.demon = true;
         }
         if let Some(g) = self.actors.get_mut(id).and_then(|a| a.guard.as_mut()) {
-            g.opponents.demon = true;
+            g.provoke_summon();
         }
     }
     pub fn companions(&self) -> Vec<crate::level::CompanionContact> {
@@ -5187,7 +5187,7 @@ pub fn check_combat(assets: &mut Assets) -> Result<()> {
     let data = ModelData::load(assets, "cardguard_club", &[])?;
     let timing = data.combat.context("Missing club guard combat clips")?;
     ensure!(
-        timing.hit < timing.attack,
+        timing.hit.legacy() < timing.attack.legacy(),
         "Strike falls outside attack clip"
     );
     let eye = vec3(-1888., 1752., -464.);
@@ -5496,6 +5496,9 @@ pub async fn render_placement(assets: &mut Assets) -> Result<()> {
 impl crate::ant::Timing for ModelData {
     fn duration(&self, _: &str, clip: &str) -> f32 {
         self.clips[clip].duration()
+    }
+    fn clip_deadline(&self, _: &str, clip: &str) -> crate::server_clock::ClipDeadline {
+        self.clips[clip].clip_deadline()
     }
     fn frame(&self, _: &str, clip: &str) -> f32 {
         self.clips[clip].frame_time

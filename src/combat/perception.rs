@@ -156,8 +156,12 @@ impl Perception {
         &self.clock
     }
 
+    pub(crate) fn set_clock(&mut self, clock: ServerClock) {
+        self.clock = clock;
+    }
+
     pub(crate) fn valid_guard_track(&self) -> bool {
-        self.clock.valid_fixed() && self.track.as_ref().is_none_or(|t| {
+        self.track.as_ref().is_none_or(|t| {
             matches!(t.id, crate::dice::ALICE | crate::dice::SUMMON)
                 && (!t.visible || (t.los && t.last_seen.is_some()))
         })
