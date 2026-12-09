@@ -793,7 +793,8 @@ impl WriterTestGate {
         let _guard = self.cv.wait_while(guard, |state| !state.1).unwrap();
     }
 
-    /// Returns true once the writer is released and the caller should collect its result.
+    /// Returns true once released. Only an ordinary (non-deferred) diagnostic job
+    /// can immediately wait for its result to keep its replay schedule deterministic.
     fn poll_or_release(&self, wait: bool) -> bool {
         let mut guard = self.state.lock().unwrap();
         if wait || guard.0 <= 1 {
@@ -812,6 +813,9 @@ impl WriterTestGate {
 struct CheckpointJob {
     game: Box<Game>,
     readback: Option<Readback>,
+    /// `save_preview_gpu_thumb`: the thumbnail arrives after submission, once its frame's GPU
+    /// work retired. A closed channel writes the checkpoint without a preview.
+    deferred: Option<Receiver<Option<Readback>>>,
     saved_at: [u64; 2],
     completed: SyncSender<Result<()>>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -820,6 +824,8 @@ struct CheckpointJob {
 
 pub struct PendingCheckpoint {
     completed: Receiver<Result<()>>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    deferred: bool,
     retry_snapshot: Box<Game>,
     requesters: Vec<&'static str>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -840,7 +846,8 @@ impl PendingCheckpoint {
             if !gate.poll_or_release(wait) {
                 return None;
             }
-            true
+            // A deferred job may still be waiting for this same thread to send pixels.
+            !job.deferred
         } else {
             false
         };
@@ -880,6 +887,8 @@ pub struct CheckpointWriter {
     thread: Option<JoinHandle<()>>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     test_config: Option<(u64, bool)>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    last_test_gate: std::cell::RefCell<Option<std::sync::Arc<WriterTestGate>>>,
 }
 impl CheckpointWriter {
     pub fn start(store: &Store) -> std::io::Result<Self> {
@@ -930,7 +939,9 @@ impl CheckpointWriter {
                 }
                 for mut job in jobs {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let preview = job.readback.take().and_then(Readback::encode);
+                        let readback = job.readback.take()
+                            .or_else(|| job.deferred.take().and_then(|pixels| pixels.recv().ok().flatten()));
+                        let preview = readback.and_then(Readback::encode);
                         write(&job, preview.as_ref())
                     }))
                     .unwrap_or_else(|panic| {
@@ -948,6 +959,8 @@ impl CheckpointWriter {
             thread: Some(thread),
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             test_config: None,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            last_test_gate: std::cell::RefCell::default(),
         })
     }
 
@@ -970,18 +983,50 @@ impl CheckpointWriter {
         snapshot: impl FnOnce(&Interactions) -> Game,
         timing: &mut CheckpointSubmitTiming,
     ) -> Result<PendingCheckpoint> {
+        self.submit_job(game, readback, None, interactions, snapshot, timing)
+    }
+
+    /// `submit_timed` with the preview pixels still to come on `pixels`. Everything that
+    /// touches game state (request flags, retry snapshot) happens now, as for `submit_timed`.
+    /// The caller must send or drop the other end before it waits for this job or submits
+    /// another one: the single writer is busy until the pixels arrive.
+    pub(crate) fn submit_timed_deferred(
+        &self,
+        game: Game,
+        pixels: Receiver<Option<Readback>>,
+        interactions: &mut Interactions,
+        snapshot: impl FnOnce(&Interactions) -> Game,
+        timing: &mut CheckpointSubmitTiming,
+    ) -> Result<PendingCheckpoint> {
+        self.submit_job(game, None, Some(pixels), interactions, snapshot, timing)
+    }
+
+    fn submit_job(
+        &self,
+        game: Game,
+        readback: Option<Readback>,
+        deferred: Option<Receiver<Option<Readback>>>,
+        interactions: &mut Interactions,
+        snapshot: impl FnOnce(&Interactions) -> Game,
+        timing: &mut CheckpointSubmitTiming,
+    ) -> Result<PendingCheckpoint> {
         use CheckpointSubmitTiming as Timing;
         let (saved_at, completed, result) = Timing::measure(&mut timing.prepare_ms, || {
             let saved_at = [saved_at_now()?, saved_at_now()?];
             let (completed, result) = mpsc::sync_channel(1);
             Ok::<_, anyhow::Error>((saved_at, completed, result))
         })?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.release_test_gate();
         Timing::measure(&mut timing.permit_ms, || self.idle.recv()).context("The save writer stopped")?;
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         let test_gate = self.test_config.map(|(polls, fail)| WriterTestGate::new(polls, fail));
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let deferred_preview = deferred.is_some();
         let job = Timing::measure(&mut timing.job_ms, || CheckpointJob {
             game: Box::new(game),
             readback,
+            deferred,
             saved_at,
             completed,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -998,17 +1043,32 @@ impl CheckpointWriter {
             requesters
         });
         let retry_snapshot = Timing::measure(&mut timing.retry_ms, || Box::new(snapshot(interactions)));
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.last_test_gate.replace(test_gate.clone());
         Ok(PendingCheckpoint {
             completed: result,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            deferred: deferred_preview,
             retry_snapshot,
             requesters,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             test_gate,
         })
     }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    fn release_test_gate(&self) {
+        // Submission and teardown are barriers, not diagnostic polls. Do not depend
+        // on the viewer continuing to poll after taking either path.
+        if let Some(gate) = self.last_test_gate.take() {
+            gate.poll_or_release(true);
+        }
+    }
 }
 impl Drop for CheckpointWriter {
     fn drop(&mut self) {
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.release_test_gate();
         // Close submissions, then drain and join even on an early return from the viewer.
         drop(self.submit.take());
         if let Some(thread) = self.thread.take() {
@@ -2936,6 +2996,87 @@ pub(crate) mod tests {
             encoded.push(preview.map(|p| serde_json::to_value(p).unwrap()));
         }
         assert_ne!(encoded[0], encoded[1], "the fixture is orientation-sensitive");
+    }
+
+    /// `save_preview_gpu_thumb`: the deferred submission consumes the request and takes the
+    /// retry snapshot at submission, as the immediate one does. The writer waits for the
+    /// pixels and then writes the same bytes as the frame path with the same thumbnail.
+    #[test]
+    fn deferred_thumbnail_checkpoint_matches_the_frame_path_and_consumes_flags_at_submission() {
+        use std::time::Duration;
+        let _pin = Pinned::new(1_795_031_417_000);
+        let plain = format12::Scratch::new("checkpoint-thumb-frame");
+        let background = format12::Scratch::new("checkpoint-thumb-background");
+        let game = jlair2_game();
+        let thumb = || {
+            let (width, height) = (320u16, 181u16);
+            let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+            for y in 0..height { for x in 0..width {
+                bytes.extend_from_slice(if y < 60 { &[255, 0, 0, 255] } else if x < 100 { &[0, 0, 255, 255] } else { &[0, 255, 0, 255] });
+            } }
+            Readback::thumbnail_from_parts(macroquad::prelude::Image { width, height, bytes })
+        };
+        plain.store().write_finale_checkpoint_with_preview(&game, thumb().encode().as_ref()).unwrap();
+        let writer = CheckpointWriter::start(&background.store()).unwrap();
+        let mut interactions = requesting_interactions();
+        let (pixels, receiver) = mpsc::sync_channel(1);
+        let snapshot_game = game.clone();
+        let mut pending = Some(writer.submit_timed_deferred(game.clone(), receiver, &mut interactions,
+            |_| snapshot_game, &mut CheckpointSubmitTiming::default()).unwrap());
+        assert!(!interactions.levels[0].ctl.checkpoint_requested(), "flags cleared at submission, as before");
+        // The writer holds the job until the pixels arrive.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(PendingCheckpoint::finish(&mut pending, false, &mut interactions.levels, &mut Default::default()).is_none());
+        pixels.send(Some(thumb())).unwrap();
+        finish(&mut pending).unwrap();
+        assert_eq!(fs::read(finale_file(&plain.0)).unwrap(), fs::read(finale_file(&background.0)).unwrap());
+        assert_eq!(fs::read(plain.file(Slot::Auto)).unwrap(), fs::read(background.file(Slot::Auto)).unwrap());
+        assert_eq!(background.store().read(Slot::Auto).unwrap().preview.unwrap().image().unwrap().dimensions(), (320, 181));
+    }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    #[test]
+    fn diagnostic_poll_returns_while_the_viewer_still_owns_thumbnail_pixels() {
+        use std::{thread, time::Duration};
+        let background = format12::Scratch::new("checkpoint-thumb-probe");
+        let store = background.store();
+        let mut writer = CheckpointWriter::start(&store).unwrap();
+        writer.test_config = Some((1, false));
+        let game = jlair2_game();
+        let (pixels, receiver) = mpsc::sync_channel(1);
+        let mut pending = Some(writer.submit_timed_deferred(game.clone(), receiver,
+            &mut Interactions::empty(), |_| game, &mut CheckpointSubmitTiming::default()).unwrap());
+        let (polled, result) = mpsc::sync_channel(1);
+        let first = thread::scope(|scope| {
+            scope.spawn(|| {
+                let ready = PendingCheckpoint::finish(&mut pending, false, &mut [], &mut Default::default()).is_some();
+                polled.send(ready).unwrap();
+            });
+            let first = result.recv_timeout(Duration::from_secs(2));
+            // Unblock even a regressed implementation so the assertion, not a hung test, fails.
+            pixels.send(None).unwrap();
+            first
+        });
+        assert_eq!(first, Ok(false), "a poll must return before we send the pixels");
+        finish(&mut pending).unwrap();
+        assert!(store.read(Slot::Auto).is_ok());
+    }
+
+    /// A deferral dropped unsent (early return, failed read) never blocks the writer or its join.
+    #[test]
+    fn a_dropped_deferred_thumbnail_writes_the_checkpoint_without_a_preview() {
+        let _pin = Pinned::new(1_795_031_418_000);
+        let background = format12::Scratch::new("checkpoint-thumb-dropped");
+        let game = jlair2_game();
+        let writer = CheckpointWriter::start(&background.store()).unwrap();
+        let (pixels, receiver) = mpsc::sync_channel::<Option<Readback>>(1);
+        let snapshot_game = game.clone();
+        let mut pending = Some(writer.submit_timed_deferred(game, receiver, &mut Interactions::empty(),
+            |_| snapshot_game, &mut CheckpointSubmitTiming::default()).unwrap());
+        drop(pixels);
+        finish(&mut pending).unwrap();
+        assert!(background.store().read(Slot::Auto).unwrap().preview.is_none());
+        drop(writer);
     }
 
     #[test]

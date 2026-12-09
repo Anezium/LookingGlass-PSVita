@@ -11,7 +11,7 @@ mod state_cache;
 mod submit;
 mod world_list;
 mod world_light;
-mod gxm;
+pub(crate) mod gxm;
 mod low_fog;
 mod draw_cuts;
 mod alpha_fill;
@@ -615,6 +615,17 @@ pub struct Config {
     pub gpu_skin_actors: bool,
     /// Pack immutable GPU skin geometry into shared buffers while keeping ordered draws.
     pub gpu_skin_shared_streams: bool,
+    /// Submit eligible GPU-skinned actors directly to GXM on Vita. Default off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_skin_gxm: bool,
+    /// Draw save previews at thumbnail size and defer background checkpoint readback.
+    /// Default off until the preview image is approved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save_preview_gpu_thumb: bool,
+    /// Skip unused cube light samples and reuse default NPC hidden surfaces.
+    /// Enabled in both ship profiles. Other profiles and explicit overrides may leave it off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub actor_gather_fast: bool,
     /// Restrict actor GPU skinning to these exact map names when supplied.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_map_list")]
     pub gpu_skin_actor_maps: Option<Vec<String>>,
@@ -1169,6 +1180,9 @@ impl Default for Config {
             gpu_skin_ants: false,
             gpu_skin_actors: false,
             gpu_skin_shared_streams: false,
+            gpu_skin_gxm: false,
+            save_preview_gpu_thumb: false,
+            actor_gather_fast: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
             skin_frustum_cull: true,
@@ -1694,6 +1708,10 @@ pub fn config() -> &'static Config {
         println!("[lg/vita-renderer] actor_single_prepare active={}", c.actor_single_prepare_active());
         #[cfg(target_os = "vita")]
         apply_startup_clocks(c.clocks);
+        #[cfg(target_os = "vita")]
+        if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
+        #[cfg(all(target_os = "vita", feature = "arm3_pool_observer"))]
+        if c.gpu_skin_gxm { gxm::vita::enable_uniform_pool_count(); }
         apply_gpu_experiment(&c);
         c
     })
@@ -1807,6 +1825,10 @@ pub(crate) fn set_3d_camera(camera:&Camera3D){scale::camera(camera);}
 pub(crate) fn redirect_3d_pass(pass: Option<macroquad::miniquad::RenderPass>) { scale::redirect(pass); }
 pub(crate) fn present_3d() { scale::present(1.); }
 pub(crate) fn present_3d_with_gamma(gamma: f32) { scale::present(gamma); }
+/// Draw the scaled 3D scene into a save thumbnail as the normal present would draw it.
+pub(crate) fn draw_save_thumbnail<'a>(gamma: f32, thumb: impl FnOnce() -> &'a RenderTarget) -> bool {
+    scale::draw_thumbnail(gamma, thumb)
+}
 
 pub(crate) fn prepare_gamma(gamma: f32) { scale::prepare_gamma(gamma); }
 
@@ -4771,8 +4793,10 @@ impl Renderer {
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "vita", feature = "sim_maps_probe"))]
+        crate::render_fx::retained::report_direct_teardown(self.fx_gpu.as_deref());
         #[cfg(target_os = "vita")]
-        if self.gxm.direct_used() { gxm::vita::wait_for_gpu(); }
+        if self.gxm.direct_used() { gxm::vita::finish_vitagl(); }
         gxm::withdraw(&mut self.gxm);
         let gl = unsafe { get_internal_gl() };
         let ctx = gl.quad_context;
@@ -5498,7 +5522,7 @@ mod tests {
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
                         "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
-                        "world_dlight"] {
+                        "world_dlight", "actor_gather_fast", "gpu_skin_gxm"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
@@ -5533,6 +5557,60 @@ mod tests {
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
         }
     }
+    #[test]
+    fn exact_actor_gather_is_on_in_ship_profiles_and_can_be_disabled() {
+        assert!(!parse_runtime_config(b"{}").unwrap().0.actor_gather_fast);
+        assert!(parse_runtime_config(br#"{"actor_gather_fast":1}"#).is_err());
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+                      RELEASE_RENDERER_PROFILE] {
+            let (ship, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(ship.actor_gather_fast);
+            let mut off: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            off["actor_gather_fast"] = false.into();
+            let (off, rejected) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+            assert!(rejected.is_none());
+            assert!(!off.actor_gather_fast);
+        }
+    }
+
+    #[test]
+    fn direct_actor_submission_is_on_in_ship_profiles_and_can_be_disabled() {
+        let (defaults, rejected) = parse_runtime_config(b"{}").unwrap();
+        assert!(rejected.is_none());
+        assert!(!defaults.gpu_skin_gxm);
+        assert!(serde_json::to_value(defaults).unwrap().get("gpu_skin_gxm").is_none());
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+                      RELEASE_RENDERER_PROFILE] {
+            let (ship, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(ship.gpu_skin_gxm);
+            let mut off: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            off["gpu_skin_gxm"] = false.into();
+            let (off, rejected) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+            assert!(rejected.is_none());
+            assert!(!off.gpu_skin_gxm);
+        }
+        assert!(parse_runtime_config(br#"{"gpu_skin_gxm":1}"#).is_err());
+    }
+
+    #[test]
+    fn gpu_save_thumbnails_are_opt_in() {
+        for bytes in [b"{}".as_slice(), &include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(!config.save_preview_gpu_thumb);
+            assert!(serde_json::to_value(config).unwrap().get("save_preview_gpu_thumb").is_none());
+        }
+        let (config, rejected) = parse_runtime_config(br#"{"save_preview_gpu_thumb":true}"#).unwrap();
+        assert!(rejected.is_none());
+        assert!(config.save_preview_gpu_thumb);
+        assert!(parse_runtime_config(br#"{"save_preview_gpu_thumb":1}"#).is_err());
+    }
+
     #[test]
     fn ship_profiles_gpu_skin_battle_royale_actors() {
         let embedded = parse_runtime_config(RELEASE_RENDERER_PROFILE).unwrap().0;

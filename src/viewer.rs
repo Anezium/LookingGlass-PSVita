@@ -1078,11 +1078,9 @@ fn finish_checkpoint(
 
 fn finish_campaign_save(
     store: Option<&Store>,
-    pending: &mut Option<save::PendingCheckpoint>,
-    interactions: &mut Interactions,
-    retry: &mut recovery::RetryPoint,
+    settle_checkpoint: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    let message = finish_checkpoint(pending, true, interactions, retry);
+    let message = settle_checkpoint();
     if let Some(store) = store {
         if let Err(error) = store.mark_complete() {
             eprintln!("Completion marker failed: {error:#}");
@@ -2189,17 +2187,44 @@ pub async fn run(
             }
         }};
     }
+    // `save_preview_gpu_thumb`: a background checkpoint whose thumbnail the writer still waits
+    // for. Declared after `checkpoint_writer` so an early return drops (closes) it first.
+    let mut deferred_thumb: Option<crate::save_preview::DeferredThumb> = None;
+    // Read and send the deferred thumbnail when its frame has retired, or now when `$force`
+    // (any wait for the writer, a new submission, quit, load, retry or save).
+    macro_rules! flush_deferred_thumb {
+        ($force:expr) => {
+            if let Some(mut deferred) = deferred_thumb.take() {
+                let read = deferred.tick();
+                if read || $force {
+                    let due = read && deferred.retired();
+                    let ms = save_frame.send_deferred(deferred, due);
+                    println!("[lg/save-thumb] deferred_readback frame={frame} due={due} ms={ms:.3}");
+                } else {
+                    deferred_thumb = Some(deferred);
+                }
+            }
+        };
+    }
+    macro_rules! settle_checkpoint {
+        ($wait:expr) => {{
+            flush_deferred_thumb!($wait);
+            finish_checkpoint_unretained(
+                &mut pending_checkpoint, pending.is_some(), $wait, &mut interactions, &mut retry,
+            )
+        }};
+    }
     macro_rules! finish_checkpoint {
         ($wait:expr) => {
-            if let Some(message) = finish_checkpoint_unretained(
-                &mut pending_checkpoint, pending.is_some(), $wait, &mut interactions, &mut retry,
-            ) {
+            if let Some(message) = settle_checkpoint!($wait) {
                 hud.announce(message);
             }
         };
     }
     macro_rules! submit_checkpoint {
         ($writer:expr, $game:expr, $readback:expr, $timing:expr) => {{
+            // The single writer may still wait for an earlier thumbnail.
+            flush_deferred_thumb!(true);
             let readback: Option<crate::save_preview::Readback> = $readback;
             let has_readback = readback.is_some();
             let result = $writer.submit_timed($game, readback, &mut interactions, |live| {
@@ -4367,7 +4392,7 @@ pub async fn run(
             post_game = true;
             campaign.completed.insert(save::visit_key(&maps[current], entry_spawn.as_deref()));
             if let Some(message) = finish_campaign_save(
-                saves_writable.then_some(&store), &mut pending_checkpoint, &mut interactions, &mut retry,
+                saves_writable.then_some(&store), || settle_checkpoint!(true),
             ) {
                 hud.announce(message);
             }
@@ -5630,12 +5655,25 @@ interactions
             println!("VISIT_FIRST_FRAME frame={} map={}", present_stamp.frame.frame, maps[current]);
             crate::render::vita_renderer::probe_first_frame_depth()?;
         }
+        // `save_preview_gpu_thumb`: the thumbnail comes from the scaled 3D target, before the
+        // panel's own scene starts with the upscale.
+        #[cfg(feature="vita_renderer")]
+        let thumb_captured = preview_capture && crate::render::vita_renderer::config().save_preview_gpu_thumb && {
+            let _profile = crate::frame_profile::span("save_preview");
+            if finale_checkpoint_requested.is_some() && checkpoint_writer.is_some() {
+                save::CheckpointSubmitTiming::measure(&mut checkpoint_timing.capture_ms, || save_frame.capture_thumbnail(preferences.gamma))
+            } else {
+                save_frame.capture_thumbnail(preferences.gamma)
+            }
+        };
+        #[cfg(not(feature="vita_renderer"))]
+        let thumb_captured = false;
         #[cfg(feature="vita_renderer")]
         crate::render::vita_renderer::present_3d_with_gamma(preferences.gamma);
         let census_capture = crate::phase_census::span(crate::phase_census::Region::RenderCapture);
         #[cfg(feature = "vita_renderer")]
         if let Some(p) = &load_probe { p.gl("present-queued"); }
-        if preview_capture {
+        if preview_capture && !thumb_captured {
             let _profile = crate::frame_profile::span("save_preview");
             if finale_checkpoint_requested.is_some() && checkpoint_writer.is_some() {
                 save::CheckpointSubmitTiming::measure(&mut checkpoint_timing.capture_ms, || save_frame.update());
@@ -5988,10 +6026,27 @@ interactions
             }
             if let Some(game) = finale_checkpoint_requested {
                 if let Some(writer) = &checkpoint_writer {
-                    let readback = save::CheckpointSubmitTiming::measure(
-                        &mut checkpoint_timing.readback_ms, || save_frame.readback(),
-                    );
-                    submit_checkpoint!(writer, game, readback, &mut checkpoint_timing);
+                    flush_deferred_thumb!(true);
+                    if let Some((deferred, pixels)) = save_frame.defer_thumbnail() {
+                        // Same submission frame, game, flags and retry point as below; only
+                        // the thumbnail pixels follow once this frame's GPU work retired.
+                        let result = writer.submit_timed_deferred(game, pixels, &mut interactions, |live| {
+                            game_snapshot!(live.snapshot())
+                        }, &mut checkpoint_timing);
+                        checkpoint_timing.log(frame, result.is_ok(), true);
+                        match result {
+                            Ok(job) => { pending_checkpoint = Some(job); deferred_thumb = Some(deferred); }
+                            Err(error) => {
+                                save_frame.cancel_deferred(deferred);
+                                hud.announce(format!("Checkpoint save failed: {error:#}"));
+                            }
+                        }
+                    } else {
+                        let readback = save::CheckpointSubmitTiming::measure(
+                            &mut checkpoint_timing.readback_ms, || save_frame.readback(),
+                        );
+                        submit_checkpoint!(writer, game, readback, &mut checkpoint_timing);
+                    }
                 } else {
                     match acknowledge_checkpoint(
                         store.write_finale_checkpoint_with_preview(&game, save_frame.preview().as_ref()),
@@ -6694,7 +6749,9 @@ mod reference_input_tests {
                 }
                 None
             };
-            let message = finish_campaign_save(Some(&store), &mut pending, &mut interactions, &mut retry);
+            let message = finish_campaign_save(Some(&store), || {
+                finish_checkpoint(&mut pending, true, &mut interactions, &mut retry)
+            });
             assert_eq!(message.is_some_and(|text| text.starts_with("Checkpoint save failed:")), background);
             assert!(interactions.levels[0].ctl.checkpoint_requested());
             let marker = std::fs::read(scratch.0.join("campaign-complete.json")).unwrap();
@@ -6772,7 +6829,9 @@ mod reference_input_tests {
                 assert!(!marker.exists());
                 release.send(()).unwrap();
             });
-            let message = finish_campaign_save(Some(&store), &mut pending, &mut interactions, &mut retry);
+            let message = finish_campaign_save(Some(&store), || {
+                finish_checkpoint(&mut pending, true, &mut interactions, &mut retry)
+            });
             let _ = finished.send(());
             assert_eq!(message.as_deref(), Some("Checkpoint saved"));
         });

@@ -25,6 +25,8 @@ release_uncapped = ["vita_renderer"]
 release_cap30 = ["vita_renderer"]
 # Optional actor publication counters; no calls or argument work in regular builds.
 actor_diagnostics = ["vita_renderer"]
+# Observe Vita's shared uniform pool in arm 3 tours. No allocator wrapper in ship builds.
+arm3_pool_observer = ["vita_renderer"]
 # Host-only deterministic live-window diagnostics; never used for console packages.
 sim_maps_probe = ["dep:libc"]
 

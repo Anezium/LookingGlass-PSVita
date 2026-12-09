@@ -18,7 +18,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
-pub(crate) const MAX_STREAMS: usize = 8;
+pub(crate) const MAX_STREAMS: usize = 16;
 pub(crate) const MAX_TEXTURES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,6 +164,28 @@ impl Proofs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum ActorCall {
+    Texture,
+    Stream,
+    VertexUniforms,
+    FragmentUniforms,
+    Draw,
+}
+
+impl ActorCall {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Texture => "sceGxmSetFragmentTexture",
+            Self::Stream => "sceGxmSetVertexStream",
+            Self::VertexUniforms => "sceGxmSetVertexDefaultUniformBuffer",
+            Self::FragmentUniforms => "sceGxmSetFragmentDefaultUniformBuffer",
+            Self::Draw => "sceGxmDrawInstanced",
+        }
+    }
+}
+
 /// The sceGxm calls vitaGL made for one draw. `0` and null mean it did not make that call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Capture {
@@ -171,7 +193,9 @@ pub(crate) struct Capture {
     pub fragment_program: usize,
     /// Fragment textures by unit.
     pub textures: [usize; MAX_TEXTURES],
-    pub stream_mask: u8,
+    pub stream_mask: u16,
+    /// Call associated with the first nonzero actor return code.
+    pub actor_error_call: Option<ActorCall>,
     pub streams: [usize; MAX_STREAMS],
     pub vertex_uniforms: usize,
     pub fragment_uniforms: usize,
@@ -181,19 +205,30 @@ pub(crate) struct Capture {
     pub count: u32,
     pub wrap: u32,
     pub draws: u32,
+    /// First nonzero native return code while capturing an actor seed (world stays unchanged).
+    pub actor_error: i32,
 }
 impl Capture {
+    #[inline]
+    pub(crate) fn record_actor_result(&mut self, call: ActorCall, rc: i32) -> i32 {
+        if rc != 0 && self.actor_error == 0 {
+            self.actor_error = rc;
+            self.actor_error_call = Some(call);
+        }
+        rc
+    }
+
     /// True when this is one whole draw a direct draw can repeat: exactly one draw call with a real
     /// index pointer, both programs, and every set stream on one buffer. A direct draw sets all
     /// streams to one address, so anything else stays with vitaGL.
     pub(crate) fn learnable(&self) -> bool {
-        self.draws == 1 && self.index != 0 && self.count != 0 && self.wrap == self.count
+        self.actor_error == 0 && self.draws == 1 && self.index != 0 && self.count != 0 && self.wrap == self.count
             && self.vertex_program != 0 && self.fragment_program != 0
             && self.stream_mask & 1 != 0 && self.streams[0] != 0
             && (0..MAX_STREAMS).all(|i| self.stream_mask & (1 << i) == 0 || self.streams[i] == self.streams[0])
     }
-    pub(crate) const EMPTY: Self = Self { vertex_program: 0, fragment_program: 0, textures: [0; MAX_TEXTURES], stream_mask: 0, streams: [0; MAX_STREAMS],
-        vertex_uniforms: 0, fragment_uniforms: 0, primitive: 0, format: 0, index: 0, count: 0, wrap: 0, draws: 0 };
+    pub(crate) const EMPTY: Self = Self { vertex_program: 0, fragment_program: 0, textures: [0; MAX_TEXTURES], stream_mask: 0, actor_error_call: None, streams: [0; MAX_STREAMS],
+        vertex_uniforms: 0, fragment_uniforms: 0, primitive: 0, format: 0, index: 0, count: 0, wrap: 0, draws: 0, actor_error: 0 };
 }
 
 /// Where a program wants a uniform field: `words` of the 143 go to byte `offset` of its default buffer.
@@ -228,8 +263,23 @@ pub(crate) struct Program {
 impl Layout {
     /// Every slot lies inside the buffer, so `write` and `image` stay inside it.
     pub(crate) fn fits(&self) -> bool {
+        self.fits_words(143)
+    }
+    pub(crate) fn fits_words(&self, total_words: u32) -> bool {
         self.slots.iter().all(|s| u32::from(s.offset) + u32::from(s.words) * 4 <= self.size
-            && u32::from(s.first) + u32::from(s.words) <= 143)
+            && u32::from(s.first) + u32::from(s.words) <= total_words)
+    }
+    /// Write slots from an arbitrary uniform word slice into `dst` (`size` bytes).
+    #[inline]
+    pub(crate) unsafe fn write_slice(&self, dst: *mut u8, bits: &[u32]) {
+        std::ptr::write_bytes(dst, 0, self.size as usize);
+        for s in &self.slots {
+            std::ptr::copy_nonoverlapping(
+                bits.as_ptr().add(s.first as usize).cast::<u8>(),
+                dst.add(s.offset as usize),
+                s.words as usize * 4,
+            );
+        }
     }
 }
 impl Program {
@@ -258,14 +308,27 @@ pub(crate) fn layout(fields: &[(String, u16, u16)], size: u32, mut resource: imp
     Layout { slots, size }
 }
 
+/// Match vitaGL's GLSL-to-Cg sampler translation when reflecting GXP directly.
+fn native_sampler_name(name: &str) -> &str {
+    match name {
+        "Texture" => "Vgl_tex",
+        "texture" => "vgl_tex",
+        _ => name,
+    }
+}
+
 /// What the direct path calls. The real one is `sceGxm` and the vitaGL symbols, a test's is a tape.
+/// The context calls a direct draw makes. Every call except `reserve_uniforms` returns whether
+/// its `SceGxmErrorCode` was 0, so a caller can tell a rejected setter (nothing submitted) from a
+/// rejected draw (an attempted submission). The world path ignores the results and keeps its
+/// shared error count; the GPU-skin path acts on each one.
 pub(crate) trait Backend {
-    fn texture(&mut self, unit: u32, texture: usize);
-    fn stream(&mut self, index: u32, data: usize);
+    fn texture(&mut self, unit: u32, texture: usize) -> bool;
+    fn stream(&mut self, index: u32, data: usize) -> bool;
     fn reserve_uniforms(&mut self, size: u32) -> *mut u8;
-    fn vertex_uniforms(&mut self, buffer: *mut u8);
-    fn fragment_uniforms(&mut self, buffer: *mut u8);
-    fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32);
+    fn vertex_uniforms(&mut self, buffer: *mut u8) -> bool;
+    fn fragment_uniforms(&mut self, buffer: *mut u8) -> bool;
+    fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32) -> bool;
 }
 /// A group as vitaGL drew it. `index` is the index pointer it passed, offset included. `texture` is
 /// the diffuse unit's, the one a direct draw sets. `textures` is every unit, for the shadow check.
@@ -292,25 +355,26 @@ impl Direct {
     }
     /// One draw. `class` names the uniform payload. Set only what differs from the context.
     #[inline] pub(crate) fn draw(&mut self, b: &mut impl Backend, record: &Record, count: u32, class: u32, low: bool, program: &Program, bits: &[u32; 143]) {
-        if record.texture != self.texture { b.texture(self.unit, record.texture); self.texture = record.texture; }
+        // The world path keeps its S22 behaviour: results feed only the shared error count.
+        if record.texture != self.texture { let _ = b.texture(self.unit, record.texture); self.texture = record.texture; }
         if let Some(unit) = program.detail_unit {
             let detail = record.textures[unit as usize];
-            if detail != self.detail { b.texture(unit, detail); self.detail = detail; }
+            if detail != self.detail { let _ = b.texture(unit, detail); self.detail = detail; }
         }
         if record.stream != self.stream {
-            for i in 0..self.streams { b.stream(i, record.stream); }
+            for i in 0..self.streams { let _ = b.stream(i, record.stream); }
             self.stream = record.stream;
         }
         if self.uniforms != Some((class, low)) {
             let buffer = b.reserve_uniforms(program.vertex.size);
             unsafe { program.vertex.write(buffer, bits); }
-            b.vertex_uniforms(buffer);
+            let _ = b.vertex_uniforms(buffer);
             let buffer = b.reserve_uniforms(program.fragment.size);
             unsafe { program.fragment.write(buffer, bits); }
-            b.fragment_uniforms(buffer);
+            let _ = b.fragment_uniforms(buffer);
             self.uniforms = Some((class, low));
         }
-        b.draw(self.primitive, self.format, record.index, count, count);
+        let _ = b.draw(self.primitive, self.format, record.index, count, count);
     }
 }
 /// What a shadow comparison found, for the one line after the window.
@@ -367,17 +431,45 @@ impl Shadow {
     }
 }
 
+/// The pinned vitaGL allocator uses one 2 MiB circular pool for GL and direct draws.
+/// Its debug outage test (disabled in the release archive) allows one wrap per vitaGL frame.
+#[cfg(any(all(target_os = "vita", feature = "arm3_pool_observer"), test))]
+#[derive(Clone, Copy)]
+struct UniformPoolWraps {
+    previous_end: usize,
+    last_wrap_epoch: Option<u32>,
+    second_wraps: u32,
+}
+#[cfg(any(all(target_os = "vita", feature = "arm3_pool_observer"), test))]
+impl UniformPoolWraps {
+    const EMPTY: Self = Self { previous_end: 0, last_wrap_epoch: None, second_wraps: 0 };
+
+    fn reserve(&mut self, address: usize, size: u32, epoch: u32) {
+        if address == 0 || size == 0 { return; }
+        let wrapped = address < self.previous_end;
+        self.previous_end = address.saturating_add(size as usize);
+        if wrapped && self.last_wrap_epoch.replace(epoch) == Some(epoch) {
+            self.second_wraps = self.second_wraps.saturating_add(1);
+        }
+    }
+}
+
 #[cfg(target_os = "vita")]
 pub(crate) mod vita {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    #[cfg(feature = "arm3_pool_observer")]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
     extern "C" {
         static gxm_context: *mut c_void;
         static mut dirty_shader_vert_unifs: u8;
         static mut dirty_shader_frag_unifs: u8;
         static mut vgl_def_vert_buf: *mut c_void;
         static mut vgl_def_frag_buf: *mut c_void;
+        static vgl_framecount: u32;
         fn vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
+        #[cfg(feature = "arm3_pool_observer")]
+        fn __real_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
         fn __real_sceGxmSetFragmentTexture(context: *mut c_void, unit: u32, texture: *const c_void) -> i32;
         fn __real_sceGxmSetVertexStream(context: *mut c_void, index: u32, data: *const c_void) -> i32;
         fn __real_sceGxmSetVertexProgram(context: *mut c_void, program: *const c_void);
@@ -392,53 +484,122 @@ pub(crate) mod vita {
         fn sceGxmProgramParameterGetType(parameter: *const c_void) -> u32;
         fn sceGxmProgramGetDefaultUniformBufferSize(program: *const c_void) -> u32;
         fn glFinish();
+        fn sceGxmFinish(context: *mut c_void);
     }
-    static ARMED: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "arm3_pool_observer")]
+    static TRACK_POOL: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "arm3_pool_observer")]
+    thread_local! {
+        // Graphics thread, cumulative across renderer rebuilds. No event allocation or logging.
+        static POOL: std::cell::Cell<UniformPoolWraps> = const { std::cell::Cell::new(UniformPoolWraps::EMPTY) };
+    }
+    #[cfg(feature = "arm3_pool_observer")]
+    pub(crate) fn enable_uniform_pool_count() { TRACK_POOL.store(true, Relaxed); }
+    #[cfg(feature = "arm3_pool_observer")]
+    pub(crate) fn uniform_pool_second_wraps() -> u32 { POOL.with(|pool| pool.get().second_wraps) }
+
+    #[cfg(feature = "arm3_pool_observer")]
+    #[no_mangle]
+    pub unsafe extern "C" fn __wrap_vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void {
+        if !TRACK_POOL.load(Relaxed) { return __real_vglReserveUniformCircularPoolBuffer(size); }
+        let ptr = __real_vglReserveUniformCircularPoolBuffer(size);
+        let epoch = std::ptr::read_volatile(std::ptr::addr_of!(vgl_framecount));
+        POOL.with(|pool| {
+            let mut wraps = pool.get();
+            wraps.reserve(ptr as usize, size, epoch);
+            pool.set(wraps);
+        });
+        ptr
+    }
+
+    // Zero when disarmed. World keeps the S22 capture width; actor skin needs up to 16 streams.
+    static CAPTURE_STREAMS: AtomicU32 = AtomicU32::new(0);
     /// Non-zero returns on the direct path. vitaGL ignores them too, but this path has no other signal.
     static ERRORS: AtomicU32 = AtomicU32::new(0);
     pub(super) fn errors() -> u32 { ERRORS.load(Relaxed) }
-    #[inline(always)] fn checked(rc: i32) { if rc != 0 { ERRORS.store(ERRORS.load(Relaxed).wrapping_add(1), Relaxed); } }
+    /// Counts a failed call in the shared count and tells the caller whether it succeeded.
+    #[inline(always)] fn checked(rc: i32) -> bool {
+        if rc != 0 { ERRORS.store(ERRORS.load(Relaxed).wrapping_add(1), Relaxed); }
+        rc == 0
+    }
     /// Main thread only, and only between `arm` and `take`.
     static mut CAPTURED: Capture = Capture::EMPTY;
     macro_rules! captured { () => { &mut *std::ptr::addr_of_mut!(CAPTURED) }; }
-    pub(crate) fn arm() { unsafe { *captured!() = Capture::EMPTY; } ARMED.store(true, Relaxed); }
-    pub(crate) fn take() -> Capture { ARMED.store(false, Relaxed); unsafe { *captured!() } }
-
-    // Each wrapper tests one atomic and tail-calls when disarmed, as in `gpu_timing`.
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetFragmentTexture(context: *mut c_void, unit: u32, texture: *const c_void) -> i32 {
-        if ARMED.load(Relaxed) && (unit as usize) < MAX_TEXTURES { captured!().textures[unit as usize] = texture as usize; }
-        __real_sceGxmSetFragmentTexture(context, unit, texture)
+    fn arm_with_streams(streams: u32) {
+        unsafe { *captured!() = Capture::EMPTY; }
+        CAPTURE_STREAMS.store(streams, Relaxed);
     }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexStream(context: *mut c_void, index: u32, data: *const c_void) -> i32 {
-        if ARMED.load(Relaxed) && (index as usize) < MAX_STREAMS {
+    pub(crate) fn arm() { arm_with_streams(8); }
+    pub(crate) fn arm_actor() { arm_with_streams(MAX_STREAMS as u32); }
+    pub(crate) fn take() -> Capture { CAPTURE_STREAMS.store(0, Relaxed); unsafe { *captured!() } }
+
+    /// vitaGL presentation epoch on the graphics thread.
+    pub(crate) fn native_frame() -> u32 {
+        unsafe { std::ptr::read_volatile(std::ptr::addr_of!(vgl_framecount)) }
+    }
+
+    #[inline(always)]
+    unsafe fn captured_result(call: ActorCall, rc: i32) -> i32 {
+        if rc != 0 && CAPTURE_STREAMS.load(Relaxed) == MAX_STREAMS as u32 {
+            captured!().record_actor_result(call, rc);
+        }
+        rc
+    }
+
+    // Keep result handling in the out-of-line capture path so the disarmed wrapper has no
+    // register saves. Its two callees have the same C ABI, including the draw's stack arguments.
+    macro_rules! wrap_fallible {
+        ($wrap:ident, $real:ident, $armed:ident, $call:ident, ($($arg:ident: $ty:ty),+), $record:block) => {
+            #[no_mangle]
+            pub unsafe extern "C" fn $wrap($($arg: $ty),+) -> i32 {
+                if CAPTURE_STREAMS.load(Relaxed) == 0 {
+                    $real($($arg),+)
+                } else {
+                    $armed($($arg),+)
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            unsafe extern "C" fn $armed($($arg: $ty),+) -> i32 {
+                $record
+                captured_result(ActorCall::$call, $real($($arg),+))
+            }
+        };
+    }
+
+    wrap_fallible!(__wrap_sceGxmSetFragmentTexture, __real_sceGxmSetFragmentTexture, capture_texture, Texture,
+        (context: *mut c_void, unit: u32, texture: *const c_void), {
+        if (unit as usize) < MAX_TEXTURES { captured!().textures[unit as usize] = texture as usize; }
+    });
+    wrap_fallible!(__wrap_sceGxmSetVertexStream, __real_sceGxmSetVertexStream, capture_stream, Stream,
+        (context: *mut c_void, index: u32, data: *const c_void), {
+        if index < CAPTURE_STREAMS.load(Relaxed) {
             captured!().streams[index as usize] = data as usize;
             captured!().stream_mask |= 1 << index;
         }
-        __real_sceGxmSetVertexStream(context, index, data)
-    }
+    });
     #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexProgram(context: *mut c_void, program: *const c_void) {
-        if ARMED.load(Relaxed) { captured!().vertex_program = program as usize; }
+        if CAPTURE_STREAMS.load(Relaxed) != 0 { captured!().vertex_program = program as usize; }
         __real_sceGxmSetVertexProgram(context, program)
     }
     #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetFragmentProgram(context: *mut c_void, program: *const c_void) {
-        if ARMED.load(Relaxed) { captured!().fragment_program = program as usize; }
+        if CAPTURE_STREAMS.load(Relaxed) != 0 { captured!().fragment_program = program as usize; }
         __real_sceGxmSetFragmentProgram(context, program)
     }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetVertexDefaultUniformBuffer(context: *mut c_void, buffer: *const c_void) -> i32 {
-        if ARMED.load(Relaxed) { captured!().vertex_uniforms = buffer as usize; }
-        __real_sceGxmSetVertexDefaultUniformBuffer(context, buffer)
-    }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmSetFragmentDefaultUniformBuffer(context: *mut c_void, buffer: *const c_void) -> i32 {
-        if ARMED.load(Relaxed) { captured!().fragment_uniforms = buffer as usize; }
-        __real_sceGxmSetFragmentDefaultUniformBuffer(context, buffer)
-    }
-    #[no_mangle] pub unsafe extern "C" fn __wrap_sceGxmDrawInstanced(context: *mut c_void, primitive: u32, format: u32, index: *const c_void, count: u32, wrap: u32) -> i32 {
-        if ARMED.load(Relaxed) {
-            let c = captured!();
-            c.primitive = primitive; c.format = format; c.index = index as usize; c.count = count; c.wrap = wrap; c.draws += 1;
-        }
-        __real_sceGxmDrawInstanced(context, primitive, format, index, count, wrap)
-    }
+    wrap_fallible!(__wrap_sceGxmSetVertexDefaultUniformBuffer, __real_sceGxmSetVertexDefaultUniformBuffer,
+        capture_vertex_uniforms, VertexUniforms, (context: *mut c_void, buffer: *const c_void), {
+        captured!().vertex_uniforms = buffer as usize;
+    });
+    wrap_fallible!(__wrap_sceGxmSetFragmentDefaultUniformBuffer, __real_sceGxmSetFragmentDefaultUniformBuffer,
+        capture_fragment_uniforms, FragmentUniforms, (context: *mut c_void, buffer: *const c_void), {
+        captured!().fragment_uniforms = buffer as usize;
+    });
+    wrap_fallible!(__wrap_sceGxmDrawInstanced, __real_sceGxmDrawInstanced, capture_draw, Draw,
+        (context: *mut c_void, primitive: u32, format: u32, index: *const c_void, count: u32, wrap: u32), {
+        let c = captured!();
+        c.primitive = primitive; c.format = format; c.index = index as usize; c.count = count; c.wrap = wrap; c.draws += 1;
+    });
 
     /// The real thing. Reserves and pointers are what `vglReserve*UniformBuffer` does inline, so
     /// `vglRestore*UniformBuffer` after a clear still points at live memory.
@@ -447,20 +608,26 @@ pub(crate) mod vita {
         pub(crate) fn new() -> Self { Self { context: unsafe { gxm_context }, vertex_buffer: std::ptr::null_mut(), fragment_buffer: std::ptr::null_mut() } }
     }
     impl Backend for Real {
-        #[inline] fn texture(&mut self, unit: u32, texture: usize) { checked(unsafe { __real_sceGxmSetFragmentTexture(self.context, unit, texture as _) }); }
-        #[inline] fn stream(&mut self, index: u32, data: usize) { checked(unsafe { __real_sceGxmSetVertexStream(self.context, index, data as _) }); }
+        #[inline] fn texture(&mut self, unit: u32, texture: usize) -> bool { checked(unsafe { __real_sceGxmSetFragmentTexture(self.context, unit, texture as _) }) }
+        #[inline] fn stream(&mut self, index: u32, data: usize) -> bool { checked(unsafe { __real_sceGxmSetVertexStream(self.context, index, data as _) }) }
         #[inline] fn reserve_uniforms(&mut self, size: u32) -> *mut u8 { unsafe { vglReserveUniformCircularPoolBuffer(size).cast() } }
-        #[inline] fn vertex_uniforms(&mut self, buffer: *mut u8) { checked(unsafe { vgl_def_vert_buf = buffer.cast(); __real_sceGxmSetVertexDefaultUniformBuffer(self.context, buffer as _) }); }
-        #[inline] fn fragment_uniforms(&mut self, buffer: *mut u8) { checked(unsafe { vgl_def_frag_buf = buffer.cast(); __real_sceGxmSetFragmentDefaultUniformBuffer(self.context, buffer as _) }); }
-        #[inline] fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32) {
-            checked(unsafe { __real_sceGxmDrawInstanced(self.context, primitive, format, index as _, count, wrap) });
+        #[inline] fn vertex_uniforms(&mut self, buffer: *mut u8) -> bool { checked(unsafe { vgl_def_vert_buf = buffer.cast(); __real_sceGxmSetVertexDefaultUniformBuffer(self.context, buffer as _) }) }
+        #[inline] fn fragment_uniforms(&mut self, buffer: *mut u8) -> bool { checked(unsafe { vgl_def_frag_buf = buffer.cast(); __real_sceGxmSetFragmentDefaultUniformBuffer(self.context, buffer as _) }) }
+        #[inline] fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32) -> bool {
+            checked(unsafe { __real_sceGxmDrawInstanced(self.context, primitive, format, index as _, count, wrap) })
         }
     }
     /// vitaGL keeps uniform storage it believes the GPU has. A direct draw moved the default buffer
     /// pointers behind its back, so its next draw must reserve and copy whatever it believes.
     #[inline] pub(crate) fn uniforms_are_stale() { unsafe { dirty_shader_vert_unifs = 1; dirty_shader_frag_unifs = 1; } }
-    /// Direct draws do not touch `last_frame`, so vitaGL could free a buffer or texture the GPU still reads.
-    pub(crate) fn wait_for_gpu() { unsafe { glFinish(); } }
+    /// Keep the established world-renderer teardown barrier.
+    pub(crate) fn finish_vitagl() { unsafe { glFinish(); } }
+
+    /// The opt-in actor and thumbnail paths also wait for already-flushed GPU work.
+    pub(crate) fn wait_for_gpu() {
+        finish_vitagl();
+        unsafe { sceGxmFinish(gxm_context); }
+    }
     /// What the direct path needs of the program pair a capture holds, or None if a field is not
     /// plain 32-bit floats, a slot falls outside its buffer, or the diffuse sampler is out of range.
     /// `layouts` stays empty then, and every draw of that program goes through vitaGL.
@@ -484,6 +651,55 @@ pub(crate) mod vita {
         let detail_unit = parameter(fragment, "Detail").map(|detail| unsafe { sceGxmProgramParameterGetResourceIndex(detail) });
         let program = Program { vertex: vertex_layout, fragment: fragment_layout, diffuse_unit: unsafe { sceGxmProgramParameterGetResourceIndex(diffuse) }, detail_unit };
         (typed && program.valid()).then_some(program)
+    }
+    /// Reflect a captured vertex+fragment program pair with custom named vertex uniforms and a
+    /// `total_words`-sized fragment uniform table (used by `gpu_skin_gxm`).
+    pub(crate) fn reflect_pair(
+        capture: &Capture,
+        frag_fields: &[(String, u16, u16)],
+        total_words: u32,
+        vert_names: &[&str],
+        diffuse_name: &str,
+    ) -> Option<(u32, Layout, u32, Vec<Option<u16>>)> {
+        const F32: u32 = 0;
+        let mut typed = true;
+        let parameter = |program: *const c_void, name: &str| unsafe {
+            let name = std::ffi::CString::new(name).ok()?;
+            let parameter = sceGxmProgramFindParameterByName(program, name.as_ptr());
+            (!parameter.is_null()).then_some(parameter)
+        };
+        let (vertex, fragment) = unsafe {
+            (
+                sceGxmVertexProgramGetProgram(capture.vertex_program as _),
+                sceGxmFragmentProgramGetProgram(capture.fragment_program as _),
+            )
+        };
+        if vertex.is_null() || fragment.is_null() {
+            return None;
+        }
+        let vertex_size = unsafe { sceGxmProgramGetDefaultUniformBufferSize(vertex) };
+        let mut vert_offsets = Vec::with_capacity(vert_names.len());
+        for &name in vert_names {
+            if let Some(found) = parameter(vertex, name) {
+                typed &= unsafe { sceGxmProgramParameterGetType(found) } == F32;
+                let idx = unsafe { sceGxmProgramParameterGetResourceIndex(found) };
+                vert_offsets.push(Some(u16::try_from(idx.checked_mul(4)?).ok()?));
+            } else {
+                vert_offsets.push(None);
+            }
+        }
+        let fragment_size = unsafe { sceGxmProgramGetDefaultUniformBufferSize(fragment) };
+        let fragment_layout = layout(frag_fields, fragment_size, |name| {
+            let found = parameter(fragment, name)?;
+            typed &= unsafe { sceGxmProgramParameterGetType(found) } == F32;
+            Some(unsafe { sceGxmProgramParameterGetResourceIndex(found) })
+        });
+        let diffuse = parameter(fragment, native_sampler_name(diffuse_name))?;
+        let diffuse_unit = unsafe { sceGxmProgramParameterGetResourceIndex(diffuse) };
+        if !typed || !fragment_layout.fits_words(total_words) || (diffuse_unit as usize) >= MAX_TEXTURES {
+            return None;
+        }
+        Some((vertex_size, fragment_layout, diffuse_unit, vert_offsets))
     }
     /// The bytes behind the default buffers vitaGL last set. It may have left one from an earlier
     /// draw if nothing changed, which is also what the GPU reads.
@@ -577,16 +793,16 @@ mod tests {
     #[derive(Default)]
     struct Tape { calls: Vec<String>, memory: Vec<Box<[u8]>> }
     impl Backend for Tape {
-        fn texture(&mut self, unit: u32, texture: usize) { self.calls.push(format!("texture {unit} {texture}")); }
-        fn stream(&mut self, index: u32, data: usize) { self.calls.push(format!("stream {index} {data}")); }
+        fn texture(&mut self, unit: u32, texture: usize) -> bool { self.calls.push(format!("texture {unit} {texture}")); true }
+        fn stream(&mut self, index: u32, data: usize) -> bool { self.calls.push(format!("stream {index} {data}")); true }
         fn reserve_uniforms(&mut self, size: u32) -> *mut u8 {
             self.calls.push(format!("reserve {size}"));
             self.memory.push(vec![0xee; size as usize].into_boxed_slice());
             self.memory.last_mut().unwrap().as_mut_ptr()
         }
-        fn vertex_uniforms(&mut self, buffer: *mut u8) { assert_eq!(buffer, self.memory.last_mut().unwrap().as_mut_ptr()); self.calls.push(format!("vertex {:?}", self.memory.last().unwrap())); }
-        fn fragment_uniforms(&mut self, buffer: *mut u8) { assert_eq!(buffer, self.memory.last_mut().unwrap().as_mut_ptr()); self.calls.push(format!("fragment {:?}", self.memory.last().unwrap())); }
-        fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32) { self.calls.push(format!("draw {primitive} {format} {index} {count} {wrap}")); }
+        fn vertex_uniforms(&mut self, buffer: *mut u8) -> bool { assert_eq!(buffer, self.memory.last_mut().unwrap().as_mut_ptr()); self.calls.push(format!("vertex {:?}", self.memory.last().unwrap())); true }
+        fn fragment_uniforms(&mut self, buffer: *mut u8) -> bool { assert_eq!(buffer, self.memory.last_mut().unwrap().as_mut_ptr()); self.calls.push(format!("fragment {:?}", self.memory.last().unwrap())); true }
+        fn draw(&mut self, primitive: u32, format: u32, index: usize, count: u32, wrap: u32) -> bool { self.calls.push(format!("draw {primitive} {format} {index} {count} {wrap}")); true }
     }
     fn program() -> Program {
         // One word of padding inside, as a resource index allows, and a field past the middle.
@@ -597,8 +813,38 @@ mod tests {
     fn bits(a: u32) -> [u32; 143] { let mut b = [0; 143]; b[0] = a; b[1] = a + 1; b[2] = a + 2; b[142] = a + 3; b }
     fn capture(texture: usize, stream: usize, index: usize, count: u32) -> Capture {
         Capture { vertex_program: 7, fragment_program: 8, textures: [99, texture, 0, 0], stream_mask: 0b11111, streams: [stream; MAX_STREAMS],
-            vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index, count, wrap: count, draws: 1 }
+            vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index, count, wrap: count, draws: 1, ..Capture::EMPTY }
     }
+    #[test]
+    fn reflected_sampler_uses_the_compiled_cg_name() {
+        let native_lookup = |name| match name {
+            "Vgl_tex" => Some(1),
+            "vgl_tex" => Some(2),
+            "Diffuse" => Some(0),
+            _ => None,
+        };
+        assert_eq!(native_lookup("Texture"), None, "the GLSL name cannot seed a layout");
+        assert_eq!(native_lookup(native_sampler_name("Texture")), Some(1));
+        assert_eq!(native_lookup(native_sampler_name("texture")), Some(2));
+        assert_eq!(native_lookup(native_sampler_name("Diffuse")), Some(0));
+    }
+    #[test]
+    fn uniform_pool_counts_only_second_and_later_wraps_in_one_vitagl_frame() {
+        let mut pool = UniformPoolWraps::EMPTY;
+        for (addr, size, epoch) in [(0x100, 8, 10), (0x200, 8, 10), (0x100, 8, 10),
+                                   (0x108, 8, 10), (0x200, 8, 11), (0x100, 8, 11),
+                                   (0x108, 8, 11), (0, 8, 11), (0x100, 0, 11)] {
+            pool.reserve(addr, size, epoch);
+            assert_eq!(pool.second_wraps, 0);
+        }
+        pool.reserve(0x100, 8, 11);
+        assert_eq!(pool.second_wraps, 1);
+        pool.reserve(0x100, 8, 11);
+        assert_eq!(pool.second_wraps, 2);
+        pool.reserve(0x100, 8, 12);
+        assert_eq!(pool.second_wraps, 2);
+    }
+
     #[test]
     fn only_a_whole_draw_on_one_buffer_is_learnable() {
         assert!(capture(10, 500, 600, 12).learnable());

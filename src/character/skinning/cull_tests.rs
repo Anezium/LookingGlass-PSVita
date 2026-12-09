@@ -78,6 +78,11 @@ fn inside() -> Transform { Transform { rotation: Quat::IDENTITY, translation: ve
 /// budget marker the consumer key adds), followed by `draw_skin_deformed`'s visibility
 /// decision and the real gather.
 fn draw(body: &Body, meshes: &mut [Option<Mesh>], at: Transform, guarded: bool, charge: bool) -> bool {
+    draw_lit(body, meshes, at, guarded, charge, crate::lighting::CubeLight::IDENTITY)
+}
+
+fn draw_lit(body: &Body, meshes: &mut [Option<Mesh>], at: Transform, guarded: bool, charge: bool,
+    light: crate::lighting::CubeLight) -> bool {
     let released = consumer_body_culling(false);
     let _visibility = CullGuard::visual_preserve(guarded && !released);
     let _budget = CullBudget::released_by_key(charge && guarded && released);
@@ -85,7 +90,7 @@ fn draw(body: &Body, meshes: &mut [Option<Mesh>], at: Transform, guarded: bool, 
     let (cull, _) = visual_options(config.skin_frustum_cull, config.flat_actor_light, meshes);
     let visible = !(cull && outside_skin_bounds(cull, &body.skeleton.skin_bounds, &body.pose, &[],
         rotation(at.rotation), at.translation, 1.));
-    assert_eq!(overlap::handle(&body.skeleton, meshes, params(body, at), visible), Some(visible));
+    assert_eq!(overlap::handle(&body.skeleton, meshes, Params { light, ..params(body, at) }, visible), Some(visible));
     visible
 }
 
@@ -284,4 +289,42 @@ fn the_key_requires_every_prerequisite_and_yields_to_mutable_consumers() {
     });
 }
 
+fn vertex_bits(meshes: &[Option<Mesh>]) -> Vec<([u32; 3], [u32; 4], [u32; 2], [u8; 4])> {
+    meshes.iter().flatten().flat_map(|m| m.vertices.iter().map(|v| (v.position.to_array().map(f32::to_bits),
+        v.normal.to_array().map(f32::to_bits), v.uv.to_array().map(f32::to_bits), v.color))).collect()
+}
 
+/// `actor_gather_fast` gives a culled body `CubeLight::IDENTITY` instead of its cube
+/// sample. The frame output, the culled mesh and a later visible body must not depend
+/// on the light a culled draw carries. The negative control shows that the same light
+/// change on a visible body does change the output.
+#[test]
+fn a_culled_body_never_reads_its_light() {
+    let lit = crate::lighting::CubeLight::IDENTITY.with_test_dlight(vec3(0., 0., -6.), 150., vec3(1., 0.25, 0.5));
+    let frame_with = |at: Transform, light: crate::lighting::CubeLight| with_config(|c| c.actor_consumer_frustum_cull = true, || {
+        startup(1, false);
+        clean();
+        let first = body(0, false, false);
+        let later = body(1, false, false);
+        let mut first_meshes = vec![mesh(&first)];
+        let mut later_meshes = vec![mesh(&later)];
+        begin_frame();
+        ts::set_frame_vertices(0);
+        let mut frame = Frame::begin();
+        let visible = draw_lit(&first, &mut first_meshes, at, true, true, light);
+        draw(&later, &mut later_meshes, inside(), false, true);
+        frame.dispatch(); frame.collect(); drop(frame);
+        let out = (ts::snapshot(), visible, vertex_bits(&first_meshes), vertex_bits(&later_meshes));
+        ts::end_frame();
+        clean();
+        out
+    });
+    let plain = frame_with(offscreen(), crate::lighting::CubeLight::IDENTITY);
+    let sampled = frame_with(offscreen(), lit);
+    assert!(!plain.1 && !sampled.1, "the body is culled in both arms");
+    assert_eq!(plain, sampled, "a culled draw's light reached the frame output");
+    let plain = frame_with(inside(), crate::lighting::CubeLight::IDENTITY);
+    let sampled = frame_with(inside(), lit);
+    assert!(plain.1 && sampled.1, "negative control: the body is visible");
+    assert_ne!(plain, sampled, "negative control: a visible draw's light changes the output");
+}

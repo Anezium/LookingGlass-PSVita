@@ -2985,6 +2985,17 @@ pub(crate) fn draw_skin_alpha(
         false,
     )
 }
+/// Retail `betterlighting`: one sphere-light cube sample per actor per frame
+/// (DR-08) at the posed frame-bounds centre (`0x4a3c40`).
+///
+/// With `actor_gather_fast`, a frustum-culled body takes `IDENTITY` and skips the
+/// sample. Nothing reads the light of a culled draw: the serial path returns before
+/// skinning, the overlap gather stores no surface for it, `consume` does not compare
+/// lights, the restore path only picks visible draws, and `cube_sample` is pure.
+fn actor_light(flat: bool, fullbright: bool, visible: bool, gather_fast: bool,
+    sample: impl FnOnce() -> crate::lighting::CubeLight) -> crate::lighting::CubeLight {
+    if flat || fullbright || (gather_fast && !visible) { crate::lighting::CubeLight::IDENTITY } else { sample() }
+}
 #[allow(clippy::too_many_arguments)]
 fn draw_skin_deformed(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
@@ -3033,13 +3044,13 @@ fn draw_skin_deformed(
         println!("[lg/skin-census] identity={:?} bones={} visible={visible} cull={cull} allowed={} preserved_materials={} palette={use_palette} mutable={} surfaces={} triangles={} gathering={}",
             skinning::identity::current(),pose.len(),skinning::culling_allowed(),meshes.iter().flatten().filter(|m|crate::render_fx::skin_requires_preservation(m)).count(),skinning::mutable_reasons(),meshes.iter().flatten().count(),meshes.iter().flatten().map(|m|m.indices.len()/3).sum::<usize>(),skinning::overlap::gather_only());
     }
-    // Retail `betterlighting`: one sphere-light cube sample per actor per frame
-    // (DR-08) at the posed frame-bounds centre (`0x4a3c40`).
-    let light = if flat || fullbright { crate::lighting::CubeLight::IDENTITY } else {
-        crate::lighting::cube_sample(
-            crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
-            crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale))
-    };
+    #[cfg(feature = "vita_renderer")]
+    let gather_fast = crate::render::vita_renderer::config().actor_gather_fast;
+    #[cfg(not(feature = "vita_renderer"))]
+    let gather_fast = false;
+    let light = actor_light(flat, fullbright, visible, gather_fast, || crate::lighting::cube_sample(
+        crate::lighting::light_origin(&skeleton.skin_bounds, pose, transform, scale),
+        crate::lighting::frame_radius(&skeleton.skin_bounds, pose, scale)));
     skinning::with_palette(use_palette, pose, bone_scales, |palette| {
         drop(character_setup_profile);
         drop(setup_profile);
@@ -3965,6 +3976,18 @@ mod split_art_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actor_gather_fast_skips_the_cube_sample_only_for_culled_lit_bodies() {
+        use crate::lighting::CubeLight;
+        let lit = CubeLight::IDENTITY.with_test_dlight(macroquad::math::Vec3::Z, 150., macroquad::math::Vec3::ONE);
+        for flat in [false, true] { for fullbright in [false, true] { for visible in [false, true] { for fast in [false, true] {
+            let mut sampled = false;
+            let light = super::actor_light(flat, fullbright, visible, fast, || { sampled = true; lit });
+            let expect_sample = !flat && !fullbright && (visible || !fast);
+            assert_eq!(sampled, expect_sample, "flat={flat} fullbright={fullbright} visible={visible} fast={fast}");
+            assert_eq!(light, if expect_sample { lit } else { CubeLight::IDENTITY });
+        }}}}
+    }
     use super::*;
     use crate::skeletal::Frame;
     fn animator() -> Animator {
