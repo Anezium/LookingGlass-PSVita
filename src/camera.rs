@@ -3,6 +3,7 @@ use crate::collision::World;
 use macroquad::prelude::*;
 
 mod handoff;
+mod original;
 pub(crate) mod quake;
 pub(crate) mod scene;
 pub use handoff::Handoff;
@@ -97,6 +98,7 @@ const RELEASE_DELAY: f32 = 0.12;
 
 #[derive(Default)]
 pub struct Follow {
+    original: bool,
     previous_feet: Option<Vec3>,
     previous_eye: Option<Vec3>,
     arm: f32,
@@ -132,6 +134,13 @@ pub struct Solve {
 impl Follow {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn select_original(&mut self, original: bool) {
+        if self.original != original {
+            self.reset();
+            self.original = original;
+        }
     }
 
     pub fn update(

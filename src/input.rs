@@ -783,9 +783,25 @@ impl Input {
     }
 }
 
+/// Retail Pmove clamps pitch to ±16000 signed short-angle units
+/// (`fgamex86.dll:0x1004a55f`). Keep the existing look rate and deadzone.
+pub(crate) fn original_pitch(pitch: f32) -> f32 {
+    const LIMIT: f32 = std::f32::consts::TAU * (16000. / 65536.);
+    pitch.clamp(-LIMIT, LIMIT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_pitch_uses_the_signed_short_angle_limits() {
+        assert_eq!(original_pitch(0.3), 0.3);
+        // 16000 of 65536 short-angle units: 87.890625 degrees.
+        let limit = std::f32::consts::TAU * (16000. / 65536.);
+        assert_eq!((original_pitch(10.), original_pitch(-10.)), (limit, -limit));
+        assert!((original_pitch(10.).to_degrees() - 87.890625).abs() < 1e-4);
+    }
+
     #[cfg(not(target_os = "vita"))]
     #[test]
     #[should_panic(expected = "missing clock view inside simulation step")]

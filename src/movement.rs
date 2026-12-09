@@ -310,6 +310,9 @@ pub struct Player {
     gait_weapon: GaitWeapon,
     #[serde(skip)]
     gait_yaw: Option<f32>,
+    /// User control mode and yaw are frame context, never part of a save or digest.
+    #[serde(skip)]
+    pub(crate) locked_view_yaw: Option<f32>,
     #[serde(skip)]
     gait_pitch: f32,
     #[serde(skip)]
@@ -459,6 +462,7 @@ impl Player {
             gait_clip: None,
             gait_weapon: GaitWeapon::default(),
             gait_yaw: None,
+            locked_view_yaw: None,
             gait_pitch: 0.,
             gait_clips: None,
             hazard_clock: Default::default(),
@@ -584,6 +588,12 @@ impl Player {
 
     pub(crate) fn gait_pose(&self) -> Option<(usize, f32)> {
         self.gait_clip.map(|clip| (clip, self.gait_phase))
+    }
+
+    pub(crate) fn locked_backpedal_clip(&self, running: bool) -> Option<usize> {
+        let yaw = self.locked_view_yaw?;
+        (self.velocity.truncate().dot(Vec2::from_angle(yaw)) < -1.)
+            .then(|| gait(running, true, self.gait_weapon, self.tea).clip)
     }
 
     pub(crate) fn set_gait_context(
@@ -1290,7 +1300,10 @@ impl Player {
         let dry = self.immersion.level == 0 && self.updraft_time <= 0.;
         let power = if self.tea { 2. } else { 1. };
         let gait = gait(input.run, backward, self.gait_weapon, self.tea);
-        let ground_speed = if self.retail_motion {
+        // Stock legs route lateral inputs through the forward/back aliases,
+        // so the Pmove fallback has no separate strafe cap. Use the same
+        // caps on old saves in Original mode without changing their hull.
+        let ground_speed = if self.retail_motion || (self.gait_yaw.is_some() && self.locked_view_yaw.is_some()) {
             if self.immersion.level >= 2 { AIR_SPEED } else { gait.cap }
         } else {
             (if input.run { RUN_SPEED } else { WALK_SPEED }) * power
@@ -2233,6 +2246,64 @@ mod tests {
         assert!(signed_swim(0., std::f32::consts::FRAC_PI_2, Vec2::X, 0.).distance(Vec3::Z) < 1e-6);
         assert_eq!(GaitWeapon::from(Some(4)), Large);
         assert_eq!(GaitWeapon::from(Some(2)), Small);
+    }
+
+    #[test]
+    fn original_strafes_use_forward_gait_caps_and_keep_signed_axes() {
+        // Forward legs aliases on lateral input in the stock state table.
+        // Fgame 0x100bafc0–0x100bb006 supplies the fallback speed for those clips.
+        let world = World::fixture(&[(Vec3::new(-2000., -2000., -16.), Vec3::new(2000., 2000., 0.))]);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for retail in [false, true] {
+            for (wish, run, tea, speed) in [
+                (Vec2::X, false, false, 64.), (-Vec2::X, true, false, 216.),
+                (Vec2::X, true, true, 432.), (-Vec2::Y, true, false, 196.),
+                (Vec2::new(1., -1.), true, false, 196.),
+            ] {
+                let mut player = if retail { Player::retail(Vec3::Z * crate::collision::SKIN) }
+                    else { Player::legacy(Vec3::Z * crate::collision::SKIN) };
+                player.gait_yaw = Some(yaw);
+                player.locked_view_yaw = Some(yaw);
+                player.tea = tea;
+                let control = Controls { wish, run, ..Default::default() };
+                for _ in 0..240 { player.tick(&world, control); }
+                assert_eq!(player.locked_view_yaw, Some(yaw));
+                assert!(player.grounded);
+                assert!(player.velocity.truncate().distance(wish.normalize() * speed) < 0.03,
+                    "{retail} {wish:?} {run} {tea}: {:?}", player.velocity);
+                assert_eq!(player.locked_backpedal_clip(run), (wish.y < 0.).then_some(34));
+            }
+        }
+    }
+
+    #[test]
+    fn modern_controls_keep_their_speeds_and_gait() {
+        // Modern is the default: no locked view yaw, the legacy walk/run speeds, and
+        // the same retail gait caps as Original, which changes only the heading.
+        let world = World::fixture(&[(Vec3::new(-2000., -2000., -16.), Vec3::new(2000., 2000., 0.))]);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for (wish, run) in [(Vec2::Y, false), (Vec2::Y, true), (Vec2::X, true), (-Vec2::Y, true)] {
+            let control = Controls { wish, run, ..Default::default() };
+            let mut legacy = Player::legacy(Vec3::Z * crate::collision::SKIN);
+            legacy.gait_yaw = Some(yaw);
+            for _ in 0..240 { legacy.tick(&world, control); }
+            let speed = if run { RUN_SPEED } else { WALK_SPEED };
+            assert!(legacy.velocity.truncate().distance(wish * speed) < 0.03, "{wish:?} {run}: {:?}", legacy.velocity);
+            let (mut modern, mut original) = (Player::retail(Vec3::Z * crate::collision::SKIN), Player::retail(Vec3::Z * crate::collision::SKIN));
+            modern.gait_yaw = Some(yaw);
+            original.gait_yaw = Some(yaw);
+            original.locked_view_yaw = Some(yaw);
+            for _ in 0..240 {
+                modern.tick(&world, control);
+                original.tick(&world, control);
+            }
+            assert!(modern.grounded && modern.velocity.truncate().length() > 50.);
+            assert_eq!(modern.velocity, original.velocity, "{wish:?} {run}");
+            for player in [&legacy, &modern] {
+                assert_eq!(player.locked_view_yaw, None);
+                assert_eq!(player.locked_backpedal_clip(run), None);
+            }
+        }
     }
 
     #[test]

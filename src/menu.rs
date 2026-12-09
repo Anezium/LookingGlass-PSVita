@@ -404,6 +404,7 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
 #[derive(Clone, Copy)]
 enum GameRow {
     Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit, PromptDisplay,
+    ControlStyle,
 }
 use GameRow::*;
 
@@ -411,11 +412,15 @@ fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
         &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
           (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
-          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.)]
+          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.), (ControlStyle, 352.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
-          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
+          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.), (ControlStyle, 321.)]
     }
+}
+
+fn camera_distance_range(draft: &Preferences) -> (f32, f32) {
+    draft.controls.camera_distance_range()
 }
 
 impl GameRow {
@@ -426,6 +431,7 @@ impl GameRow {
             Look => "Sensitivity",
             InvertLook => "Invert Mouse",
             Camera => "Camera Distance",
+            ControlStyle => return format!("Controls: {}", draft.controls.label()),
             AlwaysRun => "Always Run",
             Subtitles => "Subtitles",
             SubtitleStyle => return format!("Subtitle Font: {}", draft.subtitle_font.label()),
@@ -452,7 +458,10 @@ impl GameRow {
         match self {
             Look if vita => Some((draft.pad_sensitivity - 0.2) / 2.8),
             Look | Touch => Some((draft.sensitivity - 0.2) / 2.8),
-            Camera => Some(((draft.camera_distance - 80.) / 140.).clamp(0., 1.)),
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                Some(((draft.camera_distance - min) / (max - min)).clamp(0., 1.))
+            }
             Deadzone => Some((draft.pad_deadzone - 0.1) / 0.3),
             _ => None,
         }
@@ -462,7 +471,10 @@ impl GameRow {
         match self {
             Look if vita => draft.pad_sensitivity = 0.2 + v * 2.8,
             Look | Touch => draft.sensitivity = 0.2 + v * 2.8,
-            Camera => draft.camera_distance = 80. + v * 140.,
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = min + v * (max - min);
+            }
             Deadzone => draft.pad_deadzone = 0.1 + v * 0.3,
             _ => (),
         }
@@ -472,11 +484,15 @@ impl GameRow {
         match self {
             Look if vita => draft.pad_sensitivity = (draft.pad_sensitivity + delta * 0.1).clamp(0.2, 3.),
             Look | Touch => draft.sensitivity = (draft.sensitivity + delta * 0.1).clamp(0.2, 3.),
-            Camera => draft.camera_distance = (draft.camera_distance + delta * 10.).clamp(80., 220.),
+            Camera => {
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = (draft.camera_distance + delta * 10.).clamp(min, max);
+            }
             Deadzone => draft.pad_deadzone = (draft.pad_deadzone + delta * 0.02).clamp(0.1, 0.4),
             InvertLook if vita => draft.invert_pad = !draft.invert_pad,
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
+            ControlStyle => draft.controls = draft.controls.next(),
             Subtitles => draft.subtitles = !draft.subtitles,
             SubtitleStyle => draft.subtitle_font = draft.subtitle_font.next(),
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
@@ -2125,6 +2141,25 @@ mod tests {
         for (direction, expected) in [(1., "Text"), (-1., "Icons")] {
             row.adjust(&mut draft, true, direction, &[]);
             assert_eq!(game_buttons(true, &draft, &[], false)[index].text, format!("Button Prompts: {expected}"));
+        }
+    }
+
+    #[test]
+    fn game_controls_choice_cycles_in_both_layouts() {
+        for vita in [false, true] {
+            let mut draft = Preferences::default();
+            let index = game_rows(vita).iter().position(|(row, _)| matches!(row, ControlStyle)).unwrap();
+            assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Modern");
+            ControlStyle.adjust(&mut draft, vita, 1., &[]);
+            assert_eq!(game_buttons(vita, &draft, &[], false)[index].text, "Controls: Original");
+            Camera.drag(&mut draft, vita, 0.);
+            assert_eq!(draft.camera_distance, 76.);
+            Camera.adjust(&mut draft, vita, 50., &[]);
+            assert_eq!(draft.camera_distance, 192.);
+            ControlStyle.adjust(&mut draft, vita, -1., &[]);
+            assert_eq!(draft.controls, crate::preferences::ControlMode::Modern);
+            Camera.drag(&mut draft, vita, 1.);
+            assert_eq!(draft.camera_distance, 220.);
         }
     }
 

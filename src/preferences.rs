@@ -278,6 +278,45 @@ impl PromptIcons {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMode {
+    #[default]
+    #[serde(alias = "modern")]
+    Modern,
+    #[serde(alias = "original")]
+    Original,
+}
+
+impl ControlMode {
+    fn is_modern(&self) -> bool { *self == Self::Modern }
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Modern => "Modern", Self::Original => "Original" }
+    }
+
+    pub fn next(self) -> Self {
+        match self { Self::Modern => Self::Original, Self::Original => Self::Modern }
+    }
+
+    /// The Camera Distance slider's range. Original uses the retail Game Options
+    /// slider (pak0 ui/controls.urc:1029-1032).
+    pub fn camera_distance_range(self) -> (f32, f32) {
+        match self { Self::Modern => (80., 220.), Self::Original => (76., 192.) }
+    }
+
+    /// The follow distance a mode draws with. Original keeps a distance saved
+    /// under Modern inside its own slider; Modern is unchanged.
+    pub fn camera_distance(self, preferred: f32) -> f32 {
+        match self {
+            Self::Modern => preferred,
+            Self::Original => {
+                let (min, max) = self.camera_distance_range();
+                preferred.clamp(min, max)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -288,6 +327,8 @@ pub struct Preferences {
     pub sensitivity: f32,
     pub invert_mouse: bool,
     pub camera_distance: f32,
+    #[serde(skip_serializing_if = "ControlMode::is_modern")]
+    pub controls: ControlMode,
     pub always_run: bool,
     pub subtitles: bool,
     pub subtitle_font: SubtitleFont,
@@ -311,6 +352,7 @@ impl Default for Preferences {
             sensitivity: 1.,
             invert_mouse: false,
             camera_distance: crate::camera::DEFAULT_DISTANCE,
+            controls: ControlMode::Modern,
             always_run: false,
             subtitles: true,
             subtitle_font: SubtitleFont::default(),
@@ -501,6 +543,29 @@ mod tests {
         assert!(!p.run(false));
         assert_eq!(Preferences::parse(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
     }
+    #[test]
+    fn original_controls_are_persisted_without_rewriting_modern_preferences() {
+        let old_json = br#"{"camera_distance":164,"always_run":true}"#;
+        let mut prefs = Preferences::parse(old_json).unwrap();
+        assert_eq!(prefs.controls, ControlMode::Modern);
+        let old = serde_json::to_value(&prefs).unwrap();
+        assert!(old.get("controls").is_none());
+        prefs.controls = ControlMode::Original;
+        let mut saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["controls"], "Original");
+        assert_eq!(Preferences::parse(&serde_json::to_vec(&saved).unwrap()).unwrap(), prefs);
+        saved.as_object_mut().unwrap().remove("controls");
+        assert_eq!(old, saved);
+    }
+    #[test]
+    fn original_camera_distance_stays_inside_the_retail_slider() {
+        assert_eq!(ControlMode::Modern.camera_distance(220.), 220.);
+        assert_eq!(ControlMode::Modern.camera_distance(80.), 80.);
+        assert_eq!(ControlMode::Original.camera_distance(220.), 192.);
+        assert_eq!(ControlMode::Original.camera_distance(80.), 80.);
+        assert_eq!(ControlMode::Original.camera_distance(50.), 76.);
+    }
+
     #[test]
     fn handheld_walk_modifier_survives_reload_in_both_modes() {
         let row = BINDINGS.iter().position(|(_, key)| *key == "Shift").unwrap();

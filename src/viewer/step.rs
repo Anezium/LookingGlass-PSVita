@@ -461,6 +461,7 @@ pub(super) fn step_a_in_place(
     } = input;
     #[cfg(not(all(feature = "sim_maps_probe", not(target_os = "vita"))))]
     let force_checkpoint = false;
+    let original = preferences.controls == crate::preferences::ControlMode::Original;
     let mut advance_dialogue = step.advance_dialogue;
     let mut pending_transition = step.pending_transition.take();
     if simulate && !*sim.paused && !menu && !inventory_menu && !console_input && focused {
@@ -505,7 +506,11 @@ pub(super) fn step_a_in_place(
             if !scripted_view && held!(KeyCode::Down) {
                 *sim.pitch -= dt;
             }
-            *sim.pitch = sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            *sim.pitch = if original {
+                crate::input::original_pitch(*sim.pitch)
+            } else {
+                sim.pitch.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+            };
             let forward = vec3(
                 sim.yaw.cos() * sim.pitch.cos(),
                 sim.yaw.sin() * sim.pitch.cos(),
@@ -723,6 +728,7 @@ pub(super) fn step_a_in_place(
                 let before_air_warning = sim.player.breath.warning_age().is_some();
                 sim.stats.prepare_player(sim.player);
                 sim.player.set_gait_context(*sim.yaw, *sim.pitch, sim.stats.equipped(), sim.alice.gait_clips());
+                sim.player.locked_view_yaw = original.then_some(*sim.yaw);
                 let before_grounded = sim.player.grounded;
                 // A supported spawn has already landed before its first tick.
                 // Its first later fall must receive ordinary fall damage.
@@ -1602,6 +1608,8 @@ pub(super) fn step_b_in_place(
         sim.alice.world_time(dt, world_dt);
         sim.alice.notarget(sim.stats.ignores_alice());
         sync_water(sim, art_ops);
+        sim.player.locked_view_yaw = (preferences.controls == crate::preferences::ControlMode::Original)
+            .then_some(*sim.yaw);
         let ice_occupants = |summon| sim.interactions.ice_wall_occupants(
             sim.player.feet,
             sim.npcs.ice_wall_occupants(map_name, sim.entry_spawn.as_deref()),
@@ -1945,12 +1953,23 @@ pub(super) fn step_b_in_place(
     });
     drop(census_leaf);
     let census_leaf = crate::phase_census::span(crate::phase_census::Region::CameraFollow);
+    let original = preferences.controls == crate::preferences::ControlMode::Original;
     let (eye, aim, gameplay_alice) = (|| {
         #[cfg(target_os = "vita")]
         if let Some(pose) = bench_camera {
             return pose;
         }
         if *sim.third_person && !*sim.flying {
+            sim.follow_camera.select_original(original);
+            if original {
+                return sim.follow_camera.update_original(
+                    &sim.world,
+                    sim.player.feet,
+                    direction,
+                    preferences.controls.camera_distance(preferences.camera_distance),
+                    if active { dt } else { 0. },
+                );
+            }
             sim.follow_camera.update(
                 &sim.world,
                 sim.player.feet,
