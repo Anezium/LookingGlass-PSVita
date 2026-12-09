@@ -1699,6 +1699,8 @@ pub fn config() -> &'static Config {
         println!("[lg/vita-renderer] actor_single_prepare active={}", c.actor_single_prepare_active());
         #[cfg(target_os = "vita")]
         apply_startup_clocks(c.clocks);
+        #[cfg(target_os = "vita")]
+        if c.save_preview_gpu_thumb { crate::save_preview::enable_display_retirement(); }
         apply_gpu_experiment(&c);
         c
     })

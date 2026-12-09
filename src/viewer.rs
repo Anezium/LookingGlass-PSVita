@@ -2195,8 +2195,9 @@ pub async fn run(
     macro_rules! flush_deferred_thumb {
         ($force:expr) => {
             if let Some(mut deferred) = deferred_thumb.take() {
-                let due = deferred.tick();
-                if due || $force {
+                let read = deferred.tick();
+                if read || $force {
+                    let due = read && deferred.retired();
                     let ms = save_frame.send_deferred(deferred, due);
                     println!("[lg/save-thumb] deferred_readback frame={frame} due={due} ms={ms:.3}");
                 } else {

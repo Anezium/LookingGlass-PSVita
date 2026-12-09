@@ -192,41 +192,80 @@ pub(crate) struct DeferredThumb {
     slot: usize,
     /// Viewer loop tops still to pass before the read.
     frames_left: u8,
-    #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
-    swaps_at_capture: u64,
+    #[cfg(target_os = "vita")]
+    enqueues_at_capture: DisplayEnqueues,
 }
 
-/// Loop tops after the capture frame before the read, and on Vita the swaps after capture.
-/// vitaGL allows two pending display entries, so once `vglSwapBuffers` of frame N+2 returned,
-/// frame N has been displayed and every scene it submitted, the thumbnail's included, retired.
+/// The viewer reads at the third loop top after the capture (after up to three enqueues).
 pub(crate) const THUMB_DEFER_FRAMES: u8 = 2;
-#[cfg_attr(not(target_os = "vita"), allow(dead_code))]
-const THUMB_DEFER_SWAPS: u64 = 3;
 
-fn swaps() -> u64 {
-    #[cfg(target_os = "vita")]
-    { crate::frame_phases::swaps() }
-    #[cfg(not(target_os = "vita"))]
-    { 0 }
+#[cfg(any(target_os = "vita", test))]
+#[derive(Clone, Copy, Default)]
+struct DisplayEnqueues {
+    accepted: u32,
+    rejected: u32,
+}
+
+#[cfg(any(target_os = "vita", test))]
+impl DisplayEnqueues {
+    fn record(&mut self, rc: i32) {
+        if rc < 0 { self.rejected = self.rejected.wrapping_add(1); }
+        else { self.accepted = self.accepted.wrapping_add(1); }
+    }
+
+    fn retired_since(self, capture: Self) -> bool {
+        // With two pending slots, the third *successful* enqueue proves the capture's
+        // frame retired, provided its own enqueue wasn't among the failures.
+        self.rejected == capture.rejected && self.accepted.wrapping_sub(capture.accepted) >= 3
+    }
+}
+
+#[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+static TRACK_ENQUEUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "vita")]
+thread_local! {
+    // Same thread as the capture; splash/other threads cannot contribute to its proof.
+    static ENQUEUES: std::cell::Cell<DisplayEnqueues> = const {
+        std::cell::Cell::new(DisplayEnqueues { accepted: 0, rejected: 0 })
+    };
+}
+
+#[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+pub(crate) fn enable_display_retirement() {
+    TRACK_ENQUEUES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+#[inline]
+pub(crate) fn record_display_enqueue(rc: i32) {
+    if TRACK_ENQUEUES.load(std::sync::atomic::Ordering::Relaxed) {
+        ENQUEUES.with(|tracker| {
+            let mut enqueues = tracker.get();
+            enqueues.record(rc);
+            tracker.set(enqueues);
+        });
+    }
 }
 
 /// Wait for the GPU so that a thumbnail drawn this frame can be read now.
 fn wait_for_thumbnail() {
-    // vitaGL reads an FBO the current scene does not render to without any wait, so the
-    // thumbnail's scene must be finished first. Desktop glReadPixels synchronises itself.
-    #[cfg(target_os = "vita")]
-    unsafe { macroquad::miniquad::gl::glFinish(); }
+    // Desktop glReadPixels synchronises itself. vitaGL's FBO read may not wait at all.
+    #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
+    crate::render::vita_renderer::gxm::vita::wait_for_gpu();
 }
 
 impl DeferredThumb {
-    /// One viewer loop top. True when the thumbnail can be read without waiting for the GPU.
+    /// A normal read is scheduled on the third viewer loop top after the capture.
     pub(crate) fn tick(&mut self) -> bool {
-        if self.frames_left > 0 {
-            self.frames_left -= 1;
-            return false;
-        }
+        if self.frames_left == 0 { return true; }
+        self.frames_left -= 1;
+        false
+    }
+
+    /// If there isn't positive proof of retirement, the read must synchronise the GPU.
+    pub(crate) fn retired(&self) -> bool {
         #[cfg(target_os = "vita")]
-        { swaps().wrapping_sub(self.swaps_at_capture) >= THUMB_DEFER_SWAPS }
+        { ENQUEUES.with(|tracker| tracker.get().retired_since(self.enqueues_at_capture)) }
         #[cfg(not(target_os = "vita"))]
         { true }
     }
@@ -436,15 +475,19 @@ impl Frame {
         debug_assert!(self.slots.pinned.is_none(), "one deferred checkpoint at a time");
         self.slots.pinned = Some(slot);
         let (pixels, receiver) = std::sync::mpsc::sync_channel(1);
-        Some((DeferredThumb { pixels, slot, frames_left: THUMB_DEFER_FRAMES, swaps_at_capture: swaps() }, receiver))
+        Some((DeferredThumb {
+            pixels, slot, frames_left: THUMB_DEFER_FRAMES,
+            #[cfg(target_os = "vita")]
+            enqueues_at_capture: ENQUEUES.with(std::cell::Cell::get),
+        }, receiver))
     }
     /// Release a thumbnail when the checkpoint writer refuses the submission.
     pub(crate) fn cancel_deferred(&mut self, deferred: DeferredThumb) {
         debug_assert_eq!(self.slots.pinned, Some(deferred.slot));
         self.slots.pinned = None;
     }
-    /// Read a deferred thumbnail and send it to the writer. `due` is `DeferredThumb::tick`'s
-    /// answer: an early read (quit, load, retry, save, a newer checkpoint) waits for the GPU.
+    /// Read a deferred thumbnail and send it to the writer. Without retirement proof
+    /// (an early read, missing enqueue or a failed enqueue), wait for the GPU first.
     /// Returns the read time in milliseconds.
     pub(crate) fn send_deferred(&mut self, deferred: DeferredThumb, due: bool) -> f64 {
         let start = std::time::Instant::now();
@@ -629,14 +672,30 @@ mod tests {
     #[test]
     fn a_deferred_thumbnail_becomes_due_after_two_frames() {
         let (pixels, receiver) = std::sync::mpsc::sync_channel(1);
-        let mut deferred = DeferredThumb { pixels, slot: 0, frames_left: THUMB_DEFER_FRAMES, swaps_at_capture: 0 };
-        // Loop tops of frames N+1 and N+2 wait; N+3 reads (host: no swap counter to check).
+        let mut deferred = DeferredThumb { pixels, slot: 0, frames_left: THUMB_DEFER_FRAMES };
+        // Loop tops of frames N+1 and N+2 wait; N+3 reads.
         assert!(!deferred.tick());
         assert!(!deferred.tick());
         assert!(deferred.tick());
         // Dropping an unsent deferral closes the channel: the writer stops waiting.
         drop(deferred);
         assert!(receiver.recv().is_err());
+    }
+
+    #[test]
+    fn missing_or_failed_display_enqueues_require_gpu_sync() {
+        let capture = DisplayEnqueues { accepted: u32::MAX, rejected: 15 };
+        let mut enqueues = capture;
+        enqueues.record(0);
+        enqueues.record(0);
+        assert!(!enqueues.retired_since(capture), "two enqueues cannot retire a two-slot queue");
+        enqueues.record(-1);
+        assert!(!enqueues.retired_since(capture), "a rejected third enqueue is not retirement");
+        enqueues.record(0);
+        assert!(!enqueues.retired_since(capture), "the capture's own enqueue may have failed");
+        let mut clean = capture;
+        for _ in 0..3 { clean.record(0); }
+        assert!(clean.retired_since(capture), "three accepted entries prove retirement across counter wrap");
     }
 
     #[test]

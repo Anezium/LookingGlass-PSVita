@@ -270,6 +270,14 @@ pub(crate) fn finish() -> bool {
     (unsafe { sceGxmDisplayQueueFinish() } >= 0) && !FAILED.load(Relaxed)
 }
 
+#[inline(always)]
+unsafe fn add_entry(old: *mut Void, new: *mut Void, data: *const Void) -> i32 {
+    let result = __real_sceGxmDisplayQueueAddEntry(old, new, data);
+    #[cfg(feature = "vita_renderer")]
+    crate::save_preview::record_display_enqueue(result);
+    result
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_sceGxmDisplayQueueAddEntry(
     old: *mut Void, new: *mut Void, data: *const Void,
@@ -278,7 +286,7 @@ pub unsafe extern "C" fn __wrap_sceGxmDisplayQueueAddEntry(
     // The gate keys on CAP_30 and cap_queue_depth alone (enable_gate), not on the timing trace.
     let gate = GATE.load(Acquire);
     if !enabled && gate < GATE_ON {
-        return __real_sceGxmDisplayQueueAddEntry(old, new, data);
+        return add_entry(old, new, data);
     }
     let gated = gate == GATE_ON;
     // Gate before the real AddEntry, which then finds at most one entry pending.
@@ -286,7 +294,7 @@ pub unsafe extern "C" fn __wrap_sceGxmDisplayQueueAddEntry(
     // Include swaps outside the viewer's measurement window, including loading.
     let ticket = if enabled { SUBMITTED.fetch_add(1, Relaxed).wrapping_add(1) } else { 0 };
     let enter = if enabled { now() } else { 0 };
-    let result = __real_sceGxmDisplayQueueAddEntry(old, new, data);
+    let result = add_entry(old, new, data);
     if gated && result < 0 {
         disable(Off::AddEntry);
     }

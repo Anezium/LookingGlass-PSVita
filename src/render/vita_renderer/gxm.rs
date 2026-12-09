@@ -429,6 +429,7 @@ pub(crate) mod vita {
         fn sceGxmProgramParameterGetType(parameter: *const c_void) -> u32;
         fn sceGxmProgramGetDefaultUniformBufferSize(program: *const c_void) -> u32;
         fn glFinish();
+        fn sceGxmFinish(context: *mut c_void);
     }
     // Zero when disarmed. World keeps the S22 capture width; actor skin needs up to 16 streams.
     static CAPTURE_STREAMS: AtomicU32 = AtomicU32::new(0);
@@ -521,8 +522,14 @@ pub(crate) mod vita {
     /// vitaGL keeps uniform storage it believes the GPU has. A direct draw moved the default buffer
     /// pointers behind its back, so its next draw must reserve and copy whatever it believes.
     #[inline] pub(crate) fn uniforms_are_stale() { unsafe { dirty_shader_vert_unifs = 1; dirty_shader_frag_unifs = 1; } }
-    /// Direct draws do not touch `last_frame`, so vitaGL could free a buffer or texture the GPU still reads.
-    pub(crate) fn wait_for_gpu() { unsafe { glFinish(); } }
+    /// End active work via vitaGL, then wait even if glFinish did nothing because
+    /// the work was already flushed. Used before releasing direct buffers and reading a thumbnail.
+    pub(crate) fn wait_for_gpu() {
+        unsafe {
+            glFinish();
+            sceGxmFinish(gxm_context);
+        }
+    }
     /// What the direct path needs of the program pair a capture holds, or None if a field is not
     /// plain 32-bit floats, a slot falls outside its buffer, or the diffuse sampler is out of range.
     /// `layouts` stays empty then, and every draw of that program goes through vitaGL.
