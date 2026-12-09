@@ -4669,9 +4669,11 @@ pub async fn run(
             z_far: crate::render::draw_distance_far(30000.),
             ..Default::default()
         };
-        if let Some(sample) = drug_fade {
-            sample.warp_camera(&mut world_camera, environment_clock);
-        }
+        crate::camera::LensWave::select(
+            drug_fade.is_some_and(|s| s.drugview()),
+            camera_out.water_wave,
+        )
+        .warp(&mut world_camera, environment_clock);
         #[cfg(feature="vita_renderer")]
         crate::render::vita_renderer::set_3d_camera(&world_camera);
         #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]

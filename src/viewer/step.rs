@@ -280,7 +280,10 @@ pub(super) struct CameraOut {
     pub(super) position: Vec3,
     pub(super) target: Vec3,
     pub(super) up: Vec3,
+    /// The unwarped vertical FOV; the view wave is applied with the camera.
     pub(super) fovy: f32,
+    /// The gameplay lens is in use and the camera point is in a liquid.
+    pub(super) water_wave: bool,
 }
 
 pub(super) struct StepView {
@@ -2096,24 +2099,23 @@ pub(super) fn step_b_in_place(
     #[cfg(target_os = "vita")]
     let quake = if bench_camera.is_some() { Vec3::ZERO } else { quake };
     let (target, up) = crate::camera::quake::shaken(camera, target, up, quake);
+    let scene_fovy = sim
+        .interactions
+        .beyond
+        .as_ref()
+        .and_then(|b| b.scene_fovy(aspect))
+        .or_else(|| {
+            sim.interactions
+                .levels
+                .iter()
+                .find_map(|s| s.ctl.scene_fovy(aspect))
+        });
     let camera_out = CameraOut {
         position: camera,
         target,
         up,
-        fovy: sim
-            .interactions
-            .beyond
-            .as_ref()
-            .and_then(|b| b.scene_fovy(aspect))
-            .or_else(|| {
-                sim.interactions
-                    .levels
-                    .iter()
-                    .find_map(|s| s.ctl.scene_fovy(aspect))
-            })
-            .unwrap_or_else(|| crate::camera::gameplay_fovy(
-                aspect, liquid_contents & crate::collision::LIQUID_MASK != 0, *sim.environment_clock,
-            )),
+        fovy: scene_fovy.unwrap_or_else(|| crate::camera::gameplay_fovy(aspect)),
+        water_wave: scene_fovy.is_none() && liquid_contents & crate::collision::LIQUID_MASK != 0,
     };
     // Restore the pre-overlap census boundary: the transform capture keeps
     // billing to camera_transforms_ropes, under camera_scene, as it did
