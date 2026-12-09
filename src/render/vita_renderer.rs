@@ -619,7 +619,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gpu_skin_gxm: bool,
     /// Draw save previews at thumbnail size and defer background checkpoint readback.
-    /// Default off until the preview image is approved.
+    /// Enabled in both ship profiles. Other profiles and explicit overrides may leave it off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save_preview_gpu_thumb: bool,
     /// Skip unused cube light samples and reuse default NPC hidden surfaces.
@@ -5522,7 +5522,7 @@ mod tests {
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
                         "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
-                        "world_dlight", "actor_gather_fast", "gpu_skin_gxm"] {
+                        "world_dlight", "actor_gather_fast", "gpu_skin_gxm", "save_preview_gpu_thumb"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
@@ -5597,13 +5597,26 @@ mod tests {
     }
 
     #[test]
-    fn gpu_save_thumbnails_are_opt_in() {
-        for bytes in [b"{}".as_slice(), &include_bytes!("../../configs/PL-v13-ship.json")[..],
-                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
-            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+    fn gpu_save_thumbnails_are_on_in_ship_profiles_and_can_be_disabled() {
+        for bytes in [b"{}".as_slice(), include_bytes!("../../configs/PL-v12-ship.json"),
+                      include_bytes!("../../configs/PL-v12-ship-cap30.json")] {
+            let (defaults, rejected) = parse_runtime_config(bytes).unwrap();
             assert!(rejected.is_none());
-            assert!(!config.save_preview_gpu_thumb);
-            assert!(serde_json::to_value(config).unwrap().get("save_preview_gpu_thumb").is_none());
+            assert!(!defaults.save_preview_gpu_thumb);
+            assert!(serde_json::to_value(defaults).unwrap().get("save_preview_gpu_thumb").is_none());
+        }
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+                      RELEASE_RENDERER_PROFILE] {
+            let (ship, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(ship.save_preview_gpu_thumb);
+            assert_eq!(serde_json::to_value(ship).unwrap()["save_preview_gpu_thumb"], true);
+            let mut off: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            off["save_preview_gpu_thumb"] = false.into();
+            let (off, rejected) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+            assert!(rejected.is_none());
+            assert!(!off.save_preview_gpu_thumb);
         }
         let (config, rejected) = parse_runtime_config(br#"{"save_preview_gpu_thumb":true}"#).unwrap();
         assert!(rejected.is_none());

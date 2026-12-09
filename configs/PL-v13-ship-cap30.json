@@ -224,6 +224,7 @@
   "actor_consumer_frustum_cull": true,
   "actor_gather_fast": true,
   "gpu_skin_gxm": true,
+  "save_preview_gpu_thumb": true,
   "actor_discard_free_shader": true,
   "actor_cutout_discard_free": true,
   "actor_frontface_cull": false,
