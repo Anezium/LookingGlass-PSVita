@@ -32,6 +32,8 @@ sim_maps_probe = ["dep:libc"]
 anyhow = "1.0"
 macroquad = "=0.4.14"
 zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
+# The same inflater zip uses, driven directly to stream one pack member at a time.
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 image = { version = "=0.24.9", default-features = false, features = ["tga", "jpeg", "png"] }
 # Macroquad's newer fontdue patch needs a newer compiler than the user's Rust 1.86.
 fontdue = "=0.9.3"

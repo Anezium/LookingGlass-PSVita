@@ -11,6 +11,9 @@ use std::{
 use zip::ZipArchive;
 #[path = "assets/pk3.rs"]
 mod pk3;
+pub(crate) use pk3::{Codec, MemberStream};
+#[cfg(test)]
+pub(crate) use pk3::StreamStats;
 #[cfg(test)]
 #[path = "assets/reopen_tests.rs"]
 mod reopen_tests;
@@ -466,6 +469,36 @@ impl Assets {
             }),
         })
     }
+    /// A seekable, bounded reader over an override-resolved Stored or Deflate member, on its
+    /// own descriptor (re-opened after ENODEV when the mount has `pk3_reopen_on_enodev`). It
+    /// holds about 96 KiB of buffers plus the inflater's state, never the inflated file.
+    pub(crate) fn open_member_stream(&mut self, name: &str) -> Result<MemberStream> {
+        let &(p, i, size, crc) = self
+            .entries
+            .get(&normalize(name))
+            .with_context(|| format!("Asset not found: {name}"))?;
+        // The raw view parses the local header without building a decompressor.
+        let entry = self.packs[p].by_index_raw(i)?;
+        let codec = match entry.compression() {
+            zip::CompressionMethod::Stored => pk3::Codec::Stored,
+            zip::CompressionMethod::Deflated => pk3::Codec::Deflated,
+            other => bail!("Cannot stream {name}: compression {other:?}"),
+        };
+        anyhow::ensure!(entry.size() == size && entry.crc32() == crc,
+            "PK3 member changed since mount: {name}");
+        let placement = pk3::Placement {
+            path: self.paths[p].clone(),
+            codec,
+            header_start: entry.header_start(),
+            data_start: entry.data_start(),
+            packed: entry.compressed_size(),
+            size,
+            crc: Some(crc),
+            central: Some((i, entry.central_header_start())),
+        };
+        drop(entry);
+        MemberStream::open(placement, self.reopen).with_context(|| format!("Streaming {name}"))
+    }
     pub(crate) fn with_art_read_cache<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         debug_assert!(self.art_read_cache.is_none());
         self.art_read_cache = Some(ArtReadCache::default());
@@ -698,6 +731,59 @@ impl Read for EntryReader {
             let previous = std::mem::replace(&mut stream.buffer, Cursor::new(bytes));
             stream.usage.release(previous.into_inner().capacity());
         }
+    }
+}
+/// Host tests: mount only the private retail pack so fault injection is isolated from the
+/// installation. Return `None` if no test data is configured or found.
+#[cfg(test)]
+pub(crate) fn retail_pak2(label: &str, reopen: bool) -> Option<(crate::config_input::TestDir, PathBuf, Assets)> {
+    let real = ["LOOKING_GLASS_TEST_DATA", "ALICE_BASE_DIR"].into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os)
+            .map(|home| Path::new(&home).join("vita-work/alice-data/Alice1/bin/base")))
+        .chain(["E:/Tools/Alice/Alice1_2011_vanilla/Alice1/bin/base",
+            "/mnt/e/Tools/Alice/Alice1_2011_vanilla/Alice1/bin/base"].into_iter()
+            .map(PathBuf::from))
+        .map(|base| base.join("pak2.pk3"))
+        .find(|pack| pack.is_file());
+    let Some(real) = real else {
+        eprintln!("skipping retail pak2.pk3 check: set LOOKING_GLASS_TEST_DATA to the retail base directory");
+        return None;
+    };
+    let dir = crate::config_input::TestDir::new(label);
+    let pack = dir.0.join("pak2.pk3");
+    // A copy also works on Windows accounts without permission to create symlinks.
+    fs::copy(&real, &pack).unwrap();
+    let assets = Assets::open_with(&dir.0, reopen).unwrap();
+    Some((dir, pack, assets))
+}
+/// Host tests outside this module: simulated PS-button suspends for descriptors opened on
+/// `path` after this call (see `pk3::faults`).
+#[cfg(test)]
+pub(crate) struct Suspender(Arc<pk3::faults::Plan>);
+#[cfg(test)]
+impl Suspender {
+    pub(crate) fn install(path: &Path) -> Self {
+        Self(pk3::faults::install(path))
+    }
+    pub(crate) fn suspend(&self) {
+        self.0.suspend()
+    }
+    pub(crate) fn set_unavailable(&self, unavailable: bool) {
+        self.0.persistent.store(unavailable, Ordering::SeqCst);
+    }
+    /// Let the next descriptor read complete, then fail its following payload read.
+    pub(crate) fn suspend_reads_after_next_read(&self) {
+        self.0.stale_seek.store(false, Ordering::SeqCst);
+        self.0.suspend_after_reads.store(1, Ordering::SeqCst);
+    }
+    pub(crate) fn successful_reads(&self) -> usize {
+        self.0.reads.load(Ordering::SeqCst)
+    }
+    /// Suspends so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.0.generation()
     }
 }
 fn normalize(s: &str) -> String {

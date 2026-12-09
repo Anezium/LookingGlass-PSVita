@@ -574,6 +574,7 @@ version = "0.32.0-preview.2"
 dependencies = [
  "anyhow",
  "encoding_rs",
+ "flate2",
  "fontdue",
  "glam",
  "hound",
