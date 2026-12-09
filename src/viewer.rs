@@ -1078,11 +1078,9 @@ fn finish_checkpoint(
 
 fn finish_campaign_save(
     store: Option<&Store>,
-    pending: &mut Option<save::PendingCheckpoint>,
-    interactions: &mut Interactions,
-    retry: &mut recovery::RetryPoint,
+    settle_checkpoint: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    let message = finish_checkpoint(pending, true, interactions, retry);
+    let message = settle_checkpoint();
     if let Some(store) = store {
         if let Err(error) = store.mark_complete() {
             eprintln!("Completion marker failed: {error:#}");
@@ -2207,12 +2205,17 @@ pub async fn run(
             }
         };
     }
+    macro_rules! settle_checkpoint {
+        ($wait:expr) => {{
+            flush_deferred_thumb!($wait);
+            finish_checkpoint_unretained(
+                &mut pending_checkpoint, pending.is_some(), $wait, &mut interactions, &mut retry,
+            )
+        }};
+    }
     macro_rules! finish_checkpoint {
         ($wait:expr) => {
-            flush_deferred_thumb!($wait);
-            if let Some(message) = finish_checkpoint_unretained(
-                &mut pending_checkpoint, pending.is_some(), $wait, &mut interactions, &mut retry,
-            ) {
+            if let Some(message) = settle_checkpoint!($wait) {
                 hud.announce(message);
             }
         };
@@ -4387,7 +4390,7 @@ pub async fn run(
             post_game = true;
             campaign.completed.insert(save::visit_key(&maps[current], entry_spawn.as_deref()));
             if let Some(message) = finish_campaign_save(
-                saves_writable.then_some(&store), &mut pending_checkpoint, &mut interactions, &mut retry,
+                saves_writable.then_some(&store), || settle_checkpoint!(true),
             ) {
                 hud.announce(message);
             }
@@ -6743,7 +6746,9 @@ mod reference_input_tests {
                 }
                 None
             };
-            let message = finish_campaign_save(Some(&store), &mut pending, &mut interactions, &mut retry);
+            let message = finish_campaign_save(Some(&store), || {
+                finish_checkpoint(&mut pending, true, &mut interactions, &mut retry)
+            });
             assert_eq!(message.is_some_and(|text| text.starts_with("Checkpoint save failed:")), background);
             assert!(interactions.levels[0].ctl.checkpoint_requested());
             let marker = std::fs::read(scratch.0.join("campaign-complete.json")).unwrap();
@@ -6821,7 +6826,9 @@ mod reference_input_tests {
                 assert!(!marker.exists());
                 release.send(()).unwrap();
             });
-            let message = finish_campaign_save(Some(&store), &mut pending, &mut interactions, &mut retry);
+            let message = finish_campaign_save(Some(&store), || {
+                finish_checkpoint(&mut pending, true, &mut interactions, &mut retry)
+            });
             let _ = finished.send(());
             assert_eq!(message.as_deref(), Some("Checkpoint saved"));
         });

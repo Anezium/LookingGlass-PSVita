@@ -642,9 +642,13 @@ mod tests {
     #[test]
     fn the_viewer_flushes_a_deferred_thumbnail_before_every_wait_and_submission() {
         let source = include_str!("viewer.rs");
-        let finish = source.find("macro_rules! finish_checkpoint").unwrap();
-        let body = &source[finish..finish + 400];
-        assert!(body.contains("flush_deferred_thumb!($wait);"), "quit, load, retry and saves wait with a flush first");
+        let body = source.split_once("macro_rules! settle_checkpoint").unwrap().1;
+        let (flush, finish) = (body.find("flush_deferred_thumb!($wait);").unwrap(),
+                              body.find("finish_checkpoint_unretained(").unwrap());
+        assert!(flush < finish, "quit, load, retry and saves wait with a flush first");
+        let ending = source.split_once("if matches!(due, Due::Ending) {").unwrap().1;
+        let ending = ending.split_once("mouse_look.release()").unwrap().0;
+        assert!(ending.contains("|| settle_checkpoint!(true)"), "the ending uses the same flush before waiting");
         let submit = source.find("macro_rules! submit_checkpoint").unwrap();
         assert!(source[submit..submit + 300].contains("flush_deferred_thumb!(true);"), "a new submission never waits on the busy writer");
         assert!(source.find("let mut deferred_thumb").unwrap() > source.find("let checkpoint_writer = start_checkpoint_writer").unwrap(),
