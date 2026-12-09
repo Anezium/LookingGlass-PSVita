@@ -404,6 +404,7 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
 #[derive(Clone, Copy)]
 enum GameRow {
     Look, InvertLook, Camera, AlwaysRun, Subtitles, SubtitleStyle, Touch, InvertTouch, Deadzone, Language, FrameLimit, PromptDisplay,
+    HudTimers,
 }
 use GameRow::*;
 
@@ -411,10 +412,11 @@ fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
         &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
           (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
-          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.)]
+          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.),
+          (HudTimers, 352.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
-          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.)]
+          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.), (HudTimers, 321.)]
     }
 }
 
@@ -435,6 +437,7 @@ impl GameRow {
             Language => return format!("Language: {}", language.label()),
             PromptDisplay => return format!("Button Prompts: {}", draft.prompt_icons.label()),
             FrameLimit => if cap_30 { "Frame Limit: 30 FPS" } else { "Frame Limit: Off" },
+            HudTimers => "HUD Timers",
         }.into()
     }
 
@@ -444,6 +447,7 @@ impl GameRow {
             InvertLook | InvertTouch => Some(draft.invert_mouse),
             AlwaysRun => Some(draft.always_run),
             Subtitles => Some(draft.subtitles),
+            HudTimers => Some(draft.hud_timers),
             _ => None,
         }
     }
@@ -482,6 +486,7 @@ impl GameRow {
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
             PromptDisplay => draft.prompt_icons = draft.prompt_icons.next(),
             FrameLimit => draft.vita_cap_30 = Some(!draft.vita_cap_30.unwrap_or(false)),
+            HudTimers => draft.hud_timers = !draft.hud_timers,
         }
     }
 }
@@ -2125,6 +2130,29 @@ mod tests {
         for (direction, expected) in [(1., "Text"), (-1., "Icons")] {
             row.adjust(&mut draft, true, direction, &[]);
             assert_eq!(game_buttons(true, &draft, &[], false)[index].text, format!("Button Prompts: {expected}"));
+        }
+    }
+
+    #[test]
+    fn hud_timers_row_toggles_in_both_layouts_below_the_existing_rows() {
+        for vita in [false, true] {
+            let rows = game_rows(vita);
+            let index = rows.iter().position(|(row, _)| matches!(row, HudTimers)).unwrap();
+            assert_eq!(index, rows.len() - 1, "appended: earlier row indices do not move");
+            let (row, y) = rows[index];
+            let height = if vita { 23. } else { 26. };
+            assert!(y > rows[index - 1].1 && y + height < 400., "clear of Apply/Cancel at y=400");
+            let mut draft = Preferences::default();
+            let buttons = game_buttons(vita, &draft, &[], false);
+            assert_eq!(buttons[index].text, "HUD Timers");
+            assert_eq!(buttons[index].click, Click::Row(index));
+            assert_eq!(row.toggle(&draft, vita), Some(true));
+            for expected in [false, true] {
+                row.adjust(&mut draft, vita, 1., &[]);
+                assert_eq!(row.toggle(&draft, vita), Some(expected));
+                assert_eq!(draft.hud_timers, expected);
+            }
+            assert_eq!(row.slider(&draft, vita), None);
         }
     }
 

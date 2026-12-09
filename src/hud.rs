@@ -539,31 +539,8 @@ impl Hud {
     ) {
         let text_scale = crate::ui::overlay_scale();
         if !inventory {
-            if let Some((kind, time)) = stats.active_power() {
-                self.ui.label(
-                    &format!("{}  {:.0}s", kind.name(), time.ceil()),
-                    24. * text_scale,
-                    76. * text_scale,
-                    18. * text_scale,
-                    Color::from_hex(0xc2cce8),
-                );
-            }
-            if stats.powers.stopped > 0. {
-                self.ui.label(
-                    &format!("Time stopped  {:.0}s", stats.powers.stopped.ceil()),
-                    24. * text_scale,
-                    100. * text_scale,
-                    18. * text_scale,
-                    Color::from_hex(0xd8c09c),
-                );
-            } else if stats.selected() == 9 && stats.powers.recharge > 0. {
-                self.ui.label(
-                    &format!("Watch ready in {:.0}s", stats.powers.recharge.ceil()),
-                    24. * text_scale,
-                    100. * text_scale,
-                    18. * text_scale,
-                    Color::from_hex(0xd8c09c),
-                );
+            for (text, y, color) in timer_labels(stats, prefs) {
+                self.ui.label(&text, 24. * text_scale, y * text_scale, 18. * text_scale, Color::from_hex(color));
             }
         }
         if inventory {
@@ -996,6 +973,54 @@ fn draw_buffers(vertices: &mut Vec<Vertex>, indices: &mut Vec<u16>, texture: &Te
     let data = mesh.into_data();
     *vertices = data.vertices;
     *indices = data.indices;
+}
+
+/// The port's power countdown text as `(text, y, colour)`, with `y` in overlay units. The 2011
+/// release draws no numeric countdown for the Rage Box, the other power-ups or the Pocket
+/// Watch; `hud_timers` off hides all of these labels to match it.
+fn timer_labels(stats: &Stats, prefs: &crate::preferences::Preferences) -> Vec<(String, f32, u32)> {
+    let mut labels = Vec::new();
+    if !prefs.hud_timers {
+        return labels;
+    }
+    if let Some((kind, time)) = stats.active_power() {
+        labels.push((format!("{}  {:.0}s", kind.name(), time.ceil()), 76., 0xc2cce8));
+    }
+    if stats.powers.stopped > 0. {
+        labels.push((format!("Time stopped  {:.0}s", stats.powers.stopped.ceil()), 100., 0xd8c09c));
+    } else if stats.selected() == 9 && stats.powers.recharge > 0. {
+        labels.push((format!("Watch ready in {:.0}s", stats.powers.recharge.ceil()), 100., 0xd8c09c));
+    }
+    labels
+}
+
+#[cfg(test)]
+mod timer_label_tests {
+    use super::*;
+    use crate::preferences::Preferences;
+
+    #[test]
+    fn countdown_text_follows_the_hud_timers_preference() {
+        let shown = Preferences::default();
+        let hidden = Preferences { hud_timers: false, ..Preferences::default() };
+        assert!(shown.hud_timers, "on by default: existing HUD output is unchanged");
+        let mut stats = Stats::default();
+        assert!(timer_labels(&stats, &shown).is_empty(), "nothing to count down");
+        stats.powers.rage = 12.3;
+        stats.powers.stopped = 4.2;
+        let texts: Vec<_> = timer_labels(&stats, &shown).into_iter().map(|(t, y, _)| (t, y)).collect();
+        assert_eq!(texts, [(format!("{}  13s", crate::powerups::Kind::Rage.name()), 76.),
+            ("Time stopped  5s".to_owned(), 100.)]);
+        assert!(timer_labels(&stats, &hidden).is_empty());
+        // The recharge line shows only with the Pocket Watch selected.
+        stats.powers = Default::default();
+        stats.powers.recharge = 7.5;
+        assert!(timer_labels(&stats, &shown).is_empty());
+        stats.grant_weapons();
+        assert!(stats.select(9));
+        assert_eq!(timer_labels(&stats, &shown)[0].0, "Watch ready in 8s");
+        assert!(timer_labels(&stats, &hidden).is_empty());
+    }
 }
 
 #[cfg(test)]

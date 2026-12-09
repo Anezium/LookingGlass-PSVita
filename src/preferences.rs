@@ -292,6 +292,9 @@ pub struct Preferences {
     pub subtitles: bool,
     pub subtitle_font: SubtitleFont,
     pub(crate) prompt_icons: PromptIcons,
+    /// The port's Rage Box / Pocket Watch countdown text on the HUD. The 2011 release draws
+    /// no such text; off matches it for side-by-side captures.
+    pub hud_timers: bool,
     pub language: LanguageChoice,
     /// Unset keeps the built-in profile or an existing diagnostic override.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +318,7 @@ impl Default for Preferences {
             subtitles: true,
             subtitle_font: SubtitleFont::default(),
             prompt_icons: PromptIcons::default(),
+            hud_timers: true,
             language: LanguageChoice::Auto,
             vita_cap_30: None,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
@@ -530,6 +534,19 @@ mod tests {
             assert_eq!(restored.show_prompt_icons(true), prompt_icons == PromptIcons::Icons);
             assert!(!restored.show_prompt_icons(false));
         }
+    }
+
+    #[test]
+    fn hud_timers_default_on_for_old_files_and_both_choices_roundtrip() {
+        let old = Preferences::parse(br#"{"always_run":true}"#).unwrap();
+        assert!(old.hud_timers && old.always_run);
+        for hud_timers in [false, true] {
+            let p = Preferences { hud_timers, ..old.clone() };
+            let value = serde_json::to_value(&p).unwrap();
+            assert_eq!(value["hud_timers"], hud_timers);
+            assert_eq!(Preferences::parse(&serde_json::to_vec(&value).unwrap()).unwrap(), p);
+        }
+        assert!(Preferences::parse(br#"{"hud_timers":"off"}"#).is_err());
     }
 
     #[test]
