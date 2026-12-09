@@ -91,6 +91,8 @@ pub(crate) fn begin(kind: &'static str, destination: &str, assets: &mut Assets, 
 
 fn begin_counted(kind: &'static str, destination: &str) -> Option<Load> {
     if !enabled() || ACTIVE.with(|a| a.borrow().is_some()) { return None; }
+    // Pack reads made during play belong to no load: report them apart from this one.
+    if !crate::startup::in_phase() { crate::assets::read_stats::report("outside_load"); }
     eprintln!("[lg/loading] begin kind={kind} destination={destination}");
     ACTIVE.with(|a| *a.borrow_mut() = Some(Active {
         kind, destination: destination.into(), done: 0, presents: 0, present_ms: 0., started: Instant::now(), art: None,

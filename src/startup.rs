@@ -43,6 +43,8 @@ impl Phase {
         crate::spike_log::flush(scope);
         #[cfg(all(target_os = "vita", feature = "vita_renderer"))]
         if !in_phase() { crate::log_card::flush(); }
+        // Pack reads made during play belong to no load: report them apart from this slice.
+        if !in_phase() && !crate::loading_screen::is_active() { crate::assets::read_stats::report("outside_load"); }
         let previous = STATE.with(|s| { let mut s = s.borrow_mut(); s.0 += 1; s.1 });
         let now = Instant::now();
         eprintln!("[lg/startup] {scope} begin elapsed_ms=0");
