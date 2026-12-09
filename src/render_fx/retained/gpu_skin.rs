@@ -614,18 +614,28 @@ mod direct {
             self.draw_with(&mut real, variant, geo_key, texture, index_count, skin, u)
         }
 
-        /// Whether a vitaGL capture can seed direct draws of this skin program: one whole
-        /// learnable draw, streams 0..n set contiguously on one buffer, and a diffuse texture.
+        /// A seed certifies the current uniform values as well as geometry and texture. An
+        /// omitted setter is not evidence that the binding matches what vitaGL wanted.
         pub(super) fn capture_usable(capture: &gxm::Capture, layout: &ProgramLayout) -> bool {
             let stream_count = capture.stream_mask.count_ones();
             capture.learnable()
+                && capture.vertex_uniforms != 0
+                && (layout.fragment.size == 0 || capture.fragment_uniforms != 0)
                 && stream_count != 0
                 && u32::from(capture.stream_mask) == (1u32 << stream_count) - 1
                 && (layout.diffuse_unit as usize) < capture.textures.len()
                 && capture.textures[layout.diffuse_unit as usize] != 0
         }
 
-        #[cfg(target_os = "vita")]
+        fn reject_seed(&mut self) {
+            self.leave_direct();
+            // vitaGL clears these flags even if sceGxm rejected a buffer. Force the next
+            // draw to rebind both, and require the setters in that capture before publishing.
+            #[cfg(target_os = "vita")]
+            gxm::vita::uniforms_are_stale();
+        }
+
+        #[cfg(any(target_os = "vita", test))]
         pub(super) fn after_vitagl(
             &mut self,
             capture: &gxm::Capture,
@@ -638,9 +648,10 @@ mod direct {
         ) {
             self.vitagl_draws += 1;
             if self.disabled || !capture.learnable() {
-                self.active_pipeline = None;
+                self.reject_seed();
                 return;
             }
+            #[cfg(target_os = "vita")]
             if self.layouts[variant].is_none() && !self.layout_refused[variant] {
                 self.layouts[variant] = gxm::vita::reflect_pair(
                     capture,
@@ -664,11 +675,11 @@ mod direct {
                 self.layout_refused[variant] = self.layouts[variant].is_none();
             }
             let Some(layout) = self.layouts[variant].as_ref() else {
-                self.active_pipeline = None;
+                self.reject_seed();
                 return;
             };
             if !Self::capture_usable(capture, layout) {
-                self.active_pipeline = None;
+                self.reject_seed();
                 return;
             }
             let tex_ptr = capture.textures[layout.diffuse_unit as usize];
@@ -1430,7 +1441,7 @@ mod tests {
             fragment: Layout::default(), diffuse_unit: 1,
         };
         let good = Capture { vertex_program: 7, fragment_program: 8, textures: [0, 0x3000, 0, 0], stream_mask: 0b111,
-            streams: [0x1000; MAX_STREAMS], primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1,
+            streams: [0x1000; MAX_STREAMS], vertex_uniforms: 0x4000, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1,
             ..Capture::EMPTY };
         assert!(TestDirect::capture_usable(&good, &layout));
         // Texture, stream, vertex uniforms, fragment uniforms or draw can return an error.
@@ -1445,6 +1456,45 @@ mod tests {
             assert!(!TestDirect::capture_usable(&capture, &layout), "failed call {failed}");
         }
         assert!(TestDirect::capture_usable(&good, &layout), "the next clean capture may seed");
+    }
+    #[test]
+    fn a_failed_fragment_binding_cannot_seed_a_retry_that_omits_the_setter() {
+        use crate::render::vita_renderer::gxm::{Capture, MAX_STREAMS};
+        let (mut d, skin, u) = armed_direct();
+        d.leave_direct();
+        let rebound = Capture {
+            vertex_program: 7, fragment_program: 8, textures: [0x3000, 0, 0, 0],
+            stream_mask: 0b111, streams: [0x1000; MAX_STREAMS],
+            vertex_uniforms: 0x4000, fragment_uniforms: 0x5000,
+            primitive: 3, index: 0x2000, count: 30, wrap: 30, draws: 1,
+            ..Capture::EMPTY
+        };
+        // Packet 1: the driver recorded the requested pointer but the GXM setter failed.
+        let mut failed = rebound;
+        failed.record_actor_result(-4);
+        d.after_vitagl(&failed, KEY, 2, GEO, 10, &skin, &u);
+        assert!(!d.can_draw(KEY, 2, GEO, 10));
+
+        // Packet 2: simulate vitaGL having cleared the fragment dirty flag despite the failure.
+        // A successful vertex setter and draw cannot certify the unchanged fragment binding.
+        let omitted = Capture { fragment_uniforms: 0, ..rebound };
+        d.after_vitagl(&omitted, KEY, 2, GEO, 10, &skin, &u);
+
+        // Packet 3: the production eligibility gate must keep the stale binding off the direct path.
+        let mut tape = fault_tape();
+        let submitted = d.can_draw(KEY, 2, GEO, 10)
+            .then(|| d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u)).flatten();
+        assert_eq!(submitted, None, "an omitted setter admitted a stale direct draw: {:?}", tape.calls);
+        assert!(tape.calls.is_empty());
+
+        // The vertex setter is also required, and a later successful rebind can seed again.
+        let omitted_vertex = Capture { vertex_uniforms: 0, ..rebound };
+        d.after_vitagl(&omitted_vertex, KEY, 2, GEO, 10, &skin, &u);
+        assert!(!d.can_draw(KEY, 2, GEO, 10));
+        d.after_vitagl(&rebound, KEY, 2, GEO, 10, &skin, &u);
+        assert!(d.can_draw(KEY, 2, GEO, 10));
+        assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), Some(direct::Submitted::Accepted(0)));
+        assert_eq!(tape.calls, ["draw 3 0 8192 30 30"]);
     }
     #[test]
     fn direct_gxm_pre_draw_setter_failure_aborts_before_draw_and_falls_back() {
