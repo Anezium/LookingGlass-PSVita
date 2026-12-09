@@ -222,6 +222,7 @@
   "ant_corpse_opaque_shader": true,
   "water_draw_join": true,
   "actor_consumer_frustum_cull": true,
+  "actor_gather_fast": true,
   "actor_discard_free_shader": true,
   "actor_cutout_discard_free": true,
   "actor_frontface_cull": false,

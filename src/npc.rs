@@ -373,6 +373,39 @@ impl std::ops::Deref for ModelClip {
         match self { Self::Owned(clip) => clip, Self::Shared(clip) => &clip.0 }
     }
 }
+/// Whether one skeleton surface is hidden for this draw: the TIKI `+nodraw` list
+/// with the script's per-surface overrides, then animation visual switches, then the
+/// dismember piece.
+fn surface_hidden(meta_hidden: &BTreeSet<String>, name: &str, hidden_overrides: &BTreeMap<String, bool>,
+    visual_surfaces: &[(String, bool)], piece: Option<(&str, &str, bool)>) -> bool {
+    let mut hidden = meta_hidden
+        .iter()
+        .any(|p| hidden_overrides.get(p) != Some(&false)
+            && crate::animation_events::matches(p, name))
+        || hidden_overrides.iter().any(|(p, hidden)| *hidden
+            && crate::animation_events::matches(p, name));
+    for (pattern, value) in visual_surfaces {
+        if crate::animation_events::matches(pattern, name) {
+            hidden = *value;
+        }
+    }
+    if let Some((pattern, cap, fragment)) = piece {
+        hidden = if name == cap {
+            false
+        } else if fragment {
+            !crate::animation_events::matches(pattern, name)
+        } else {
+            hidden || crate::animation_events::matches(pattern, name)
+        };
+    }
+    hidden
+}
+/// `surface_hidden` with no overrides, visual switches or piece, for every surface.
+fn base_hidden(meta_hidden: &BTreeSet<String>, surfaces: &[crate::skeletal::Surface]) -> Vec<usize> {
+    surfaces.iter().enumerate()
+        .filter(|(_, s)| surface_hidden(meta_hidden, &s.name, &BTreeMap::new(), &[], None))
+        .map(|(i, _)| i).collect()
+}
 struct ModelData {
     mana: Option<crate::loot::Grade>,
     /// The TIKI `bloodmodel` spray drawn on a live hit (AUDIT-04 #1).
@@ -397,6 +430,10 @@ struct ModelData {
     combat: Option<Timing>,
     /// Attachment tag bones whose stored rotations were renormalised on load.
     off_norm_tags: BTreeSet<String>,
+    /// Surfaces the TIKI `surface ... +nodraw` list hides when a draw has no hidden
+    /// overrides, no visual surface switches and no dismember piece. `meta` and
+    /// `skeleton` never change after load, so this is fixed per model.
+    base_hidden: Vec<usize>,
 }
 /// Models whose animations store non-unit packed rotations on unskinned
 /// attachment tag bones: `(model, tag bones, reason)`. The tag list names every
@@ -645,6 +682,7 @@ impl ModelData {
         // The actor's light is cosmetic. A bad declaration drops the light, not the actor.
         let actor_light = crate::particles::model_lights::optional(format_args!("{name} actor light"),
             lights::ActorLight::load(assets, name, &String::from_utf8_lossy(&tiki), &skeleton, &clips, &events));
+        let base_hidden = base_hidden(&meta.hidden, &skeleton.surfaces);
         Ok(Self {
             mana: crate::loot::Grade::authored(&String::from_utf8_lossy(&tiki))?,
             blood: crate::bursts::blood_model(&String::from_utf8_lossy(&tiki)),
@@ -676,6 +714,7 @@ impl ModelData {
             talk_variants,
             friendly,
             combat,
+            base_hidden,
             off_norm_tags,
         })
     }
@@ -1540,31 +1579,19 @@ impl ModelArt {
         let d = self.data.as_ref();
         self.blink.apply(&mut self.meshes, time, alive);
         let mut removed = Vec::new();
-        for (i, surface) in d.skeleton.surfaces.iter().enumerate() {
-            let mut hidden = d
-                .meta
-                .hidden
-                .iter()
-                .any(|p| hidden_overrides.get(p) != Some(&false)
-                    && crate::animation_events::matches(p, &surface.name))
-                || hidden_overrides.iter().any(|(p, hidden)| *hidden
-                    && crate::animation_events::matches(p, &surface.name));
-            for (pattern, value) in &visual.surfaces {
-                if crate::animation_events::matches(pattern, &surface.name) {
-                    hidden = *value;
-                }
-            }
-            if let Some((pattern, cap, fragment)) = piece {
-                hidden = if surface.name == cap {
-                    false
-                } else if fragment {
-                    !crate::animation_events::matches(pattern, &surface.name)
-                } else {
-                    hidden || crate::animation_events::matches(pattern, &surface.name)
-                };
-            }
-            if hidden {
+        #[cfg(feature = "vita_renderer")]
+        let gather_fast = crate::render::vita_renderer::config().actor_gather_fast;
+        #[cfg(not(feature = "vita_renderer"))]
+        let gather_fast = false;
+        if gather_fast && hidden_overrides.is_empty() && visual.surfaces.is_empty() && piece.is_none() {
+            for &i in &d.base_hidden {
                 removed.push((i, self.meshes[i].take()));
+            }
+        } else {
+            for (i, surface) in d.skeleton.surfaces.iter().enumerate() {
+                if surface_hidden(&d.meta.hidden, &surface.name, hidden_overrides, &visual.surfaces, piece) {
+                    removed.push((i, self.meshes[i].take()));
+                }
             }
         }
         // Visibility/lighting remains identical even when owned worker publications
@@ -5780,6 +5807,52 @@ pub(crate) fn test_split_and_owned_slots(assets: &mut Assets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `actor_gather_fast` hides the precomputed `base_hidden` surfaces when a draw has no
+    /// hidden overrides, visual switches or piece. It must match the stock per-surface rule.
+    #[test]
+    fn base_hidden_matches_the_stock_surface_rule() {
+        let names = ["body", "cap", "cap_left", "capital", "head", "wing_l", "wing_r", "all"];
+        let surfaces: Vec<_> = names.iter().map(|n| crate::skeletal::Surface::new((*n).into(), Vec::new(), Vec::new())).collect();
+        let lists: [&[&str]; 7] = [&[], &["cap"], &["cap*"], &["wing_*", "head"], &["all"], &["missing"], &["cap", "cap*", "body"]];
+        for list in lists {
+            let meta: BTreeSet<String> = list.iter().map(|p| (*p).to_owned()).collect();
+            let stock: Vec<usize> = names.iter().enumerate()
+                .filter(|(_, n)| surface_hidden(&meta, n, &BTreeMap::new(), &[], None)).map(|(i, _)| i).collect();
+            assert_eq!(base_hidden(&meta, &surfaces), stock, "list {list:?}");
+        }
+        let meta: BTreeSet<String> = ["cap*".to_owned()].into();
+        assert_eq!(base_hidden(&meta, &surfaces), vec![1, 2, 3]);
+        // The stock rule still reacts to the inputs the fast path requires to be empty.
+        let shown = BTreeMap::from([("cap*".to_owned(), false)]);
+        assert!(!surface_hidden(&meta, "cap", &shown, &[], None));
+        assert!(!surface_hidden(&meta, "cap", &BTreeMap::new(), &[("cap".into(), false)], None));
+        assert!(!surface_hidden(&meta, "cap", &BTreeMap::new(), &[], Some(("head", "cap", false))));
+    }
+    /// The same equivalence on every shipped model, when the local game data is present.
+    #[test]
+    fn base_hidden_matches_the_stock_surface_rule_on_shipped_models() {
+        let dir = std::env::var_os("LOOKING_GLASS_TEST_DATA").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/Users/anezium/vita-work/alice-data/Alice1/bin/base".into());
+        if !dir.is_dir() {
+            println!("skipping shipped model case: {} absent", dir.display());
+            return;
+        }
+        let mut assets = Assets::open(&dir).unwrap();
+        let models: Vec<String> = assets.names()
+            .filter_map(|n| n.strip_prefix("models/")?.strip_suffix(".tik"))
+            .filter(|n| !n.contains('/')).map(str::to_owned).collect();
+        let (mut loaded, mut hiding) = (0, 0);
+        for name in &models {
+            let Ok(d) = ModelData::load(&mut assets, name, &[]) else { continue };
+            loaded += 1;
+            let stock: Vec<usize> = d.skeleton.surfaces.iter().enumerate()
+                .filter(|(_, s)| surface_hidden(&d.meta.hidden, &s.name, &BTreeMap::new(), &[], None)).map(|(i, _)| i).collect();
+            assert_eq!(d.base_hidden, stock, "{name}");
+            hiding += usize::from(!stock.is_empty());
+        }
+        println!("base_hidden: {loaded} models, {hiding} hide surfaces by default");
+        assert!(loaded > 0);
+    }
     /// `emitter_fast` exactness on the shipped models: every clip's emitter timeline answers as
     /// visual() does, and every tag's one-chain pose has the full skeleton's bits.
     #[test]
