@@ -5487,7 +5487,7 @@ mod tests {
             for key in ["retry_collision_reuse", "collision_sah_prefix", "mover_sprites",
                         "sprite_lite", "sprite_lite_fogfree", "world_alpha_lean", "actor_cpu_fast",
                         "load_art_read_cache", "load_audio_summary_only", "load_fast_r2", "load_fast_r3", "single_ambient_clip",
-                        "world_dlight", "actor_gather_fast"] {
+                        "world_dlight", "actor_gather_fast", "gpu_skin_gxm"] {
                 assert!(expected.get(key).is_none_or(|value| value == false), "{key}");
                 expected[key] = true.into();
             }
@@ -5541,17 +5541,23 @@ mod tests {
     }
 
     #[test]
-    fn direct_actor_submission_is_opt_in() {
-        for bytes in [b"{}".as_slice(), &include_bytes!("../../configs/PL-v13-ship.json")[..],
-                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
-            let (config, rejected) = parse_runtime_config(bytes).unwrap();
-            assert!(rejected.is_none());
-            assert!(!config.gpu_skin_gxm);
-            assert!(serde_json::to_value(config).unwrap().get("gpu_skin_gxm").is_none());
-        }
-        let (config, rejected) = parse_runtime_config(br#"{"gpu_skin_gxm":true}"#).unwrap();
+    fn direct_actor_submission_is_on_in_ship_profiles_and_can_be_disabled() {
+        let (defaults, rejected) = parse_runtime_config(b"{}").unwrap();
         assert!(rejected.is_none());
-        assert!(config.gpu_skin_gxm);
+        assert!(!defaults.gpu_skin_gxm);
+        assert!(serde_json::to_value(defaults).unwrap().get("gpu_skin_gxm").is_none());
+        for bytes in [&include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..],
+                      RELEASE_RENDERER_PROFILE] {
+            let (ship, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(ship.gpu_skin_gxm);
+            let mut off: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            off["gpu_skin_gxm"] = false.into();
+            let (off, rejected) = parse_runtime_config(&serde_json::to_vec(&off).unwrap()).unwrap();
+            assert!(rejected.is_none());
+            assert!(!off.gpu_skin_gxm);
+        }
         assert!(parse_runtime_config(br#"{"gpu_skin_gxm":1}"#).is_err());
     }
 
