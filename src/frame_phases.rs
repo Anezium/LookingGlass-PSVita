@@ -61,12 +61,19 @@ extern "C" {
     fn __real_vglSwapBuffers(dialog: u8);
     fn __real_sceCtrlPeekBufferPositive(port: i32, data: *mut core::ffi::c_void, count: i32) -> i32;
 }
+/// Completed `vglSwapBuffers` calls, each one display queue entry. Read by the save thumbnail
+/// to know when a frame's GPU work has retired without asking the GPU.
+#[cfg(target_os="vita")]
+static SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="vita")]
+pub(crate) fn swaps() -> u64 { SWAPS.load(std::sync::atomic::Ordering::Relaxed) }
 #[cfg(target_os="vita")]
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_vglSwapBuffers(dialog: u8) {
     mark(10); crate::light_profile::swap_begin();
     let gpu_swap = crate::gpu_timing::swap_enter();
     { let _census = crate::phase_census::span(crate::phase_census::Region::Swap); __real_vglSwapBuffers(dialog); }
+    SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::gpu_timing::swap_return(gpu_swap);
     crate::light_profile::swap_end(); mark(11);
 }

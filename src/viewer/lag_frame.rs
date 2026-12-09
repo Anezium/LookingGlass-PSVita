@@ -92,9 +92,14 @@ impl Frame {
             "injected lag draw error"
         );
         trace.owner(stamp, Scope::Render, None, started);
+        // `save_preview_gpu_thumb`: thumbnail from the scaled target before the upscale.
+        #[cfg(feature = "vita_renderer")]
+        let thumb_captured = tail.preview_capture && save_frame.capture_thumbnail(tail.preferences.gamma);
+        #[cfg(not(feature = "vita_renderer"))]
+        let thumb_captured = false;
         #[cfg(feature = "vita_renderer")]
         crate::render::vita_renderer::present_3d_with_gamma(tail.preferences.gamma);
-        if tail.preview_capture {
+        if tail.preview_capture && !thumb_captured {
             save_frame.update();
         }
         crate::spike_log::hud_begin();

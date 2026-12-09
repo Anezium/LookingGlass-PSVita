@@ -510,6 +510,51 @@ pub(super) fn present(gamma: f32) {
         }
     });
 }
+/// Save-preview thumbnail: the exact `present` draw (same material, gamma, V choice and quad),
+/// into `thumb` instead of the panel. Runs before `present`, after every 3D packet, so the
+/// panel's own scene is not split. Returns false when there is no scaled target to sample (the
+/// 3D scene is then on the panel, and the caller keeps the full-frame copy).
+///
+/// Orientation: the quad puts the picture top at NDC y=+1 in `thumb`, as on the panel. A colour
+/// readback of a framebuffer object returns the NDC y=-1 row first on both platforms (desktop
+/// GL stores NDC +1 at the last texture row and reads row 0 first; vitaGL's
+/// HAVE_UNFLIPPED_FBOS stores NDC +1 at memory row 0 and its glReadPixels walks memory
+/// rows backwards). The readback is therefore bottom-up and always needs one flip.
+pub(super) fn draw_thumbnail(gamma: f32, thumb: &RenderTarget) -> bool {
+    TARGET.with(|t| {
+        let t = t.borrow();
+        let Some(target) = t.as_ref() else { return false };
+        let (w, h) = (thumb.texture.width(), thumb.texture.height());
+        set_camera(&ThumbCamera { pass: thumb.render_pass.clone(), width: w, height: h });
+        gamma::with_material(gamma, |material| {
+            gl_use_material(material.unwrap_or(&target.upscale));
+        });
+        draw_texture_ex(
+            &target.surface.rt.texture,
+            0.,
+            0.,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(w, h)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+        gl_use_default_material();
+        // Flushes the quad into the thumbnail pass and returns to the panel.
+        set_default_camera();
+        count("vita_save_thumb_draws", 1);
+        true
+    })
+}
+/// The default 2D camera's projection (`orthographic_rh_gl(0, w, h, 0)`) at the thumbnail size.
+struct ThumbCamera { pass: macroquad::texture::RenderPass, width: f32, height: f32 }
+impl Camera for ThumbCamera {
+    fn matrix(&self) -> Mat4 { Mat4::orthographic_rh_gl(0., self.width, self.height, 0., -1., 1.) }
+    fn depth_enabled(&self) -> bool { false }
+    fn render_pass(&self) -> Option<macroquad::texture::RenderPass> { Some(self.pass.clone()) }
+    fn viewport(&self) -> Option<(i32, i32, i32, i32)> { None }
+}
 fn invert_copy_v() -> bool {
     cfg!(target_os = "vita") != (config().scaled_target == "direct_flip")
 }

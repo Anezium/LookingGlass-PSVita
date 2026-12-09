@@ -149,6 +149,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/electric.rs:24` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/frame_phases.rs:29` | `TRACE` | diagnostic | Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. See line 36. |
 | `src/frame_phases.rs:29` | `thread_local!` | diagnostic | TLS block. Step movement, NPC, camera or presentation instrumentation. Stamp samples on their measuring thread and join at the owner tail. |
+| `src/frame_phases.rs:67` | `SWAPS` | state | The native graphics owner increments this counter only after vitaGL returns from swapping. The viewer reads it on that owner to decide when deferred thumbnail pixels can be read without waiting on the GPU. |
 | `src/frame_profile.rs:9` | `ROUTE_PUFFS` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 23. |
 | `src/frame_profile.rs:11` | `ROUTE_FX_DRAWS` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 25. |
 | `src/frame_profile.rs:13` | `ROUTE_SKIN_TOTAL` | counter | Route or timing instrumentation aggregates draws and sim events. Join stamped deltas on owner. See line 27. |

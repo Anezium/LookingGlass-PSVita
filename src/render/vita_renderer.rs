@@ -618,6 +618,10 @@ pub struct Config {
     /// Submit eligible GPU-skinned actors directly to GXM on Vita. Default off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gpu_skin_gxm: bool,
+    /// Draw save previews at thumbnail size and defer background checkpoint readback.
+    /// Default off until the preview image is approved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save_preview_gpu_thumb: bool,
     /// Skip unused cube light samples and reuse default NPC hidden surfaces.
     /// Enabled in both ship profiles. Other profiles and explicit overrides may leave it off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1168,6 +1172,7 @@ impl Default for Config {
             gpu_skin_actors: false,
             gpu_skin_shared_streams: false,
             gpu_skin_gxm: false,
+            save_preview_gpu_thumb: false,
             actor_gather_fast: false,
             gpu_skin_actor_maps: None,
             gpu_skin_capture: false,
@@ -1807,6 +1812,10 @@ pub(crate) fn set_3d_camera(camera:&Camera3D){scale::camera(camera);}
 pub(crate) fn redirect_3d_pass(pass: Option<macroquad::miniquad::RenderPass>) { scale::redirect(pass); }
 pub(crate) fn present_3d() { scale::present(1.); }
 pub(crate) fn present_3d_with_gamma(gamma: f32) { scale::present(gamma); }
+/// Draw the scaled 3D scene into a save thumbnail as the normal present would draw it.
+pub(crate) fn draw_save_thumbnail(gamma: f32, thumb: &RenderTarget) -> bool {
+    scale::draw_thumbnail(gamma, thumb)
+}
 
 pub(crate) fn prepare_gamma(gamma: f32) { scale::prepare_gamma(gamma); }
 
@@ -5538,6 +5547,21 @@ mod tests {
         assert!(rejected.is_none());
         assert!(config.gpu_skin_gxm);
         assert!(parse_runtime_config(br#"{"gpu_skin_gxm":1}"#).is_err());
+    }
+
+    #[test]
+    fn gpu_save_thumbnails_are_opt_in() {
+        for bytes in [b"{}".as_slice(), &include_bytes!("../../configs/PL-v13-ship.json")[..],
+                      &include_bytes!("../../configs/PL-v13-ship-cap30.json")[..]] {
+            let (config, rejected) = parse_runtime_config(bytes).unwrap();
+            assert!(rejected.is_none());
+            assert!(!config.save_preview_gpu_thumb);
+            assert!(serde_json::to_value(config).unwrap().get("save_preview_gpu_thumb").is_none());
+        }
+        let (config, rejected) = parse_runtime_config(br#"{"save_preview_gpu_thumb":true}"#).unwrap();
+        assert!(rejected.is_none());
+        assert!(config.save_preview_gpu_thumb);
+        assert!(parse_runtime_config(br#"{"save_preview_gpu_thumb":1}"#).is_err());
     }
 
     #[test]
