@@ -54,7 +54,15 @@ fn compress(function: Compressor, image: &RgbaImage, cap: u16, chain: bool) -> O
     if !w.is_power_of_two() || !h.is_power_of_two() || w.min(h) < 4 || w.max(h) > cap {
         return None;
     }
+    if image.pixels.len() != usize::from(w) * usize::from(h) * 4 {
+        return None;
+    }
     let levels = if chain { mipmap::level_count(w, h) } else { 1 };
+    if levels == 1 {
+        let mut bytes = vec![0; usize::from(w) * usize::from(h)];
+        unsafe { function(bytes.as_mut_ptr(), image.pixels.as_ptr(), w.into(), h.into(), 1) };
+        return Some(PreparedChain { levels, bytes });
+    }
     mipmap::compress_chain(w, h, &image.pixels, levels, |dst, rgba, lw, lh| unsafe {
         function(dst.as_mut_ptr(), rgba.as_ptr(), lw.into(), lh.into(), 1)
     })
@@ -236,7 +244,9 @@ impl Prep {
         } = result?;
         self.count += 1;
         self.dxt_count += u32::from(dxt.is_some());
-        self.chain_count += u32::from(dxt.as_ref().is_some_and(|d| d.levels > 1));
+        if self.chain {
+            self.chain_count += u32::from(dxt.as_ref().is_some_and(|d| d.levels > 1));
+        }
         self.decode_ms += cpu.as_secs_f64() * 1000.;
         self.dxt_ms += compressed.as_secs_f64() * 1000.;
         #[cfg(target_os = "vita")]

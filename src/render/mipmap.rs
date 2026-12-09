@@ -5,20 +5,17 @@
 //! - `glGenerateMipmap` (`source/textures.c:2179`) stores `GL_INVALID_OPERATION` (0x502) and
 //!   returns for the PVRT..UBC3 formats. DXT5 is `UBC3_ABGR`, so a DXT5 world image keeps one
 //!   level unless its levels are uploaded one by one.
-//! - `glTexImage2D(level > 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, w, h, 0, GL_RGBA,
-//!   GL_UNSIGNED_BYTE, rgba)` reaches `gpu_alloc_compressed_texture(level, ...)`
-//!   (`source/utils/gpu_utils.c:698`). A level past the current allocation reallocates it to the
-//!   chain `0..=level`, keeping the bytes already there, and sets `mip_count = level + 1`. A level
-//!   inside the allocation is written in place. Non-null pixels go through `dxt_compress` at the
-//!   level's offset; a null pointer zero-fills the level.
+//! - vitaGL stores DXT5 as UBC3_ABGR. The owner allocates the full chain through the mapped
+//!   allocator before setting its mip count with vglSetupTexture. A glTexImage2D upload within
+//!   that count is written in place by gpu_alloc_compressed_texture. Never use an out-of-range
+//!   upload to grow the allocation: vitaGL's realloc fallback can copy to a null pointer.
 //! - The chain is contiguous. Level `n` starts at `gpu_get_compressed_mip_offset(n)`, the sum of
 //!   the sizes of levels `0..n`; each UBC3 level is `ceil(w / 4) * ceil(h / 4) * 16` bytes with
 //!   both sides halved per level (floor 1). [`vitagl_mip_offset`] restates that formula and the
 //!   tests hold [`Layout`] to it.
 //!
-//! Level 0, then the smallest level, then the rest in descending level order therefore grows the
-//! allocation exactly once past level 0. The level-0 wrapper in `texture_cache.rs` performs those
-//! uploads, or installs a prepared or cached contiguous chain with one copy.
+//! The level-0 wrapper in texture_cache.rs installs prepared or cached chains in one copy.
+//! It can also compress level 0 directly and upload levels 1 and above into the sized allocation.
 // Host builds keep the module for the worker's chain builder and the tests.
 #![cfg_attr(not(target_os = "vita"), allow(dead_code))]
 use crate::texture::RgbaImage;
@@ -60,7 +57,7 @@ pub(crate) fn level_count(width: u16, height: u16) -> u8 {
         return 0;
     }
     // A 512-side image has at most 8 levels; a u16 side at most 15.
-    1 + chain_sizes(width, height).len() as u8
+    1 + (width.min(height).ilog2() - MIN_LEVEL_SIDE.ilog2()) as u8
 }
 
 /// Bytes of one DXT5 level as vitaGL sizes it: 16 bytes per 4 x 4 block
@@ -123,9 +120,7 @@ impl Layout {
     }
 }
 
-/// Upload order for levels 1..`levels`: the smallest level first, which sizes vitaGL's
-/// allocation for the whole chain in one realloc, then the others in descending level order,
-/// each written in place.
+/// Descending upload order for the non-base levels of an already allocated chain.
 pub(crate) fn upload_order(levels: u8) -> impl Iterator<Item = usize> {
     (1..usize::from(levels)).rev()
 }
@@ -221,7 +216,7 @@ pub(crate) enum Source {
     Prepared,
     /// A validated `vitaGL-swizzled-DXT5-chain-v2` disk entry, copied once.
     Disk,
-    /// Level 0, then levels `n - 1` down to 1, compressed by vitaGL.
+    /// Level 0 and levels 1 and above compressed by vitaGL on the owner.
     Explicit,
 }
 

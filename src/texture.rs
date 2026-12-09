@@ -578,13 +578,21 @@ pub fn resolve(
     name: &str,
     specs: &BTreeMap<String, MaterialSpec>,
 ) -> Option<String> {
+    resolve_sampled(assets, name, specs).map(|(path, _)| path)
+}
+
+/// Resolve the image and the sampling policy of the material that selected it.
+pub(crate) fn resolve_sampled(
+    assets: &Assets,
+    name: &str,
+    specs: &BTreeMap<String, MaterialSpec>,
+) -> Option<(String, bool)> {
     let key = name.trim_start_matches('/').to_ascii_lowercase();
-    let candidates = specs
+    let spec = specs
         .get(&key)
         // Model declarations often name a shader using its image extension.
-        .or_else(|| key.rsplit_once('.').and_then(|(stem, _)| specs.get(stem)))
-        .map(|s| s.candidates.as_slice())
-        .unwrap_or(&[]);
+        .or_else(|| key.rsplit_once('.').and_then(|(stem, _)| specs.get(stem)));
+    let candidates = spec.map(|s| s.candidates.as_slice()).unwrap_or_default();
     for candidate in candidates
         .iter()
         .map(String::as_str)
@@ -598,7 +606,7 @@ pub fn resolve(
         for ext in ["ftx", "tga", "jpg", "png"] {
             let path = format!("{stem}.{ext}");
             if assets.contains(&path) {
-                return Some(path);
+                return Some((path, !spec.is_some_and(|s| s.nomipmaps)));
             }
         }
     }
