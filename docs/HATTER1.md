@@ -49,10 +49,20 @@ the player hull fits and the path is clear. Her feet then follow the signed,
 collision-resolved legs motion and release on the final legs pose at 3.75 s.
 Existing saves taken during a fixed-feet pull finish with their original motion
 policy. The port and stop-clock cinematics retain their separate input gates.
+From the snap until release, including a pull resumed from a save, the viewer
+holds the lever-relative yaw: look input waits, the view yaw follows it, and
+ordinary input after release, or the stop-clock scene's return position, uses
+that facing. The pull is still not a skippable scene. The prop and its 1.05 s
+cue share one clock: the legs phase during the pull, then never less than the
+3.75 s release phase, so the handle does not step back and the cue does not
+repeat at release.
 
-Set `"hatter1_lever_motion": true` in the private `vita_sim.json` to opt in on
-Vita. It defaults on on hosts, where an explicit `false` keeps the fixed-feet
-behavior for comparison.
+Authored lever motion is on by default on Vita and hosts, including
+`vita_sim.json` files and the packaged release fallback that omit the key.
+Set `"hatter1_lever_motion": false` in the private `vita_sim.json` to keep the
+fixed-feet pull for comparison or for replaying a tape recorded before this
+change. Tape headers do not record the resolved default, so lever replays
+should set the key explicitly.
 
 The lever contract exercises exact placement, grip contact, backward travel,
 pause, mid-pull restore and the first ordinary input tick for all five levers

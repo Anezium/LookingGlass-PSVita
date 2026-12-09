@@ -1,4 +1,6 @@
-//! Startup-only, opt-in visual simulation compromises. Defaults preserve sim8.
+//! Startup-only visual simulation settings. The puff, animation and mover
+//! compromises are opt-in and their defaults preserve sim8; the Hatter1 lever
+//! parity fix is on unless a file sets it to `false`.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, sync::OnceLock};
@@ -22,7 +24,9 @@ pub struct Config {
     pub anim_far_distance: Option<f32>,
     pub anim_far_every: u32,
     pub mover_far_every: u32,
-    /// Absent keeps the ship profile off on Vita and enables parity on hosts.
+    /// Retail lever body travel. Absent means on, on every target, so owner
+    /// files and the packaged release fallback need no edit; an explicit
+    /// `false` keeps the fixed-feet pull for A/B runs and older replays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatter1_lever_motion: Option<bool>,
 }
@@ -42,7 +46,7 @@ impl Default for Config {
 }
 impl Config {
     pub(crate) fn hatter1_lever_motion(self) -> bool {
-        self.hatter1_lever_motion.unwrap_or(!cfg!(target_os = "vita"))
+        self.hatter1_lever_motion.unwrap_or(true)
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         // Serde also accepts a struct as a sequence; configuration must be an object.
@@ -156,13 +160,30 @@ mod tests {
         assert_eq!(Config::parse(&serde_json::to_vec(&c).unwrap()).unwrap(), c);
     }
     #[test]
-    fn lever_motion_opt_in_does_not_change_existing_profile_schema() {
+    fn lever_motion_defaults_on_without_changing_existing_profile_schema() {
         let default = Config::default();
-        assert_eq!(default.hatter1_lever_motion(), !cfg!(target_os = "vita"));
+        assert!(default.hatter1_lever_motion());
         assert!(!serde_json::to_value(default).unwrap().as_object().unwrap().contains_key("hatter1_lever_motion"));
+        // Files without the key: empty, an older owner profile, the embedded
+        // release fallback and every packaged preset all resolve to on.
+        let older = br#"{"puff_cap":128,"puff_collide":"none","puff_sweep_every":4,"anim_cull":true,"anim_far_distance":800,"anim_far_every":4,"mover_far_every":4}"#;
+        for bytes in [
+            b"{}".as_slice(),
+            older.as_slice(),
+            include_bytes!("../configs/vita-sim/vita-sim-release.json").as_slice(),
+            include_bytes!("../configs/vita-sim/vita-sim-defaults.json").as_slice(),
+            include_bytes!("../configs/vita-sim/vita-sim-all.json").as_slice(),
+        ] {
+            let config = Config::parse(bytes).unwrap();
+            assert_eq!(config.hatter1_lever_motion, None);
+            assert!(config.hatter1_lever_motion());
+        }
         for enabled in [true, false] {
             let config = Config::parse(format!(r#"{{"hatter1_lever_motion":{enabled}}}"#).as_bytes()).unwrap();
+            assert_eq!(config.hatter1_lever_motion, Some(enabled));
             assert_eq!(config.hatter1_lever_motion(), enabled);
+            let older = Config::parse(&[&older[..older.len() - 1], format!(r#","hatter1_lever_motion":{enabled}}}"#).as_bytes()].concat()).unwrap();
+            assert_eq!(older.hatter1_lever_motion(), enabled);
         }
     }
     #[test]
