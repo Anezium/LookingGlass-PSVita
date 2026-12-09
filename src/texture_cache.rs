@@ -72,7 +72,7 @@ mod api {
         fail_setup: bool,
         fail_level: Option<i32>,
     }
-    const OUT_OF_MEMORY: u32 = 0x0505;
+    pub(super) const OUT_OF_MEMORY: u32 = 0x0505;
     thread_local! {static MOCK:RefCell<Mock>=RefCell::default();}
     #[allow(non_upper_case_globals)]
     pub static fast_texture_compression:u8=0;
@@ -101,7 +101,7 @@ mod api {
             m.allocations += 1;
             assert_eq!(m.mip_count, 1, "checked level 0 must precede allocation");
             if std::mem::take(&mut m.fail_grow) {
-                m.error = OUT_OF_MEMORY;
+                // Native gpu_alloc_mapped_aligned_for_gpu can return null without setting a GL error.
                 return ptr::null_mut();
             }
             m.pending = vec![0; size];
@@ -250,7 +250,8 @@ unsafe fn copy_to_texture(destination: NonNull<u8>, bytes: &[u8]) {
 }
 
 unsafe fn upload_preswizzled(width: i32, height: i32, bytes: &[u8]) -> bool {
-    let Some(destination) = upload_base(width, height, ptr::null()) else { return false };
+    api::upload(TEXTURE_2D, 0, DXT5, width, height, 0, RGBA, UNSIGNED_BYTE, ptr::null());
+    let Some(destination) = NonNull::new(api::vglGetTexDataPointer(TEXTURE_2D).cast()) else { return false };
     copy_to_texture(destination, bytes);
     true
 }
@@ -479,8 +480,10 @@ pub unsafe extern "C" fn __wrap_glTexImage2D(target:u32,level:i32,internal:i32,w
         }
         eprintln!("[lg/texture-cache] key={} allocation_failed fallback=compress",shader_cache::hex(&key));
     }
-    if let Some(compressed) = upload_base(width, height, data) {
-        let bytes=std::slice::from_raw_parts(compressed.as_ptr(),size);
+    api::upload(target,level,internal,width,height,border,format,kind,data);
+    let compressed=api::vglGetTexDataPointer(target);
+    if !compressed.is_null() {
+        let bytes=std::slice::from_raw_parts(compressed.cast::<u8>(),size);
         if let Err(e)=shader_cache::write(&file,&key,bytes){eprintln!("[lg/texture-cache] write_failed key={} error={e}",shader_cache::hex(&key));}
     }
     eprintln!("[lg/texture-cache] key={} cache=compress bytes={size} elapsed_ms={:.3}",shader_cache::hex(&key),start.elapsed().as_secs_f64()*1000.);
@@ -620,6 +623,7 @@ mod tests {
                 shim(16, 16, &pixels);
             }));
             assert_eq!(source, None);
+            assert_eq!(unsafe { api::glGetError() }, GL_NO_ERROR, "silent null/setup failure leaves no GL error");
             assert_eq!(api::levels(), [(0, true)]);
             assert_eq!((api::allocations(), api::copies(), api::mip_count()), (1, 0, 1));
             assert_eq!(api::pixels(), prepared_level0(&pixels), "the old non-null base stays usable");
@@ -842,10 +846,26 @@ mod tests {
         assert_eq!(api::pixels(), level0);
         // A level-0-only prepared payload, as the worker sends with the key off.
         api::reset();
+        api::set_stale_error();
         let single = mipmap::compress_chain(64, 64, &pixels, 1, |dst, rgba, _, _| api::compress(dst, rgba)).unwrap();
         with_prepared(64, 64, Some(single), || shim(64, 64, &pixels));
         assert_eq!(api::levels(), vec![(0, true)]);
         assert_eq!((api::mip_count(), api::compressions()), (1, 0));
         assert_eq!(api::pixels(), level0);
+        assert_eq!(api::glGetError(), api::OUT_OF_MEMORY, "key-off prepared upload must preserve caller GL error");
+        // Key-off v1 disk cache compress and hit paths also preserve caller GL error.
+        let _root = Root::new("key-off-gl-error");
+        api::reset();
+        api::set_stale_error();
+        shim(64, 64, &pixels);
+        assert_eq!((api::mip_count(), api::compressions()), (1, 1));
+        assert_eq!(api::pixels(), level0);
+        assert_eq!(api::glGetError(), api::OUT_OF_MEMORY, "key-off v1 compress must preserve caller GL error");
+        api::reset();
+        api::set_stale_error();
+        shim(64, 64, &pixels);
+        assert_eq!((api::mip_count(), api::compressions()), (1, 0));
+        assert_eq!(api::pixels(), level0);
+        assert_eq!(api::glGetError(), api::OUT_OF_MEMORY, "key-off v1 disk hit must preserve caller GL error");
     }}
 }

@@ -722,7 +722,7 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/texture.rs:180` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 181. |
 | `src/texture.rs:180` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture.rs:402` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/render/texture_prep.rs:28` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
+| `src/render/texture_prep.rs:29` | `FUNCTION` | diagnostic | Linux probe only. OnceLock publishes the optional host DXT function after opening a process-lifetime diagnostic library. Worker and owner call it with disjoint buffers after the lookup tables initialize. |
 | `src/render/texture_prep.rs:263` | `VERIFY` | diagnostic | Host probe only. Immutable verification toggle, read by the graphics owner during scene construction. |
 | `src/texture_cache.rs:199` | `thread_local!` | cache | Owner upload handoff (Vita, and host tests through the mock). The CPU worker sends owned bytes through the scene-local channel and never accesses GL TLS. |
 | `src/texture_cache.rs:200` | `PREPARED` | cache | The graphics owner provides one precompressed payload (level 0, or the contiguous mip chain under `world_dxt5_mipmaps`) for the scoped texture upload. The GL shim consumes it or the scope guard drops it. |
