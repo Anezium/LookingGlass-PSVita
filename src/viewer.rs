@@ -5656,7 +5656,7 @@ interactions
         // `save_preview_gpu_thumb`: the thumbnail comes from the scaled 3D target, before the
         // panel's own scene starts with the upscale.
         #[cfg(feature="vita_renderer")]
-        let thumb_captured = preview_capture && {
+        let thumb_captured = preview_capture && crate::render::vita_renderer::config().save_preview_gpu_thumb && {
             let _profile = crate::frame_profile::span("save_preview");
             if finale_checkpoint_requested.is_some() && checkpoint_writer.is_some() {
                 save::CheckpointSubmitTiming::measure(&mut checkpoint_timing.capture_ms, || save_frame.capture_thumbnail(preferences.gamma))

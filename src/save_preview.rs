@@ -437,13 +437,10 @@ impl Frame {
         self.source = Source::None;
     }
     /// `save_preview_gpu_thumb`: draw the scaled 3D scene into a persistent thumbnail target.
-    /// Call after every 3D packet and before `present_3d`. False when the key is off or no
-    /// scaled target exists; the caller then takes the stock `update` after `present_3d`.
+    /// Call only with the key enabled, after every 3D packet and before `present_3d`.
+    /// False when no scaled target exists; the caller then takes the stock `update`.
     #[cfg(feature = "vita_renderer")]
     pub fn capture_thumbnail(&mut self, gamma: f32) -> bool {
-        if !crate::render::vita_renderer::config().save_preview_gpu_thumb {
-            return false;
-        }
         let (w, h) = macroquad::miniquad::window::screen_size();
         if w < 1. || h < 1. {
             return false;
@@ -680,6 +677,17 @@ mod tests {
         // Dropping an unsent deferral closes the channel: the writer stops waiting.
         drop(deferred);
         assert!(receiver.recv().is_err());
+    }
+
+    #[test]
+    fn key_off_preview_only_profiles_the_stock_capture() {
+        let source = include_str!("viewer.rs");
+        let thumb = source.split_once("let thumb_captured = preview_capture").unwrap().1;
+        let (guard, _) = thumb.split_once("let _profile = crate::frame_profile::span(\"save_preview\")").unwrap();
+        assert!(guard.contains("&& crate::render::vita_renderer::config().save_preview_gpu_thumb && {"),
+            "key-off must short-circuit before opening the optional preview span");
+        let stock = source.split_once("if preview_capture && !thumb_captured {").unwrap().1;
+        assert!(stock.trim_start().starts_with("let _profile = crate::frame_profile::span(\"save_preview\")"));
     }
 
     #[test]
