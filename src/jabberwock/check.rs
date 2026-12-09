@@ -32,6 +32,22 @@ pub(crate) fn check(a: &mut Assets, kind: Kind) -> Result<()> {
     o.skip(&map, &mut w, &mut p, &mut s)?;
     ensure!(w.body_clear(p.feet), "Intro handoff embedded");
     let start = o.snapshot();
+    if kind == Kind::Lair {
+        let mut stats = Stats::for_level(kind.map(), None);
+        stats.god = true;
+        for _ in 0..120 {
+            o.combat(&mut Combat {
+                dt: battle::STEP, world: &w, player: &mut p, stats: &mut stats,
+                story: &mut s, notarget: false, summon: None, threatens: &|_| false,
+            });
+            if o.saved.boss.action != battle::Action::Ready { break; }
+        }
+        ensure!(matches!(o.saved.boss.action, battle::Action::Punch | battle::Action::Bite),
+            "No opening melee from the authored handoff by one second");
+        println!("PASS jlair2 opening from handoff: {:?} after {} ticks ({:.3}s)",
+            o.saved.boss.action, o.saved.ticks, f64::from(o.saved.ticks) / 120.);
+        o.restore(&start, &map)?;
+    }
     let mut watch = o.saved.boss.clone();
     watch.freeze_spirals = true;
     watch.shots.push(battle::Shot {

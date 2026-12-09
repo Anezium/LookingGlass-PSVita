@@ -196,7 +196,9 @@ pub async fn native(assets: &mut Assets) -> Result<()> {
             g.frozen = pose == "ice";
             g.time = if pose == "ranged" { 0.45 } else { 0.4 };
             if kind.jabber() && phase == Phase::Ranged {
-                g.beam = Some(target + (eye - target) * 0.7);
+                let muzzle = g.feet + Quat::from_rotation_z(g.yaw)
+                    * crate::clockwork::Rig::tag(model.data.as_ref(), g.clip(), 0.05, "tag_beam").translation * g.scale;
+                g.jabber_beam = Some((muzzle, target + (eye - target) * 0.7));
             }
             let mut art = wildlife_art::Art::new(&model);
             for frame in 0..3 {

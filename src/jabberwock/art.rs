@@ -183,10 +183,9 @@ impl LevelArt for Art {
         }
         for w in &o.saved.waves {
             let g = &w.actor;
-            if let Some(end) = g.beam {
-                let from = o.data.rigs["c_jabberspawn"].tag("tag_beam", g.clip(), g.time,
-                    Transform { translation: g.feet, rotation: Quat::from_rotation_z(g.yaw) }, g.loops()).translation;
-                self.beams.lightning(from, end, camera, (g.time-0.05).max(0.), 1000., false, atm);
+            if let Some((from, end)) = g.jabber_beam {
+                let frame = o.data.rigs["c_jabberspawn"].frame(g.clip());
+                self.beams.lightning(from, end, camera, (g.time - frame).max(0.), 1000., false, atm);
             }
         }
         if let Some((start, end)) = b.beam {

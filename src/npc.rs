@@ -2622,6 +2622,7 @@ pub struct Npcs {
     sim: NpcSim,
 }
 pub(crate) struct NpcSim {
+    difficulty: crate::powerups::Difficulty,
     garden: Option<garden::Logic>,
     resident_ambushes: Vec<resident_spawns::Ambush>,
     resident_initial: Vec<Option<resident::Resident>>,
@@ -3345,6 +3346,7 @@ impl Npcs {
                 shadows: crate::npc_shadow::NpcShadows::new(),
             }),
             sim: NpcSim {
+                difficulty: map.difficulty,
                 garden,
                 actors,
                 pending_noise: Vec::new(),
@@ -4317,6 +4319,15 @@ impl NpcSim {
         // Card guards blocked in this frame share directed edge answers. The
         // scope ends with the frame, before any solid can move.
         let _routes = self.paths.as_ref().map(|graph| graph.route_scope(world));
+        // A Jabberspawn beam stops on the first live actor hull (frame-start positions).
+        // Built only on maps where one can fire.
+        let beam_bodies: Vec<combat::Target> = if self.actors.iter().any(|a| a.resident.as_ref()
+            .is_some_and(|p| matches!(&p.body, resident::Body::Wildlife(g) if g.kind.jabber() && g.health > 0.)))
+        {
+            self.actors.iter().enumerate().filter_map(|(i, a)| actor_target(i, a)).collect()
+        } else {
+            Vec::new()
+        };
         for (actor_index, actor) in self.actors.iter_mut().enumerate() {
             actor.electric = (actor.electric - dt.max(0.)).max(0.);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
@@ -4389,6 +4400,8 @@ impl NpcSim {
                         eye,
                         self.models[actor.model].as_ref(),
                         &mut feedback,
+                        self.difficulty,
+                        (&beam_bodies, Some(actor_index)),
                         self.paths.as_ref().map(|graph| combat::navigation::pth::Paths { graph, slot: actor_index }),
                     );
                     actor.yaw = p.yaw();

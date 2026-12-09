@@ -442,11 +442,15 @@ impl Resident {
         data: &ModelData,
         out: &mut combat::Feedback,
     ) {
-        self.update_with_paths(dt, world, eye, data, out, None);
+        self.update_with_paths(dt, world, eye, data, out, crate::powerups::Difficulty::Normal, (&[], None), None);
     }
+    /// `bodies` lists the cast's live actor hulls and this actor's id among them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_with_paths(
         &mut self, dt: f32, world: &World, eye: Vec3, data: &ModelData,
-        out: &mut combat::Feedback, paths: Option<combat::navigation::pth::Paths<'_>>,
+        out: &mut combat::Feedback, difficulty: crate::powerups::Difficulty,
+        bodies: (&[combat::Target], Option<usize>),
+        paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
         if !dt.is_finite() || dt <= 0. {
             return;
@@ -454,13 +458,15 @@ impl Resident {
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(world, eye, data, out, paths);
+            self.step(world, eye, data, out, difficulty, bodies, paths);
             #[cfg(all(feature="sim_maps_probe", not(target_os="vita")))]
             crate::sim_maps::probe::npc_decision("resident_substep", &(self as &Self, &*out));
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self, world: &World, eye: Vec3, data: &ModelData, out: &mut combat::Feedback,
+        difficulty: crate::powerups::Difficulty, bodies: (&[combat::Target], Option<usize>),
         paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
         const DT: f32 = 1. / 120.;
@@ -534,7 +540,7 @@ impl Resident {
         let f = match &mut self.body {
             Body::Wildlife(g) => {
                 let mut f = combat::Feedback::default();
-                g.step(world, eye, data, &mut f);
+                g.step_with_bodies(world, eye, data, difficulty, bodies.0, bodies.1, &mut f);
                 f
             }
             Body::Magma(g) => {

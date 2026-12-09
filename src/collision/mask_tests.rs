@@ -41,6 +41,109 @@ impl World {
     }
 }
 
+impl World {
+    /// A fixture whose boxes keep their BSP contents, as `map_hulls` keeps the hulls of a
+    /// player world.
+    pub(crate) fn contents_fixture(boxes: &[(Vec3, Vec3, i32)]) -> World {
+        assert!(boxes.iter().all(|b| b.2 & PLAYER_MASK != 0), "player-world hulls only");
+        let mut world = World::fixture(&[]);
+        let hulls = World::box_hulls(&boxes.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>());
+        let mut materials = SolidMaterials::default();
+        for (i, b) in boxes.iter().enumerate() {
+            materials.retain_contents(i, b.2);
+        }
+        let tree = Some(Node::build(&hulls, &mut (0..hulls.len()).collect::<Vec<_>>()));
+        let geometry = StaticGeometry::with_materials(hulls, tree, false, materials, Vec::new(), Vec::new());
+        world.static_geometry = std::sync::Arc::new(geometry);
+        world
+    }
+}
+
+/// Retail's beam mask 0x06180001 stops on weapon clip (0x80000) and shootable-only
+/// (0x100000) brushes and crosses player and monster clips.
+#[test]
+fn jabberspawn_beam_meets_weapon_clip_brushes_and_crosses_player_clips() {
+    let along = |y: f32| (Vec3::new(0., y, 40.), Vec3::new(300., y, 40.));
+    let world = World::contents_fixture(&[
+        (FLOOR.0, FLOOR.1, 1),
+        (Vec3::new(100., -50., 0.), Vec3::new(110., 50., 200.), 0x000d_0000),
+        (Vec3::new(100., 150., 0.), Vec3::new(110., 250., 200.), 0x0001_0000),
+        (Vec3::new(100., 350., 0.), Vec3::new(110., 450., 200.), 0x0011_0000),
+    ]);
+    for (y, stops) in [(0., true), (200., false), (400., true)] {
+        let (a, b) = along(y);
+        let beam = world.jabberspawn_beam_trace(a, b);
+        assert_eq!(blocked(beam), stops, "y={y}");
+        if stops { assert!((beam.fraction * 300. - 100.).abs() < 0.05); }
+        if y == 200. {
+            assert!(!blocked(world.with_actor_queries(|| world.shot_sweep(a, b, Vec3::ZERO))));
+        }
+    }
+}
+
+/// Every stock `0x000d0000` clip brush on the maps that place Jabberspawn (jlair1 28,
+/// hedge3 56, facade 9) stops the beam where the port's actor shot query crosses it.
+#[test]
+fn stock_clip_brushes_stop_the_jabberspawn_beam() -> anyhow::Result<()> {
+    let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+    let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+    for (name, expected) in [("jlair1", 28), ("hedge3", 56), ("facade", 9)] {
+        let map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        let world = World::from_bsp(&map)?;
+        let (mut clips, mut crossed) = (0, 0);
+        for index in map.world_brushes.clone() {
+            let brush = &map.brushes[index];
+            if map.shaders[brush.shader].contents != 0x000d_0000 { continue; }
+            clips += 1;
+            let (mut min, mut max) = (Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
+            for &p in &map.side_planes[brush.sides.clone()] {
+                let plane = map.planes[p];
+                for axis in 0..3 {
+                    if (plane.normal[axis].abs() - 1.).abs() < 1e-5 {
+                        if plane.normal[axis] > 0. { max[axis] = max[axis].min(plane.distance); }
+                        else { min[axis] = min[axis].max(-plane.distance); }
+                    }
+                }
+            }
+            // Cross the brush horizontally on a small grid of lines through its bounds and
+            // keep the first line the actor shot query crosses unobstructed.
+            let size = max - min;
+            let mut line = None;
+            'lines: for axis in [Vec3::X, Vec3::Y] {
+                let side = if axis == Vec3::X { Vec3::Y } else { Vec3::X };
+                for u in [0.5, 0.25, 0.75] {
+                    for v in [0.5, 0.25, 0.75, 0.1, 0.9] {
+                        let at = min + size * (side * u + Vec3::Z * v) + axis * size.dot(axis) * 0.5;
+                        // Only lines through the convex brush itself, not just its bounds.
+                        if map.side_planes[brush.sides.clone()].iter()
+                            .any(|&p| map.planes[p].normal.dot(at) > map.planes[p].distance - 0.5) { continue; }
+                        let reach = size.dot(axis) + 8.;
+                        let (a, b) = (at + axis * (min.dot(axis) - at.dot(axis) - 4.),
+                            at + axis * (min.dot(axis) - at.dot(axis) - 4. + reach));
+                        let shot = world.with_actor_queries(|| world.shot_sweep(a, b, Vec3::ZERO));
+                        if !blocked(shot) && !world.sweep(a, a, Vec3::ZERO).start_solid {
+                            line = Some((a, b));
+                            break 'lines;
+                        }
+                    }
+                }
+            }
+            let Some((a, b)) = line else { continue };
+            crossed += 1;
+            let beam = world.jabberspawn_beam_trace(a, b);
+            // Some clip brushes are not boxes, so the beam may meet a slanted face
+            // inside the axial bounds rather than the near bound itself.
+            let at = a.lerp(b, beam.fraction);
+            assert!(blocked(beam) && at.cmpge(min - Vec3::ONE).all() && at.cmple(max + Vec3::ONE).all(),
+                "{name} brush {index}: beam {beam:?} across {a} -> {b}");
+        }
+        assert_eq!(clips, expected, "{name} clip brush count");
+        assert!(crossed > 0, "{name}: no clip brush with a clear actor shot across it");
+        println!("{name}: {crossed}/{clips} clip brushes crossed by actor shots stop the beam");
+    }
+    Ok(())
+}
+
 const EAST: (Vec3, Vec3) = (Vec3::new(0., 0., 40.), Vec3::new(200., 0., 40.));
 const WEST: (Vec3, Vec3) = (Vec3::new(0., 0., 40.), Vec3::new(-200., 0., 40.));
 const BODY: Vec3 = Vec3::new(16., 16., 32.);

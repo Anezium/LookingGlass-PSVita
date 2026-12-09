@@ -27,7 +27,7 @@ impl Vision {
         delta.length_squared() <= self.range * self.range
     }
 
-    fn in_fov(self, delta: Vec3, yaw: f32) -> bool {
+    pub(crate) fn in_fov(self, delta: Vec3, yaw: f32) -> bool {
         if self.horizontal_cos <= -1. { return true; }
         let horizontal = delta.truncate().normalize_or_zero();
         horizontal == Vec2::ZERO || horizontal.dot(vec2(yaw.cos(), yaw.sin())) >= self.horizontal_cos
@@ -150,6 +150,10 @@ impl Perception {
     fn jitter(&mut self, min: f64, span: f64) -> f64 {
         self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
         min + span * ((self.rng >> 8) as f64 / 16_777_216.)
+    }
+
+    pub(crate) fn think_time(&self) -> f64 {
+        self.now
     }
 
     pub(crate) fn has_thought(&self) -> bool {
