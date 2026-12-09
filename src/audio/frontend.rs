@@ -5,11 +5,16 @@
 //!
 //! The track has its own slot, outside the level music, the director and `retiring`: the menu
 //! loop pauses level audio every frame (`update(.., paused = true, ..)`), and this track must keep
-//! playing through it. `alice.mp3` is 8,947,840 bytes and the music path keeps the whole file in
-//! memory, so [`FrontEnd::stop`] drops the sink and waits until the mixer has released the
-//! decoder and its buffer. Callers stop the track before any level load or film starts.
+//! playing through it. `alice.mp3` is a Deflate member of `pak2.pk3` (8,947,840 bytes inflated).
+//! [`open_track`] streams it through a bounded member reader (about 96 KiB of buffers plus the
+//! inflater state) instead of holding the inflated file, so the title screen and the post-game
+//! credits (which run on top of a resident qlair) pay about 0.14 MiB rather than 8.53 MiB.
+//! [`FrontEnd::stop`] still drops the sink and waits until the mixer has released the decoder,
+//! its reader and the pack descriptor. Callers stop the track before any level load or film starts.
 use super::{sink::Sink, Music};
-use rodio::Source;
+use crate::assets::Assets;
+use anyhow::{Context, Result};
+use rodio::{Decoder, Source};
 use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -23,8 +28,8 @@ pub(super) const MOOD: &str = "normal";
 /// so the release normally takes a few milliseconds.
 pub(super) const RELEASE_WAIT: Duration = Duration::from_millis(500);
 
-/// A source that keeps `token` alive exactly as long as the decoder, and so the MP3 buffer it
-/// owns, is alive. The track holds only a `Weak` of the token.
+/// A source that keeps `token` alive exactly as long as the decoder, and so the member reader
+/// it owns, is alive. The track holds only a `Weak` of the token.
 pub(super) struct Held<S> {
     inner: S,
     _token: Arc<()>,
@@ -58,6 +63,43 @@ where
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+}
+
+/// The soundtrack's decoder, ready for a music sink.
+pub(super) struct Opened {
+    pub cue: Music,
+    pub source: Box<dyn Source<Item = i16> + Send>,
+    pub held: Weak<()>,
+    /// Inflated length of the track.
+    pub size: u64,
+    /// What the reader holds instead of the inflated file.
+    pub buffers: usize,
+    pub codec: crate::assets::Codec,
+    #[cfg(test)]
+    pub stats: Arc<crate::assets::StreamStats>,
+}
+
+/// Opens the `.mus` row's track as a streamed decoder. Nothing here holds the inflated MP3.
+pub(super) fn open_track(assets: &mut Assets) -> Result<Opened> {
+    let text = assets.read(SOUNDTRACK)?;
+    let cues = super::music_cues(&String::from_utf8_lossy(&text))?;
+    let cue = cues.get(MOOD).context("intro.mus has no normal mood")?.clone();
+    let stream = assets.open_member_stream(&cue.path)?;
+    let (size, buffers, codec) = (stream.size(), stream.buffer_bytes(), stream.codec());
+    #[cfg(test)]
+    let stats = stream.stats();
+    let (source, held): (Box<dyn Source<Item = i16> + Send>, _) = if cue.looping {
+        let (source, held) = Held::new(Decoder::new_looped(stream)?);
+        (Box::new(source), held)
+    } else {
+        let (source, held) = Held::new(Decoder::new(stream)?);
+        (Box::new(source), held)
+    };
+    Ok(Opened {
+        cue, source, held, size, buffers, codec,
+        #[cfg(test)]
+        stats,
+    })
 }
 
 struct Track {
@@ -275,7 +317,7 @@ mod tests {
         assert!(audio.frontend.playing() && probe.strong_count() == 1);
         // `release_level` opens every level build (`Audio::load`, `release_scene`).
         audio.release_level();
-        assert_eq!(probe.strong_count(), 0, "the 9 MB buffer is gone before the loader runs");
+        assert_eq!(probe.strong_count(), 0, "the track and its reader are gone before the loader runs");
         assert!(!audio.frontend.playing() && audio.retiring.is_empty() && audio.music.is_none());
         run.store(false, Ordering::Relaxed);
         worker.join().unwrap();
@@ -382,9 +424,142 @@ mod tests {
         // The mixer resumes before the level build; the load boundary waits for the release.
         let (run, worker) = mixer(output);
         audio.release_level();
-        assert_eq!(probe.strong_count(), 0, "the 9 MB buffer is gone before the loader runs");
+        assert_eq!(probe.strong_count(), 0, "the track and its reader are gone before the loader runs");
         assert!(!audio.frontend.release_pending());
         run.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    /// The retail soundtrack through the member stream against the same file held in memory:
+    /// `(streamed, resident, stats)`. `None` where the host has no retail data.
+    /// With `suspends`, the mount arms ENODEV recovery and the stream's own descriptor is
+    /// subject to simulated suspends; the mount's descriptor is not.
+    #[allow(clippy::type_complexity)]
+    fn retail_decoders(label: &str, suspends: bool) -> Option<(
+        rodio::decoder::LoopedDecoder<crate::assets::MemberStream>,
+        rodio::decoder::LoopedDecoder<std::io::Cursor<Vec<u8>>>,
+        Arc<crate::assets::StreamStats>,
+        Option<crate::assets::Suspender>,
+        crate::config_input::TestDir,
+    )> {
+        let (dir, pack, mut assets) = crate::assets::retail_pak2(label, suspends)?;
+        let path = intro_cue().path;
+        let bytes = assets.read(&path).unwrap();
+        assert_eq!(bytes.len(), 8_947_840);
+        let plan = suspends.then(|| crate::assets::Suspender::install(&pack));
+        let stream = assets.open_member_stream(&path).unwrap();
+        let stats = stream.stats();
+        let streamed = Decoder::new_looped(stream).unwrap();
+        let resident = Decoder::new_looped(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!((streamed.channels(), streamed.sample_rate()), (resident.channels(), resident.sample_rate()));
+        Some((streamed, resident, stats, plan, dir))
+    }
+
+    /// Walks both decoders in step through the whole track, across the loop wrap and two
+    /// seconds into the second pass. `every` runs before each sample. Returns the sample index
+    /// of the wrap.
+    fn compare_through_the_wrap(
+        streamed: &mut impl Iterator<Item = i16>,
+        resident: &mut impl Iterator<Item = i16>,
+        stats: &crate::assets::StreamStats,
+        mut every: impl FnMut(usize),
+    ) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        let two_seconds = 2 * 44_100 * 2;
+        let mut head = Vec::with_capacity(two_seconds);
+        let mut wrap = None;
+        for n in 0.. {
+            every(n);
+            let (a, b) = (streamed.next(), resident.next());
+            assert!(a.is_some(), "the streamed decoder stopped at sample {n}");
+            assert!(a == b, "sample {n}: streamed {a:?} resident {b:?}");
+            let a = a.unwrap();
+            if head.len() < two_seconds {
+                head.push(a);
+            }
+            if wrap.is_none() && stats.restarts.load(SeqCst) == 1 {
+                wrap = Some(n);
+            }
+            if let Some(w) = wrap {
+                // The second pass starts again on the first samples of the track.
+                if n - w < two_seconds {
+                    assert_eq!(a, head[n - w], "sample {} of the second pass", n - w);
+                } else {
+                    break;
+                }
+            }
+            assert!(n < 60_000_000, "no loop wrap after {n} samples");
+        }
+        wrap.unwrap()
+    }
+
+    #[test]
+    fn retail_alice_mp3_decodes_through_the_stream_across_the_loop_wrap() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((mut streamed, mut resident, stats, _, _dir)) =
+            retail_decoders("frontend-alice-loop", false) else { return };
+        let wrap = compare_through_the_wrap(&mut streamed, &mut resident, &stats, |_| ());
+        // Start, middle and end of the track all matched sample for sample: about 4.6 minutes
+        // of 44.1 kHz stereo before the wrap.
+        assert!(wrap > 20_000_000, "{wrap}");
+        eprintln!("[test] alice.mp3 wrap_sample={wrap} stats={stats:?}");
+        // The decoder's own seeks: the WAV probe step back (history) and the wrap's
+        // `Start(0)`. Nothing else rewinds, and nothing is inflated just to be thrown away.
+        assert_eq!(stats.restarts.load(SeqCst), 1);
+        assert_eq!(stats.skipped.load(SeqCst), 0);
+        assert_eq!(stats.reopens.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn retail_alice_mp3_survives_suspends_with_identical_pcm() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((mut streamed, mut resident, stats, plan, _dir)) =
+            retail_decoders("frontend-alice-suspend", true) else { return };
+        let plan = plan.unwrap();
+        // Each suspend leaves the open descriptor stale, as a PS-button suspend does on the
+        // Vita. One every 1.5 M samples (about 17 s of audio), and one just before the wrap.
+        let wrap = compare_through_the_wrap(&mut streamed, &mut resident, &stats, |n| {
+            if n > 0 && n % 1_500_000 == 0 {
+                plan.suspend();
+            }
+        });
+        let suspends = plan.count();
+        eprintln!("[test] alice.mp3 suspends={suspends} wrap_sample={wrap} stats={stats:?}");
+        assert!(suspends >= 13, "{suspends}");
+        // Every suspend was followed by a file read, which reopened and continued.
+        assert_eq!(stats.reopens.load(SeqCst), suspends);
+        assert_eq!((stats.restarts.load(SeqCst), stats.skipped.load(SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn stop_closes_the_streamed_retail_track_and_its_buffers_stay_bounded() {
+        let Some((_dir, _pack, mut assets)) = crate::assets::retail_pak2("frontend-alice-stop", false) else { return };
+        let opened = open_track(&mut assets).unwrap();
+        assert_eq!(opened.size, 8_947_840);
+        assert_eq!(opened.codec, crate::assets::Codec::Deflated);
+        // 64 KiB input + 32 KiB history + the 57-byte local header, against 8.53 MiB.
+        assert_eq!(opened.buffers, 64 * 1024 + 32 * 1024 + 30 + "sound/music/final/alice.mp3".len());
+        let stats = opened.stats;
+        let probe = opened.held.clone();
+        let mut front = FrontEnd::default();
+        let (sink, output) = Sink::new_idle();
+        sink.append(opened.source);
+        let (run, worker) = mixer(output);
+        assert!(front.start(sink, &opened.cue, opened.held, Instant::now()));
+        // Let the stand-in mixer decode real audio for a while.
+        let started = Instant::now();
+        while stats.file_reads.load(std::sync::atomic::Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stats.file_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(probe.strong_count(), 1);
+        let stopped = front.stop(RELEASE_WAIT).expect("a live track");
+        assert!(stopped.released, "{stopped:?}");
+        // The decoder, the member stream and its descriptor are gone: only this test's handle
+        // on the counters is left.
+        assert_eq!(probe.strong_count(), 0);
+        assert_eq!(Arc::strong_count(&stats), 1);
+        run.store(false, std::sync::atomic::Ordering::Relaxed);
         worker.join().unwrap();
     }
 }

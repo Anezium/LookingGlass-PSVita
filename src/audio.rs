@@ -2027,7 +2027,8 @@ impl Audio {
         game_stage(5);
         let _stage=UpdateStage;
         // Every level build passes here first. The menu paths stop the front-end track earlier;
-        // this keeps its 9 MB buffer out of any load that reaches the loader another way.
+        // this keeps its stream and pack descriptor out of any load that reaches the loader
+        // another way.
         self.stop_frontend_music();
         self.dialogue = Default::default();
         self.story_voices.clear();
@@ -2893,46 +2894,33 @@ impl Audio {
     /// moving between menu pages never restarts it. The caller decides when the front end is
     /// showing; the in-game pause menu never calls this.
     pub fn start_frontend_music(&mut self, assets: &mut Assets) {
-        // A stopped track the mixer has not dropped yet: no second 9 MB copy until it goes.
+        // A stopped track the mixer has not dropped yet: no second reader until it goes.
         if self.frontend.playing() || self.frontend.release_pending() || !frontend_music_enabled() {
             return;
         }
         let Some(playback) = &self.playback else { return; };
         let started = std::time::Instant::now();
-        let result = (|| -> Result<usize> {
-            let text = assets.read(frontend::SOUNDTRACK)?;
-            let cues = music_cues(&String::from_utf8_lossy(&text))?;
-            let cue = cues.get(frontend::MOOD).context("intro.mus has no normal mood")?;
-            let bytes = assets.read(&cue.path)?;
-            let size = bytes.len();
-            let sink = playback.sink();
-            sink.set_music();
-            sink.pause();
-            sink.set_volume(0.);
-            let held = if cue.looping {
-                let (source, held) = frontend::Held::new(Decoder::new_looped(Cursor::new(bytes))?);
-                sink.append(source);
-                held
-            } else {
-                let (source, held) = frontend::Held::new(Decoder::new(Cursor::new(bytes))?);
-                sink.append(source);
-                held
-            };
-            self.frontend.start(sink, cue, held, started);
-            Ok(size)
-        })();
-        match result {
-            Ok(size) => eprintln!(
-                "[lg/frontend-music] start soundtrack={} bytes={size} load_ms={:.1}",
-                frontend::SOUNDTRACK, started.elapsed().as_secs_f64() * 1000.
-            ),
+        match frontend::open_track(assets) {
+            Ok(track) => {
+                let sink = playback.sink();
+                sink.set_music();
+                sink.pause();
+                sink.set_volume(0.);
+                sink.append(track.source);
+                self.frontend.start(sink, &track.cue, track.held, started);
+                eprintln!(
+                    "[lg/frontend-music] start soundtrack={} bytes={} streamed=1 codec={:?} buffers={} load_ms={:.1}",
+                    frontend::SOUNDTRACK, track.size, track.codec, track.buffers,
+                    started.elapsed().as_secs_f64() * 1000.
+                );
+            }
             Err(e) => eprintln!("Front-end music unavailable: {e:#}"),
         }
     }
     /// Stops the front-end soundtrack with interrupt semantics: no fade, nothing left in
-    /// `retiring`, the sink dropped and the MP3 buffer freed before this returns. Level loads,
-    /// films and every menu exit call it. If an earlier stop timed out with the buffer still
-    /// resident, this waits on that buffer again, so `release_level` re-checks it before a load.
+    /// `retiring`, the sink dropped and the streamed reader closed before this returns. Level
+    /// loads, films and every menu exit call it. If an earlier stop timed out with the reader
+    /// still alive, this waits on it again, so `release_level` re-checks it before a load.
     pub fn stop_frontend_music(&mut self) {
         if let Some(stopped) = self.frontend.stop(frontend::RELEASE_WAIT) {
             for old in self.retiring.drain(..) {
@@ -3140,10 +3128,10 @@ pub(crate) fn frontend_music_enabled() -> bool {
     { true }
 }
 /// Music under the post-game credits. Those credits run with qlair still loaded
-/// (`viewer.rs`, "Continue replays the final encounter"), so the 8.95 MB track lands on top of a
-/// resident level, a different memory case from the front end. No console run has measured the
-/// headroom at that point yet, so the Vita needs a second opt-in (`post_game_credits_music`, on
-/// top of `frontend_music`) and stays silent there by default. Host builds play it.
+/// (`viewer.rs`, "Continue replays the final encounter"), so the track plays on top of a
+/// resident level. It streams (about 0.14 MiB, not the 8.53 MiB inflated file), but no console
+/// run has measured that case yet, so the Vita needs a second opt-in (`post_game_credits_music`,
+/// on top of `frontend_music`) and stays silent there by default. Host builds play it.
 pub(crate) fn post_game_music_enabled() -> bool {
     #[cfg(all(feature = "vita_renderer", target_os = "vita"))]
     {

@@ -11,6 +11,9 @@ use std::{
 use zip::ZipArchive;
 #[path = "assets/pk3.rs"]
 mod pk3;
+pub(crate) use pk3::{Codec, MemberStream};
+#[cfg(test)]
+pub(crate) use pk3::StreamStats;
 #[cfg(test)]
 #[path = "assets/reopen_tests.rs"]
 mod reopen_tests;
@@ -466,6 +469,35 @@ impl Assets {
             }),
         })
     }
+    /// A seekable, bounded reader over an override-resolved Stored or Deflate member, on its
+    /// own descriptor (re-opened after ENODEV when the mount has `pk3_reopen_on_enodev`). It
+    /// holds about 96 KiB of buffers plus the inflater's state, never the inflated file.
+    pub(crate) fn open_member_stream(&mut self, name: &str) -> Result<MemberStream> {
+        let &(p, i, size, crc) = self
+            .entries
+            .get(&normalize(name))
+            .with_context(|| format!("Asset not found: {name}"))?;
+        // The raw view parses the local header without building a decompressor.
+        let entry = self.packs[p].by_index_raw(i)?;
+        let codec = match entry.compression() {
+            zip::CompressionMethod::Stored => pk3::Codec::Stored,
+            zip::CompressionMethod::Deflated => pk3::Codec::Deflated,
+            other => bail!("Cannot stream {name}: compression {other:?}"),
+        };
+        anyhow::ensure!(entry.size() == size && entry.crc32() == crc,
+            "PK3 member changed since mount: {name}");
+        let placement = pk3::Placement {
+            path: self.paths[p].clone(),
+            codec,
+            header_start: entry.header_start(),
+            data_start: entry.data_start(),
+            packed: entry.compressed_size(),
+            size,
+            crc: Some(crc),
+        };
+        drop(entry);
+        MemberStream::open(placement, self.reopen).with_context(|| format!("Streaming {name}"))
+    }
     pub(crate) fn with_art_read_cache<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         debug_assert!(self.art_read_cache.is_none());
         self.art_read_cache = Some(ArtReadCache::default());
@@ -698,6 +730,42 @@ impl Read for EntryReader {
             let previous = std::mem::replace(&mut stream.buffer, Cursor::new(bytes));
             stream.usage.release(previous.into_inner().capacity());
         }
+    }
+}
+/// Host tests: the private retail `pak2.pk3` (`ALICE_BASE_DIR`, else the usual host copy),
+/// mounted alone through a symlink so a fault plan keyed by that path touches nothing else.
+/// `None` where the data is absent.
+#[cfg(all(test, unix))]
+pub(crate) fn retail_pak2(label: &str, reopen: bool) -> Option<(crate::config_input::TestDir, PathBuf, Assets)> {
+    let base = std::env::var_os("ALICE_BASE_DIR").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|home| Path::new(&home).join("vita-work/alice-data/Alice1/bin/base"))
+    })?;
+    let real = base.join("pak2.pk3");
+    if !real.is_file() {
+        eprintln!("skipping retail pak2.pk3 check: {} absent", real.display());
+        return None;
+    }
+    let dir = crate::config_input::TestDir::new(label);
+    let link = dir.0.join("pak2.pk3");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let assets = Assets::open_with(&dir.0, reopen).unwrap();
+    Some((dir, link, assets))
+}
+/// Host tests outside this module: simulated PS-button suspends for descriptors opened on
+/// `path` after this call (see `pk3::faults`).
+#[cfg(test)]
+pub(crate) struct Suspender(Arc<pk3::faults::Plan>);
+#[cfg(test)]
+impl Suspender {
+    pub(crate) fn install(path: &Path) -> Self {
+        Self(pk3::faults::install(path))
+    }
+    pub(crate) fn suspend(&self) {
+        self.0.suspend()
+    }
+    /// Suspends so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.0.generation()
     }
 }
 fn normalize(s: &str) -> String {

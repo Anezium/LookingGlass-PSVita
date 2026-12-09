@@ -5,6 +5,11 @@ use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}, tim
 use zip::ZipArchive;
 #[path = "pk3_optional.rs"]
 mod optional;
+#[path = "pk3_stream.rs"]
+mod stream;
+pub(crate) use stream::{Codec, MemberStream, Placement};
+#[cfg(test)]
+pub(crate) use stream::StreamStats;
 
 const TAIL: u64 = 22 + u16::MAX as u64;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
