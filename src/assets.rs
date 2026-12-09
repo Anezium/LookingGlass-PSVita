@@ -469,6 +469,9 @@ impl Assets {
     }
     /// Stream an override-resolved entry through a bounded ZIP reader.
     pub fn open_stream(&mut self, name: &str) -> Result<EntryReader> {
+        restart_once(name, || self.open_stream_once(name))
+    }
+    fn open_stream_once(&mut self, name: &str) -> Result<EntryReader> {
         let &(p, i, size, crc) = self
             .entries
             .get(&normalize(name))
@@ -495,6 +498,9 @@ impl Assets {
     /// own descriptor (re-opened after ENODEV when the mount has `pk3_reopen_on_enodev`). It
     /// holds about 96 KiB of buffers plus the inflater's state, never the inflated file.
     pub(crate) fn open_member_stream(&mut self, name: &str) -> Result<MemberStream> {
+        restart_once(name, || self.open_member_stream_once(name))
+    }
+    fn open_member_stream_once(&mut self, name: &str) -> Result<MemberStream> {
         let &(p, i, size, crc) = self
             .entries
             .get(&normalize(name))
@@ -567,18 +573,7 @@ impl Assets {
         result
     }
     pub(crate) fn read_limited(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
-        match self.read_member(name, limit) {
-            // The pack's descriptor was replaced after the read window had served part of this
-            // member: read all of it again, from the new descriptor only.
-            Err(error) if pk3::is_window_restart(&error) => self.reread_member(name, limit),
-            result => result,
-        }
-    }
-    #[inline(never)]
-    #[cold]
-    fn reread_member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
-        eprintln!("[lg/pk3] member read restarted after a reopen: {name}");
-        self.read_member(name, limit)
+        restart_once(name, || self.read_member(name, limit))
     }
     fn read_member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         let &(p, i, _, _) = self
@@ -612,6 +607,21 @@ impl Assets {
             .collect()
     }
 }
+/// Run a member operation again, once, when the pack's descriptor was replaced after it had
+/// delivered part of the member: the second run reads all of it from the new descriptor.
+fn restart_once<T>(name: &str, mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    match run() {
+        Err(error) if pk3::is_member_restart(&error) => restart_member(name, run),
+        result => result,
+    }
+}
+#[inline(never)]
+#[cold]
+fn restart_member<T>(name: &str, mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    eprintln!("[lg/pk3] member read restarted after a reopen: {name}");
+    run()
+}
+
 /// Host proof only: `LOOKING_GLASS_ASSET_READ_DIGEST=<file>` appends one line per pack entry
 /// read through `read_limited`: the normalized name, the byte count and the SHA-256 of the bytes
 /// returned. Two runs that differ only in a read setting can then be compared line by line.

@@ -329,29 +329,119 @@ fn only_one_thread_holds_a_window() {
     drop(plan);
 }
 
-// Without padding the last member ends at the central directory inside the cached tail; its
-// fill stops there and every member still reads exactly.
+// The last member's fill stops at the central directory. The pack ends with an incompressible
+// member that starts before the reader's cached tail, so its local header and first payload
+// bytes come from the descriptor through the window: the fill is nonempty and ends exactly at
+// the directory.
 #[test]
-fn members_next_to_the_directory_read_identically() {
+fn the_last_member_fill_stops_at_the_central_directory() {
     let _serial = serial();
     let dir = std::env::temp_dir().join(format!("lg-pk3-window-tail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (a, b, c) = (noise(150_000, 11), noise(40_000, 12), super::reopen_tests::words(90_000, 13));
+    let (a, b, c) = (noise(150_000, 11), noise(40_000, 12), noise(120_000, 13));
     let pak0 = dir.join("pak0.pk3");
-    write_pack(&pak0, &[("a.bin", &a, false), ("b.bin", &b, false), ("c.txt", &c, true)]);
-    let corpus = Corpus { pak1: dir.join("unused.pk3"), dir, pak0, files: BTreeMap::from([("a.bin", a), ("b.bin", b), ("c.txt", c)]) };
+    write_pack(&pak0, &[("a.bin", &a, false), ("b.bin", &b, true), ("c.bin", &c, true)]);
+    let corpus = Corpus { pak1: dir.join("unused.pk3"), dir, pak0, files: BTreeMap::from([("a.bin", a), ("b.bin", b), ("c.bin", c)]) };
     let records = extents(&corpus.pak0);
+    let (last_start, directory) = records["c.bin"];
+    let tail_start = std::fs::metadata(&corpus.pak0).unwrap().len() - (22 + u16::MAX as u64);
+    assert!(last_start < tail_start && directory > tail_start,
+        "c.bin {last_start}..{directory} must start before the cached tail at {tail_start} and end inside it");
     let plan = faults::install(&corpus.pak0);
     let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
     let _phase = crate::startup::Phase::new("read_window_tail_test");
-    for name in ["c.txt", "a.bin", "b.bin", "c.txt"] {
+    for name in ["c.bin", "a.bin", "b.bin", "c.bin"] {
         plan.reads_at.lock().unwrap().clear();
         read_exact(&mut assets, &corpus, name);
         let (start, end) = records[name];
-        for (at, count) in plan.reads_at.lock().unwrap().iter().copied() {
+        let reads = plan.reads_at.lock().unwrap().clone();
+        assert!(!reads.is_empty(), "{name} took no descriptor read");
+        for &(at, count) in &reads {
             assert!(at >= start && at + count as u64 <= end, "{name}: {at}+{count} outside {start}..{end}");
         }
+        if name == "c.bin" {
+            assert_eq!(reads[0], (last_start, (directory - last_start) as usize),
+                "one fill from the local header to the central directory: {reads:?}");
+        }
+    }
+}
+
+// The stream openers after a load: a member read through the window, the load ends, a suspend,
+// then a stream opens on the same unchanged member. Its first header read reopens the pack and
+// carries on; nothing from the finished read may ask for a restart. Both stream kinds, called
+// without the restart retry.
+#[test]
+fn streams_open_after_a_suspend_on_an_unchanged_pack() {
+    let _serial = serial();
+    for member_stream in [false, true] {
+        let (corpus, _) = damage_fixture(&format!("stream-open-{member_stream}"));
+        let plan = faults::install(&corpus.pak0);
+        let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+        let phase = crate::startup::Phase::new("read_window_stream_test");
+        read_exact(&mut assets, &corpus, "big.bin");
+        drop(phase);
+        plan.suspend();
+        let mut bytes = Vec::new();
+        if member_stream {
+            let mut stream = assets.open_member_stream_once("big.bin")
+                .unwrap_or_else(|e| panic!("member stream after the suspend: {e:#}"));
+            stream.read_to_end(&mut bytes).unwrap();
+        } else {
+            let mut stream = assets.open_stream_once("big.bin")
+                .unwrap_or_else(|e| panic!("entry stream after the suspend: {e:#}"));
+            stream.read_to_end(&mut bytes).unwrap();
+        }
+        assert!(bytes == corpus.files["big.bin"], "member_stream={member_stream}");
+        assert_eq!(reopens(&plan).len(), 1, "{:?}", reopens(&plan));
+        assert!(reopens(&plan)[0].2, "{:?}", reopens(&plan));
+    }
+}
+
+// A reader denied the process-wide window reads directly; a reopen in the middle of a member it
+// has started delivering must restart that member as the windowed path does. Another thread
+// holds the window. Descriptor reads return at most 4 KiB; the pack changes right after the
+// first payload read and the next read reopens it. The member then fails its CRC as a fresh
+// read does, with the 1 KiB read-ahead off and on.
+#[test]
+fn a_reader_without_the_window_restarts_a_member_after_a_reopen() {
+    let _serial = serial();
+    let holder_corpus = corpus("window-holder");
+    let mut holder = Assets::open_windowed(&holder_corpus.dir, true, false, KIB_256, None).unwrap();
+    let _holding = crate::startup::Phase::new("read_window_holder");
+    read_exact(&mut holder, &holder_corpus, DEFLATED);
+    assert_eq!(pk3::read_window_bytes(), KIB_256, "this thread holds the window");
+    for buffered in [false, true] {
+        let (corpus, data_start) = damage_fixture(&format!("direct-{buffered}"));
+        let corpus = std::sync::Arc::new(corpus);
+        let plan = faults::install(&corpus.pak0);
+        plan.max_read.store(4096, SeqCst);
+        let run = |damage_after: Option<usize>| {
+            let corpus = corpus.clone();
+            let plan = plan.clone();
+            std::thread::spawn(move || {
+                let mut assets = Assets::open_windowed(&corpus.dir, true, buffered, KIB_256, None).unwrap();
+                let _phase = crate::startup::Phase::new("read_window_direct_test");
+                plan.reads_at.lock().unwrap().clear();
+                if let Some(reads) = damage_after {
+                    let pack = corpus.pak0.clone();
+                    *plan.on_suspend.lock().unwrap() = Some(Box::new(move || damage(&pack, data_start + 1)));
+                    plan.suspend_after_reads.store(reads, SeqCst);
+                }
+                let result = assets.read("big.bin");
+                assert_eq!(pk3::read_window_bytes(), 0, "this thread was denied the window");
+                (result, plan.reads_at.lock().unwrap().clone())
+            }).join().unwrap()
+        };
+        // A clean pass gives the read sequence; the suspend lands after its first payload read.
+        let (clean, reads) = run(None);
+        assert!(clean.unwrap() == corpus.files["big.bin"]);
+        let first_payload = reads.iter().position(|&(at, _)| at >= data_start).expect("a payload read");
+        let (result, _) = run(Some(first_payload + 1));
+        let error = checksum_error(result);
+        assert_eq!(reopens(&plan).len(), 1, "buffered={buffered}: {:?} {error}", reopens(&plan));
+        let mut fresh = Assets::open_windowed(&corpus.dir, true, buffered, 0, None).unwrap();
+        checksum_error(fresh.read("big.bin"));
     }
 }
 

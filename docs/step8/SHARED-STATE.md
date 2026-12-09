@@ -32,19 +32,20 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/allocation_census.rs:169` | `LOWER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:170` | `UPPER` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 172. |
 | `src/allocation_census.rs:171` | `FALLBACKS` | counter | Step and load allocations enter allocator/scope hooks. Keep thread scopes local, join deltas by stamp. Exclude kernel_alloc under overlap P0. See line 174. |
-| `src/assets.rs:621` | `OUT` | state | No. Host proof only (`LOOKING_GLASS_ASSET_READ_DIGEST`): append-only digest file behind a mutex, compiled out on Vita. Loads read on the owner thread. |
-| `src/assets/pk3.rs:108` | `thread_local!` | state | TLS block. Load phases and loading screens read packs on the owner; the read window is per thread, so a worker never sees the owner's fill. |
-| `src/assets/pk3.rs:109` | `WINDOW` | state | Owner pack reads during a load fill and serve it; tagged with the filling reader's id, which changes on every descriptor reopen. Freed when the last load phase or loading screen of the thread closes. No step access. |
-| `src/assets/pk3.rs:111` | `NEXT_READER` | counter | Unique reader ids for window tags, taken at pack open and at each descriptor reopen. Relaxed counter; no ordering with other state. |
-| `src/assets/pk3.rs:117` | `HOLDER` | state | The one process-wide read-window slot: 0 or the token of the thread whose load holds a window. Taken by compare-exchange before a fill allocates, given back when that thread's load ends or the thread exits. Other threads read directly meanwhile. No step access. |
-| `src/assets/pk3.rs:118` | `NEXT_TOKEN` | counter | Unique per-thread tokens for `HOLDER`. SeqCst counter, taken once per thread on first use. |
-| `src/assets/pk3.rs:124` | `thread_local!` | state | TLS block holding this thread's `HOLDER` token. |
-| `src/assets/pk3.rs:125` | `TOKEN` | state | This thread's slot token; its destructor frees `HOLDER` if the thread exits while holding it. |
-| `src/assets/pk3.rs:187` | `thread_local!` | counter | TLS block. Per-thread pack read counters for the `load_read` line. |
-| `src/assets/pk3.rs:188` | `IO` | counter | Every pack file read and seek on this thread adds to it. Reported per outermost load phase or loading screen. |
-| `src/assets/pk3.rs:189` | `REPORTED` | counter | Snapshot of `IO` at the last `load_read` line on this thread. |
+| `src/assets.rs:631` | `OUT` | state | No. Host proof only (`LOOKING_GLASS_ASSET_READ_DIGEST`): append-only digest file behind a mutex, compiled out on Vita. Loads read on the owner thread. |
+| `src/assets/pk3.rs:111` | `thread_local!` | state | TLS block. Load phases and loading screens read packs on the owner; the read window and the load epoch are per thread, so a worker never sees the owner's fill. |
+| `src/assets/pk3.rs:112` | `WINDOW` | state | Owner pack reads during a load fill and serve it; tagged with the filling reader's id, which changes on every descriptor reopen. Freed when the last load phase or loading screen of the thread closes. No step access. |
+| `src/assets/pk3.rs:115` | `LOAD_EPOCH` | counter | This thread's current load, drawn from `NEXT_READER`; renewed when the last load phase or loading screen of the thread closes. A reader's delivered-member mark only counts within the load that made it. No step access. |
+| `src/assets/pk3.rs:123` | `NEXT_READER` | counter | Unique reader ids for window tags, taken at pack open and at each descriptor reopen. Relaxed counter; no ordering with other state. |
+| `src/assets/pk3.rs:129` | `HOLDER` | state | The one process-wide read-window slot: 0 or the token of the thread whose load holds a window. Taken by compare-exchange before a fill allocates, given back when that thread's load ends or the thread exits. Other threads read directly meanwhile. No step access. |
+| `src/assets/pk3.rs:130` | `NEXT_TOKEN` | counter | Unique per-thread tokens for `HOLDER`. SeqCst counter, taken once per thread on first use. |
+| `src/assets/pk3.rs:136` | `thread_local!` | state | TLS block holding this thread's `HOLDER` token. |
+| `src/assets/pk3.rs:137` | `TOKEN` | state | This thread's slot token; its destructor frees `HOLDER` if the thread exits while holding it. |
+| `src/assets/pk3.rs:207` | `thread_local!` | counter | TLS block. Per-thread pack read counters for the `load_read` line. |
+| `src/assets/pk3.rs:208` | `IO` | counter | Every pack file read and seek on this thread adds to it. Reported per outermost load phase or loading screen. |
+| `src/assets/pk3.rs:209` | `REPORTED` | counter | Snapshot of `IO` at the last `load_read` line on this thread. |
 | `src/assets/read_window_tests.rs:11` | `SERIAL` | state | No. Test fixture: read-window tests take turns because the window slot is process-wide. |
-| `src/assets/pk3.rs:923` | `PLANS` | state | No. Test fixture or override: per-path fault plans for the PK3 reopen tests. Keep scoped to its test thread or harness. |
+| `src/assets/pk3.rs:953` | `PLANS` | state | No. Test fixture or override: per-path fault plans for the PK3 reopen tests. Keep scoped to its test thread or harness. |
 | `src/audio/block.rs:31` | `TEST` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 33. |
 | `src/audio/block.rs:99` | `COST` | diagnostic | Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. See line 101. |
 | `src/audio/block.rs:99` | `thread_local!` | diagnostic | TLS block. Audio preparation feeds apply/mix/decode. Retain control writes on the audio owner and collect proof in producer order. |

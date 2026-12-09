@@ -10,8 +10,11 @@
 //!
 //! Descriptor recovery (`pk3_reopen_on_enodev`) gives the reader a new id, so nothing cached
 //! from the old descriptor stays reachable: the window and the 1 KiB read-ahead are dropped,
-//! a fill that spans the reopen starts again, and a member read that had already taken window
-//! bytes fails with [`WindowRestart`] so `Assets` reads that member again from the start.
+//! and a fill that spans the reopen starts again. With the window on, the reader also knows
+//! which member it is delivering: a reopen inside a member that already handed payload to zip,
+//! through the window, the read-ahead or a direct read alike, fails with [`MemberRestart`] so
+//! `Assets` reads that member again from its local header on the new descriptor. The mark
+//! starts afresh at each member's local header and at the end of every load.
 //!
 //! Memory bound: one window in the whole process (the first loading thread to fill one holds
 //! it until its load ends; any other thread reads directly), at most `MAX_READ_WINDOW_KIB`.
@@ -107,6 +110,15 @@ struct Window {
 }
 thread_local! {
     static WINDOW: RefCell<Window> = RefCell::new(Window::default());
+    /// This thread's current load, from `NEXT_READER`: a member mark made in an earlier load
+    /// never matches a later one.
+    static LOAD_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn load_epoch() -> u64 {
+    LOAD_EPOCH.try_with(|cell| {
+        if cell.get() == 0 { cell.set(NEXT_READER.fetch_add(1, Relaxed)); }
+        cell.get()
+    }).unwrap_or(0)
 }
 static NEXT_READER: AtomicU64 = AtomicU64::new(1);
 
@@ -135,22 +147,23 @@ mod slot {
     }
 }
 
-/// A member read that already took bytes from the window when its descriptor had to be replaced.
+/// A member read that had already delivered bytes when its descriptor had to be replaced.
 /// Those bytes predate the new descriptor, so the member is read again from its start
-/// (`Assets::read_limited`) and its CRC is checked against the fresh descriptor only.
+/// (`Assets::read_limited`, the stream openers) and its CRC is checked against the fresh
+/// descriptor only.
 #[derive(Debug)]
-pub(crate) struct WindowRestart;
-impl std::fmt::Display for WindowRestart {
+pub(crate) struct MemberRestart;
+impl std::fmt::Display for MemberRestart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PK3 descriptor replaced while a member was read through the window; read it again")
+        f.write_str("PK3 descriptor replaced in the middle of a member read; read it again")
     }
 }
-impl std::error::Error for WindowRestart {}
+impl std::error::Error for MemberRestart {}
 
-/// True when `error` asks for the member read to start again (see [`WindowRestart`]).
-pub(crate) fn is_window_restart(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<WindowRestart>()
-        || cause.downcast_ref::<io::Error>().and_then(|e| e.get_ref()).is_some_and(|inner| inner.is::<WindowRestart>()))
+/// True when `error` asks for the member read to start again (see [`MemberRestart`]).
+pub(crate) fn is_member_restart(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<MemberRestart>()
+        || cause.downcast_ref::<io::Error>().and_then(|e| e.get_ref()).is_some_and(|inner| inner.is::<MemberRestart>()))
 }
 
 /// Fills happen only while a load is running: a startup phase or a loading screen is open
@@ -159,10 +172,17 @@ fn window_allowed() -> bool {
     crate::startup::in_phase() || crate::loading_screen::is_active()
 }
 
-/// Free the window's buffer and the process-wide slot. Called when the last load phase or
-/// loading screen of this thread closes, and by any windowed reader that finds no load running.
+/// End of this thread's load: free the window and the process-wide slot, and retire every
+/// member mark made during the load. Called when the last load phase or loading screen of
+/// this thread closes.
 #[inline(never)]
 pub(crate) fn release_read_window() {
+    let _ = LOAD_EPOCH.try_with(|cell| cell.set(NEXT_READER.fetch_add(1, Relaxed)));
+    free_window();
+}
+/// Free the window's buffer and the process-wide slot; a windowed reader that finds no load
+/// running calls this.
+fn free_window() {
     let _ = WINDOW.try_with(|cell| {
         if let Ok(mut window) = cell.try_borrow_mut() {
             if window.bytes.capacity() > 0 || window.owner != 0 {
@@ -237,8 +257,10 @@ pub(super) struct PackReader {
     read_ahead: Option<ReadAhead>,
     /// Tags this reader's fills of the shared window. A new descriptor gets a new id.
     id: u64,
-    /// Start of the member whose bytes the window last served under the current id.
-    window_member: Option<u64>,
+    /// Local header offset and load epoch of the member this reader has been delivering
+    /// payload bytes from, on the current descriptor. Set only when the member table is known
+    /// (window on); cleared at each member's local header and by a reopen.
+    delivered: Option<(u64, u64)>,
     /// Largest window fill in bytes; 0 keeps the original read path.
     window_size: usize,
     /// Sorted local-header offsets of every member, set once the mount has resolved them.
@@ -266,7 +288,7 @@ impl PackReader {
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
             read_ahead: None,
             id: NEXT_READER.fetch_add(1, Relaxed),
-            window_member: None,
+            delivered: None,
             window_size: 0,
             member_starts: Arc::default(),
             #[cfg(test)]
@@ -329,6 +351,11 @@ impl PackReader {
 impl Read for PackReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() { return Ok(0); }
+        // zip opens every member read with its local header signature: a new member operation.
+        let record = self.member_record(self.pos);
+        if record.is_some_and(|(start, _)| start == self.pos) {
+            self.delivered = None;
+        }
         let cached = if self.pos >= self.directory_start
             && self.pos - self.directory_start < self.directory.len() as u64 {
             Some((&self.directory, self.directory_start))
@@ -341,7 +368,12 @@ impl Read for PackReader {
             output[..count].copy_from_slice(&bytes[offset..offset + count]);
             count
         } else {
-            self.read_payload(output)?
+            let count = self.read_payload(output)?;
+            // The cached tail and directory are compared on every reopen; payload is not.
+            if let (true, Some((start, _))) = (count > 0, record) {
+                self.delivered = Some((start, load_epoch()));
+            }
+            count
         };
         self.pos += count as u64;
         Ok(count)
@@ -407,7 +439,7 @@ impl PackReader {
     #[inline(never)]
     fn read_windowed(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
         if !window_allowed() {
-            release_read_window();
+            free_window();
             return Ok(None);
         }
         let pos = self.pos;
@@ -420,7 +452,6 @@ impl PackReader {
         };
         let id = self.id;
         if let Some(count) = WINDOW.with(|cell| copy(id, &cell.borrow(), output)) {
-            self.window_member = self.member_record(pos).map(|(start, _)| start);
             return Ok(Some(count));
         }
         if output.len() >= self.window_size {
@@ -448,7 +479,7 @@ impl PackReader {
                     fill_id = self.id;
                     done = 0;
                     if restarts > 2 {
-                        result = Err(io::Error::other(WindowRestart));
+                        result = Err(io::Error::other(MemberRestart));
                         break;
                     }
                 }
@@ -464,9 +495,6 @@ impl PackReader {
             copy(id, &cell.borrow(), output)
         });
         result?;
-        if count.is_some() {
-            self.window_member = self.member_record(pos).map(|(start, _)| start);
-        }
         Ok(count)
     }
 
@@ -487,9 +515,10 @@ impl PackReader {
     }
     /// One recovery per failing read: a stale descriptor (ENODEV) is replaced by a fresh one on
     /// the same, unchanged pack, then the seek and read are repeated once at the same offset.
-    /// Any other error, a second failure or a changed pack is returned to the caller. When the
-    /// window already served bytes of the member at `at`, the read returns [`WindowRestart`]
-    /// instead of mixing those older bytes with fresh ones.
+    /// Any other error, a second failure or a changed pack is returned to the caller. When this
+    /// reader already delivered payload of the member at `at` in the current load, by any
+    /// path, the read returns [`MemberRestart`] instead of mixing those older bytes with fresh
+    /// ones.
     #[inline(never)]
     #[cold]
     fn reopen_and_retry(&mut self, at: u64, output: &mut [u8], op: &'static str, error: io::Error)
@@ -502,9 +531,10 @@ impl PackReader {
         let path = self.reopen.clone().unwrap();
         let offset = at;
         let started = std::time::Instant::now();
-        let served = self.window_member.is_some() && self.window_member == self.member_record(at).map(|(start, _)| start);
+        let served = self.delivered.is_some_and(|(start, epoch)| epoch == load_epoch()
+            && self.member_record(at).is_some_and(|(at_start, _)| at_start == start));
         let result = self.reopen_same_pack(&path).and_then(|()| match served {
-            true => Err(io::Error::other(WindowRestart)),
+            true => Err(io::Error::other(MemberRestart)),
             false => self.physical_read(at, output).map_err(|(_, e)| e),
         });
         // The reopen rereads the pack's tail and central directory: `ms` prices the hitch and
@@ -512,7 +542,7 @@ impl PackReader {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let current = std::thread::current();
         let thread = current.name().unwrap_or("unnamed");
-        let restart = result.as_ref().err().and_then(|e| e.get_ref()).is_some_and(|e| e.is::<WindowRestart>());
+        let restart = result.as_ref().err().and_then(|e| e.get_ref()).is_some_and(|e| e.is::<MemberRestart>());
         let line = match &result {
             Ok(bytes) => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes} ms={ms:.1}\n",
                 path.display()),
@@ -547,9 +577,9 @@ impl PackReader {
         self.file = fresh;
         self.file_pos = u64::MAX;
         // Nothing read through the old descriptor may be served again: a new id orphans its
-        // window fill, and the small read-ahead starts empty.
+        // window fill, the small read-ahead starts empty, and no member counts as delivered.
         self.id = NEXT_READER.fetch_add(1, Relaxed);
-        self.window_member = None;
+        self.delivered = None;
         if let Some(buffer) = &mut self.read_ahead { buffer.len = 0; }
         Ok(())
     }
