@@ -9,7 +9,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 struct Recipe {
     position: Vec3, size: f32, growth: f32, age: f32, life: f32, roll: f32,
-    alpha: f32, fade: bool, fade_in: f32, color: Vec3, camera: Vec3,
+    alpha: f32, fade: bool, fade_in: f32, color: Vec3, color_add: bool, camera: Vec3,
     right: Vec3, up: Vec3, per_puff_basis: bool,
     orientation: SpriteOrientation, frame: Quat, travel: Vec3,
 }
@@ -23,7 +23,7 @@ fn recipe(p: &ParticleInput, e: &EmitterVisual, camera: Vec3, axes: (Vec3, Vec3)
     let (size, growth) = if e.spec.growth_compounds { (e.spec.grown(p.size, p.age), 0.) } else { (p.size, e.spec.growth) };
     Recipe { position: p.position, size, growth, age: p.age,
         life: p.life, roll: p.roll, alpha: e.spec.alpha, fade: e.spec.fade,
-        fade_in: e.spec.fade_in, color: e.spec.color, camera, right: axes.0, up: axes.1, per_puff_basis: false,
+        fade_in: e.spec.fade_in, color: e.spec.color, color_add: e.sprite(p.variant).color_add(), camera, right: axes.0, up: axes.1, per_puff_basis: false,
         orientation, frame, travel }
 }
 fn quad(p: &Recipe) -> [Vertex; 4] {
@@ -36,7 +36,7 @@ fn quad(p: &Recipe) -> [Vertex; 4] {
     let opacity = p.alpha * if p.fade { 1. - p.age / p.life } else { 1. }
         * (p.age / p.fade_in.max(0.02)).min(1.)
         * (p.camera.distance(p.position) / 28.).min(1.);
-    let color: [u8;4] = Color::new(p.color.x, p.color.y, p.color.z, opacity).into();
+    let color: [u8;4] = super::puff_color(p.color, opacity, p.color_add).into();
     let positions = [p.position-x-y,p.position+x-y,p.position+x+y,p.position-x+y];
     let uvs = [vec2(0.,1.),vec2(1.,1.),vec2(1.,0.),vec2(0.,0.)];
     std::array::from_fn(|i| Vertex {position: positions[i],uv:uvs[i],color,normal:Vec4::ZERO})

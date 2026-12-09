@@ -42,6 +42,7 @@ struct Shared {
 struct Entry {
     texture: Texture2D,
     zero_alpha: bool,
+    color_without_alpha: bool,
     sampler: Sampler,
 }
 
@@ -90,12 +91,19 @@ pub(crate) struct SharedTexture {
     pub texture: Texture2D,
     /// Every texel is fully transparent, as `fill_cuts` reads it.
     pub zero_alpha: bool,
+    /// Every texel is fully transparent but some texel has colour: a
+    /// `GL_ONE GL_ONE` stage still adds that colour (`roguespray/water1`).
+    pub color_without_alpha: bool,
     /// Unique per request, even on a cache hit: the private upload OFF would create.
     pub upload_identity: u64,
 }
 
 fn zero_alpha(pixels: &[u8]) -> bool {
     !pixels.is_empty() && pixels.chunks_exact(4).all(|p| p[3] == 0)
+}
+
+pub(crate) fn color_without_alpha(pixels: &[u8]) -> bool {
+    zero_alpha(pixels) && pixels.chunks_exact(4).any(|p| p[..3] != [0, 0, 0])
 }
 
 /// `load_texture_share` is on in the RC12 release input and off in every earlier one;
@@ -186,19 +194,19 @@ pub(crate) fn decode_upload_keyed(assets: &mut Assets, path: &str, sampler: Samp
             let mut s = s.borrow_mut();
             match s.uploaded.get(&key) {
                 Some(entry) => {
-                    let found = (entry.texture.clone(), entry.zero_alpha, entry.sampler);
+                    let found = (entry.texture.clone(), entry.zero_alpha, entry.color_without_alpha, entry.sampler);
                     s.hits += 1;
                     Some(found)
                 }
                 None => { s.misses += 1; None }
             }
         });
-        if let Some((texture, zero_alpha, stored)) = hit {
+        if let Some((texture, zero_alpha, color_without_alpha, stored)) = hit {
             ensure!(
                 stored == sampler,
                 "shared upload {path} was reused with a different sampler"
             );
-            let shared = SharedTexture { texture, zero_alpha, upload_identity };
+            let shared = SharedTexture { texture, zero_alpha, color_without_alpha, upload_identity };
             verify_hit(assets, path, &shared)?;
             return Ok(shared);
         }
@@ -216,13 +224,19 @@ pub(crate) fn decode_upload_keyed(assets: &mut Assets, path: &str, sampler: Samp
     if sampler == Sampler::Repeat {
         set_wrap_repeat(&texture);
     }
-    let shared = SharedTexture { texture, zero_alpha: zero_alpha(&image.pixels), upload_identity };
+    let shared = SharedTexture {
+        texture,
+        zero_alpha: zero_alpha(&image.pixels),
+        color_without_alpha: color_without_alpha(&image.pixels),
+        upload_identity,
+    };
     if share {
         SHARED.with(|s| {
             let mut s = s.borrow_mut();
             s.uploaded.insert(key, Entry {
                 texture: shared.texture.clone(),
                 zero_alpha: shared.zero_alpha,
+                color_without_alpha: shared.color_without_alpha,
                 sampler,
             });
         });
@@ -685,6 +699,10 @@ mod tests {
         assert!(zero_alpha(&[0, 0, 0, 0, 9, 9, 9, 0]));
         assert!(!zero_alpha(&[0, 0, 0, 0, 9, 9, 9, 1]));
         assert!(!zero_alpha(&[]));
+        assert!(color_without_alpha(&[0, 0, 0, 0, 9, 9, 9, 0]));
+        assert!(!color_without_alpha(&[0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!color_without_alpha(&[0, 0, 0, 0, 9, 9, 9, 1]));
+        assert!(!color_without_alpha(&[]));
     }
     #[test]
     fn ftx_preserves_rgba_and_rejects_bad_sizes() {
