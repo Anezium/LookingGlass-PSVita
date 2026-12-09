@@ -13,10 +13,10 @@
 //! asset. The digest covers guard, bot and platform state at every step and never timings,
 //! so it pins behavior while the subclocks measure cost. [`Snapshot`] captures the whole
 //! arena state at a step boundary; resuming one reproduces the uninterrupted digest.
-use super::{Digest, Sha256};
+use super::{digest_text, hash_bytes, Digest, Sha256};
 use crate::{
     cards,
-    collision::{BodyObstacle, Collider, NavSweepCache, World},
+    collision::{BodyObstacle, BodyRule, Collider, NavSweepCache, Trace, World},
     combat::{self, DamageKind, Feedback, Hit},
     server_clock::Cadence,
 };
@@ -25,7 +25,9 @@ use macroquad::prelude::*;
 use std::collections::BTreeMap;
 
 pub(crate) const VERSION: u32 = 1;
-pub(crate) const SNAPSHOT_VERSION: u32 = 1;
+pub(crate) const SNAPSHOT_VERSION: u32 = 2;
+const MOVER_ID: usize = usize::MAX;
+const DIGEST_VERSION: &[u8] = b"lg-tier-2-step-v2";
 const STEP: f32 = 1. / 120.;
 pub(crate) const SUBCLOCKS: [&str; 5] = ["encounters", "movers", "collision", "nav", "body_queries"];
 const BOT_SPEED: f32 = 260.;
@@ -107,7 +109,9 @@ pub(crate) enum Goal {
 
 impl Manifest {
     pub(crate) fn validate(&self) -> Result<()> {
+        super::validate_name(&self.name)?;
         ensure!(self.version == VERSION, "tier 2 manifest version {}", self.version);
+        ensure!(self.expect_digest.as_deref().is_none_or(digest_text), "invalid expected digest");
         ensure!((1..=1_000_000).contains(&self.steps), "steps must be 1..=1000000");
         ensure!(!self.arena.boxes.is_empty() && self.arena.boxes.len() <= 4096, "arena needs 1..=4096 boxes");
         for [min, max] in &self.arena.boxes {
@@ -117,20 +121,33 @@ impl Manifest {
         ensure!((1..=64).contains(&self.guards.len()), "fixture needs 1..=64 guards");
         ensure!(self.guards.iter().all(|g| Vec3::from(g.feet).is_finite() && g.yaw.is_finite()), "guard placement");
         if let Some(m) = &self.mover {
-            ensure!(Vec3::from(m.min).cmplt(Vec3::from(m.max)).all() && Vec3::from(m.travel).is_finite()
+            let (min, max, travel) = (Vec3::from(m.min), Vec3::from(m.max), Vec3::from(m.travel));
+            ensure!(min.is_finite() && max.is_finite() && min.cmplt(max).all()
+                && travel.is_finite() && (min + travel).is_finite() && (max + travel).is_finite()
                 && m.period.is_finite() && m.period >= 0.1, "mover box, travel or period");
         }
         ensure!(Vec3::from(self.bot.feet).is_finite() && self.bot.goals.len() <= 256, "bot spec");
         for goal in &self.bot.goals {
             let ok = match *goal {
-                Goal::MoveTo { at, within } => Vec3::from(at).is_finite() && within > 0.,
+                Goal::MoveTo { at, within } => Vec3::from(at).is_finite() && within.is_finite() && within > 0.,
                 Goal::Engage { guard, range, swing, damage, seconds } => guard < self.guards.len()
-                    && range > 0. && swing >= STEP && (0. ..=1000.).contains(&damage) && seconds > 0.,
+                    && range.is_finite() && range > 0. && swing.is_finite() && swing >= STEP
+                    && (0. ..=1000.).contains(&damage) && seconds.is_finite() && seconds > 0.,
                 Goal::Wait { seconds } => seconds >= 0. && seconds.is_finite(),
             };
             ensure!(ok, "invalid bot goal {goal:?}");
         }
         Ok(())
+    }
+
+    /// Ordered, typed fields serialized by schema, independent of manifest JSON key order
+    /// and presentation-only pins. Include the run length and every behavioral input.
+    fn fingerprint(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            "lg-tier-2-manifest-v2", self.version, &self.name, self.seed, self.steps,
+            self.ai_server_clock, &self.arena, &self.guards, &self.mover, &self.bot,
+        ))?;
+        Ok(super::sha256_hex(&bytes))
     }
 
     fn cadence(&self) -> Cadence {
@@ -139,7 +156,9 @@ impl Manifest {
 
     fn world(&self) -> World {
         let boxes: Vec<_> = self.arena.boxes.iter().map(|[a, b]| (Vec3::from(*a), Vec3::from(*b))).collect();
-        World::fixture(&boxes)
+        let mut world = World::fixture(&boxes);
+        world.set_body_rule(BodyRule { solid: true, tops: true });
+        world
     }
 }
 
@@ -211,17 +230,22 @@ impl Actor {
     fn target(&self, id: usize) -> combat::Target {
         match self {
             Actor::Card(g) => g.target(id),
-            Actor::Combat(g) => g.target(id),
+            Actor::Combat(g) => g.target_for_rule(id, true),
         }
     }
-    fn hit(&mut self, hit: Hit) {
+    fn hit(&mut self, hit: Hit, cadence: Cadence) -> Option<&'static str> {
         match self {
-            Actor::Card(g) => {
-                g.hit(hit);
-            }
-            Actor::Combat(g) => {
-                g.hit(hit);
-            }
+            Actor::Card(g) => g.hit_cadence(hit, cadence),
+            Actor::Combat(g) => g.hit_cadence(hit, cadence),
+        }
+    }
+
+    fn kind(&self) -> GuardKind {
+        match self {
+            Actor::Card(g) if g.kind == cards::Kind::Heart => GuardKind::Heart,
+            Actor::Card(_) => GuardKind::Spade,
+            Actor::Combat(g) if g.ranged => GuardKind::Diamond,
+            Actor::Combat(_) => GuardKind::Club,
         }
     }
 }
@@ -244,6 +268,7 @@ pub(crate) struct Bot {
 pub(crate) struct Snapshot {
     pub version: u32,
     pub fixture: String,
+    pub fingerprint: String,
     pub step: u32,
     pub rng: Rng,
     pub bot: Bot,
@@ -253,7 +278,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn fresh(m: &Manifest) -> Self {
+    fn fresh(m: &Manifest) -> Result<Self> {
         let guards = m.guards.iter().enumerate().map(|(i, g)| {
             let feet = Vec3::from(g.feet);
             match g.kind {
@@ -266,16 +291,17 @@ impl Snapshot {
                 GuardKind::Diamond => Actor::Combat(Box::new(combat::Guard::diamond(feet, g.yaw, 1.))),
             }
         }).collect();
-        Self {
+        Ok(Self {
             version: SNAPSHOT_VERSION,
             fixture: m.name.clone(),
+            fingerprint: m.fingerprint()?,
             step: 0,
             rng: Rng(m.seed),
             bot: Bot { feet: Vec3::from(m.bot.feet), health: BOT_HEALTH, goal: 0, goal_time: 0., swing: 0.,
                 strafe: 0., dealt: 0., blocked: 0 },
             guards,
             chain: String::new(),
-        }
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // Resume support; the CLI always starts fresh.
@@ -285,18 +311,31 @@ impl Snapshot {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn decode(m: &Manifest, bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() <= super::MAX_SNAPSHOT_BYTES, "snapshot byte limit");
+        m.validate()?;
         let s: Self = serde_json::from_slice(bytes)?;
-        ensure!(s.version == SNAPSHOT_VERSION, "snapshot version {}, expected {SNAPSHOT_VERSION}", s.version);
-        ensure!(s.fixture == m.name && s.step <= m.steps, "snapshot belongs to another fixture or run");
-        ensure!(s.guards.len() == m.guards.len() && s.bot.goal <= m.bot.goals.len(), "snapshot shape");
-        ensure!(s.bot.feet.is_finite() && s.chain.len() <= 64, "snapshot bot or chain");
-        for g in &s.guards {
+        s.validate(m)?;
+        Ok(s)
+    }
+
+    fn validate(&self, m: &Manifest) -> Result<()> {
+        ensure!(self.version == SNAPSHOT_VERSION, "snapshot version {}, expected {SNAPSHOT_VERSION}", self.version);
+        ensure!(self.fixture == m.name && self.fingerprint == m.fingerprint()? && self.step <= m.steps,
+            "snapshot belongs to another fixture or run");
+        ensure!(self.guards.len() == m.guards.len() && self.bot.goal <= m.bot.goals.len(), "snapshot shape");
+        let valid_chain = if self.step == 0 { self.chain.is_empty() } else { digest_text(&self.chain) };
+        let b = &self.bot;
+        ensure!(valid_chain && b.feet.is_finite() && (0. ..=BOT_HEALTH).contains(&b.health)
+            && [b.goal_time, b.swing, b.dealt].into_iter().all(|v| v.is_finite() && v >= 0.)
+            && (-0.35..=0.35).contains(&b.strafe), "snapshot bot or chain");
+        for (g, spec) in self.guards.iter().zip(&m.guards) {
+            ensure!(g.kind() == spec.kind, "snapshot guard kind changed");
             match g {
                 Actor::Card(g) => g.validate()?,
                 Actor::Combat(g) => g.validate_save()?,
             }
         }
-        Ok(s)
+        Ok(())
     }
 }
 
@@ -377,11 +416,12 @@ pub(crate) struct Fixture<'a> {
 impl<'a> Fixture<'a> {
     pub(crate) fn new(manifest: &'a Manifest) -> Result<Self> {
         manifest.validate()?;
-        Self::resume(manifest, Snapshot::fresh(manifest))
+        Self::resume(manifest, Snapshot::fresh(manifest)?)
     }
 
     pub(crate) fn resume(manifest: &'a Manifest, state: Snapshot) -> Result<Self> {
         manifest.validate()?;
+        state.validate(manifest)?;
         let mut fixture = Self {
             manifest,
             world: manifest.world(),
@@ -407,6 +447,27 @@ impl<'a> Fixture<'a> {
         if let Some((min, max)) = self.mover_box(self.state.step) {
             self.world.set_dynamic(vec![Collider::box_bounds(min, max)]);
         }
+    }
+
+    fn bot_trace(&self, start: Vec3, end: Vec3) -> Trace {
+        let _scope = self.world.player_body_scope();
+        self.world.body_trace(start, end)
+    }
+
+    fn advance_mover(&mut self) -> Option<((Vec3, Vec3), Trace)> {
+        let now = self.mover_box(self.state.step)?;
+        let next = self.mover_box(self.state.step + 1)?;
+        // This is the only dynamic collider. Exclude its old hull, sweep the
+        // translated box against static geometry and live bodies, then publish it.
+        self.world.set_dynamic(Vec::new());
+        let center = (now.0 + now.1) * 0.5;
+        let half = (now.1 - now.0) * 0.5;
+        let tr = {
+            let _scope = self.world.body_mover_scope(MOVER_ID);
+            self.world.mover_sweep(center, center + (next.0 - now.0), half)
+        };
+        self.world.set_dynamic(vec![Collider::box_bounds(next.0, next.1)]);
+        Some((next, tr))
     }
 
     fn goal_point(&self) -> Option<Vec3> {
@@ -442,7 +503,7 @@ impl<'a> Fixture<'a> {
             let to = g.feet() - feet;
             let reach = to.truncate().length().min(BOT_SPEED * 0.5);
             let dir = to.truncate().normalize_or_zero().extend(0.);
-            crowd += u32::from(self.world.body_trace(feet, feet + dir * reach).fraction < 1.);
+            crowd += u32::from(self.bot_trace(feet, feet + dir * reach).fraction < 1.);
         }
         tick(4, clock);
 
@@ -469,12 +530,7 @@ impl<'a> Fixture<'a> {
         tick(3, clock);
 
         // movers
-        let rider = self.mover_box(self.state.step + 1).zip(self.mover_box(self.state.step)).map(|(next, now)| {
-            self.world.set_dynamic(vec![Collider::box_bounds(next.0, next.1)]);
-            let center = (now.0 + now.1) * 0.5;
-            let half = (now.1 - now.0) * 0.5;
-            self.world.mover_sweep(center, center + (next.0 - now.0), half).fraction
-        });
+        let mover = self.advance_mover();
         tick(2, clock);
 
         // collision
@@ -500,6 +556,7 @@ impl<'a> Fixture<'a> {
             bot.blocked += u32::from(at == feet);
             bot.feet = at;
         }
+        self.world.sync_actor_body(crate::dice::ALICE, Some(BodyObstacle::alice(bot.feet)));
         tick(1, clock);
 
         // encounters
@@ -507,7 +564,9 @@ impl<'a> Fixture<'a> {
         let eye = bot.feet + Vec3::Z * EYE;
         let mut damage = 0.;
         let mut feedback = Vec::with_capacity(self.state.guards.len());
-        for g in &mut self.state.guards {
+        for (i, g) in self.state.guards.iter_mut().enumerate() {
+            let id = i + 1;
+            let scope = self.world.body_mover_scope(id);
             let mut out = Feedback::default();
             match g {
                 Actor::Card(g) => {
@@ -519,24 +578,36 @@ impl<'a> Fixture<'a> {
                     out = g.advance_cadence(STEP, &self.world, eye, bot.feet, timing(), self.cadence);
                 }
             }
+            drop(scope);
+            self.world.sync_target_body(id, || g.alive().then(|| g.target(id)));
             damage += out.damage;
             feedback.push(out);
         }
-        self.strike();
+        if let Some((guard, sound)) = self.strike() {
+            feedback[guard].sounds.push(sound);
+        }
         tick(0, clock);
 
         let bot = &mut self.state.bot;
         bot.health = (bot.health - damage).max(0.);
         self.state.step += 1;
         let mut h = Sha256::new();
-        h.update(self.state.chain.as_bytes());
-        h.update(serde_json::to_vec(&self.state.guards).unwrap());
-        h.update(serde_json::to_vec(&self.state.bot).unwrap());
-        for out in &feedback {
-            hash_feedback(&mut h, out);
-        }
+        h.update(DIGEST_VERSION);
+        hash_bytes(&mut h, self.state.fingerprint.as_bytes());
+        hash_bytes(&mut h, self.state.chain.as_bytes());
+        h.update(self.state.step.to_le_bytes());
+        h.update(self.state.rng.0.to_le_bytes());
+        hash_bytes(&mut h, &serde_json::to_vec(&self.state.guards).unwrap());
+        hash_bytes(&mut h, &serde_json::to_vec(&self.state.bot).unwrap());
+        hash_len(&mut h, feedback.len());
+        for out in &feedback { hash_feedback(&mut h, out); }
         h.update(crowd.to_le_bytes());
-        h.update(rider.unwrap_or(-1.).to_bits().to_le_bytes());
+        h.update([u8::from(mover.is_some())]);
+        if let Some(((min, max), sweep)) = mover {
+            for at in [(min + max) * 0.5, min, max] { hash_vec(&mut h, at); }
+            h.update(sweep.fraction.to_bits().to_le_bytes());
+            h.update([u8::from(sweep.start_solid)]);
+        }
         self.state.chain = format!("{:x}", h.finalize());
 
         for (slot, ns) in lap.iter().enumerate() {
@@ -546,15 +617,16 @@ impl<'a> Fixture<'a> {
     }
 
     /// Advance the goal script and land the bot's swing.
-    fn strike(&mut self) {
+    fn strike(&mut self) -> Option<(usize, &'static str)> {
         let goals = &self.manifest.bot.goals;
         let bot = &mut self.state.bot;
         if bot.health <= 0. {
-            return;
+            return None;
         }
+        let mut sound = None;
         bot.goal_time += STEP;
         bot.swing = (bot.swing - STEP).max(0.);
-        let Some(goal) = goals.get(bot.goal) else { return };
+        let goal = goals.get(bot.goal)?;
         let finished = match *goal {
             Goal::MoveTo { at, within } => bot.feet.truncate().distance(Vec3::from(at).truncate()) <= within,
             Goal::Wait { seconds } => bot.goal_time >= seconds,
@@ -563,7 +635,8 @@ impl<'a> Fixture<'a> {
                 if g.alive() && bot.swing <= 0. && g.feet().truncate().distance(bot.feet.truncate()) <= range + 8. {
                     let roll = 0.85 + 0.15 * self.state.rng.signed().abs();
                     let push = (g.feet() - bot.feet).truncate().normalize_or_zero().extend(0.) * 30.;
-                    g.hit(Hit { id: crate::dice::ALICE, damage: damage * roll, kind: DamageKind::Other, knockback: push });
+                    let hit = Hit { id: guard + 1, damage: damage * roll, kind: DamageKind::Other, knockback: push };
+                    sound = g.hit(hit, self.cadence).map(|name| (guard, name));
                     bot.dealt += damage * roll;
                     bot.swing = swing;
                 }
@@ -575,6 +648,7 @@ impl<'a> Fixture<'a> {
             bot.goal_time = 0.;
             bot.swing = 0.;
         }
+        sound
     }
 
     pub(crate) fn report(&self) -> Report {
@@ -616,31 +690,61 @@ impl<'a> Fixture<'a> {
     }
 }
 
-/// `Feedback` serializes only in test and probe builds, so hash its fields directly.
+fn hash_len(h: &mut Sha256, n: usize) {
+    h.update((n as u64).to_le_bytes());
+}
+
+fn hash_vec(h: &mut Sha256, at: Vec3) {
+    for v in at.to_array() { h.update(v.to_bits().to_le_bytes()); }
+}
+
+fn damage_code(kind: DamageKind) -> u8 {
+    match kind {
+        DamageKind::Other => 0,
+        DamageKind::Blunderbuss => 1,
+        DamageKind::EyeStaff => 2,
+        DamageKind::Knife => 3,
+        DamageKind::Cards => 4,
+        DamageKind::Electric => 5,
+        DamageKind::Poison => 6,
+        DamageKind::Acid => 7,
+        DamageKind::Impale => 8,
+        DamageKind::Fire => 9,
+        DamageKind::FireSword => 10,
+        DamageKind::Ice => 11,
+        DamageKind::Jacks => 12,
+        DamageKind::DemonMelee => 13,
+        DamageKind::DemonElectric => 14,
+        DamageKind::DemonFire => 15,
+        DamageKind::DemonIce => 16,
+        DamageKind::OnFire => 17,
+    }
+}
+
+/// Encode feedback in field order using explicit counts and length-framed names.
 fn hash_feedback(h: &mut Sha256, out: &Feedback) {
-    for v in [out.will_drain, out.damage, out.impulse.x, out.impulse.y, out.impulse.z] {
-        h.update(v.to_bits().to_le_bytes());
-    }
-    let hits = |h: &mut Sha256, hits: &[Hit]| {
-        h.update((hits.len() as u32).to_le_bytes());
+    for v in [out.will_drain, out.damage] { h.update(v.to_bits().to_le_bytes()); }
+    hash_vec(h, out.impulse);
+    for hits in [&out.summon_hits, &out.actor_hits, &out.player_hits] {
+        hash_len(h, hits.len());
         for hit in hits {
-            h.update(format!("{hit:?}").as_bytes());
+            h.update((hit.id as u64).to_le_bytes());
+            h.update(hit.damage.to_bits().to_le_bytes());
+            h.update([damage_code(hit.kind)]);
+            hash_vec(h, hit.knockback);
         }
-    };
-    hits(h, &out.summon_hits);
-    hits(h, &out.actor_hits);
-    hits(h, &out.player_hits);
-    h.update((out.cue_sounds.len() as u32).to_le_bytes());
+    }
+    hash_len(h, out.cue_sounds.len());
     for (name, at) in &out.cue_sounds {
-        h.update(name.as_bytes());
-        h.update(format!("{at:?}").as_bytes());
+        hash_bytes(h, name.as_bytes());
+        hash_vec(h, *at);
     }
-    for name in &out.sounds {
-        h.update(name.as_bytes());
-    }
+    hash_len(h, out.sounds.len());
+    for name in &out.sounds { hash_bytes(h, name.as_bytes()); }
+    hash_len(h, out.spatial_sounds.len());
     for (name, at) in &out.spatial_sounds {
-        h.update(name.as_bytes());
-        h.update(format!("{at:?}").as_bytes());
+        hash_bytes(h, name.as_bytes());
+        hash_vec(h, *at);
     }
 }
 
@@ -655,4 +759,48 @@ pub(crate) fn run(manifest: &Manifest, clock: &mut impl Clock) -> Result<Report>
         ensure!(*expect == report.digest, "fixture {} digest {} but expected {expect}", manifest.name, report.digest);
     }
     Ok(report)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_fixture_tier2_sweeps_use_live_bodies_without_hitting_the_mover_itself() {
+        let mut m = crate::bench_fixture::tests::arena(2, 120, true);
+        m.bot.feet = [0.; 3];
+        m.guards.truncate(1);
+        m.bot.goals.clear();
+        m.guards[0].feet = [90., 0., 0.];
+        m.mover = Some(MoverSpec { min: [20., -10., 66.], max: [40., 10., 76.],
+            travel: [3000., 0., 0.], period: 1. });
+        let mut f = Fixture::new(&m).unwrap();
+        let start = Vec3::Z * 0.1;
+        let end = start + Vec3::X * 170.;
+        let id = 1;
+        let guard = f.state.guards[0].target(id);
+        f.world.set_actor_bodies([BodyObstacle::alice(start)]);
+        assert_eq!(f.bot_trace(start, end).fraction, 1.);
+        f.world.sync_target_body(id, || Some(guard));
+        assert!(f.bot_trace(start, end).fraction < 1.);
+        let (_, blocked) = f.advance_mover().unwrap();
+        assert!(!blocked.start_solid && blocked.fraction < 1., "guard must block the mover");
+        f.world.set_actor_bodies([]);
+        let (bounds, clear) = f.advance_mover().unwrap();
+        assert!(!clear.start_solid && clear.fraction == 1., "isolated mover cannot hit itself");
+        assert_ne!(bounds, f.mover_box(0).unwrap());
+    }
+
+    #[test]
+    fn bench_fixture_tier2_feedback_frames_adjacent_names() {
+        let digest = |out| {
+            let mut h = Sha256::new();
+            hash_feedback(&mut h, &out);
+            h.finalize()
+        };
+        let a = Feedback { sounds: vec!["ab", "c"], ..Default::default() };
+        let b = Feedback { sounds: vec!["a", "bc"], ..Default::default() };
+        assert_ne!(digest(a), digest(b));
+    }
 }

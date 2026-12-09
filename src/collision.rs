@@ -3235,7 +3235,6 @@ impl World {
 
     pub(crate) fn solid_actor_bodies(&self) -> bool { self.body_rule.solid }
 
-    #[cfg(test)]
     pub(crate) fn set_body_rule(&mut self, rule: BodyRule) { self.body_rule = rule; }
 
     pub(crate) fn set_actor_bodies(&self, bodies: impl IntoIterator<Item = BodyObstacle>) {

@@ -252,6 +252,20 @@ fn main() {
 }
 
 fn app_main() {
+    match bench_fixture::cli_manifest(std::env::args_os().skip(1)) {
+        Ok(Some(path)) => {
+            if let Err(error) = bench_fixture::run_cli(&path) {
+                eprintln!("Looking Glass: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("Looking Glass: {error:#}");
+            std::process::exit(1);
+        }
+    }
     // Read the renderer policy and apply clocks before run() mounts archives.
     #[cfg(feature = "vita_renderer")]
     {
@@ -370,7 +384,6 @@ fn run() -> Result<()> {
     let mut chain = campaign_chain::Args::default();
     let mut level_check: Option<&'static levels::Check> = None;
     let mut movie_name = String::new();
-    let mut bench_manifest: Option<std::path::PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(feature = "vita_renderer")]
@@ -498,10 +511,6 @@ fn run() -> Result<()> {
             "--audio-check" => mode = "audio",
             "--character-check" => mode = "character",
             "--skin-bench" => mode = "skin-bench",
-            "--bench-fixture" => {
-                mode = "bench-fixture";
-                bench_manifest = Some(args.next().context("--bench-fixture requires a manifest path")?.into());
-            }
             "--skin-workers-check" => mode = "skin-workers-check",
             "--renderer-host-check" => mode = "renderer-host-check",
             "--skin-overlap-render-check" => mode = "skin-overlap-render-check",
@@ -758,10 +767,6 @@ fn run() -> Result<()> {
     #[cfg(target_os = "vita")]
     first_start::check_or_exit(&o.data);
     vita_sim::initialize(&o.save_dir);
-    // Bench fixtures need no archive: tier 1 reads its pinned files, tier 2 builds its arena.
-    if let Some(manifest) = bench_manifest.filter(|_| mode == "bench-fixture") {
-        return bench_fixture::run_cli(&manifest);
-    }
     #[cfg(feature = "vita_renderer")]
     let (reopen, buffered, override_pack) = {
         let config = render::vita_renderer::config();

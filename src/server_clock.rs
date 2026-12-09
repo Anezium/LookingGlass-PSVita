@@ -1,10 +1,20 @@
-//! Stock server frames advance on active simulation time before any display clamp.
+//! Stock-style server frames and the Card Guard decision pilot.
+//!
+//! The pilot's epoch is actor-local active time, not the presentation clock or a
+//! global world epoch. A fresh guard first thinks on its sixth executed step.
+//! Paused, inactive and flying wave guards do not deliver steps to this clock.
+//! On S22 upgrades Heart/Spade inherit their existing perception timestamp and
+//! phase, then use one delivery for both perception and decisions. Club/Diamond
+//! start a fresh decision epoch. Key-off restores discard pending pilot decisions
+//! and cached observations, but leave legacy gameplay and perception state intact.
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const FRAME_MS: u64 = 50;
 const FRAME: Duration = Duration::from_millis(FRAME_MS);
+const STEPS_PER_FRAME: u32 = 6;
+const FRAME_NS: u64 = 50_000_000;
 const FRAME_SECONDS: f32 = 0.05;
 // A server-cadence timer within this of zero has expired: repeated f32 debits of 0.05 can
 // leave a residue that would otherwise cost one extra 50 ms frame.
@@ -29,6 +39,16 @@ pub(crate) enum Cadence {
 }
 
 impl Cadence {
+    /// Quantize server-owned clip deadlines to the fixed-step grid without changing
+    /// animation/contact time. Short clip ages can drift by ulps, not half a step.
+    pub(crate) fn clip_done(self, age: f32, duration: f32) -> bool {
+        let age = match self {
+            Self::Step => age,
+            Self::Server => (age * 120.).round() / 120.,
+        };
+        age >= duration
+    }
+
     pub(crate) fn configured() -> Self {
         if crate::vita_sim::effective().ai_server_clock { Self::Server } else { Self::Step }
     }
@@ -67,14 +87,40 @@ impl ServerClock {
         *self == Self::default()
     }
 
+    /// Guard clocks never carry whole frames of debt. The timestamp must be reachable
+    /// by counting completed 50 ms frames from zero.
+    pub(crate) fn valid_fixed(&self) -> bool {
+        self.now_ms % FRAME_MS == 0 && self.now_ms.checked_add(FRAME_MS).is_some() && self.pending < FRAME
+    }
+
+    /// The saved duration is an encoding of the integer phase, not accumulated time.
+    /// Round old fixed-step remainders to the nearest phase when upgrading from S22.
+    pub(crate) fn aligned(&self) -> Self {
+        let phase = self.phase();
+        Self { now_ms: self.now_ms, pending: Self::phase_duration(phase) }
+    }
+
+    fn phase(&self) -> u32 {
+        ((self.pending.subsec_nanos() as u64 * u64::from(STEPS_PER_FRAME) + FRAME_NS / 2)
+            / FRAME_NS).min(u64::from(STEPS_PER_FRAME - 1)) as u32
+    }
+
+    fn phase_duration(phase: u32) -> Duration {
+        Duration::from_nanos(u64::from(phase) * FRAME_NS / u64::from(STEPS_PER_FRAME))
+    }
+
     /// Account one fixed actor step of `step` seconds. The step cadence leaves the clock
     /// untouched and thinks every step.
     pub(crate) fn think(&mut self, cadence: Cadence, step: f32) -> Think {
         match cadence {
             Cadence::Step => Think { ticks: 1, dt: step, server: false },
             Cadence::Server => {
-                let mut ticks = 0;
-                self.advance(Self::delivery(step), false, |_| ticks += 1);
+                let phase = (self.phase() + 1) % STEPS_PER_FRAME;
+                self.pending = Self::phase_duration(phase);
+                let ticks = u32::from(phase == 0);
+                if ticks != 0 {
+                    self.now_ms = self.now_ms.checked_add(FRAME_MS).unwrap_or(self.now_ms);
+                }
                 Think { ticks, dt: ticks as f32 * FRAME_SECONDS, server: true }
             }
         }
@@ -119,10 +165,21 @@ impl ServerClock {
 }
 
 #[cfg(test)]
-mod ai_pilot_tests;
+pub(crate) mod ai_pilot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_clock_has_no_drift_at_long_running_phases() {
+        let mut clock = ServerClock { now_ms: 104_166_650, pending: Duration::ZERO };
+        for step in 1..=12 {
+            let due = clock.think(Cadence::Server, 1. / 120.).due();
+            assert_eq!(due, step % 6 == 0);
+            assert_eq!(clock.pending, ServerClock::phase_duration(step % 6));
+        }
+        assert_eq!(clock.now_ms, 104_166_750);
+    }
 
     #[test]
     fn bounded_catch_up_restores_debt_and_subframe_time_without_allocating() {

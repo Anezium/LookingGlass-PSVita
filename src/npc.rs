@@ -2862,7 +2862,7 @@ impl Npcs {
                 b.resident.is_none() || a.resident.is_some(),
                 "Resident ownership changed"
             );
-            let resident = if let Some(b) = &b.resident {
+            let mut resident = if let Some(b) = &b.resident {
                 b.matches(
                     self.sim.resident_initial[index]
                         .as_ref()
@@ -2885,6 +2885,14 @@ impl Npcs {
                     p
                 })
             };
+            let cadence = crate::server_clock::Cadence::configured();
+            if let Some(resident) = &mut resident {
+                match &mut resident.body {
+                    resident::Body::Diamond(g) => g.restore_cadence(cadence),
+                    resident::Body::Card(g) => g.restore_cadence(cadence),
+                    _ => {}
+                }
+            }
             let model = a.model;
             ensure!(
                 b.chess.is_none() || a.chess.is_some(),
@@ -2924,6 +2932,9 @@ impl Npcs {
             );
             let guide = b.guide.clone().or_else(|| a.guide.clone());
             *a = b.clone();
+            if let Some(g) = &mut a.guard {
+                g.restore_cadence(cadence);
+            }
             a.guide = guide;
             a.ant = ant;
             a.chess = chess;

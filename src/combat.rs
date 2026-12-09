@@ -6,9 +6,11 @@ pub(crate) mod pain;
 pub(crate) mod perception;
 pub(crate) mod projectile;
 
+pub(crate) type TargetId = usize;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
-    pub id: usize,
+    pub id: TargetId,
     pub center: Vec3,
     pub half: Vec3,
 }
@@ -541,8 +543,12 @@ pub struct Guard {
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ServerThink {
     clock: crate::server_clock::ServerClock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    victim: Option<TargetId>,
     aware: bool,
     visible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_pain: bool,
 }
 impl ServerThink {
     fn is_idle(&self) -> bool {
@@ -551,6 +557,15 @@ impl ServerThink {
 }
 impl Guard {
     pub fn validate_save(&self) -> anyhow::Result<()> {
+        let pilot = &self.server_think;
+        anyhow::ensure!(
+            pilot.clock.valid_fixed() && pilot.aware == pilot.visible
+                && (!pilot.visible || pilot.victim.is_some())
+                && pilot.victim.is_none_or(|id| matches!(id, crate::dice::ALICE | crate::dice::SUMMON)
+                    && pilot.clock.elapsed_secs() > 0.)
+                && (!pilot.pending_pain || (self.health > 0. && self.state != State::Pain)),
+            "Invalid saved guard server think"
+        );
         anyhow::ensure!(
             (0. ..=crate::electric::LIFE).contains(&self.electric),
             "Invalid saved electric hit"
@@ -633,7 +648,7 @@ impl Guard {
     pub fn target(&self, id: usize) -> Target {
         self.target_for_rule(id, crate::collision::BodyRule::configured().solid)
     }
-    fn target_for_rule(&self, id: usize, retail: bool) -> Target {
+    pub(crate) fn target_for_rule(&self, id: usize, retail: bool) -> Target {
         let width = if retail { 32. } else { 24. };
         Target {
             id,
@@ -673,15 +688,21 @@ impl Guard {
         }
     }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
+        self.hit_cadence(hit, crate::server_clock::Cadence::configured())
+    }
+    pub(crate) fn hit_cadence(&mut self, hit: Hit, cadence: crate::server_clock::Cadence) -> Option<&'static str> {
         if self.health > 0. && hit.damage.is_finite() && hit.damage > 0. {
             self.recoil.hit(hit.knockback, 200.);
         }
-        self.hurt_kind(hit.damage, hit.kind)
+        self.hurt_cadence(hit.damage, hit.kind, cadence)
     }
     pub fn hurt(&mut self, damage: f32) -> Option<&'static str> {
         self.hurt_kind(damage, DamageKind::Other)
     }
     pub fn hurt_kind(&mut self, damage: f32, kind: DamageKind) -> Option<&'static str> {
+        self.hurt_cadence(damage, kind, crate::server_clock::Cadence::configured())
+    }
+    fn hurt_cadence(&mut self, damage: f32, kind: DamageKind, cadence: crate::server_clock::Cadence) -> Option<&'static str> {
         if self.health <= 0. || !damage.is_finite() || damage <= 0. {
             return None;
         }
@@ -690,6 +711,7 @@ impl Guard {
             self.electric = crate::electric::LIFE;
         }
         if self.health == 0. {
+            self.server_think.pending_pain = false;
             self.frozen = kind == DamageKind::Ice;
             self.cut = !self.ranged && kind == DamageKind::Knife;
             if self.cut {
@@ -713,21 +735,35 @@ impl Guard {
             } else {
                 "sound/character/cardguard/club/death1.wav"
             })
-        } else if self.state != State::Pain
+        } else if self.state != State::Pain && !self.server_think.pending_pain
             && pain::roll(
                 self.pain_rng.get_or_insert_with(|| pain::placement_seed(self.home)),
                 damage,
                 if self.ranged { 35. } else { 25. },
             )
         {
-            self.set_state(State::Pain);
-            Some(if self.ranged {
-                "sound/character/cardguard/diamond/pain1.wav"
+            if cadence == crate::server_clock::Cadence::Server {
+                self.server_think.pending_pain = true;
+                None
             } else {
-                "sound/character/cardguard/club/pain1.wav"
-            })
+                Some(self.enter_pain())
+            }
         } else {
             None
+        }
+    }
+    fn enter_pain(&mut self) -> &'static str {
+        self.set_state(State::Pain);
+        if self.ranged {
+            "sound/character/cardguard/diamond/pain1.wav"
+        } else {
+            "sound/character/cardguard/club/pain1.wav"
+        }
+    }
+
+    pub(crate) fn restore_cadence(&mut self, cadence: crate::server_clock::Cadence) {
+        if cadence == crate::server_clock::Cadence::Step && !self.server_think.is_idle() {
+            self.server_think = ServerThink::default();
         }
     }
     pub fn advance(&mut self, dt: f32, world: &World, eye: Vec3, timing: Timing) -> Feedback {
@@ -746,6 +782,7 @@ impl Guard {
         &mut self, dt: f32, world: &World, aim: Vec3, alice_feet: Vec3, timing: Timing,
         cadence: crate::server_clock::Cadence,
     ) -> Feedback {
+        self.restore_cadence(cadence);
         self.place(world);
         let mut out = Feedback::default();
         if !dt.is_finite() || dt <= 0. {
@@ -857,13 +894,22 @@ impl Guard {
             });
             return;
         }
-        let (eye, notarget, victim) = self.opponents.aim(
-            world,
-            self.target(0).center,
-            eye,
-            self.notarget,
-            self.state == State::Attack,
-        );
+        if think && std::mem::take(&mut self.server_think.pending_pain) {
+            out.sounds.push(self.enter_pain());
+            return;
+        }
+        let (eye, notarget, victim) = if think {
+            self.opponents.aim(world, self.target(0).center, eye, self.notarget, self.state == State::Attack)
+        } else {
+            // Resolve only the sampled identity at its current position. Never
+            // acquire or redirect a committed contact on an intervening substep.
+            match self.server_think.victim {
+                Some(crate::dice::ALICE) => (eye, self.notarget, crate::dice::ALICE),
+                Some(id) => self.opponents.summon.filter(|t| t.id == id)
+                    .map_or((eye, true, id), |t| (t.center, false, t.id)),
+                None => (eye, true, crate::dice::ALICE),
+            }
+        };
         let delta = eye - self.target(0).center;
         let reach = if victim == crate::dice::SUMMON {
             self.opponents.summon.map_or(Vec3::ZERO, |t| {
@@ -908,13 +954,15 @@ impl Guard {
         let aware = aware && visible;
         let (aware, visible) = if think {
             if server {
+                self.server_think.victim = (!notarget).then_some(victim);
                 self.server_think.aware = aware;
                 self.server_think.visible = visible;
             }
             (aware, visible)
         } else {
             // Between server frames reuse the last sight; a notarget change still cancels.
-            (self.server_think.aware && !notarget, self.server_think.visible && !notarget)
+            let valid = !notarget && self.server_think.victim == Some(victim);
+            (self.server_think.aware && valid, self.server_think.visible && valid)
         };
         if !matches!(self.state, State::Attack | State::Pain) && aware {
             let angle = delta.y.atan2(delta.x);
@@ -932,8 +980,8 @@ impl Guard {
                     "sound/character/cardguard/club/alert1.wav"
                 });
             }
-            State::Alert if think && self.time >= timing.alert => self.set_state(State::Chase),
-            State::Pain if think && self.time >= timing.pain => self.set_state(State::Chase),
+            State::Alert if think && cadence.clip_done(self.time, timing.alert) => self.set_state(State::Chase),
+            State::Pain if think && cadence.clip_done(self.time, timing.pain) => self.set_state(State::Chase),
             State::Attack => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
                 let contact_time = if self.diamond_melee { 0.7 } else { timing.hit };
@@ -965,11 +1013,15 @@ impl Guard {
                             && delta.truncate().normalize_or_zero().dot(vec2(self.yaw.cos(), self.yaw.sin())) > 0.5
                     };
                     if (!self.ranged || self.diamond_melee) && visible && melee_contact
+                        && (!server || retail_club || {
+                            let wall = world.shot_sweep(self.target(0).center, eye, Vec3::splat(0.5));
+                            !wall.start_solid && wall.fraction >= 1.
+                        })
                     {
                         out.strike(victim, if self.diamond_melee { 15. } else { 12. }, Vec3::ZERO, DamageKind::Other);
                     }
                 }
-                if think && self.time >= timing.attack.max(contact_time) {
+                if think && cadence.clip_done(self.time, timing.attack.max(contact_time)) {
                     self.cooldown = 0.65;
                     self.set_state(State::Chase);
                 }
@@ -1000,7 +1052,7 @@ impl Guard {
                         }
                     }
                 } else if self.feet.distance(self.home) < 500. {
-                    if !self.ranged && distance > 150. {
+                    if think && !self.ranged && distance > 150. {
                         self.charging = true;
                     }
                     let speed = if self.charging { 224.2 } else { 95. };

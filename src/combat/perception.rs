@@ -152,6 +152,17 @@ impl Perception {
         min + span * ((self.rng >> 8) as f64 / 16_777_216.)
     }
 
+    pub(crate) fn clock(&self) -> &ServerClock {
+        &self.clock
+    }
+
+    pub(crate) fn valid_guard_track(&self) -> bool {
+        self.clock.valid_fixed() && self.track.as_ref().is_none_or(|t| {
+            matches!(t.id, crate::dice::ALICE | crate::dice::SUMMON)
+                && (!t.visible || (t.los && t.last_seen.is_some()))
+        })
+    }
+
     pub(crate) fn has_thought(&self) -> bool {
         self.now > 0.
     }
@@ -164,18 +175,26 @@ impl Perception {
         &mut self, dt: f32, world: &World, from: Vec3, yaw: f32, vision: Vision,
         eye: Vec3, notarget: bool, opponents: &mut Opponents, force_alice: bool,
     ) -> Observation {
+        self.combat_sample(dt, world, from, yaw, vision, eye, notarget, opponents, force_alice, None)
+    }
+
+    pub(crate) fn combat_sample(
+        &mut self, dt: f32, world: &World, from: Vec3, yaw: f32, vision: Vision,
+        eye: Vec3, notarget: bool, opponents: &mut Opponents, force_alice: bool,
+        pilot: Option<(&ServerClock, bool)>,
+    ) -> Observation {
         let alice = Target { id: crate::dice::ALICE, center: eye, half: Vec3::ZERO };
         let mut candidates = [alice; 2];
         let mut count = usize::from(!notarget);
         if let Some(summon) = opponents.summon {
             candidates[count] = summon;
             count += 1;
-        } else {
+        } else if pilot.is_none_or(|(_, due)| due) {
             opponents.demon = false;
         }
         let forced = if force_alice && !notarget { Some(alice) }
             else { opponents.summon.filter(|_| opponents.demon) };
-        self.update(dt, world, from, yaw, vision, &candidates[..count], forced)
+        self.update_with_clock(dt, world, from, yaw, vision, &candidates[..count], forced, pilot)
     }
 
     /// Candidates contain live, eligible bodies only. An explicit combat
@@ -190,6 +209,21 @@ impl Perception {
         candidates: &[Target],
         forced: Option<Target>,
     ) -> Observation {
+        self.update_with_clock(dt, world, from, yaw, vision, candidates, forced, None)
+    }
+
+    fn update_with_clock(
+        &mut self, dt: f32, world: &World, from: Vec3, yaw: f32, vision: Vision,
+        candidates: &[Target], forced: Option<Target>, pilot: Option<(&ServerClock, bool)>,
+    ) -> Observation {
+        if let Some((clock, false)) = pilot {
+            // A missing body invalidates the usable sample immediately. Assignment,
+            // track eviction, and reacquisition still wait for the boundary.
+            self.clock = clock.clone();
+            return self.track.as_ref().and_then(|track| {
+                candidates.iter().find(|t| t.id == track.id).map(|t| Self::observation(*t, track))
+            }).unwrap_or_default();
+        }
         if forced.is_some_and(|force| self.track.as_ref().is_none_or(|t| t.id != force.id)) {
             self.track = forced.map(|f| self.new_track(f.id));
         }
@@ -215,7 +249,10 @@ impl Perception {
             }
             self.think(world, from, yaw, vision, candidates, forced);
         };
-        if dt == 0. && initial {
+        if let Some((pilot_clock, true)) = pilot {
+            tick(epoch + pilot_clock.elapsed_secs());
+            clock = pilot_clock.clone();
+        } else if dt == 0. && initial {
             tick(0.);
         } else if dt > 0. {
             clock.advance(ServerClock::delivery(dt), false, |ms| tick(epoch + ms as f64 / 1000.));

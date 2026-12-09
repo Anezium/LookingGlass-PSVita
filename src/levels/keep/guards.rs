@@ -24,6 +24,12 @@ impl Body {
             Self::Card(g) => g.validate(),
         }
     }
+    pub(super) fn restore_cadence(&mut self, cadence: crate::server_clock::Cadence) {
+        match self {
+            Self::Basic(g) => g.restore_cadence(cadence),
+            Self::Card(g) => g.restore_cadence(cadence),
+        }
+    }
     pub fn health(&self) -> f32 {
         match self {
             Self::Basic(g) => g.health,

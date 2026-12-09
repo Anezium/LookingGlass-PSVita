@@ -1360,6 +1360,10 @@ impl School2 {
         self.guards = s.guards.clone();
         self.guard_angry = s.guard_angry;
         self.reinforcements = s.reinforcements.clone();
+        let cadence = crate::server_clock::Cadence::configured();
+        for g in self.guards.iter_mut().chain(&mut self.reinforcements) {
+            g.restore_cadence(cadence);
+        }
         self.dice_guards = s.dice_guards;
         self.age = s.age;
         self.gnome_yaw = s.gnome_yaw;

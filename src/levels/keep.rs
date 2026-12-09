@@ -689,6 +689,10 @@ impl LevelController for Keep {
                 .context("Foreign Keep guard")?;
             ensure!(g.identity() == a.guard.identity(), "Changed guard identity");
         }
+        let cadence = crate::server_clock::Cadence::configured();
+        for actor in &mut saved.spawned {
+            actor.guard.restore_cadence(cadence);
+        }
         self.motion.rebuild(map, &saved)?;
         self.saved = saved;
         Ok(())

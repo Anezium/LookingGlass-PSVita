@@ -175,6 +175,10 @@ pub struct Guard {
     /// advanced with the key off, so key-off saves keep their S22 bytes.
     #[serde(default, skip_serializing_if = "ServerClock::is_idle")]
     think_clock: ServerClock,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_pain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_order: Option<Vec3>,
 }
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -210,6 +214,8 @@ impl Guard {
             detour: Default::default(),
             held: false,
             think_clock: Default::default(),
+            pending_pain: false,
+            pending_order: None,
         }
     }
     pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
@@ -241,9 +247,23 @@ impl Guard {
     /// Explicit script attack orders supply a destination even before first sight.
     /// Shooting and movement still obey the normal collision and visibility checks.
     pub(crate) fn attack_player(&mut self, eye: Vec3) {
+        self.attack_player_cadence(eye, Cadence::configured());
+    }
+
+    pub(crate) fn attack_player_cadence(&mut self, eye: Vec3, cadence: Cadence) {
         if self.health <= 0. || self.notarget {
             return;
         }
+        if cadence == Cadence::Server {
+            // A wave can issue this during spawn or flight. The last order wins,
+            // and is applied at the next active boundary after landing.
+            self.pending_order = Some(eye);
+        } else {
+            self.apply_order(eye);
+        }
+    }
+
+    fn apply_order(&mut self, eye: Vec3) {
         self.last_seen = eye;
         self.memory = 6.;
         self.ordered = true;
@@ -396,6 +416,9 @@ impl Guard {
         }
     }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
+        self.hit_cadence(hit, Cadence::configured())
+    }
+    pub(crate) fn hit_cadence(&mut self, hit: Hit, cadence: Cadence) -> Option<&'static str> {
         if self.health <= 0. || !hit.damage.is_finite() || hit.damage <= 0. {
             return None;
         }
@@ -406,6 +429,8 @@ impl Guard {
             self.perception.pain_noise(self.target(0).center);
         }
         if self.health == 0. {
+            self.pending_pain = false;
+            self.pending_order = None;
             self.variant = self.random() % 12;
             self.frozen = hit.kind.means() == DamageKind::Ice;
             self.cut = self.kind == Kind::Spade && hit.kind.means() == DamageKind::Knife;
@@ -413,13 +438,37 @@ impl Guard {
             return self.sound();
         }
         let threshold = if self.kind == Kind::Spade { 20. } else { 35. };
-        if self.phase != Phase::Pain && combat::pain::roll(&mut self.random, hit.damage, threshold) {
-            self.variant = self.random() % 12;
-            self.set(Phase::Pain);
-            self.cooldown = 0.35;
-            return self.sound();
+        if self.phase != Phase::Pain && !self.pending_pain
+            && combat::pain::roll(&mut self.random, hit.damage, threshold)
+        {
+            if cadence == Cadence::Server {
+                // The first successful hit reserves Pain. Later contacts still
+                // apply damage and recoil, but do not roll through that reservation.
+                self.pending_pain = true;
+            } else {
+                return self.enter_pain();
+            }
         }
         None
+    }
+
+    fn enter_pain(&mut self) -> Option<&'static str> {
+        self.variant = self.random() % 12;
+        self.set(Phase::Pain);
+        self.cooldown = 0.35;
+        self.sound()
+    }
+
+    pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
+        if cadence == Cadence::Step {
+            if !self.think_clock.is_idle() {
+                self.think_clock = ServerClock::default();
+            }
+            self.pending_pain = false;
+            self.pending_order = None;
+        } else if self.think_clock.is_idle() {
+            self.think_clock = self.perception.clock().aligned();
+        }
     }
     fn fire(&mut self, rig: &impl Rig, aim: Vec3, frame: f32, victim: usize) {
         if self.shots.len() >= 12 {
@@ -575,6 +624,7 @@ impl Guard {
     ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
+        self.restore_cadence(cadence);
         self.projectiles(world, eye, out);
         self.place(world);
         if self.health <= 0. {
@@ -630,11 +680,21 @@ impl Guard {
                 } else {
                     80. * self.scale
                 };
-        self.ordered &= self.memory > 0. && !self.notarget;
+        if think {
+            if let Some(eye) = self.pending_order.take().filter(|_| !self.notarget) {
+                self.apply_order(eye);
+            }
+            self.ordered &= self.memory > 0. && !self.notarget;
+        }
         let fov = if self.kind == Kind::Heart { 300. } else { 280. };
-        let seen = self.perception.combat_update(STEP, world, from, self.yaw,
+        let pilot = (cadence == Cadence::Server).then_some((&self.think_clock, think));
+        let seen = self.perception.combat_sample(STEP, world, from, self.yaw,
             combat::perception::Vision::new(self.vision, fov),
-            eye, self.notarget, &mut self.opponents, self.ordered);
+            eye, self.notarget, &mut self.opponents, self.ordered, pilot);
+        if think && std::mem::take(&mut self.pending_pain) {
+            out.sounds.extend(self.enter_pain());
+            return;
+        }
         let visible = seen.visible;
         let pursuing = seen.last_seen.is_some() || (self.memory > 0. && !self.notarget);
         if let Some(at) = seen.last_seen {
@@ -669,7 +729,7 @@ impl Guard {
                 }
             }
             Phase::Alert => {
-                if think && self.time >= duration {
+                if think && cadence.clip_done(self.time, duration) {
                     self.set(Phase::Chase);
                 }
             }
@@ -818,7 +878,7 @@ impl Guard {
                         }
                     }
                 }
-                if think && self.time >= duration {
+                if think && cadence.clip_done(self.time, duration) {
                     if self.phase == Phase::Combo {
                         self.enter(Phase::ComboEnd, out);
                     } else {
@@ -828,18 +888,18 @@ impl Guard {
                 }
             }
             Phase::ComboStart => {
-                if think && self.time >= duration {
+                if think && cadence.clip_done(self.time, duration) {
                     self.enter(Phase::Combo, out);
                 }
             }
             Phase::ComboEnd | Phase::Pain => {
-                if think && self.time >= duration {
+                if think && cadence.clip_done(self.time, duration) {
                     self.set(Phase::Chase);
                     self.cooldown = 0.5;
                 }
             }
             Phase::Charge => {
-                if think && self.time >= duration.max(0.5) {
+                if think && cadence.clip_done(self.time, duration.max(0.5)) {
                     self.enter(Phase::Fire, out);
                 }
             }
@@ -864,7 +924,7 @@ impl Guard {
                         }
                     }
                 }
-                if think && self.time >= duration {
+                if think && cadence.clip_done(self.time, duration) {
                     self.set(Phase::Chase);
                     self.cooldown = 1.;
                 }
@@ -874,7 +934,10 @@ impl Guard {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.detour.valid() && self.perception.valid()
+            self.detour.valid() && self.perception.valid() && self.perception.valid_guard_track()
+                && self.think_clock.valid_fixed()
+                && (!self.pending_pain || (self.health > 0. && self.phase != Phase::Pain))
+                && self.pending_order.is_none_or(|at| self.health > 0. && at.is_finite())
                 && self.feet.is_finite()
                 && self.yaw.is_finite()
                 && (0.01..=10.).contains(&self.scale)

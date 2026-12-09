@@ -47,6 +47,9 @@ impl Encounters {
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        self.restore_cadence(s, crate::server_clock::Cadence::configured())
+    }
+    fn restore_cadence(&mut self, s: &Snapshot, cadence: crate::server_clock::Cadence) -> Result<()> {
         anyhow::ensure!(
             s.identities
                 .as_ref()
@@ -70,6 +73,11 @@ impl Encounters {
             }
         }
         self.actors = s.actors.clone();
+        for actor in &mut self.actors {
+            if let Enemy::Guard(g) = &mut actor.enemy {
+                g.restore_cadence(cadence);
+            }
+        }
         self.activated = s.activated.clone();
         Ok(())
     }
@@ -690,3 +698,57 @@ impl Art {
 mod snapshot_check;
 #[cfg(all(feature="sim_maps_probe",not(target_os="vita")))]
 pub(crate) use snapshot_check::check as snapshot_render_check;
+
+
+#[cfg(test)]
+mod server_clock_restore_tests {
+    use super::*;
+    use crate::server_clock::Cadence;
+
+    #[test]
+    fn server_clock_encounter_restore_validates_then_downgrades_or_upgrades() {
+        let timings = Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
+        let mut encounter = Encounters {
+            identities: vec![], activated: BTreeSet::new(),
+            actors: vec![Actor { enabled: true, active: true, name: "test guard".into(),
+                enemy: Enemy::Guard(Guard::new(Vec3::Z * 0.1, 0., 1.)) }],
+            club: timings, diamond: timings, ladybug: None,
+            boojum: boojum::Timing { frame: 0.05, attack: 1., pain: 1., death: 1. },
+        };
+        let legacy = encounter.snapshot();
+        encounter.restore_cadence(&legacy, Cadence::Server).unwrap();
+        let Enemy::Guard(g) = &mut encounter.actors[0].enemy else { unreachable!() };
+        let world = World::fixture(&[]);
+        let eye = vec3(500., 0., 48.);
+        for step in 1..=6 {
+            g.advance_cadence(1. / 120., &world, eye, eye - Vec3::Z * 48., timings, Cadence::Server);
+            assert_eq!(g.think_ms(), if step == 6 { 50 } else { 0 });
+        }
+        let hit = combat::Hit { id: 0, damage: 30., kind: combat::DamageKind::Other, knockback: Vec3::ZERO };
+        assert_eq!(g.hit_cadence(hit, Cadence::Server), None);
+        let on = encounter.snapshot();
+        let saved = serde_json::to_value(&on).unwrap();
+        assert_eq!(saved["actors"][0]["enemy"]["Guard"]["server_think"]["pending_pain"], true);
+        encounter.restore_cadence(&on, Cadence::Step).unwrap();
+        let off = serde_json::to_value(encounter.snapshot()).unwrap();
+        assert!(off["actors"][0]["enemy"]["Guard"].get("server_think").is_none());
+
+        for (path, value) in [
+            ("/clock/now_ms", serde_json::json!(51)),
+            ("/clock/pending/nanos", serde_json::json!(50_000_000)),
+            ("/victim", serde_json::json!(7)),
+            ("/victim", serde_json::Value::Null),
+        ] {
+            let mut bad = saved.clone();
+            let clock = &mut bad["actors"][0]["enemy"]["Guard"]["server_think"];
+            if value.is_null() {
+                clock["aware"] = true.into();
+                clock["visible"] = true.into();
+            }
+            *clock.pointer_mut(path).unwrap() = value;
+            let bad: Snapshot = serde_json::from_value(bad).unwrap();
+            assert!(encounter.restore_cadence(&bad, Cadence::Step).is_err(), "{path}");
+            assert_eq!(serde_json::to_value(encounter.snapshot()).unwrap(), off);
+        }
+    }
+}

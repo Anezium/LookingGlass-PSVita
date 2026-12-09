@@ -155,7 +155,14 @@ impl Route {
             saved.guards.len(),
             route.guards.len()
         );
+        for guard in &saved.guards {
+            guard.validate_save()?;
+        }
         route.guards = saved.guards.clone();
+        let cadence = crate::server_clock::Cadence::configured();
+        for guard in &mut route.guards {
+            guard.restore_cadence(cadence);
+        }
         route.actions.restore(&saved.actions)?;
         route.projectiles = saved.projectiles.clone();
         saved.heavy.validate()?;

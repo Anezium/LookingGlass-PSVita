@@ -11,6 +11,10 @@ name = "fast_pvs"
 path = "src/render/vita_renderer/fast_pvs_test.rs"
 required-features = ["vita_renderer"]
 
+[[test]]
+name = "bench_fixture_cli"
+path = "src/bench_fixture/cli_test.rs"
+
 [features]
 default = []
 # Local A/B experiment: only frame-boundary wall timing, no GL observers.

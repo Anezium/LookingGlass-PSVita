@@ -36,6 +36,15 @@ struct Saved {
     actors: Vec<waves::Actor>,
     accumulator: f64,
 }
+impl Saved {
+    fn restore(v: &serde_json::Value, cadence: crate::server_clock::Cadence) -> Result<Self> {
+        let mut saved: Self = state::load(v, state::Visit { returning: false })?;
+        for actor in &mut saved.actors {
+            actor.body.restore_cadence(cadence);
+        }
+        Ok(saved)
+    }
+}
 impl state::State for Saved {
     const VERSION: u8 = 1;
     fn version(&self) -> u8 {
@@ -396,7 +405,7 @@ impl LevelController for Royale {
         state::save(&self.saved)
     }
     fn restore(&mut self, v: &serde_json::Value, map: &Bsp) -> Result<()> {
-        let saved: Saved = state::load(v, state::Visit { returning: false })?;
+        let saved = Saved::restore(v, crate::server_clock::Cadence::configured())?;
         ensure!(
             !self.data.easy
                 || saved
@@ -482,3 +491,49 @@ pub static REGISTRATION: Registration = Registration {
 };
 
 pub(crate) use route::drive as drive_route;
+
+
+#[cfg(test)]
+mod server_clock_restore_tests {
+    use super::*;
+    use crate::{cards, combat::Feedback, server_clock::Cadence};
+
+    #[test]
+    fn server_clock_royale_restore_aligns_legacy_phase_and_clears_pilot_on_key_off() {
+        let mut saved = Saved {
+            version: 1, time: 22., done: true, initialized: true,
+            groups: std::array::from_fn(|_| waves::Group::default()),
+            actors: (0..30).map(|id| waves::Actor::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY }, id)).collect(),
+            accumulator: 0.,
+        };
+        saved.groups[0].started = true;
+        saved.groups[0].count = 1;
+        saved.actors[0].spawned = true;
+        let world = World::fixture(&[(vec3(-1000., -1000., -30.), vec3(1000., 1000., 0.))]);
+        let eye = vec3(500., 0., 48.);
+        let step = |g: &mut cards::Guard, cadence| {
+            g.step_cadence(&world, eye, &crate::server_clock::ai_pilot_tests::Clips, &mut Feedback::default(), cadence);
+        };
+        for _ in 0..5 { step(&mut saved.actors[0].body, Cadence::Step); }
+        let legacy = state::save(&saved);
+        assert!(legacy["actors"][0]["body"].get("think_clock").is_none());
+        let mut restored = Saved::restore(&legacy, Cadence::Server).unwrap();
+        step(&mut restored.actors[0].body, Cadence::Server);
+        let mut on = state::save(&restored);
+        let actor = &on["actors"][0]["body"];
+        assert_eq!(actor["think_clock"]["now_ms"], 50);
+        assert_eq!(actor["perception"]["clock"], actor["think_clock"]);
+        let off = state::save(&Saved::restore(&on, Cadence::Step).unwrap());
+        assert!(off["actors"][0]["body"].get("think_clock").is_none());
+        assert_eq!(off["actors"][0]["body"]["perception"], actor["perception"]);
+
+        on["actors"][0]["body"]["think_clock"]["now_ms"] = 51.into();
+        assert!(Saved::restore(&on, Cadence::Step).is_err());
+        on["actors"][0]["body"]["think_clock"]["now_ms"] = 50.into();
+        on["actors"][0]["body"]["think_clock"]["pending"]["nanos"] = 50_000_000.into();
+        assert!(Saved::restore(&on, Cadence::Server).is_err());
+        on["actors"][0]["body"]["think_clock"]["pending"]["nanos"] = 0.into();
+        on["actors"][0]["body"]["perception"]["track"]["id"] = 7.into();
+        assert!(Saved::restore(&on, Cadence::Server).is_err());
+    }
+}

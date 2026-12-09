@@ -27,13 +27,15 @@ fn recorded(frames: u32) -> PoseTrack {
         let t = n as f32 / 60.;
         let mut actors = vec![
             LivePose { actor: 77, model: "cardguard_heart", origin: vec3(100. + t * 40., 0., 0.), yaw: t, scale: 1.,
-                clip: "run", time: t % 1.25, blend: None, flags: tier1::VISIBLE },
+                clip: "run", time: t % 1.25, blend: None, flags: tier1::VISIBLE, render: Default::default() },
             LivePose { actor: 12, model: "alice", origin: vec3(0., 20., 0.), yaw: 0.5, scale: 1.,
-                clip: "idle", time: t % 2., blend: Some(("walk", t % 1., 0.25)), flags: tier1::VISIBLE },
+                clip: "idle", time: t % 2., blend: Some(("walk", t % 1., 0.25)), flags: tier1::VISIBLE,
+                render: tier1::LiveRender { mouth: 0.4, bone_scales: &[0.8, 1.1],
+                    hidden_surfaces: &["eyelid", "body_extra"], attachments: &[("tag_weapon", "staff", 1.2, 0.1)] } },
         ];
         if n % 3 == 0 {
             actors.push(LivePose { actor: 5, model: "cardguard_club", origin: vec3(-50., 0., 0.), yaw: 3., scale: 1.2,
-                clip: "die", time: 1.0, blend: None, flags: tier1::VISIBLE | tier1::DEAD });
+                clip: "die", time: 1.0, blend: None, flags: tier1::VISIBLE | tier1::DEAD, render: Default::default() });
         }
         r.frame(actors).unwrap();
     }
@@ -82,7 +84,11 @@ fn camera_spline_passes_through_keys_and_holds_the_ends() {
 #[test]
 fn pose_track_round_trips_and_rejects_damage() {
     let track = recorded(90);
-    assert_eq!(track.slots.len(), 3);
+    assert_eq!(track.slots.iter().map(|b| b.actor_id).collect::<Vec<_>>(), [77, 12, 5]);
+    let render = &track.frames[0][1].render;
+    assert_eq!((render.mouth, render.bone_scales.as_slice()), (0.4, &[0.8, 1.1][..]));
+    assert_eq!(render.hidden_surfaces.len(), 2);
+    assert_eq!(track.strings[render.attachments[0].model as usize], "staff");
     assert_eq!(track.frames[0].iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 1, 2]);
     assert_eq!(track.frames[1][1].blend_clip().map(|c| track.strings[c as usize].as_str()), Some("walk"));
     let bytes = track.encode();
@@ -106,7 +112,7 @@ fn pose_track_round_trips_and_rejects_damage() {
     wrong.frames[3][0].origin.x = f32::NAN;
     assert!(PoseTrack::decode(&wrong.encode()).is_err());
     let mut body = bytes[..bytes.len() - 32].to_vec();
-    body[4] = 2;
+    body[4] = 1;
     let digest = <sha2::Sha256 as sha2::Digest>::digest(&body);
     body.extend_from_slice(&digest);
     assert!(PoseTrack::decode(&body).unwrap_err().to_string().contains("version"));
@@ -116,7 +122,7 @@ fn pose_track_round_trips_and_rejects_damage() {
 fn recorder_keeps_one_model_per_actor() {
     let mut r = Recorder::default();
     let pose = |model| LivePose { actor: 1, model, origin: Vec3::ZERO, yaw: 0., scale: 1., clip: "idle", time: 0.,
-        blend: None, flags: 0 };
+        blend: None, flags: 0, render: Default::default() };
     r.frame([pose("alice")]).unwrap();
     assert!(r.frame([pose("cardguard_heart")]).is_err());
 }
@@ -154,7 +160,7 @@ fn tier1_player_is_frame_indexed_deterministic_and_sim_free() {
     assert!(tier1::Player::new(&bad, &track).is_err());
 }
 
-fn arena(seed: u64, steps: u32, server: bool) -> tier2::Manifest {
+pub(super) fn arena(seed: u64, steps: u32, server: bool) -> tier2::Manifest {
     let guard = |kind, x: f32, y: f32| GuardSpec { kind, feet: [x, y, 0.1], yaw: 3.1 };
     tier2::Manifest {
         version: tier2::VERSION,
@@ -199,6 +205,8 @@ fn tier2_same_seed_same_digest_whatever_the_clock() {
     let wall = tier2::run(&m, &mut tier2::WallClock::default()).unwrap();
     eprintln!("tier2 step cadence: {}", serde_json::to_string(&counted).unwrap());
     assert_eq!(counted.digest, wall.digest);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(counted.digest, "365eb76256df5abf482b8808fe74e3f20b1b4a49285ece5cee5780726a992d02");
     assert_eq!((counted.bot_health, counted.bot_dealt, counted.guards_alive),
         (wall.bot_health, wall.bot_dealt, wall.guards_alive));
     assert!(counted.bot_dealt > 0., "the bot never landed a strike");
@@ -239,10 +247,28 @@ fn tier2_snapshot_resume_matches_the_uninterrupted_run() {
         assert_eq!(resumed.digest, whole.digest, "resume after step {cut}");
         assert_eq!(resumed.subclocks["nav"].samples, 900 - cut as usize);
     }
-    let mut other = arena(11, 900, true);
-    other.name = "another".into();
-    let bytes = Fixture::new(&m).unwrap().state.encode().unwrap();
-    assert!(Snapshot::decode(&other, &bytes).is_err());
+    let mut first = Fixture::new(&m).unwrap();
+    first.step(&mut CountingClock::default());
+    let bytes = first.state.encode().unwrap();
+    let changes: [fn(&mut tier2::Manifest); 7] = [
+        |m| m.name = "another".into(),
+        |m| m.seed += 1,
+        |m| m.arena.boxes[0][0][0] -= 1.,
+        |m| m.bot.goals[0] = Goal::Wait { seconds: 2. },
+        |m| m.ai_server_clock = false,
+        |m| m.guards[0].kind = GuardKind::Diamond,
+        |m| m.mover.as_mut().unwrap().travel[0] += 1.,
+    ];
+    for change in changes {
+        let mut other = m.clone();
+        change(&mut other);
+        assert!(Snapshot::decode(&other, &bytes).is_err());
+        assert!(Fixture::resume(&other, first.state.clone()).is_err());
+    }
+    let mut state = first.state;
+    state.chain = "!".repeat(64);
+    assert!(Snapshot::decode(&m, &state.encode().unwrap()).is_err());
+    assert!(Fixture::resume(&m, state).is_err());
 }
 
 #[test]
@@ -278,7 +304,7 @@ fn tier2_manifest_rejects_bad_input_and_moved_digests() {
 }
 
 #[test]
-fn cli_runs_both_tiers_from_pinned_files() {
+fn bench_fixture_runs_both_tiers_from_pinned_files() {
     let dir = temp_dir("cli");
     let track = recorded(30).encode();
     std::fs::write(dir.join("hall.lgpose"), &track).unwrap();
@@ -298,6 +324,21 @@ fn cli_runs_both_tiers_from_pinned_files() {
     // A changed pinned file stops the run.
     std::fs::write(dir.join("hall.save"), b"snapshot bytez").unwrap();
     assert!(super::run_to(&dir.join("scene.json"), &out).unwrap_err().to_string().contains("changed"));
+    scene["snapshot"]["sha256"] = sha256_hex(b"snapshot bytez").into();
+    std::fs::write(dir.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+    assert_ne!(super::run_to(&dir.join("scene.json"), &out).unwrap().1, digest,
+        "changed snapshot with a correct new pin must change the digest");
+    let mut renamed = recorded(30);
+    renamed.strings[0] = "different_model".into();
+    renamed.strings[1] = "different_clip".into();
+    let revised = renamed.encode();
+    std::fs::write(dir.join("hall.lgpose"), &revised).unwrap();
+    scene["pose_track"]["sha256"] = sha256_hex(&revised).into();
+    std::fs::write(dir.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+    let rewritten = super::run_to(&dir.join("scene.json"), &out).unwrap().1;
+    assert_ne!(rewritten, digest);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "replace leaves no temp file");
+
     scene["snapshot"]["path"] = "../hall.save".into();
     std::fs::write(dir.join("scene.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
     assert!(super::run_to(&dir.join("scene.json"), &out).is_err());
@@ -311,4 +352,124 @@ fn cli_runs_both_tiers_from_pinned_files() {
     assert_eq!(report["subclocks"].as_object().unwrap().len(), 5);
     assert_eq!(digest, tier2::run(&arena(2, 120, true), &mut CountingClock::default()).unwrap().digest);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn bench_fixture_pins_require_normal_confined_regular_files() {
+    let dir = temp_dir("confined");
+    let root = dir.join("fixture");
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    let sample = b"fixture pin control";
+    std::fs::write(root.join("nested/ok.pose"), sample).unwrap();
+    for allowed in ["nested/ok.pose", r"nested\ok.pose"] {
+        assert_eq!(pin(allowed, sample).read(&root, 32).unwrap(), sample);
+    }
+    for bad in ["/absolute", r"\rooted", "C:relative", r"C:\absolute", r"\\server\share",
+        "../parent", r"nested\..\parent", "./dot", "nested//empty", "nested/.", "nested/"] {
+        assert!(pin(bad, sample).read(&root, 32).is_err(), "{bad}");
+    }
+    assert!(pin("nested", sample).read(&root, 32).is_err(), "directory is not a regular file");
+    #[cfg(unix)]
+    {
+        let outside = dir.join("outside.pose");
+        std::fs::write(&outside, sample).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("outside-link")).unwrap();
+        let error = pin("outside-link", b"unrelated").read(&root, 32).unwrap_err().to_string();
+        assert!(error.contains("outside") && !error.contains(&sha256_hex(sample)));
+        std::os::unix::fs::symlink(root.join("nested/ok.pose"), root.join("inside-link")).unwrap();
+        assert_eq!(pin("inside-link", sample).read(&root, 32).unwrap(), sample);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bench_fixture_rejects_oversized_inputs_and_checks_names_before_dependencies() {
+    use std::{fs, path::Path};
+    let dir = temp_dir("limits");
+    let manifest = dir.join("manifest.json");
+    let out = dir.join("out");
+    let oversized = |at: &Path, cap: usize| {
+        fs::File::create(at).unwrap().set_len(cap as u64 + 1).unwrap();
+    };
+    oversized(&manifest, super::MAX_MANIFEST_BYTES);
+    assert!(format!("{:#}", super::run_to(&manifest, &out).unwrap_err()).contains("exceeds"));
+
+    let mut scene = serde_json::to_value(scene_manifest(1, pin("save", b"save"), pin("track", b"track"))).unwrap();
+    scene["tier"] = "scene_anchored".into();
+    scene["name"] = "CoM1".into();
+    let write = |scene: &serde_json::Value| fs::write(&manifest, serde_json::to_vec(scene).unwrap()).unwrap();
+    write(&scene);
+    assert!(format!("{:#}", super::run_to(&manifest, &out).unwrap_err()).contains("non-reserved"));
+    scene["name"] = "valid-name".into();
+    write(&scene);
+    oversized(&dir.join("save"), super::MAX_SNAPSHOT_BYTES);
+    assert!(format!("{:#}", super::run_to(&manifest, &out).unwrap_err()).contains("exceeds"));
+    fs::write(dir.join("save"), b"save").unwrap();
+    oversized(&dir.join("track"), tier1::MAX_TRACK_BYTES);
+    assert!(format!("{:#}", super::run_to(&manifest, &out).unwrap_err()).contains("exceeds"));
+    assert!(!out.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bench_fixture_camera_rejects_bad_sampled_frames() {
+    let track = recorded(3);
+    let file = pin("x", b"x");
+    let mut m = scene_manifest(3, file.clone(), file);
+    m.frame_seconds = 0.05;
+    m.camera.keys = vec![
+        CameraKey { t: 0., eye: [0.; 3], target: [1., 0., 0.] },
+        CameraKey { t: 0.1, eye: [0.; 3], target: [-1., 0., 0.] },
+    ];
+    m.camera.validate().unwrap();
+    assert!(tier1::Player::new(&m, &track).err().unwrap().to_string().contains("frame 1"));
+    for key in &mut m.camera.keys {
+        key.eye[0] = f32::MAX;
+        key.target = [f32::MAX, 1., 0.];
+    }
+    m.camera.validate().unwrap();
+    assert!(tier1::Player::new(&m, &track).is_err(), "finite keys may overflow the cubic");
+}
+
+#[test]
+fn bench_fixture_tier1_digest_binds_each_scene_identity() {
+    let track = recorded(3);
+    let file = pin("x", b"x");
+    let m = scene_manifest(3, file.clone(), file);
+    let digest = |m: &tier1::Manifest, track: &PoseTrack| tier1::Player::new(m, track).unwrap().digest();
+    let base = digest(&m, &track);
+    let mut changed = m.clone();
+    changed.map = "skool2".into();
+    assert_ne!(digest(&changed, &track), base);
+    changed = m.clone();
+    changed.entry = Some("skool1_start2".into());
+    assert_ne!(digest(&changed, &track), base);
+    let mut changed = track.clone();
+    changed.strings[0] = "new_model".into();
+    assert_ne!(digest(&m, &changed), base);
+    changed = track.clone();
+    changed.strings[1] = "new_clip".into();
+    assert_ne!(digest(&m, &changed), base);
+    changed = track.clone();
+    changed.slots[2].model = changed.slots[0].model;
+    assert_eq!(changed.slots[0].model, changed.slots[2].model);
+    let restored = PoseTrack::decode(&changed.encode()).unwrap();
+    assert_ne!(restored.slots[0].actor_id, restored.slots[2].actor_id);
+    changed.slots[2].actor_id = changed.slots[0].actor_id;
+    assert!(PoseTrack::decode(&changed.encode()).is_err());
+}
+
+
+#[test]
+fn bench_fixture_cli_mode_is_exclusive_before_startup() {
+    let parse = |args: &[&str]| super::cli_manifest(args.iter().map(std::ffi::OsString::from));
+    assert_eq!(parse(&["--bench-fixture", "fixture.json"]).unwrap().unwrap(),
+        std::path::Path::new("fixture.json"));
+    assert!(parse(&["--list"]).unwrap().is_none());
+    for bad in [&["--bench-fixture"][..], &["--bench-fixture", "--list"][..],
+        &["--list", "--bench-fixture", "fixture.json"][..],
+        &["--bench-fixture", "fixture.json", "--list"][..]] {
+        assert!(parse(bad).is_err());
+    }
 }
