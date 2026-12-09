@@ -58,8 +58,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/campaign.rs:216` | `KEYS` | cache | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 217. |
 | `src/campaign_chain/graph.rs:118` | `ROWS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 754. |
 | `src/campaign_route.rs:38` | `LEGS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 172. |
-| `src/camera.rs:244` | `ON` | diagnostic | Host follow camera log switch, read once from `LOOKING_GLASS_CAMERA_LOG` on the sim step. Off by default; immutable after first read. See line 190. |
-| `src/camera.rs:261` | `STEP` | diagnostic | Host follow camera log line counter, sim step only, behind the same switch. Relaxed increment; never read by game state. See line 207. |
+| `src/camera.rs:322` | `ON` | diagnostic | Host follow camera log switch, read once from `LOOKING_GLASS_CAMERA_LOG` on the sim step. Off by default; immutable after first read. See line 190. |
+| `src/camera.rs:339` | `STEP` | diagnostic | Host follow camera log line counter, sim step only, behind the same switch. Relaxed increment; never read by game state. See line 207. |
 | `src/character/skinning/census.rs:6` | `FRAMES` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 7. |
 | `src/character/skinning/census.rs:15` | `thread_local!` | cache | TLS block. Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. |
 | `src/character/skinning/census.rs:16` | `CURRENT` | cache | Actor draw enters skin gather, prepare and collect. Keep scratch, workers and draw scopes with the gather owner. See line 20. |
@@ -452,8 +452,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx/corpse_triangles.rs:8` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx/prepared.rs:7` | `NEXT` | counter | Prepared geometry creation assigns identity. Keep numbering in owner publication order. See line 8. |
 | `src/render_fx/prepared.rs:7` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
-| `src/render_fx/retained/fill_cuts.rs:17` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
-| `src/render_fx/retained/fill_cuts.rs:19` | `ZERO_ALPHA` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 24. |
+| `src/render_fx/retained/fill_cuts.rs:19` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
+| `src/render_fx/retained/fill_cuts.rs:21` | `ZERO_ALPHA` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 24. |
 | `src/render_fx/silhouette.rs:94` | `thread_local!` | state | Optional silhouette view readiness and pipelines stay on the graphics owner. No simulation worker access. |
 | `src/render/vita_renderer/scale.rs:128` | `NATIVE_STENCIL` | state | Graphics-owner cache of the functional stencil probe on the native framebuffer. Scaled targets own their independent result. |
 | `src/render/vita_renderer/scale.rs:129` | `SCALED_STENCIL_REFUSED` | state | A failed scaled stencil probe retires the candidate and disables further scaled attempts for the session. Each accepted target owns its stencil storage until replacement. |
@@ -713,12 +713,12 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/startup.rs:6` | `thread_local!` | state | TLS block. Death retry or chapter transition enters loading and recovery. Fence all control mutations and yields on owner. |
 | `src/story/registry.rs:59` | `LEGACY` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 345. |
 | `src/story/speakers.rs:9` | `SPEAKERS` | state | Campaign progression, story dispatch or save/restore reads authored visit data. Share immutable tables. See line 120. |
-| `src/texture.rs:48` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
-| `src/texture.rs:49` | `SHARED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 185. |
-| `src/texture.rs:51` | `MATERIAL_IMAGES` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 168. |
-| `src/texture.rs:53` | `SHARE_WINDOW` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 66. |
-| `src/texture.rs:113` | `TEST_SHARE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 115. |
-| `src/texture.rs:113` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture.rs:49` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
+| `src/texture.rs:50` | `SHARED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 185. |
+| `src/texture.rs:52` | `MATERIAL_IMAGES` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 168. |
+| `src/texture.rs:54` | `SHARE_WINDOW` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 66. |
+| `src/texture.rs:121` | `TEST_SHARE` | state | No. Test fixture or override. Keep scoped to its test thread or harness. See line 115. |
+| `src/texture.rs:121` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture.rs:188` | `NEXT_UPLOAD` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. See line 189. |
 | `src/texture.rs:188` | `thread_local!` | cache | TLS block. Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |
 | `src/texture.rs:485` | `REDUCED` | cache | Level art load, draw or HUD lookup uses graphics resources. Keep creation, upload and release on the owner. |

@@ -335,6 +335,7 @@ pub struct Preferences {
     pub(crate) prompt_icons: PromptIcons,
     /// The port's Rage Box / Pocket Watch countdown text on the HUD. The 2011 release draws
     /// no such text; off matches it for side-by-side captures.
+    #[serde(skip_serializing_if = "hud_timers_enabled")]
     pub hud_timers: bool,
     pub language: LanguageChoice,
     /// Unset keeps the built-in profile or an existing diagnostic override.
@@ -346,6 +347,10 @@ pub struct Preferences {
     pub pad_deadzone: f32,
     pub invert_pad: bool,
 }
+fn hud_timers_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         let mut preferences = Self {
@@ -607,10 +612,16 @@ mod tests {
         assert!(old.hud_timers && old.always_run);
         for hud_timers in [false, true] {
             let p = Preferences { hud_timers, ..old.clone() };
-            let value = serde_json::to_value(&p).unwrap();
-            assert_eq!(value["hud_timers"], hud_timers);
-            assert_eq!(Preferences::parse(&serde_json::to_vec(&value).unwrap()).unwrap(), p);
+            let saved = serde_json::to_vec_pretty(&p).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            if hud_timers {
+                assert!(value.get("hud_timers").is_none());
+            } else {
+                assert_eq!(value["hud_timers"], false);
+            }
+            assert_eq!(Preferences::parse(&saved).unwrap(), p);
         }
+        assert!(Preferences::parse(br#"{"hud_timers":true}"#).unwrap().hud_timers);
         assert!(Preferences::parse(br#"{"hud_timers":"off"}"#).is_err());
     }
 
