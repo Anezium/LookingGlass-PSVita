@@ -341,6 +341,16 @@ mod direct {
         Rejected,
     }
 
+    pub(super) fn seed_fault_line(call: Option<gxm::ActorCall>, rc: i32, frame: Option<u32>) -> String {
+        let call = call.map_or("unknown", gxm::ActorCall::name);
+        let mut line = format!("[lg/arm3-first-fault] kind=seed call={call} rc={rc}");
+        if let Some(frame) = frame {
+            use std::fmt::Write as _;
+            write!(line, " frame={frame}").unwrap();
+        }
+        line
+    }
+
     pub(super) struct DirectGxm<G = (BufferId, BufferId, i32), T = TextureId> {
         fields: Vec<(String, u16, u16)>,
         pub(super) layouts: [Option<ProgramLayout>; VARIANTS.len()],
@@ -370,6 +380,8 @@ mod direct {
         pub(super) gxm_errors: u32,
         /// `sceGxmDraw` calls that returned an error. Never resubmitted.
         pub(super) draw_errors: u32,
+        /// Rejected seed captures with a native error. Only the first is logged.
+        seed_errors: u32,
     }
 
     #[inline]
@@ -407,6 +419,7 @@ mod direct {
                 disabled: false,
                 gxm_errors: 0,
                 draw_errors: 0,
+                seed_errors: 0,
             }
         }
 
@@ -447,12 +460,22 @@ mod direct {
             enabled.then(|| {
                 let second_wraps = second_wraps.map_or_else(|| "untracked".into(), |count| count.to_string());
                 format!(
-                "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} gxm_errors={} draw_errors={} disabled={} pool_second_wraps={second_wraps}",
+                "[lg/gpu-skin-gxm] direct_draws={} vitagl_draws={} vert_skips={} frag_skips={} tex_skips={} stream_skips={} geo={} textures={} seed_errors={} gxm_errors={} draw_errors={} disabled={} pool_second_wraps={second_wraps}",
                 self.direct_draws, self.vitagl_draws, self.vert_skips, self.frag_skips,
                 self.tex_skips, self.stream_skips, self.geo.len(), self.textures.len(),
-                self.gxm_errors, self.draw_errors, self.disabled
+                self.seed_errors, self.gxm_errors, self.draw_errors, self.disabled
                 )
             })
+        }
+
+        #[inline]
+        pub(super) fn can_capture(&self, variant: usize) -> bool {
+            !self.disabled && !self.layout_refused[variant]
+        }
+
+        pub(super) fn record_layout(&mut self, variant: usize, layout: Option<ProgramLayout>) {
+            self.layout_refused[variant] = layout.is_none();
+            self.layouts[variant] = layout;
         }
 
         #[inline]
@@ -639,6 +662,7 @@ mod direct {
         }
 
         #[cfg(any(target_os = "vita", test))]
+        #[must_use]
         pub(super) fn after_vitagl(
             &mut self,
             capture: &gxm::Capture,
@@ -648,15 +672,20 @@ mod direct {
             texture: T,
             skin: &Skin,
             u: &[f32; UNIFORM_FLOATS],
-        ) {
+        ) -> Option<i32> {
             self.vitagl_draws += 1;
             if self.disabled || !capture.learnable() {
                 self.reject_seed();
-                return;
+                if capture.actor_error != 0 {
+                    let first = self.seed_errors == 0;
+                    self.seed_errors = self.seed_errors.saturating_add(1);
+                    return first.then_some(capture.actor_error);
+                }
+                return None;
             }
             #[cfg(target_os = "vita")]
             if self.layouts[variant].is_none() && !self.layout_refused[variant] {
-                self.layouts[variant] = gxm::vita::reflect_pair(
+                let layout = gxm::vita::reflect_pair(
                     capture,
                     &self.fields,
                     UNIFORM_FLOATS as u32,
@@ -675,15 +704,15 @@ mod direct {
                     };
                     vertex.valid().then_some(ProgramLayout { vertex, fragment, diffuse_unit })
                 });
-                self.layout_refused[variant] = self.layouts[variant].is_none();
+                self.record_layout(variant, layout);
             }
             let Some(layout) = self.layouts[variant].as_ref() else {
                 self.reject_seed();
-                return;
+                return None;
             };
             if !Self::capture_usable(capture, layout) {
                 self.reject_seed();
-                return;
+                return None;
             }
             let tex_ptr = capture.textures[layout.diffuse_unit as usize];
             self.textures.insert(texture, tex_ptr);
@@ -704,6 +733,7 @@ mod direct {
             self.last_vert = Some((variant, skin.occurrence.clone(), eye_bits, proj_bits));
             let frag_clone = layout.fragment.clone();
             self.record_frag(variant, &frag_clone, u_bits);
+            None
         }
     }
 }
@@ -943,11 +973,14 @@ impl Gpu {
                 if let Some(subset) = subset { subset.record(true); }
                 if index_count != 0 {
                     #[cfg(target_os = "vita")]
-                    if c.gpu_skin_gxm && !cull && direct_geometry && !self.direct.disabled {
-                        crate::render::vita_renderer::gxm::vita::arm_actor();
+                    if c.gpu_skin_gxm && !cull && direct_geometry && self.direct.can_capture(variant) {
+                        use crate::render::vita_renderer::gxm::vita;
+                        vita::arm_actor();
                         ctx.draw(first, index_count, 1);
-                        let capture = crate::render::vita_renderer::gxm::vita::take();
-                        self.direct.after_vitagl(&capture, key, variant, geo_key, texture, skin, u);
+                        let capture = vita::take();
+                        if let Some(rc) = self.direct.after_vitagl(&capture, key, variant, geo_key, texture, skin, u) {
+                            println!("{}", direct::seed_fault_line(capture.actor_error_call, rc, Some(vita::native_frame())));
+                        }
                         if self.direct.textures.contains_key(&texture) {
                             self.texture_pins.entry(texture).or_insert_with(|| texture_handle.clone());
                         }
@@ -1416,7 +1449,7 @@ mod tests {
             let mut textures = [0; MAX_TEXTURES];
             textures[1] = 0x3000;
             Capture { vertex_program: 7, fragment_program: 8, textures, stream_mask: mask, streams: [0x1000; MAX_STREAMS],
-                vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1, actor_error: 0 }
+                vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index: 0x2000, count: 30, wrap: 30, draws: 1, ..Capture::EMPTY }
         };
         assert!(TestDirect::capture_usable(&capture(0b1_1111_1111), &layout), "nine skin streams 0..8");
         assert!(TestDirect::capture_usable(&capture(u16::MAX), &layout));
@@ -1435,6 +1468,7 @@ mod tests {
         let direct = TestDirect::new(false);
         let line = direct.teardown_counters(true, Some(3)).unwrap();
         assert!(line.starts_with("[lg/gpu-skin-gxm] direct_draws=0 vitagl_draws=0 "));
+        assert!(line.contains(" seed_errors=0 "));
         assert!(line.ends_with("disabled=false pool_second_wraps=3"));
         assert!(direct.teardown_counters(true, None).unwrap().ends_with("pool_second_wraps=untracked"));
         assert!(direct.teardown_counters(false, None).is_none());
@@ -1442,7 +1476,7 @@ mod tests {
 
     #[test]
     fn a_failed_vitagl_actor_call_invalidates_an_otherwise_complete_seed() {
-        use crate::render::vita_renderer::gxm::{Capture, Layout, MAX_STREAMS};
+        use crate::render::vita_renderer::gxm::{ActorCall, Capture, Layout, MAX_STREAMS};
         let layout = direct::ProgramLayout {
             vertex: direct::VertexLayout { size: 64, projection: Some(0), bones: None, origin: None, eye: None, cube_a: None, cube_b: None },
             fragment: Layout::default(), diffuse_unit: 1,
@@ -1452,21 +1486,23 @@ mod tests {
             ..Capture::EMPTY };
         assert!(TestDirect::capture_usable(&good, &layout));
         // Texture, stream, vertex uniforms, fragment uniforms or draw can return an error.
-        for failed in 0..5 {
+        let calls = [ActorCall::Texture, ActorCall::Stream, ActorCall::VertexUniforms, ActorCall::FragmentUniforms, ActorCall::Draw];
+        for failed in calls {
             let mut capture = good;
-            for call in 0..5 {
-                capture.record_actor_result(if call == failed { -4 } else { 0 });
+            for call in calls {
+                capture.record_actor_result(call, if call == failed { -4 } else { 0 });
             }
             // Later successful calls (including a draw) cannot validate the stale binding.
-            assert_eq!(capture.record_actor_result(-5), -5);
+            assert_eq!(capture.record_actor_result(ActorCall::Draw, -5), -5);
             assert_eq!(capture.actor_error, -4);
-            assert!(!TestDirect::capture_usable(&capture, &layout), "failed call {failed}");
+            assert_eq!(capture.actor_error_call, Some(failed));
+            assert!(!TestDirect::capture_usable(&capture, &layout), "failed call {failed:?}");
         }
         assert!(TestDirect::capture_usable(&good, &layout), "the next clean capture may seed");
     }
     #[test]
     fn a_failed_fragment_binding_cannot_seed_a_retry_that_omits_the_setter() {
-        use crate::render::vita_renderer::gxm::{Capture, MAX_STREAMS};
+        use crate::render::vita_renderer::gxm::{ActorCall, Capture, MAX_STREAMS};
         let (mut d, skin, u) = armed_direct();
         d.leave_direct();
         let rebound = Capture {
@@ -1478,14 +1514,21 @@ mod tests {
         };
         // Packet 1: the driver recorded the requested pointer but the GXM setter failed.
         let mut failed = rebound;
-        failed.record_actor_result(-4);
-        d.after_vitagl(&failed, KEY, 2, GEO, 10, &skin, &u);
+        failed.record_actor_result(ActorCall::FragmentUniforms, -4);
+        failed.record_actor_result(ActorCall::Draw, -5);
+        let rc = d.after_vitagl(&failed, KEY, 2, GEO, 10, &skin, &u).expect("first seed fault");
+        let line = direct::seed_fault_line(failed.actor_error_call, rc, Some(47));
+        assert_eq!(line, "[lg/arm3-first-fault] kind=seed call=sceGxmSetFragmentDefaultUniformBuffer rc=-4 frame=47");
+        assert_eq!(direct::seed_fault_line(failed.actor_error_call, rc, None),
+                   "[lg/arm3-first-fault] kind=seed call=sceGxmSetFragmentDefaultUniformBuffer rc=-4");
+        println!("{line}");
         assert!(!d.can_draw(KEY, 2, GEO, 10));
+        assert!(d.can_capture(2), "a binding error must not permanently refuse the layout");
 
         // Packet 2: simulate vitaGL having cleared the fragment dirty flag despite the failure.
         // A successful vertex setter and draw cannot certify the unchanged fragment binding.
         let omitted = Capture { fragment_uniforms: 0, ..rebound };
-        d.after_vitagl(&omitted, KEY, 2, GEO, 10, &skin, &u);
+        assert_eq!(d.after_vitagl(&omitted, KEY, 2, GEO, 10, &skin, &u), None);
 
         // Packet 3: the production eligibility gate must keep the stale binding off the direct path.
         let mut tape = fault_tape();
@@ -1496,12 +1539,30 @@ mod tests {
 
         // The vertex setter is also required, and a later successful rebind can seed again.
         let omitted_vertex = Capture { vertex_uniforms: 0, ..rebound };
-        d.after_vitagl(&omitted_vertex, KEY, 2, GEO, 10, &skin, &u);
+        assert_eq!(d.after_vitagl(&omitted_vertex, KEY, 2, GEO, 10, &skin, &u), None);
         assert!(!d.can_draw(KEY, 2, GEO, 10));
-        d.after_vitagl(&rebound, KEY, 2, GEO, 10, &skin, &u);
+        assert_eq!(d.after_vitagl(&rebound, KEY, 2, GEO, 10, &skin, &u), None);
         assert!(d.can_draw(KEY, 2, GEO, 10));
         assert_eq!(d.draw_with(&mut tape, 2, GEO, 10, 30, &skin, &u), Some(direct::Submitted::Accepted(0)));
         assert_eq!(tape.calls, ["draw 3 0 8192 30 30"]);
+        let summary = d.teardown_counters(true, None).unwrap();
+        assert!(summary.starts_with("[lg/gpu-skin-gxm] direct_draws=1 vitagl_draws=4 "));
+        assert!(summary.contains(" seed_errors=1 gxm_errors=0 draw_errors=0 disabled=false "));
+        println!("{summary}");
+        assert_eq!(d.after_vitagl(&failed, KEY, 2, GEO, 10, &skin, &u), None, "no second fault line");
+        assert!(d.teardown_counters(true, None).unwrap().contains(" seed_errors=2 "));
+    }
+
+    #[test]
+    fn permanently_refused_layout_stops_capture_without_blocking_other_variants() {
+        let (mut d, _, _) = armed_direct();
+        let unknown = 2;
+        d.layouts[unknown] = None;
+        assert!(d.can_capture(unknown), "an untried layout can learn");
+        d.record_layout(unknown, None);
+        assert!(!d.can_capture(unknown), "permanent refusal bypasses the capture and rebind path");
+        assert!(!d.can_draw(KEY, unknown, GEO, 10));
+        assert!(d.can_capture(0), "an unrelated layout can still learn");
     }
     #[test]
     fn direct_gxm_pre_draw_setter_failure_aborts_before_draw_and_falls_back() {

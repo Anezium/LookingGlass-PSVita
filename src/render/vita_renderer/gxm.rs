@@ -164,6 +164,28 @@ impl Proofs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum ActorCall {
+    Texture,
+    Stream,
+    VertexUniforms,
+    FragmentUniforms,
+    Draw,
+}
+
+impl ActorCall {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Texture => "sceGxmSetFragmentTexture",
+            Self::Stream => "sceGxmSetVertexStream",
+            Self::VertexUniforms => "sceGxmSetVertexDefaultUniformBuffer",
+            Self::FragmentUniforms => "sceGxmSetFragmentDefaultUniformBuffer",
+            Self::Draw => "sceGxmDrawInstanced",
+        }
+    }
+}
+
 /// The sceGxm calls vitaGL made for one draw. `0` and null mean it did not make that call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Capture {
@@ -172,6 +194,8 @@ pub(crate) struct Capture {
     /// Fragment textures by unit.
     pub textures: [usize; MAX_TEXTURES],
     pub stream_mask: u16,
+    /// Call associated with the first nonzero actor return code.
+    pub actor_error_call: Option<ActorCall>,
     pub streams: [usize; MAX_STREAMS],
     pub vertex_uniforms: usize,
     pub fragment_uniforms: usize,
@@ -186,8 +210,11 @@ pub(crate) struct Capture {
 }
 impl Capture {
     #[inline]
-    pub(crate) fn record_actor_result(&mut self, rc: i32) -> i32 {
-        if rc != 0 && self.actor_error == 0 { self.actor_error = rc; }
+    pub(crate) fn record_actor_result(&mut self, call: ActorCall, rc: i32) -> i32 {
+        if rc != 0 && self.actor_error == 0 {
+            self.actor_error = rc;
+            self.actor_error_call = Some(call);
+        }
         rc
     }
 
@@ -200,7 +227,7 @@ impl Capture {
             && self.stream_mask & 1 != 0 && self.streams[0] != 0
             && (0..MAX_STREAMS).all(|i| self.stream_mask & (1 << i) == 0 || self.streams[i] == self.streams[0])
     }
-    pub(crate) const EMPTY: Self = Self { vertex_program: 0, fragment_program: 0, textures: [0; MAX_TEXTURES], stream_mask: 0, streams: [0; MAX_STREAMS],
+    pub(crate) const EMPTY: Self = Self { vertex_program: 0, fragment_program: 0, textures: [0; MAX_TEXTURES], stream_mask: 0, actor_error_call: None, streams: [0; MAX_STREAMS],
         vertex_uniforms: 0, fragment_uniforms: 0, primitive: 0, format: 0, index: 0, count: 0, wrap: 0, draws: 0, actor_error: 0 };
 }
 
@@ -439,7 +466,6 @@ pub(crate) mod vita {
         static mut dirty_shader_frag_unifs: u8;
         static mut vgl_def_vert_buf: *mut c_void;
         static mut vgl_def_frag_buf: *mut c_void;
-        #[cfg(feature = "arm3_pool_observer")]
         static vgl_framecount: u32;
         fn vglReserveUniformCircularPoolBuffer(size: u32) -> *mut c_void;
         #[cfg(feature = "arm3_pool_observer")]
@@ -507,10 +533,15 @@ pub(crate) mod vita {
     pub(crate) fn arm_actor() { arm_with_streams(MAX_STREAMS as u32); }
     pub(crate) fn take() -> Capture { CAPTURE_STREAMS.store(0, Relaxed); unsafe { *captured!() } }
 
+    /// vitaGL presentation epoch on the graphics thread.
+    pub(crate) fn native_frame() -> u32 {
+        unsafe { std::ptr::read_volatile(std::ptr::addr_of!(vgl_framecount)) }
+    }
+
     #[inline(always)]
-    unsafe fn captured_result(rc: i32) -> i32 {
+    unsafe fn captured_result(call: ActorCall, rc: i32) -> i32 {
         if rc != 0 && CAPTURE_STREAMS.load(Relaxed) == MAX_STREAMS as u32 {
-            captured!().record_actor_result(rc);
+            captured!().record_actor_result(call, rc);
         }
         rc
     }
@@ -518,7 +549,7 @@ pub(crate) mod vita {
     // Keep result handling in the out-of-line capture path so the disarmed wrapper has no
     // register saves. Its two callees have the same C ABI, including the draw's stack arguments.
     macro_rules! wrap_fallible {
-        ($wrap:ident, $real:ident, $armed:ident, ($($arg:ident: $ty:ty),+), $record:block) => {
+        ($wrap:ident, $real:ident, $armed:ident, $call:ident, ($($arg:ident: $ty:ty),+), $record:block) => {
             #[no_mangle]
             pub unsafe extern "C" fn $wrap($($arg: $ty),+) -> i32 {
                 if CAPTURE_STREAMS.load(Relaxed) == 0 {
@@ -532,16 +563,16 @@ pub(crate) mod vita {
             #[inline(never)]
             unsafe extern "C" fn $armed($($arg: $ty),+) -> i32 {
                 $record
-                captured_result($real($($arg),+))
+                captured_result(ActorCall::$call, $real($($arg),+))
             }
         };
     }
 
-    wrap_fallible!(__wrap_sceGxmSetFragmentTexture, __real_sceGxmSetFragmentTexture, capture_texture,
+    wrap_fallible!(__wrap_sceGxmSetFragmentTexture, __real_sceGxmSetFragmentTexture, capture_texture, Texture,
         (context: *mut c_void, unit: u32, texture: *const c_void), {
         if (unit as usize) < MAX_TEXTURES { captured!().textures[unit as usize] = texture as usize; }
     });
-    wrap_fallible!(__wrap_sceGxmSetVertexStream, __real_sceGxmSetVertexStream, capture_stream,
+    wrap_fallible!(__wrap_sceGxmSetVertexStream, __real_sceGxmSetVertexStream, capture_stream, Stream,
         (context: *mut c_void, index: u32, data: *const c_void), {
         if index < CAPTURE_STREAMS.load(Relaxed) {
             captured!().streams[index as usize] = data as usize;
@@ -557,14 +588,14 @@ pub(crate) mod vita {
         __real_sceGxmSetFragmentProgram(context, program)
     }
     wrap_fallible!(__wrap_sceGxmSetVertexDefaultUniformBuffer, __real_sceGxmSetVertexDefaultUniformBuffer,
-        capture_vertex_uniforms, (context: *mut c_void, buffer: *const c_void), {
+        capture_vertex_uniforms, VertexUniforms, (context: *mut c_void, buffer: *const c_void), {
         captured!().vertex_uniforms = buffer as usize;
     });
     wrap_fallible!(__wrap_sceGxmSetFragmentDefaultUniformBuffer, __real_sceGxmSetFragmentDefaultUniformBuffer,
-        capture_fragment_uniforms, (context: *mut c_void, buffer: *const c_void), {
+        capture_fragment_uniforms, FragmentUniforms, (context: *mut c_void, buffer: *const c_void), {
         captured!().fragment_uniforms = buffer as usize;
     });
-    wrap_fallible!(__wrap_sceGxmDrawInstanced, __real_sceGxmDrawInstanced, capture_draw,
+    wrap_fallible!(__wrap_sceGxmDrawInstanced, __real_sceGxmDrawInstanced, capture_draw, Draw,
         (context: *mut c_void, primitive: u32, format: u32, index: *const c_void, count: u32, wrap: u32), {
         let c = captured!();
         c.primitive = primitive; c.format = format; c.index = index as usize; c.count = count; c.wrap = wrap; c.draws += 1;
@@ -782,7 +813,7 @@ mod tests {
     fn bits(a: u32) -> [u32; 143] { let mut b = [0; 143]; b[0] = a; b[1] = a + 1; b[2] = a + 2; b[142] = a + 3; b }
     fn capture(texture: usize, stream: usize, index: usize, count: u32) -> Capture {
         Capture { vertex_program: 7, fragment_program: 8, textures: [99, texture, 0, 0], stream_mask: 0b11111, streams: [stream; MAX_STREAMS],
-            vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index, count, wrap: count, draws: 1, actor_error: 0 }
+            vertex_uniforms: 1, fragment_uniforms: 2, primitive: 3, format: 4, index, count, wrap: count, draws: 1, ..Capture::EMPTY }
     }
     #[test]
     fn reflected_sampler_uses_the_compiled_cg_name() {
