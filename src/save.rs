@@ -793,7 +793,8 @@ impl WriterTestGate {
         let _guard = self.cv.wait_while(guard, |state| !state.1).unwrap();
     }
 
-    /// Returns true once the writer is released and the caller should collect its result.
+    /// Returns true once released. Only an ordinary (non-deferred) diagnostic job
+    /// can immediately wait for its result to keep its replay schedule deterministic.
     fn poll_or_release(&self, wait: bool) -> bool {
         let mut guard = self.state.lock().unwrap();
         if wait || guard.0 <= 1 {
@@ -823,6 +824,8 @@ struct CheckpointJob {
 
 pub struct PendingCheckpoint {
     completed: Receiver<Result<()>>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    deferred: bool,
     retry_snapshot: Box<Game>,
     requesters: Vec<&'static str>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
@@ -843,7 +846,8 @@ impl PendingCheckpoint {
             if !gate.poll_or_release(wait) {
                 return None;
             }
-            true
+            // A deferred job may still be waiting for this same thread to send pixels.
+            !job.deferred
         } else {
             false
         };
@@ -883,6 +887,8 @@ pub struct CheckpointWriter {
     thread: Option<JoinHandle<()>>,
     #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
     test_config: Option<(u64, bool)>,
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    last_test_gate: std::cell::RefCell<Option<std::sync::Arc<WriterTestGate>>>,
 }
 impl CheckpointWriter {
     pub fn start(store: &Store) -> std::io::Result<Self> {
@@ -953,6 +959,8 @@ impl CheckpointWriter {
             thread: Some(thread),
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             test_config: None,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            last_test_gate: std::cell::RefCell::default(),
         })
     }
 
@@ -1008,9 +1016,13 @@ impl CheckpointWriter {
             let (completed, result) = mpsc::sync_channel(1);
             Ok::<_, anyhow::Error>((saved_at, completed, result))
         })?;
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.release_test_gate();
         Timing::measure(&mut timing.permit_ms, || self.idle.recv()).context("The save writer stopped")?;
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         let test_gate = self.test_config.map(|(polls, fail)| WriterTestGate::new(polls, fail));
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        let deferred_preview = deferred.is_some();
         let job = Timing::measure(&mut timing.job_ms, || CheckpointJob {
             game: Box::new(game),
             readback,
@@ -1031,17 +1043,32 @@ impl CheckpointWriter {
             requesters
         });
         let retry_snapshot = Timing::measure(&mut timing.retry_ms, || Box::new(snapshot(interactions)));
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.last_test_gate.replace(test_gate.clone());
         Ok(PendingCheckpoint {
             completed: result,
+            #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+            deferred: deferred_preview,
             retry_snapshot,
             requesters,
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             test_gate,
         })
     }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    fn release_test_gate(&self) {
+        // Submission and teardown are barriers, not diagnostic polls. Do not depend
+        // on the viewer continuing to poll after taking either path.
+        if let Some(gate) = self.last_test_gate.take() {
+            gate.poll_or_release(true);
+        }
+    }
 }
 impl Drop for CheckpointWriter {
     fn drop(&mut self) {
+        #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+        self.release_test_gate();
         // Close submissions, then drain and join even on an early return from the viewer.
         drop(self.submit.take());
         if let Some(thread) = self.thread.take() {
@@ -2747,6 +2774,34 @@ pub(crate) mod tests {
         assert_eq!(fs::read(finale_file(&plain.0)).unwrap(), fs::read(finale_file(&background.0)).unwrap());
         assert_eq!(fs::read(plain.file(Slot::Auto)).unwrap(), fs::read(background.file(Slot::Auto)).unwrap());
         assert_eq!(background.store().read(Slot::Auto).unwrap().preview.unwrap().image().unwrap().dimensions(), (320, 181));
+    }
+
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    #[test]
+    fn diagnostic_poll_returns_while_the_viewer_still_owns_thumbnail_pixels() {
+        use std::{thread, time::Duration};
+        let background = format12::Scratch::new("checkpoint-thumb-probe");
+        let store = background.store();
+        let mut writer = CheckpointWriter::start(&store).unwrap();
+        writer.test_config = Some((1, false));
+        let game = jlair2_game();
+        let (pixels, receiver) = mpsc::sync_channel(1);
+        let mut pending = Some(writer.submit_timed_deferred(game.clone(), receiver,
+            &mut Interactions::empty(), |_| game, &mut CheckpointSubmitTiming::default()).unwrap());
+        let (polled, result) = mpsc::sync_channel(1);
+        let first = thread::scope(|scope| {
+            scope.spawn(|| {
+                let ready = PendingCheckpoint::finish(&mut pending, false, &mut [], &mut Default::default()).is_some();
+                polled.send(ready).unwrap();
+            });
+            let first = result.recv_timeout(Duration::from_secs(2));
+            // Unblock even a regressed implementation so the assertion, not a hung test, fails.
+            pixels.send(None).unwrap();
+            first
+        });
+        assert_eq!(first, Ok(false), "a poll must return before we send the pixels");
+        finish(&mut pending).unwrap();
+        assert!(store.read(Slot::Auto).is_ok());
     }
 
     /// A deferral dropped unsent (early return, failed read) never blocks the writer or its join.
