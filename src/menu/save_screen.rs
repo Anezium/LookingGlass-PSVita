@@ -403,6 +403,7 @@ pub(super) struct Probe {
     shot: bool,
     shots: u32,
     line: String,
+    mirror_line: String,
 }
 #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
 impl Menu {
@@ -419,6 +420,16 @@ impl Menu {
         if line != self.probe.line {
             println!("{line}");
             self.probe.line = line;
+        }
+        // What the frame just drawn showed in the Settings mirror, once per change.
+        let mirror = &self.mirror_state;
+        let line = format!(
+            "MENU_MIRROR state={state} controls={} drawn={} cue={} loads={} failed={}",
+            page.layout() == "controls", mirror.drawn, mirror.cue_drawn, mirror.loads, mirror.failed
+        );
+        if line != self.probe.mirror_line {
+            println!("{line}");
+            self.probe.mirror_line = line;
         }
         if state != self.probe.state {
             self.probe.state = state;

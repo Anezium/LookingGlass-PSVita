@@ -286,10 +286,64 @@ fn menu_mirror_deferred() -> bool {
 }
 
 /// The Settings mirror: Alice in her idle pose, attachments hidden.
+#[inline(never)]
+#[cold]
 fn load_mirror(assets: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<crate::npc::Puppet> {
+    // Host proof only: `LOOKING_GLASS_MIRROR_FAIL=1` makes the deferred load fail.
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    if std::env::var_os("LOOKING_GLASS_MIRROR_FAIL").is_some() {
+        anyhow::bail!("LOOKING_GLASS_MIRROR_FAIL");
+    }
     let mut mirror = crate::npc::Puppet::load(assets, "alice", &["idle_stand_rocktoes"], specs)?;
     mirror.show_attachments(false);
     Ok(mirror)
+}
+
+/// Seconds the main page must sit unchanged (same page, same selection) before the deferred
+/// mirror puppet loads in the background of an idle menu.
+const MIRROR_IDLE_SECONDS: f64 = 1.0;
+
+/// What the menu does about the deferred mirror puppet before drawing a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorStep {
+    Nothing,
+    /// The main page has been idle: load now, so the first Settings visit finds it ready.
+    Preload,
+    /// A Settings-family page needs the puppet that is not there yet: show this frame with a
+    /// loading cue, then load before the next one.
+    Cue,
+    /// The cue frame has been presented: load before drawing.
+    Load,
+}
+
+/// The deferred mirror puppet's progress in one menu.
+#[derive(Default)]
+struct MirrorState {
+    /// The deferred load failed; the mirror stays empty for this menu instead of retrying.
+    failed: bool,
+    /// The loading cue was presented for the page now waiting on the puppet.
+    cue_shown: bool,
+    /// The page and selection the idle clock is timing, and when they last changed.
+    idle: Option<(Page, usize)>,
+    idle_since: f64,
+    /// Completed load attempts, successful or not.
+    loads: u32,
+    /// The last drawn frame showed the puppet in the mirror.
+    drawn: bool,
+    /// The last drawn frame showed the loading cue.
+    cue_drawn: bool,
+}
+
+fn mirror_step(waiting: bool, cue_shown: bool, page: Page, idle_for: f64) -> MirrorStep {
+    if !waiting {
+        MirrorStep::Nothing
+    } else if page.layout() == "controls" {
+        if cue_shown { MirrorStep::Load } else { MirrorStep::Cue }
+    } else if page == Page::Main && idle_for >= MIRROR_IDLE_SECONDS {
+        MirrorStep::Preload
+    } else {
+        MirrorStep::Nothing
+    }
 }
 
 fn load_texture(assets: &mut Assets, path: &str) -> Result<Texture2D> {
@@ -733,11 +787,10 @@ pub struct Menu {
     credits: credits::Credits,
     /// Settings mirror thunder; `None` when it is off or the stock pieces are missing.
     thunder: Option<thunder::Thunder>,
-    /// The Settings mirror puppet. `None` until the first Settings-family page under
-    /// `menu_mirror_deferred`; `ensure_mirror` loads it before that page's first frame.
+    /// The Settings mirror puppet. Under `menu_mirror_deferred` it is `None` until the main page
+    /// has idled for `MIRROR_IDLE_SECONDS` or a Settings-family page needs it (`mirror_frame`).
     mirror: Option<crate::npc::Puppet>,
-    /// A deferred load failed; the mirror stays empty for this process instead of retrying.
-    mirror_failed: bool,
+    mirror_state: MirrorState,
     mirror_target: RenderTarget,
     material: crate::character::SkinMaterial,
 }
@@ -901,7 +954,7 @@ impl Menu {
         let save_film = save_screen::Film::load(assets, &sounds)?;
         timing.mark("textures");
         let mirror = if menu_mirror_deferred() {
-            eprintln!("[lg/menu] mirror_actor deferred to the first Settings page");
+            eprintln!("[lg/menu] mirror_actor deferred to menu idle or the first Settings page");
             None
         } else {
             Some(load_mirror(assets, &specs)?)
@@ -945,7 +998,7 @@ impl Menu {
             credits,
             thunder,
             mirror,
-            mirror_failed: false,
+            mirror_state: MirrorState::default(),
             mirror_target: render_target_ex(
                 384,
                 480,
@@ -1423,27 +1476,69 @@ impl Menu {
             Some(Action::Resume)
         }
     }
-    /// Load the deferred mirror puppet before the first frame of a Settings-family page. The
-    /// menu build's own phase and texture scope are long closed, so it gets its own: the timing
-    /// line prices the first visit, and its reads use the load-time read window.
-    fn ensure_mirror(&mut self, page: Page, assets: &mut Assets) {
-        if self.mirror.is_some() || self.mirror_failed || page.layout() != "controls" {
-            return;
+    /// The deferred mirror puppet, before this frame is drawn: load it when the main page has
+    /// idled, or when a Settings-family page needs it after one frame with a loading cue.
+    /// Returns true when this frame should carry the cue.
+    fn mirror_frame(&mut self, page: Page, assets: &mut Assets) -> bool {
+        let now = get_time();
+        let key = (page, self.selected);
+        let state = &mut self.mirror_state;
+        if state.idle != Some(key) {
+            state.idle = Some(key);
+            state.idle_since = now;
         }
+        if page.layout() != "controls" {
+            state.cue_shown = false;
+        }
+        let waiting = self.mirror.is_none() && !state.failed && menu_mirror_deferred();
+        match mirror_step(waiting, state.cue_shown, page, now - state.idle_since) {
+            MirrorStep::Nothing => false,
+            MirrorStep::Cue => {
+                state.cue_shown = true;
+                true
+            }
+            MirrorStep::Preload => {
+                self.load_deferred_mirror(assets, "idle");
+                false
+            }
+            MirrorStep::Load => {
+                self.load_deferred_mirror(assets, "visit");
+                false
+            }
+        }
+    }
+    /// The menu build's own phase and texture scope are long closed, so the deferred load gets
+    /// its own: the timing line prices it, and its reads use the load-time read window.
+    #[inline(never)]
+    #[cold]
+    fn load_deferred_mirror(&mut self, assets: &mut Assets, reason: &str) {
         let _share = crate::texture::load_scope();
         let mut timing = crate::startup::Phase::new("menu_mirror_load");
         let loaded = texture::read_materials(assets).and_then(|specs| load_mirror(assets, &specs));
         timing.mark("mirror_actor");
         drop(timing);
+        self.mirror_state.loads += 1;
         match loaded {
-            Ok(mirror) => self.mirror = Some(mirror),
+            Ok(mirror) => {
+                eprintln!("[lg/menu] mirror_actor loaded reason={reason}");
+                self.mirror = Some(mirror);
+            }
             // At boot this failure stopped the menu build. Here a level may be running, so the
-            // mirror stays empty and the page and its thunder keep working.
+            // mirror stays empty and the pages and their thunder keep working.
             Err(error) => {
-                eprintln!("[lg/menu] mirror_actor failed: {error:#}");
-                self.mirror_failed = true;
+                eprintln!("[lg/menu] mirror_actor failed reason={reason}: {error:#}");
+                self.mirror_state.failed = true;
             }
         }
+    }
+    /// The loading cue over the empty mirror, for the one frame presented before a deferred load.
+    #[inline(never)]
+    #[cold]
+    fn draw_mirror_cue(&self) {
+        let canvas = Canvas::new(screen_width(), screen_height());
+        let mirror = Rect::new(356., 105., 231., 289.);
+        self.ui.font.draw(canvas, "Loading...", Rect::new(mirror.x, mirror.center().y - 12., mirror.w, 24.), 20.,
+            Color::new(0.85, 0.85, 0.85, 1.));
     }
     fn draw_mirror(&mut self) {
         let eye = vec3(125., 0., 38.);
@@ -1461,6 +1556,7 @@ impl Menu {
         self.material
             .atmosphere(&crate::environment::Atmosphere::default(), eye);
         self.material.bind();
+        self.mirror_state.drawn = self.mirror.is_some();
         if let Some(mirror) = &mut self.mirror { mirror.draw_filtered(
             "idle_stand_rocktoes",
             get_time() as f32,
@@ -2167,10 +2263,15 @@ impl Menu {
                 return action;
             }
             let page = self.page.unwrap_or(Page::Main);
-            self.ensure_mirror(page, assets);
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
+            let cue = self.mirror_frame(page, assets);
+            self.mirror_state.drawn = false;
             self.draw(page, &buttons);
+            self.mirror_state.cue_drawn = cue;
+            if cue {
+                self.draw_mirror_cue();
+            }
             #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
             self.probe_menu(page);
             if focused {
@@ -2192,6 +2293,28 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The deferred mirror: an idle main page (title and pause share it) loads the puppet ahead
+    // of the first visit; a Settings-family page reached before that, the direct Audio entry
+    // included, presents one frame with the loading cue and loads before the next one.
+    #[test]
+    fn the_deferred_mirror_loads_at_idle_or_after_one_cue_frame() {
+        use MirrorStep::*;
+        for page in [Page::Main, Page::Settings, Page::Audio] {
+            assert_eq!(mirror_step(false, false, page, 60.), Nothing, "loaded, failed or eager");
+        }
+        assert_eq!(mirror_step(true, false, Page::Main, 0.), Nothing);
+        assert_eq!(mirror_step(true, false, Page::Main, MIRROR_IDLE_SECONDS - 0.01), Nothing);
+        assert_eq!(mirror_step(true, false, Page::Main, MIRROR_IDLE_SECONDS), Preload);
+        for page in [Page::Settings, Page::Video, Page::Audio, Page::Game, Page::Controls] {
+            assert_eq!(mirror_step(true, false, page, 0.), Cue, "{page:?}");
+            assert_eq!(mirror_step(true, true, page, 0.), Load, "{page:?}");
+            assert_eq!(page.layout(), "controls", "{page:?} draws the mirror");
+        }
+        for page in [Page::LoadSave, Page::NewGame, Page::Quit, Page::Credits] {
+            assert_eq!(mirror_step(true, false, page, 60.), Nothing, "{page:?}");
+            assert_ne!(page.layout(), "controls", "{page:?}");
+        }
+    }
     #[test]
     fn safe_footing_is_offered_on_the_vita_while_a_level_runs() -> Result<()> {
         assert!(recover_button(false, true).is_none(), "desktop keeps R");
