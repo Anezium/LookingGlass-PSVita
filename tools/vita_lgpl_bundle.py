@@ -1036,7 +1036,7 @@ It runs, in this order:
 
 1. `vita-elf-create output/looking-glass.elf output/looking-glass.velf`
 2. `vita-make-fself -s output/looking-glass.velf output/eboot.bin`
-3. `vita-mksfoex -d ATTRIBUTE2=12 -s APP_VER=01.20 -s TITLE_ID=ALICELG01
+3. `vita-mksfoex -d ATTRIBUTE2=12 -s APP_VER=01.21 -s TITLE_ID=ALICELG01
    "American McGee's Alice" output/param.sfo`
 4. `vita-pack-vpk -s output/param.sfo -b output/eboot.bin` with the four
    LiveArea assets from `assets/`, plus `THIRD_PARTY_NOTICES-vita.txt`,
@@ -1329,7 +1329,7 @@ hash_file() {
 
 "$sdk/bin/vita-elf-create" "$elf" "$velf"
 "$sdk/bin/vita-make-fself" -s "$velf" "$eboot"
-"$sdk/bin/vita-mksfoex" -d ATTRIBUTE2=12 -s APP_VER=01.20 -s TITLE_ID=ALICELG01 \\
+"$sdk/bin/vita-mksfoex" -d ATTRIBUTE2=12 -s APP_VER=01.21 -s TITLE_ID=ALICELG01 \\
     "American McGee's Alice" "$sfo"
 set -- -s "$sfo" -b "$eboot"
 for asset in sce_sys/icon0.png sce_sys/livearea/contents/startup.png \\

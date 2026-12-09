@@ -277,7 +277,7 @@ PINNED_FILES = {
     "tools/vita_licenses/vitaGL-COPYING": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "tools/vita_licenses/vitaGL-COPYING.LESSER": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
     "tools/vita_licenses/vitaShaRK-LICENSE": "6557adc4bc1d59232e27567a185dd70cf2ecca3154018b0be61ea29cf9e814e2",
-    "tools/vita_release_build.sh": "5695ead5c8a7a22d901d3fa3fa3fca2956b4ca9a91ae0615017679017c8baf60",
+    "tools/vita_release_build.sh": "b374b909100e97ca343426c29384be657b061d43bddef1cefccb946dc5880709",
     # Vita package metadata and LiveArea art.
     "vita/sce_sys/icon0.png": "d5256f237e6edad52663bb1f368f3aab52e9b362634dace335266a71c3d2d315",
     "vita/sce_sys/livearea/contents/bg.png": "f74576c9c80183e226bfb0fd7ee69588d7242bd0f62d0c157916762e47b9598d",
