@@ -5826,6 +5826,12 @@ mod tests {
             assert!(expected.get("load_read_window_kib").is_none() && expected.get("menu_mirror_deferred").is_none());
             expected["load_read_window_kib"] = 256.into();
             expected["menu_mirror_deferred"] = true.into();
+            // v1.2.1: alpha FX packets without fog take the lean FX programs. Device-proven on
+            // gvillage (S78: same pictures, hitch p50 112.6 -> 33.5 ms); host pixel-identical on
+            // 16 alpha-FX routes (S85).
+            assert!(expected.get("fx_alpha_lean").is_none());
+            assert!(new.fx_add_lean && new.fx_alpha_lean);
+            expected["fx_alpha_lean"] = true.into();
             assert_eq!(serde_json::to_value(new).unwrap(), expected);
         }
     }

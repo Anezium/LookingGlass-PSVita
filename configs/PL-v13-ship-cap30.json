@@ -236,6 +236,7 @@
   "audio_stats_log": false,
   "fx_add_lean": true,
   "fx_add_fog_free": true,
+  "fx_alpha_lean": true,
   "sky_live": true,
   "sky_room_sky": true,
   "actor_lean_shader": true,

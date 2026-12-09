@@ -236,6 +236,21 @@ opened (Audio through F3 included) shows one frame with a loading cue in the
 mirror, then loads it; input pressed during that load is dropped. Set either
 to `0` or `false` in a private config to restore the previous behaviour.
 
+v1.2.1 turns on `fx_alpha_lean` in both profiles. Alpha-blended effect packets
+drawn without fog take the lean and fog-free effect programs that additive
+packets already used. For those packets both programs compute the same colour.
+On Vita (S78, gvillage owner tape, v1.2 SELF with the key on) the vent-hitch
+window went from 112.6 to 33.5 ms at the median and from about 168 to 38 ms at
+p95, with no frame over 50 ms instead of 50, and all 16 captured frames were
+byte-identical to the key off. On the host (S85) the key was compared off and
+on over 15 replay routes on 13 maps (gvillage, hatter1, hatter2, potears1,
+jlair2 with the breath on screen, garden1, garden3, centipede1, utemple, keep,
+wchess1, skool1, hedge3): 20,957 frames, 7,346 of them drawing through the
+lean alpha route, all identical. The one differing frame, on hedge3, drew no
+lean alpha packet and differed the same way between two runs with the key off.
+Set `fx_alpha_lean` to `false` in a private config to restore the v1.2
+programs.
+
 Both ship profiles enable DXT5 world mipmaps, the streamed front-end and
 post-game credits soundtrack, and thunder on the Settings mirror. A private
 `vita_renderer.json` must be a JSON object. Its supplied keys override the
