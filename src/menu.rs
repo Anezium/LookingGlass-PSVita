@@ -265,6 +265,9 @@ pub(crate) fn update_menu_audio(
     if in_game && focused {
         audio.update_pause_menu(assets, dt, listener, yaw);
     } else {
+        if !in_game {
+            audio.update_frontend_music(assets);
+        }
         audio.update(0., listener, yaw, true, true);
     }
 }

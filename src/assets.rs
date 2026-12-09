@@ -773,6 +773,14 @@ impl Suspender {
     pub(crate) fn set_unavailable(&self, unavailable: bool) {
         self.0.persistent.store(unavailable, Ordering::SeqCst);
     }
+    /// Let the next descriptor read complete, then fail its following payload read.
+    pub(crate) fn suspend_reads_after_next_read(&self) {
+        self.0.stale_seek.store(false, Ordering::SeqCst);
+        self.0.suspend_after_reads.store(1, Ordering::SeqCst);
+    }
+    pub(crate) fn successful_reads(&self) -> usize {
+        self.0.reads.load(Ordering::SeqCst)
+    }
     /// Suspends so far.
     pub(crate) fn count(&self) -> u64 {
         self.0.generation()

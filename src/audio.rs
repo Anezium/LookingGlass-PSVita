@@ -2894,12 +2894,17 @@ impl Audio {
     /// moving between menu pages never restarts it. The caller decides when the front end is
     /// showing; the in-game pause menu never calls this.
     pub fn start_frontend_music(&mut self, assets: &mut Assets) {
-        // A stopped track the mixer has not dropped yet: no second reader until it goes.
-        if self.frontend.playing() || self.frontend.release_pending() || !frontend_music_enabled() {
-            return;
-        }
+        self.frontend.request(std::time::Instant::now());
+        self.update_frontend_music(assets);
+    }
+
+    /// Menu frames service the requested soundtrack even after its source has dropped.
+    pub(crate) fn update_frontend_music(&mut self, assets: &mut Assets) {
         let Some(playback) = &self.playback else { return; };
         let started = std::time::Instant::now();
+        if !frontend_music_enabled() || !self.frontend.retry_due(started) {
+            return;
+        }
         match frontend::open_track(assets) {
             Ok(track) => {
                 let sink = playback.sink();
@@ -2907,14 +2912,20 @@ impl Audio {
                 sink.pause();
                 sink.set_volume(0.);
                 sink.append(track.source);
-                self.frontend.start(sink, &track.cue, track.held, started);
+                if !self.frontend.start(sink, &track.cue, track.held, started) {
+                    return;
+                }
+                self.frontend.attempted(Some(track.failed), std::time::Instant::now());
                 eprintln!(
                     "[lg/frontend-music] start soundtrack={} bytes={} streamed=1 codec={:?} buffers={} load_ms={:.1}",
                     frontend::SOUNDTRACK, track.size, track.codec, track.buffers,
                     started.elapsed().as_secs_f64() * 1000.
                 );
             }
-            Err(e) => eprintln!("Front-end music unavailable: {e:#}"),
+            Err(e) => {
+                self.frontend.attempted(None, std::time::Instant::now());
+                eprintln!("Front-end music unavailable: {e:#}");
+            }
         }
     }
     /// Stops the front-end soundtrack with interrupt semantics: no fade, nothing left in

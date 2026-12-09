@@ -12,10 +12,12 @@
 //! [`FrontEnd::stop`] drops the sink and waits up to a deadline for the mixer to release the
 //! decoder, its reader and the pack descriptor. Callers stop the track before level loads and films.
 use super::{sink::Sink, Music};
-use crate::assets::Assets;
+use crate::assets::{Assets, MemberStream};
 use anyhow::{Context, Result};
 use rodio::{Decoder, Source};
 use std::{
+    io::{self, Read, Seek, SeekFrom},
+    num::{NonZeroU16, NonZeroU32},
     sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Weak},
     time::{Duration, Instant},
 };
@@ -27,6 +29,7 @@ pub(super) const MOOD: &str = "normal";
 /// controls once per block and the music decoder thread drops a closed stream within one pass,
 /// so the release normally takes a few milliseconds.
 pub(super) const RELEASE_WAIT: Duration = Duration::from_millis(500);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Shared by the decoder wrapper and playback owner. The owner keeps only a weak reference
 /// so it can also tell when the decoder and reader have been dropped.
@@ -41,18 +44,27 @@ impl TrackLifetime {
 
 pub(super) struct Held<S> {
     inner: S,
+    channels: NonZeroU16,
+    sample_rate: NonZeroU32,
     // Drop the decoder and its reader before the token.
     token: Arc<TrackLifetime>,
 }
-impl<S> Held<S> {
+impl<S: Source> Held<S>
+where
+    S::Item: rodio::Sample,
+{
     #[cfg(test)]
     pub(super) fn new(inner: S) -> (Self, Weak<TrackLifetime>) {
-        Self::with_status(inner, None)
+        Self::with_status(inner, None).unwrap()
     }
-    fn with_status(inner: S, failed: Option<Arc<AtomicBool>>) -> (Self, Weak<TrackLifetime>) {
+    fn with_status(inner: S, failed: Option<Arc<AtomicBool>>) -> Result<(Self, Weak<TrackLifetime>)> {
+        // A looped decoder can discard its format when it cannot rewind after an error.
+        // The legacy mixer still queries the format once more when it sees end of input.
+        let channels = NonZeroU16::new(inner.channels()).context("Track has no audio channels")?;
+        let sample_rate = NonZeroU32::new(inner.sample_rate()).context("Track has no sample rate")?;
         let token = Arc::new(TrackLifetime { failed });
         let weak = Arc::downgrade(&token);
-        (Self { inner, token }, weak)
+        Ok((Self { inner, channels, sample_rate, token }, weak))
     }
 }
 impl<S: Iterator> Iterator for Held<S> {
@@ -75,13 +87,44 @@ where
         self.inner.current_frame_len()
     }
     fn channels(&self) -> u16 {
-        self.inner.channels()
+        self.channels.get()
     }
     fn sample_rate(&self) -> u32 {
-        self.inner.sample_rate()
+        self.sample_rate.get()
     }
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
+    }
+}
+
+/// Rodio's WAV probe unconditionally restores its bookmark, even after a read error.
+/// A member seek is only a logical cursor change. Acknowledge that one restore if the
+/// member is poisoned, without clearing the error or allowing any more bytes to be read.
+/// Other seeks, including the MP3 decoder's loop rewind, still see the terminal error.
+struct DecoderInput {
+    stream: MemberStream,
+    bookmark: Option<u64>,
+}
+
+impl Read for DecoderInput {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(output)
+    }
+}
+
+impl Seek for DecoderInput {
+    fn stream_position(&mut self) -> io::Result<u64> {
+        let pos = self.stream.stream_position()?;
+        self.bookmark = Some(pos);
+        Ok(pos)
+    }
+
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let bookmark = self.bookmark.take();
+        match (self.stream.seek(from), from) {
+            (Err(_), SeekFrom::Start(pos)) if bookmark == Some(pos) => Ok(pos),
+            (result, _) => result,
+        }
     }
 }
 
@@ -90,6 +133,7 @@ pub(super) struct Opened {
     pub cue: Music,
     pub source: Box<dyn Source<Item = i16> + Send>,
     pub held: Weak<TrackLifetime>,
+    pub failed: Arc<AtomicBool>,
     /// Inflated length of the track.
     pub size: u64,
     /// What the reader holds instead of the inflated file.
@@ -109,15 +153,19 @@ pub(super) fn open_track(assets: &mut Assets) -> Result<Opened> {
     #[cfg(test)]
     let stats = stream.stats();
     let failed = stream.error_status();
+    let input = DecoderInput { stream, bookmark: None };
     let (source, held): (Box<dyn Source<Item = i16> + Send>, _) = if cue.looping {
-        let (source, held) = Held::with_status(Decoder::new_looped(stream)?, Some(failed));
+        let decoder = Decoder::new_looped(input).with_context(|| format!("Decoding {}", cue.path))?;
+        let (source, held) = Held::with_status(decoder, Some(failed.clone()))?;
         (Box::new(source), held)
     } else {
-        let (source, held) = Held::with_status(Decoder::new(stream)?, Some(failed));
+        let decoder = Decoder::new(input).with_context(|| format!("Decoding {}", cue.path))?;
+        let (source, held) = Held::with_status(decoder, Some(failed.clone()))?;
         (Box::new(source), held)
     };
+    anyhow::ensure!(!failed.load(Relaxed), "Stream failed while decoding {}", cue.path);
     Ok(Opened {
-        cue, source, held, size, buffers, codec,
+        cue, source, held, failed, size, buffers, codec,
         #[cfg(test)]
         stats,
     })
@@ -139,8 +187,19 @@ pub(super) struct Stopped {
     pub waited: Duration,
 }
 
+/// The requested cue is always SOUNDTRACK / MOOD. Keep its failure flag even after the
+/// mixer drops the source, so a failed stream is distinguishable from ordinary EOF.
+#[derive(Default)]
+enum Request {
+    #[default]
+    Stopped,
+    RetryAt(Instant),
+    Started(Arc<AtomicBool>),
+}
+
 #[derive(Default)]
 pub(super) struct FrontEnd {
+    request: Request,
     track: Option<Track>,
     /// The handle of a stopped track whose release timed out. The mixer may still hold its
     /// decoder and buffer, so the next [`FrontEnd::stop`] waits on it again and no new track
@@ -150,6 +209,32 @@ pub(super) struct FrontEnd {
     pub(super) starts: u32,
 }
 impl FrontEnd {
+    pub(super) fn request(&mut self, now: Instant) {
+        if matches!(self.request, Request::Stopped) {
+            self.request = Request::RetryAt(now);
+        }
+    }
+
+    pub(super) fn retry_due(&mut self, now: Instant) -> bool {
+        match &self.request {
+            Request::Started(failed) if failed.load(Relaxed) => {
+                self.request = Request::RetryAt(now + RETRY_DELAY);
+            }
+            Request::RetryAt(deadline) if now >= *deadline => {
+                return !self.playing() && !self.release_pending();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn attempted(&mut self, status: Option<Arc<AtomicBool>>, now: Instant) {
+        self.request = match status {
+            Some(failed) => Request::Started(failed),
+            None => Request::RetryAt(now + RETRY_DELAY),
+        };
+    }
+
     pub(super) fn playing(&self) -> bool {
         self.track.as_ref().and_then(|track| track.held.upgrade()).is_some_and(|life| !life.failed())
     }
@@ -189,6 +274,7 @@ impl FrontEnd {
     /// wait times out, `released` is false and stays false on subsequent calls until the mixer
     /// or music worker drains and drops the decoder. `None` when there is no track or pending release.
     pub(super) fn stop(&mut self, wait: Duration) -> Option<Stopped> {
+        self.request = Request::Stopped;
         let held = match self.track.take() {
             Some(Track { sink, held, .. }) => {
                 sink.stop();
@@ -453,14 +539,8 @@ mod tests {
         worker.join().unwrap();
     }
 
-    #[test]
-    fn looped_track_stops_on_failed_reopen_and_restarts_with_returned_media() {
-        use std::io::{Cursor, Write};
-
-        let dir = crate::config_input::TestDir::new("frontend-lost-media");
-        let pack = dir.0.join("pak2.pk3");
-        let cue = intro_cue();
-        let mut wav = Cursor::new(Vec::new());
+    fn wav_track() -> Vec<u8> {
+        let mut wav = std::io::Cursor::new(Vec::new());
         let mut writer = hound::WavWriter::new(&mut wav, hound::WavSpec {
             channels: 2, sample_rate: 44_100, bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
@@ -470,17 +550,163 @@ mod tests {
             writer.write_sample(if n < 512 { 16_384i16 } else { -16_384i16 }).unwrap();
         }
         writer.finalize().unwrap();
+        wav.into_inner()
+    }
 
+    fn mp3_track() -> Vec<u8> {
+        // MPEG-1 Layer III, 128 kb/s, 44.1 kHz stereo. Zero side information and
+        // coefficients encode silence. Repeat past the member's 64 KiB input buffer.
+        let mut frame = [0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        frame.repeat(400)
+    }
+
+    fn track_pack(label: &str, bytes: &[u8], method: zip::CompressionMethod)
+        -> (crate::config_input::TestDir, std::path::PathBuf)
+    {
+        use std::io::Write;
+
+        let dir = crate::config_input::TestDir::new(label);
+        let pack = dir.0.join("pak2.pk3");
         let mut writer = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
-        let options = zip::write::FileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::FileOptions::default().compression_method(method);
         writer.start_file(SOUNDTRACK, options).unwrap();
         writer.write_all(b"path sound/music/final\nnormal alice.mp3\n!normal loop\n").unwrap();
         // The soundtrack parser expects .mp3, but the decoder probes the contents.
-        writer.start_file(&cue.path, options).unwrap();
-        writer.write_all(wav.get_ref()).unwrap();
+        writer.start_file(&intro_cue().path, options).unwrap();
+        writer.write_all(bytes).unwrap();
         writer.finish().unwrap();
+        (dir, pack)
+    }
 
+    #[test]
+    fn open_track_returns_errors_on_the_first_mp3_and_wav_payload_reads() {
+        for (label, bytes) in [("mp3", mp3_track()), ("wav", wav_track())] {
+            let (dir, pack) = track_pack(label, &bytes, zip::CompressionMethod::Stored);
+            let mut assets = Assets::open_with(&dir.0, false).unwrap();
+            let plan = crate::assets::Suspender::install(&pack);
+            plan.suspend_reads_after_next_read();
+
+            let error = open_track(&mut assets).err().expect("the payload read must fail");
+            assert!(error.to_string().contains("Decoding"), "{label}: {error:#}");
+            assert_eq!(plan.count(), 1);
+            // The local header read succeeded. Not one payload read did.
+            assert_eq!(plan.successful_reads(), 1);
+        }
+    }
+
+    #[test]
+    fn open_track_returns_an_error_on_the_first_inflate_failure() {
+        use std::io::Write;
+
+        let (dir, pack) = track_pack("bad-deflate", &mp3_track(), zip::CompressionMethod::Deflated);
+        let data_start = zip::ZipArchive::new(std::fs::File::open(&pack).unwrap())
+            .unwrap().by_name(&intro_cue().path).unwrap().data_start();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&pack).unwrap();
+        file.seek(SeekFrom::Start(data_start)).unwrap();
+        file.write_all(&[0x07]).unwrap(); // Reserved Deflate block type at the first header.
+        drop(file);
+
+        let mut assets = Assets::open_with(&dir.0, false).unwrap();
+        let error = open_track(&mut assets).err().expect("the first inflate must fail");
+        assert!(error.to_string().contains("Decoding"), "{error:#}");
+    }
+
+    #[test]
+    fn legacy_music_sink_drops_an_mp3_after_terminal_read_failure() {
+        let (dir, pack) = track_pack("legacy-lost-mp3", &mp3_track(), zip::CompressionMethod::Stored);
+        let mut assets = Assets::open_with(&dir.0, true).unwrap();
+        let plan = crate::assets::Suspender::install(&pack);
+        let opened = open_track(&mut assets).unwrap();
+        assert_eq!((opened.source.channels(), opened.source.sample_rate()), (2, 44_100));
+        let stats = opened.stats.clone();
+        let held = opened.held.clone();
+        let (sink, mut output) = Sink::new_idle();
+        sink.set_music();
+        let mut settings = super::super::block::settings();
+        settings.mix = false;
+        settings.music_thread = false;
+        sink.append_with_settings(opened.source, settings);
+        for _ in 0..512 {
+            assert_eq!(output.next(), Some(0.));
+        }
+        assert!(!sink.empty(), "real MP3 frames are playing");
+        assert!(!opened.failed.load(Ordering::SeqCst));
+
+        plan.suspend();
+        plan.set_unavailable(true);
+        for _ in 0..1_000_000 {
+            assert_eq!(output.next(), Some(0.));
+            if sink.empty() {
+                break;
+            }
+        }
+        assert!(opened.failed.load(Ordering::SeqCst));
+        assert!(sink.empty() && held.strong_count() == 0);
+        assert_eq!(stats.restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn menu_updates_pace_soundtrack_recovery_without_another_start_request() {
+        use super::super::{output, Audio, Playback};
+        use macroquad::prelude::Vec3;
+
+        let (dir, pack) = track_pack("menu-lost-mp3", &mp3_track(), zip::CompressionMethod::Stored);
+        let mut assets = Assets::open_with(&dir.0, true).unwrap();
+        let plan = crate::assets::Suspender::install(&pack);
+        let mut audio = Audio::new(true, None);
+        let (mixer, mut output) = output::mixer_for_test(false);
+        audio.playback = Some(Playback { _stream: None, mixer, _worker: None });
+        let menu_update = |audio: &mut Audio, assets: &mut Assets| {
+            crate::menu::update_menu_audio(audio, assets, 1. / 60., Vec3::ZERO, 0., false, true);
+        };
+        let retry_at = |audio: &Audio| match audio.frontend.request {
+            Request::RetryAt(deadline) => deadline,
+            _ => panic!("expected a scheduled retry"),
+        };
+        audio.start_frontend_music(&mut assets);
+        assert!(audio.frontend.playing());
+
+        plan.suspend();
+        plan.set_unavailable(true);
+        for _ in 0..1_000_000 {
+            output.next();
+            if !audio.frontend.playing() && !audio.frontend.release_pending() {
+                break;
+            }
+        }
+        assert!(!audio.frontend.playing() && !audio.frontend.release_pending());
+        let detected = Instant::now();
+        menu_update(&mut audio, &mut assets);
+        let deadline = retry_at(&audio);
+        assert!(deadline >= detected + RETRY_DELAY);
+        for _ in 0..20 {
+            menu_update(&mut audio, &mut assets);
+            assert_eq!(retry_at(&audio), deadline, "no attempt before the deadline");
+        }
+
+        // Expire the deadline without making the test sleep. Media is still gone.
+        audio.frontend.request = Request::RetryAt(Instant::now());
+        let attempt = Instant::now();
+        menu_update(&mut audio, &mut assets);
+        let deadline = retry_at(&audio);
+        assert!(deadline >= attempt + RETRY_DELAY);
+        assert_eq!(audio.frontend.starts, 1);
+
+        plan.set_unavailable(false);
+        for _ in 0..20 {
+            menu_update(&mut audio, &mut assets);
+            assert_eq!(retry_at(&audio), deadline, "no attempt even if the media is back early");
+        }
+        audio.frontend.request = Request::RetryAt(Instant::now());
+        menu_update(&mut audio, &mut assets);
+        assert!(audio.frontend.playing());
+        assert_eq!(audio.frontend.starts, 2);
+    }
+
+    #[test]
+    fn looped_track_stops_on_failed_reopen_and_restarts_with_returned_media() {
+        let (dir, pack) = track_pack("frontend-lost-media", &wav_track(), zip::CompressionMethod::Stored);
         let mut assets = Assets::open_with(&dir.0, true).unwrap();
         let plan = crate::assets::Suspender::install(&pack);
         let mut front = FrontEnd::default();
