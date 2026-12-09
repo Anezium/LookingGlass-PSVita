@@ -1,10 +1,16 @@
 //! `load_read_window_kib`: the bounded sequential read window against synthetic packs.
 use super::pk3::{self, faults};
-use super::reopen_tests::{corpus, failures, read_exact, reopens, Corpus, DEFLATED, FILM, OTHER, SHARED, STORED};
+use super::reopen_tests::{corpus, failures, noise, read_exact, reopens, write_pack, Corpus, DEFLATED, FILM, OTHER, SHARED, STORED};
 use super::*;
-use std::{fs::File, sync::atomic::Ordering::SeqCst};
+use std::{fs::File, io::{Seek, SeekFrom, Write}, sync::{atomic::Ordering::SeqCst, Mutex, MutexGuard}};
 
 const KIB_256: usize = 256 * 1024;
+
+/// One process-wide window slot: tests that fill windows take turns.
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 const ORDER: [&str; 9] = [STORED, DEFLATED, OTHER, SHARED, FILM, STORED, DEFLATED, OTHER, FILM];
 
 /// Each member's local record in `pack`: [local header, next local header or central directory).
@@ -42,6 +48,7 @@ fn read_all(corpus: &Corpus, window: usize) -> usize {
 // The window may change how many reads fetch an entry, never the bytes or CRC zip returns.
 #[test]
 fn windowed_reads_return_the_same_bytes_from_fewer_file_reads() {
+    let _serial = serial();
     let mut counts = Vec::new();
     for window in [0, 64, 4096, 33 * 1024, KIB_256, 1024 * 1024] {
         let corpus = corpus(&format!("window-bytes-{window}"));
@@ -60,10 +67,14 @@ fn windowed_reads_return_the_same_bytes_from_fewer_file_reads() {
 // read-ahead never fetches a neighbour's bytes, even when the window is larger than the member.
 #[test]
 fn window_fills_stay_inside_the_member_being_read() {
-    let corpus = corpus("window-extent");
+    let _serial = serial();
+    // The optional 1 KiB read-ahead (`load_pk3_buffer`) takes the short reads the window
+    // declines; with the window on it stays inside the member too.
+    for buffered in [false, true] {
+    let corpus = corpus(&format!("window-extent-{buffered}"));
     let records = [(corpus.pak0.clone(), extents(&corpus.pak0)), (corpus.pak1.clone(), extents(&corpus.pak1))];
     let plans = [faults::install(&corpus.pak0), faults::install(&corpus.pak1)];
-    let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+    let mut assets = Assets::open_windowed(&corpus.dir, true, buffered, KIB_256, None).unwrap();
     let _phase = crate::startup::Phase::new("read_window_extent_test");
     for name in ORDER {
         plans.iter().for_each(|p| p.reads_at.lock().unwrap().clear());
@@ -77,12 +88,14 @@ fn window_fills_stay_inside_the_member_being_read() {
                 "{name}: read {at}+{count} leaves its record {start}..{end} in {}", records[pack].0.display());
         }
     }
+    }
 }
 
 // Outside a load the reader takes the original path and holds no buffer; inside one the buffer
 // exists, and it is freed when the last phase or loading screen closes.
 #[test]
 fn the_window_exists_only_while_a_load_is_open() {
+    let _serial = serial();
     let corpus = corpus("window-scope");
     let plan = faults::install(&corpus.pak0);
     let mut plain = Assets::open_windowed(&corpus.dir, true, false, 0, None).unwrap();
@@ -123,6 +136,7 @@ fn the_window_exists_only_while_a_load_is_open() {
 // continues at the same offset.
 #[test]
 fn a_window_fill_recovers_from_a_stale_descriptor() {
+    let _serial = serial();
     for after in [1, 2] {
         let corpus = corpus(&format!("window-resume-{after}"));
         let plan = faults::install(&corpus.pak0);
@@ -138,24 +152,207 @@ fn a_window_fill_recovers_from_a_stale_descriptor() {
     }
 }
 
-// With the window off, a mount makes exactly the descriptor calls it made before the key.
-#[test]
-fn a_zero_window_keeps_the_original_descriptor_calls() {
-    let mut counts = Vec::new();
-    for windowed in [false, true] {
-        let corpus = corpus(&format!("window-zero-{windowed}"));
-        let plans = [faults::install(&corpus.pak0), faults::install(&corpus.pak1)];
-        let mut assets = if windowed {
-            Assets::open_windowed(&corpus.dir, true, false, 0, None).unwrap()
-        } else {
-            Assets::open_with(&corpus.dir, true).unwrap()
-        };
-        let _phase = crate::startup::Phase::new("read_window_zero_test");
-        for name in ORDER { read_exact(&mut assets, &corpus, name); }
-        counts.push(plans.iter().map(|p| (p.opens.load(SeqCst), p.seeks.load(SeqCst), p.reads.load(SeqCst)))
-            .collect::<Vec<_>>());
+/// zip on a plain file, logging every read it makes: the oracle for the zero-window reader.
+struct Recording { file: File, pos: u64, log: std::sync::Arc<Mutex<Vec<(u64, usize)>>> }
+impl std::io::Read for Recording {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read(bytes)?;
+        self.log.lock().unwrap().push((self.pos, count));
+        self.pos += count as u64;
+        Ok(count)
     }
-    assert_eq!(counts[0], counts[1]);
+}
+impl Seek for Recording {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        self.pos = self.file.seek(from)?;
+        Ok(self.pos)
+    }
+}
+
+// With the window off, every descriptor read is one zip asked for, at the same offset and size:
+// the reads zip makes through a plain file, minus those the cached tail and directory answer.
+// The oracle shares no code with the reader, so a regression common to every mounted path shows.
+#[test]
+fn a_zero_window_reads_what_zip_asks_for() {
+    let corpus = corpus("window-zero-oracle");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_windowed(&corpus.dir, true, false, 0, None).unwrap();
+    let _phase = crate::startup::Phase::new("read_window_zero_test");
+    let len = std::fs::metadata(&corpus.pak0).unwrap().len();
+    let tail_start = len.saturating_sub(22 + u16::MAX as u64);
+    let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let mut oracle = zip::ZipArchive::new(Recording { file: File::open(&corpus.pak0).unwrap(), pos: 0, log: log.clone() }).unwrap();
+    let directory = (0..oracle.len()).map(|i| oracle.by_index_raw(i).unwrap().central_header_start()).min().unwrap();
+    for name in [STORED, DEFLATED, OTHER, STORED] {
+        plan.reads_at.lock().unwrap().clear();
+        log.lock().unwrap().clear();
+        read_exact(&mut assets, &corpus, name);
+        let actual = plan.reads_at.lock().unwrap().clone();
+        let expected = {
+            let mut entry = oracle.by_name(name).unwrap();
+            let mut data = Vec::with_capacity(entry.size() as usize);
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, MAX_ENTRY + 1), &mut data).unwrap();
+            assert!(data == corpus.files[name]);
+            drop(entry);
+            let log = std::mem::take(&mut *log.lock().unwrap());
+            log.into_iter().filter(|&(at, _)| at < tail_start && at < directory).collect::<Vec<_>>()
+        };
+        assert!(!expected.is_empty(), "{name}");
+        assert_eq!(actual, expected, "{name}: zero-window descriptor reads");
+    }
+}
+
+/// A single stored member just over one 256 KiB fill, then padding: a whole read takes one
+/// fill and one direct read for the last bytes.
+fn damage_fixture(tag: &str) -> (Corpus, u64) {
+    let dir = std::env::temp_dir().join(format!("lg-pk3-window-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = noise(262_272, 7);
+    let pak0 = dir.join("pak0.pk3");
+    write_pack(&pak0, &[("big.bin", &big, false), ("pad0.bin", &noise(100_000, 8), false)]);
+    let data_start = zip::ZipArchive::new(File::open(&pak0).unwrap()).unwrap().by_name("big.bin").unwrap().data_start();
+    let corpus = Corpus { pak1: dir.join("unused.pk3"), dir, pak0, files: BTreeMap::from([("big.bin", big)]) };
+    (corpus, data_start)
+}
+/// Flip one payload byte in place: same length, tail and central directory (whose CRC no
+/// longer matches the payload).
+fn damage(pack: &Path, at: u64) {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(pack).unwrap();
+    let mut byte = [0];
+    file.seek(SeekFrom::Start(at)).unwrap();
+    std::io::Read::read_exact(&mut file, &mut byte).unwrap();
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&[byte[0] ^ 0xff]).unwrap();
+}
+fn checksum_error(result: Result<Vec<u8>>) -> String {
+    let error = format!("{:#}", result.expect_err("the damaged member must fail its CRC"));
+    assert!(error.contains("checksum"), "{error}");
+    error
+}
+
+// After a reopen nothing read through the old descriptor is served again. The member was read
+// once through the window; on disk one payload byte then changes, keeping the length, tail and
+// directory, and a suspend makes the descriptor stale. The next reads must fail the CRC as the
+// original path does, not return the bytes the window cached before the suspend.
+#[test]
+fn a_reopen_drops_window_bytes_read_through_the_old_descriptor() {
+    let _serial = serial();
+    let (corpus, data_start) = damage_fixture("stale");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+    let _phase = crate::startup::Phase::new("read_window_stale_test");
+    read_exact(&mut assets, &corpus, "big.bin");
+    damage(&corpus.pak0, data_start + 512);
+    plan.suspend();
+    checksum_error(assets.read("big.bin"));
+    checksum_error(assets.read("big.bin"));
+    assert!(reopens(&plan).iter().all(|r| r.2), "{:?}", reopens(&plan));
+    assert!(!reopens(&plan).is_empty());
+    // The original path gives the same verdict.
+    let mut plain = Assets::open_windowed(&corpus.dir, true, false, 0, None).unwrap();
+    checksum_error(plain.read("big.bin"));
+}
+
+// The common case, an unchanged pack: the member read that had taken window bytes before the
+// suspend starts again on the new descriptor and returns the exact bytes.
+#[test]
+fn a_member_read_through_the_window_restarts_after_a_reopen() {
+    let _serial = serial();
+    let (corpus, _) = damage_fixture("restart");
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+    let _phase = crate::startup::Phase::new("read_window_restart_test");
+    read_exact(&mut assets, &corpus, "big.bin");
+    plan.suspend();
+    plan.reads_at.lock().unwrap().clear();
+    read_exact(&mut assets, &corpus, "big.bin");
+    let header = extents(&corpus.pak0)["big.bin"].0;
+    let reads = plan.reads_at.lock().unwrap().clone();
+    // After the reopen's own tail and directory checks, the member is read again from its header.
+    assert!(reads.iter().any(|r| r.0 == header), "the restart reads the member from its header: {reads:?}");
+    assert_eq!(reopens(&plan).len(), 1, "{:?}", reopens(&plan));
+}
+
+// A fill that spans a reopen keeps nothing from before it. Descriptor reads return at most
+// 64 KiB, the suspend lands after the fill's first read and changes a byte that read returned.
+// The published window must come from the new descriptor, so the CRC sees the change.
+#[test]
+fn a_fill_that_spans_a_reopen_starts_again() {
+    let _serial = serial();
+    for damaged in [false, true] {
+        let (corpus, data_start) = damage_fixture(&format!("span-{damaged}"));
+        let plan = faults::install(&corpus.pak0);
+        let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+        let _phase = crate::startup::Phase::new("read_window_span_test");
+        plan.max_read.store(64 * 1024, SeqCst);
+        plan.suspend_after_reads.store(1, SeqCst);
+        if damaged {
+            let pack = corpus.pak0.clone();
+            *plan.on_suspend.lock().unwrap() = Some(Box::new(move || damage(&pack, data_start + 512)));
+        }
+        plan.reads_at.lock().unwrap().clear();
+        let result = assets.read("big.bin");
+        let header = extents(&corpus.pak0)["big.bin"].0;
+        let starts = plan.reads_at.lock().unwrap().iter().filter(|r| r.0 == header).count();
+        assert_eq!(starts, 2, "the fill reads the member start again after the reopen");
+        assert_eq!(reopens(&plan).len(), 1, "{:?}", reopens(&plan));
+        if damaged { checksum_error(result); } else { assert!(result.unwrap() == corpus.files["big.bin"]); }
+    }
+}
+
+// One window in the process: while one thread's load holds it, another loading thread reads
+// directly and allocates nothing; once the first load ends the other can take it.
+#[test]
+fn only_one_thread_holds_a_window() {
+    let _serial = serial();
+    let corpus = std::sync::Arc::new(corpus("window-slot"));
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+    let phase = crate::startup::Phase::new("read_window_slot_test");
+    read_exact(&mut assets, &corpus, DEFLATED);
+    assert_eq!(pk3::read_window_bytes(), KIB_256);
+    let other = |corpus: std::sync::Arc<Corpus>| std::thread::spawn(move || {
+        let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+        let _phase = crate::startup::Phase::new("read_window_slot_other");
+        let before = pk3::read_stats::totals().0;
+        read_exact(&mut assets, &corpus, DEFLATED);
+        (pk3::read_stats::totals().0 - before, pk3::read_window_bytes())
+    }).join().unwrap();
+    let (direct_reads, held) = other(corpus.clone());
+    assert_eq!(held, 0, "the second thread holds no window while the first load runs");
+    drop(phase);
+    assert_eq!(pk3::read_window_bytes(), 0);
+    let (windowed_reads, held) = other(corpus.clone());
+    assert_eq!(held, KIB_256, "after the first load ends the slot is free");
+    assert!(windowed_reads < direct_reads, "{windowed_reads} vs {direct_reads}");
+    drop(plan);
+}
+
+// Without padding the last member ends at the central directory inside the cached tail; its
+// fill stops there and every member still reads exactly.
+#[test]
+fn members_next_to_the_directory_read_identically() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("lg-pk3-window-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b, c) = (noise(150_000, 11), noise(40_000, 12), super::reopen_tests::words(90_000, 13));
+    let pak0 = dir.join("pak0.pk3");
+    write_pack(&pak0, &[("a.bin", &a, false), ("b.bin", &b, false), ("c.txt", &c, true)]);
+    let corpus = Corpus { pak1: dir.join("unused.pk3"), dir, pak0, files: BTreeMap::from([("a.bin", a), ("b.bin", b), ("c.txt", c)]) };
+    let records = extents(&corpus.pak0);
+    let plan = faults::install(&corpus.pak0);
+    let mut assets = Assets::open_windowed(&corpus.dir, true, false, KIB_256, None).unwrap();
+    let _phase = crate::startup::Phase::new("read_window_tail_test");
+    for name in ["c.txt", "a.bin", "b.bin", "c.txt"] {
+        plan.reads_at.lock().unwrap().clear();
+        read_exact(&mut assets, &corpus, name);
+        let (start, end) = records[name];
+        for (at, count) in plan.reads_at.lock().unwrap().iter().copied() {
+            assert!(at >= start && at + count as u64 <= end, "{name}: {at}+{count} outside {start}..{end}");
+        }
+    }
 }
 
 // Every resolved entry of the real packs, read with the window off and at 256 KiB inside one
@@ -163,6 +360,7 @@ fn a_zero_window_keeps_the_original_descriptor_calls() {
 #[test]
 #[ignore = "requires user-supplied PK3s; set LG_PK3_TEST_DATA"]
 fn real_packs_read_identically_through_the_window() -> anyhow::Result<()> {
+    let _serial = serial();
     use sha2::{Digest, Sha256};
     let base = PathBuf::from(std::env::var("LG_PK3_TEST_DATA")?);
     let mut plain = Assets::open_windowed(&base, false, false, 0, None)?;

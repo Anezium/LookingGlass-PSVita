@@ -567,6 +567,20 @@ impl Assets {
         result
     }
     pub(crate) fn read_limited(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        match self.read_member(name, limit) {
+            // The pack's descriptor was replaced after the read window had served part of this
+            // member: read all of it again, from the new descriptor only.
+            Err(error) if pk3::is_window_restart(&error) => self.reread_member(name, limit),
+            result => result,
+        }
+    }
+    #[inline(never)]
+    #[cold]
+    fn reread_member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        eprintln!("[lg/pk3] member read restarted after a reopen: {name}");
+        self.read_member(name, limit)
+    }
+    fn read_member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         let &(p, i, _, _) = self
             .entries
             .get(&normalize(name))

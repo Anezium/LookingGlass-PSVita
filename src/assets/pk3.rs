@@ -7,6 +7,15 @@
 //! directory). The local header and the inflater's 32 KiB refills of one member then cost one
 //! card read instead of four or more. The window only changes how bytes reach zip: zip still
 //! parses the local header, bounds the payload, inflates and checks the CRC.
+//!
+//! Descriptor recovery (`pk3_reopen_on_enodev`) gives the reader a new id, so nothing cached
+//! from the old descriptor stays reachable: the window and the 1 KiB read-ahead are dropped,
+//! a fill that spans the reopen starts again, and a member read that had already taken window
+//! bytes fails with [`WindowRestart`] so `Assets` reads that member again from the start.
+//!
+//! Memory bound: one window in the whole process (the first loading thread to fill one holds
+//! it until its load ends; any other thread reads directly), at most `MAX_READ_WINDOW_KIB`.
+//! With the window on, each mounted pack also keeps 8 B per member for the extent table.
 use anyhow::{ensure, Result};
 use std::{cell::RefCell, fs::File, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock}, time::SystemTime};
@@ -60,6 +69,11 @@ impl Handle {
         }
         #[cfg(test)]
         let at = if self.fault.is_some() { self.file.stream_position()? } else { 0 };
+        #[cfg(test)]
+        let bytes = match &self.fault {
+            Some((plan, _)) => { let max = plan.max_read.load(std::sync::atomic::Ordering::SeqCst); if max > 0 && bytes.len() > max { &mut bytes[..max] } else { bytes } }
+            None => bytes,
+        };
         let count = self.file.read(bytes)?;
         #[cfg(test)]
         if let Some((plan, _)) = &self.fault { plan.record_read(at, count); plan.after_read(); }
@@ -96,14 +110,58 @@ thread_local! {
 }
 static NEXT_READER: AtomicU64 = AtomicU64::new(1);
 
+/// The single process-wide window slot: 0 when free, else the token of the thread holding it.
+/// Bounds the total to one window however many threads load at once.
+mod slot {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static HOLDER: AtomicU64 = AtomicU64::new(0);
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    /// Gives the slot back if this thread exits while holding it.
+    pub(super) struct Token(u64);
+    impl Drop for Token {
+        fn drop(&mut self) { let _ = HOLDER.compare_exchange(self.0, 0, SeqCst, SeqCst); }
+    }
+    thread_local! {
+        static TOKEN: Token = Token(NEXT_TOKEN.fetch_add(1, SeqCst));
+    }
+    /// Take the slot for this thread, or confirm it already holds it.
+    pub(super) fn acquire() -> bool {
+        TOKEN.try_with(|token| {
+            HOLDER.load(SeqCst) == token.0 || HOLDER.compare_exchange(0, token.0, SeqCst, SeqCst).is_ok()
+        }).unwrap_or(false)
+    }
+    pub(super) fn release() {
+        let _ = TOKEN.try_with(|token| HOLDER.compare_exchange(token.0, 0, SeqCst, SeqCst));
+    }
+}
+
+/// A member read that already took bytes from the window when its descriptor had to be replaced.
+/// Those bytes predate the new descriptor, so the member is read again from its start
+/// (`Assets::read_limited`) and its CRC is checked against the fresh descriptor only.
+#[derive(Debug)]
+pub(crate) struct WindowRestart;
+impl std::fmt::Display for WindowRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PK3 descriptor replaced while a member was read through the window; read it again")
+    }
+}
+impl std::error::Error for WindowRestart {}
+
+/// True when `error` asks for the member read to start again (see [`WindowRestart`]).
+pub(crate) fn is_window_restart(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<WindowRestart>()
+        || cause.downcast_ref::<io::Error>().and_then(|e| e.get_ref()).is_some_and(|inner| inner.is::<WindowRestart>()))
+}
+
 /// Fills happen only while a load is running: a startup phase or a loading screen is open
 /// on this thread. Reads during play take the original path and allocate nothing.
 fn window_allowed() -> bool {
     crate::startup::in_phase() || crate::loading_screen::is_active()
 }
 
-/// Free the window's buffer. Called when the last load phase or loading screen of this thread
-/// closes, and by any windowed reader that finds no load running.
+/// Free the window's buffer and the process-wide slot. Called when the last load phase or
+/// loading screen of this thread closes, and by any windowed reader that finds no load running.
+#[inline(never)]
 pub(crate) fn release_read_window() {
     let _ = WINDOW.try_with(|cell| {
         if let Ok(mut window) = cell.try_borrow_mut() {
@@ -112,6 +170,7 @@ pub(crate) fn release_read_window() {
             }
         }
     });
+    slot::release();
 }
 
 /// Bytes the window buffer holds on this thread, for tests and the memory line.
@@ -176,8 +235,10 @@ pub(super) struct PackReader {
     directory_start: u64,
     directory: Vec<u8>,
     read_ahead: Option<ReadAhead>,
-    /// Tags this reader's fills of the shared window.
+    /// Tags this reader's fills of the shared window. A new descriptor gets a new id.
     id: u64,
+    /// Start of the member whose bytes the window last served under the current id.
+    window_member: Option<u64>,
     /// Largest window fill in bytes; 0 keeps the original read path.
     window_size: usize,
     /// Sorted local-header offsets of every member, set once the mount has resolved them.
@@ -205,6 +266,7 @@ impl PackReader {
             tail: Vec::new(), directory_start: 0, directory: Vec::new(),
             read_ahead: None,
             id: NEXT_READER.fetch_add(1, Relaxed),
+            window_member: None,
             window_size: 0,
             member_starts: Arc::default(),
             #[cfg(test)]
@@ -306,7 +368,12 @@ impl PackReader {
             }
             buffer.start = self.pos;
             buffer.len = 0;
-            let result = self.read_physical(&mut buffer.bytes);
+            // With the window on, every read stays inside the current member's record.
+            let limit = match self.window_size {
+                0 => READ_AHEAD,
+                _ => self.member_end(self.pos).map_or(READ_AHEAD, |end| (end - self.pos).min(READ_AHEAD as u64) as usize),
+            };
+            let result = self.read_physical(&mut buffer.bytes[..limit]);
             let result = result.map(|available| {
                 buffer.len = available;
                 let count = output.len().min(available);
@@ -319,35 +386,41 @@ impl PackReader {
         self.read_physical(output)
     }
 
-    /// The end of the member whose local record holds `pos`, when the mount resolved the
-    /// members and `pos` lies inside one.
-    fn member_end(&self, pos: u64) -> Option<u64> {
+    /// The record [start, end) of the member whose local record holds `pos`, when the mount
+    /// resolved the members and `pos` lies inside one.
+    fn member_record(&self, pos: u64) -> Option<(u64, u64)> {
         let starts = self.member_starts.get()?;
         let next = starts.partition_point(|&start| start <= pos);
         if next == 0 {
             return None;
         }
         let end = starts.get(next).copied().unwrap_or(self.directory_start).min(self.len);
-        (pos < end).then_some(end)
+        (pos < end).then_some((starts[next - 1], end))
+    }
+    fn member_end(&self, pos: u64) -> Option<u64> {
+        self.member_record(pos).map(|(_, end)| end)
     }
 
     /// Serve `output` from the window, refilling it first when that is worth a read. `None`
     /// sends the request down the original path: no load running, no known member at this
     /// position, or a request that one direct read covers as well.
+    #[inline(never)]
     fn read_windowed(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
         if !window_allowed() {
             release_read_window();
             return Ok(None);
         }
-        let (id, pos) = (self.id, self.pos);
-        let copy = |window: &Window, output: &mut [u8]| {
+        let pos = self.pos;
+        let copy = |id: u64, window: &Window, output: &mut [u8]| {
             let offset = pos.checked_sub(window.start).filter(|&o| window.owner == id && o < window.fill as u64)?;
             let offset = offset as usize;
             let count = output.len().min(window.fill - offset);
             output[..count].copy_from_slice(&window.bytes[offset..offset + count]);
             Some(count)
         };
-        if let Some(count) = WINDOW.with(|cell| copy(&cell.borrow(), output)) {
+        let id = self.id;
+        if let Some(count) = WINDOW.with(|cell| copy(id, &cell.borrow(), output)) {
+            self.window_member = self.member_record(pos).map(|(start, _)| start);
             return Ok(Some(count));
         }
         if output.len() >= self.window_size {
@@ -355,7 +428,7 @@ impl PackReader {
         }
         let Some(end) = self.member_end(pos) else { return Ok(None) };
         let want = (self.window_size as u64).min(end - pos) as usize;
-        if want <= output.len() {
+        if want <= output.len() || !slot::acquire() {
             return Ok(None);
         }
         // Take the buffer out while the pack reads into it; it keeps its allocation.
@@ -363,22 +436,37 @@ impl PackReader {
         if bytes.len() < self.window_size {
             bytes = vec![0; self.window_size];
         }
-        let mut done = 0;
+        let (mut done, mut restarts, mut fill_id) = (0, 0, self.id);
         let mut result = Ok(());
         while done < want {
             match self.read_physical_at(pos + done as u64, &mut bytes[done..want]) {
                 Ok(0) => break,
-                Ok(n) => done += n,
+                // The descriptor was replaced inside that read: its bytes are fresh, the ones
+                // before it are not. Fill again from the start on the new descriptor.
+                Ok(_) if self.id != fill_id && done > 0 => {
+                    restarts += 1;
+                    fill_id = self.id;
+                    done = 0;
+                    if restarts > 2 {
+                        result = Err(io::Error::other(WindowRestart));
+                        break;
+                    }
+                }
+                Ok(n) => { fill_id = self.id; done += n; }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
                 Err(e) => { result = Err(e); break; }
             }
         }
+        let id = self.id;
         let window = Window { owner: if result.is_ok() { id } else { 0 }, start: pos, fill: done, bytes };
         let count = WINDOW.with(|cell| {
             *cell.borrow_mut() = window;
-            copy(&cell.borrow(), output)
+            copy(id, &cell.borrow(), output)
         });
         result?;
+        if count.is_some() {
+            self.window_member = self.member_record(pos).map(|(start, _)| start);
+        }
         Ok(count)
     }
 
@@ -399,7 +487,11 @@ impl PackReader {
     }
     /// One recovery per failing read: a stale descriptor (ENODEV) is replaced by a fresh one on
     /// the same, unchanged pack, then the seek and read are repeated once at the same offset.
-    /// Any other error, a second failure or a changed pack is returned to the caller.
+    /// Any other error, a second failure or a changed pack is returned to the caller. When the
+    /// window already served bytes of the member at `at`, the read returns [`WindowRestart`]
+    /// instead of mixing those older bytes with fresh ones.
+    #[inline(never)]
+    #[cold]
     fn reopen_and_retry(&mut self, at: u64, output: &mut [u8], op: &'static str, error: io::Error)
         -> io::Result<usize> {
         if self.reopen.is_none() || error.raw_os_error() != Some(ENODEV) {
@@ -410,22 +502,28 @@ impl PackReader {
         let path = self.reopen.clone().unwrap();
         let offset = at;
         let started = std::time::Instant::now();
-        let result = self.reopen_same_pack(&path)
-            .and_then(|()| self.physical_read(at, output).map_err(|(_, e)| e));
+        let served = self.window_member.is_some() && self.window_member == self.member_record(at).map(|(start, _)| start);
+        let result = self.reopen_same_pack(&path).and_then(|()| match served {
+            true => Err(io::Error::other(WindowRestart)),
+            false => self.physical_read(at, output).map_err(|(_, e)| e),
+        });
         // The reopen rereads the pack's tail and central directory: `ms` prices the hitch and
         // `thread` tells the mounted readers from the film stream worker.
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let current = std::thread::current();
         let thread = current.name().unwrap_or("unnamed");
+        let restart = result.as_ref().err().and_then(|e| e.get_ref()).is_some_and(|e| e.is::<WindowRestart>());
         let line = match &result {
             Ok(bytes) => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=ok bytes={bytes} ms={ms:.1}\n",
+                path.display()),
+            Err(_) if restart => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=restart-member ms={ms:.1}\n",
                 path.display()),
             Err(e) => format!("[lg/pk3] reopen pack={} thread={thread} op={op} offset={offset} errno={ENODEV} outcome=failed error={e} ms={ms:.1}\n",
                 path.display()),
         };
         crate::logging::write_record(crate::logging::Stream::Err, line.as_bytes());
         #[cfg(test)]
-        if let Some((plan, _)) = &self.file.fault { plan.record_reopen(op, offset, result.is_ok()); }
+        if let Some((plan, _)) = &self.file.fault { plan.record_reopen(op, offset, result.is_ok() || restart); }
         result
     }
     /// Retain the mounted length, footer and cached directory. Only a pack without a
@@ -448,6 +546,11 @@ impl PackReader {
         }
         self.file = fresh;
         self.file_pos = u64::MAX;
+        // Nothing read through the old descriptor may be served again: a new id orphans its
+        // window fill, and the small read-ahead starts empty.
+        self.id = NEXT_READER.fetch_add(1, Relaxed);
+        self.window_member = None;
+        if let Some(buffer) = &mut self.read_ahead { buffer.len = 0; }
         Ok(())
     }
 }
@@ -659,6 +762,41 @@ mod tests {
         Ok(())
     }
 
+    // The optional 1 KiB read-ahead keeps nothing from the old descriptor: a reopen made by a
+    // large read empties it, so a later small read in its old range sees the pack as it is now.
+    #[test]
+    fn a_reopen_empties_the_small_read_ahead() -> Result<()> {
+        let temp = crate::config_input::TestDir::new("reopen-read-ahead");
+        let path = temp.0.join("small.pk3");
+        let mut writer = zip::ZipWriter::new(File::create(&path)?);
+        writer.start_file("payload.bin", zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored))?;
+        writer.write_all(&(0..200_000u32).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>())?;
+        drop(writer.finish()?);
+        let plan = faults::install(&path);
+        let mut reader = PackReader::open(&path, true)?;
+        assert!(!reader.directory.is_empty());
+        reader.read_ahead = Some(ReadAhead { start: 0, len: 0, bytes: vec![0; READ_AHEAD].into_boxed_slice() });
+        let (at, mut small) = (1_000, [0; 8]);
+        reader.seek(SeekFrom::Start(at))?;
+        reader.read_exact(&mut small)?;
+        let before = small;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&[before[0] ^ 0xff])?;
+        drop(file);
+        plan.suspend();
+        let mut large = vec![0; 4096];
+        reader.seek(SeekFrom::Start(50_000))?;
+        reader.read_exact(&mut large)?;
+        assert_eq!(plan.reopens.lock().unwrap().len(), 1);
+        reader.seek(SeekFrom::Start(at))?;
+        reader.read_exact(&mut small)?;
+        assert_eq!(small[0], before[0] ^ 0xff, "a small read after the reopen comes from the new descriptor");
+        assert_eq!(small[1..], before[1..]);
+        Ok(())
+    }
+
     #[test]
     fn a_cached_directory_pack_reopens_when_only_its_modification_time_moved() -> Result<()> {
         use std::time::{Duration, UNIX_EPOCH};
@@ -776,6 +914,11 @@ pub(super) mod faults {
         pub reopens: Mutex<Vec<(&'static str, u64, bool)>>,
         /// Offset and length of every successful descriptor read.
         pub reads_at: Mutex<Vec<(u64, usize)>>,
+        /// Largest byte count one descriptor read returns; 0 leaves reads whole.
+        pub max_read: AtomicUsize,
+        /// Runs once when `suspend_after_reads` fires, before the next call sees the suspend:
+        /// the test changes the pack on disk between two reads of one fill.
+        pub on_suspend: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     static PLANS: Mutex<Vec<(PathBuf, Arc<Plan>)>> = Mutex::new(Vec::new());
     pub fn install(path: &Path) -> Arc<Plan> {
@@ -786,6 +929,7 @@ pub(super) mod faults {
             opens: AtomicUsize::new(0), seeks: AtomicUsize::new(0), reads: AtomicUsize::new(0),
             failures: Mutex::new(Vec::new()), reopens: Mutex::new(Vec::new()),
             reads_at: Mutex::new(Vec::new()),
+            max_read: AtomicUsize::new(0), on_suspend: Mutex::new(None),
         });
         let mut plans = PLANS.lock().unwrap();
         plans.retain(|(p, _)| p != path);
@@ -820,7 +964,13 @@ pub(super) mod faults {
             let mut left = self.suspend_after_reads.load(SeqCst);
             while left > 0 {
                 match self.suspend_after_reads.compare_exchange(left, left - 1, SeqCst, SeqCst) {
-                    Ok(_) => { if left == 1 { self.suspend(); } break; }
+                    Ok(_) => {
+                        if left == 1 {
+                            if let Some(hook) = self.on_suspend.lock().unwrap().take() { hook(); }
+                            self.suspend();
+                        }
+                        break;
+                    }
                     Err(actual) => left = actual,
                 }
             }
