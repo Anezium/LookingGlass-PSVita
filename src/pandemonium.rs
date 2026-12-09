@@ -493,24 +493,36 @@ impl Pandemonium {
     /// Cartesian grip restored under retail motion becomes an angular hold at
     /// the same body pose when the angular model can represent it, and
     /// otherwise keeps its Cartesian step until release.
-    pub(crate) fn adopt_retail_grip(&mut self, world: &World, player: &mut Player) -> bool {
-        if !player.uses_retail_motion() {
-            return false;
+    pub(crate) fn adopt_retail_grip(&mut self, world: &World, player: &mut Player) -> Result<bool> {
+        if !player.uses_retail_motion() || !self.state.grip.as_ref().is_some_and(|g| !g.angular) {
+            return Ok(false);
         }
-        let Some(g) = self.state.grip.as_mut().filter(|g| !g.angular) else {
-            return false;
-        };
+        self.validate_grip(player)?;
+        let g = self.state.grip.as_mut().unwrap();
         let id = self.rope_ids[g.index];
         let Some(r) = world.traversal.ropes.iter().find(|r| r.id == id) else {
-            return false;
+            return Ok(false);
         };
         let Some(span) = player.swings.adopt(world, r, player.feet, g.velocity) else {
-            return false;
+            return Ok(false);
         };
         *g = Grip { index: g.index, length: span, velocity: Vec3::ZERO, hand: player.rope_hand(), angular: true };
         player.velocity = Vec3::ZERO;
         player.script_rope_length = Some(span);
-        true
+        Ok(true)
+    }
+    pub(crate) fn save_grip_into(&self, saved: &mut Snapshot) {
+        saved.grip = self.state.grip.clone();
+    }
+    fn validate_grip(&self, player: &Player) -> Result<()> {
+        ensure!(
+            self.state.grip.as_ref().is_none_or(|g| {
+                g.angular == player.swings.held(self.rope_ids[g.index])
+                    && g.hand.distance(player.rope_hand()) < 0.25
+            }),
+            "Saved player detached from rope"
+        );
+        Ok(())
     }
     pub fn validate_player(&self, player: &Player) -> Result<()> {
         let expected = if self.state.cinema.beat == Some(Beat::BoardShip) {
@@ -546,13 +558,7 @@ impl Pandemonium {
             expected.is_none_or(|p| p.distance(player.feet) < 0.25),
             "Saved player detached from transport"
         );
-        ensure!(
-            self.state
-                .grip
-                .as_ref()
-                .is_none_or(|g| g.angular == player.swings.held(self.rope_ids[g.index]) && g.hand.distance(player.rope_hand()) < 0.25),
-            "Saved player detached from rope"
-        );
+        self.validate_grip(player)?;
         ensure!(
             self.controlled() || player.script_motion == 0,
             "Saved scripted pose without transport"
@@ -647,21 +653,12 @@ impl Pandemonium {
     pub fn controlled(&self) -> bool {
         self.cinematic() || self.state.grip.is_some()
     }
-    /// `retail` names the jump instead of the use key: retail motion mounts a rope
-    /// from the jump and camera facing, and the use key does not grab.
-    pub fn prompt(&self, world: &World, eye: Vec3, retail: bool) -> Option<&'static str> {
-        if self.cinematic() {
-            None
-        } else if self.state.grip.is_some() {
-            Some("E release rope / Space up / Ctrl down / WASD swing")
-        } else {
-            self.near_rope(world, eye, |_| true)
-                .map(|_| if retail { Player::RETAIL_ROPE_PROMPT } else { "E grab rope" })
-        }
-    }
     pub(crate) fn prompt_for(&self, world: &World, player: &Player) -> Option<&'static str> {
-        if self.cinematic() || self.state.grip.is_some() {
-            return self.prompt(world, player.eye(), player.uses_retail_motion());
+        if self.cinematic() {
+            return None;
+        }
+        if self.state.grip.is_some() {
+            return Some("E release rope / Space up / Ctrl down / WASD swing");
         }
         if player.uses_retail_motion() {
             return player.swings.available(world, player, player.facing_vector(Vec2::ZERO), true)
@@ -774,7 +771,7 @@ impl Pandemonium {
         }
         if player.uses_retail_motion() && self.state.grip.is_none() && dt > 0. && !jump_off
             && player.knockback_time <= 0. && player.ledge.is_none() && !player.climbing()
-            && player.rope_touch_admitted(grab_requested) {
+            && player.rope_touch_admitted(input.use_held || grab_requested) {
             if let Some(r) = player.swings.available(world, player, player.facing_vector(input.wish), true) {
                 if let Some(index) = self.rope_ids.iter().position(|&id| id == r.id) {
                     if let Some(length) = player.swings.mount(world, r, &mut player.feet, player.velocity) {
@@ -1923,21 +1920,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retail_rope_prompt_names_the_jump_not_the_use_key() -> Result<()> {
-        let Some(base) = std::env::var_os("ALICE_BASE_DIR") else { return Ok(()) };
+    fn managed_rope_world_prompt_matches_ground_contact_facing_and_regrab() -> Result<()> {
+        let Some(base) = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .or_else(|| std::env::var_os("ALICE_BASE_DIR")) else { return Ok(()) };
         let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
         let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
-        let world = World::from_bsp(&map)?;
+        let mut world = World::from_bsp(&map)?;
+        world.traversal.managed_ropes = true;
         let pan = Pandemonium::load(&mut assets, &map)?;
-        let mut checked = 0;
-        for (_, top, _) in &pan.ropes {
-            let eye = *top - Vec3::Z * 40. + Vec3::X;
-            let Some(legacy) = pan.prompt(&world, eye, false) else { continue };
-            assert_eq!(legacy, "E grab rope");
-            assert_eq!(pan.prompt(&world, eye, true), Some(Player::RETAIL_ROPE_PROMPT));
-            checked += 1;
-        }
-        ensure!(checked > 0, "no Pandemonium rope offered a prompt");
+        let (_, top, span) = pan.ropes[0];
+        let id = pan.rope_ids[0];
+        let mut p = Player::retail(top - vec3(12., 0., span * 0.5 + 72.));
+        let mut interactions = crate::interaction::Interactions::empty();
+        interactions.pandemonium = Some(pan);
+        let prompt = |p: &Player| interactions.prompt(&world, p, Vec3::X);
+        assert_eq!(prompt(&p), Some(Player::RETAIL_ROPE_PROMPT));
+        p.grounded = true;
+        assert_eq!(prompt(&p), Some(Player::GROUNDED_ROPE_PROMPT));
+        p.script_facing = std::f32::consts::PI;
+        assert_eq!(prompt(&p), None);
+        p.script_facing = 0.;
+        p.release_rope_with_controls(&world, id, span, false, Controls::default());
+        assert_eq!(prompt(&p), None);
         Ok(())
     }
 
@@ -2107,6 +2111,39 @@ mod tests {
             }
             assert!(p.swings.held(pan.rope_ids[0]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn held_use_admits_later_managed_rope_contact_without_releasing() -> Result<()> {
+        let Some(base) = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .or_else(|| std::env::var_os("ALICE_BASE_DIR")) else { return Ok(()) };
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/pandemonium.bsp")?)?;
+        let mut pan = Pandemonium::load(&mut assets, &map)?;
+        let (_, top, span) = pan.ropes[0];
+        let ground = top - Vec3::Z * (span * 0.5 + 72.);
+        let mut world = World::fixture(&[(ground - vec3(500., 500., 32.), ground + vec3(500., 500., 0.))]);
+        world.traversal = World::from_bsp(&map)?.traversal;
+        world.traversal.managed_ropes = true;
+        let mut p = Player::retail(ground - Vec3::X * 64. + Vec3::Z * 0.04);
+        p.grounded = true;
+        let held = Controls { wish: Vec2::X, use_held: true, ..Default::default() };
+        let dt = crate::movement::FIXED_DT;
+        assert!(pan.prompt_for(&world, &p).is_none());
+        assert!(!pan.control(dt, &world, &mut p, held));
+        for _ in 0..100 {
+            if !pan.control(dt, &world, &mut p, held) {
+                p.tick(&world, held);
+                assert!(p.grounded);
+            }
+        }
+        let id = pan.rope_ids[0];
+        assert!(p.swings.held(id) && !p.rope_locked(id));
+        pan.validate_player(&p)?;
+        pan.update(&world, &p, true);
+        assert!(!pan.control(dt, &world, &mut p, held));
+        assert!(p.rope_locked(id));
         Ok(())
     }
 

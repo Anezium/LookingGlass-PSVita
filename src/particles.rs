@@ -1962,6 +1962,7 @@ impl PickupBurst {
             }
             let mut uniforms = crate::environment::uniforms();
             uniforms.push(UniformDesc::new("Additive", UniformType::Float1));
+            uniforms.push(UniformDesc::new("Premultiply", UniformType::Float1));
             let m = crate::frame_profile::load_material(
                 ShaderSource::Glsl {
                     vertex: crate::character::VERTEX,
@@ -1979,6 +1980,8 @@ impl PickupBurst {
             )
             .map_err(|e| anyhow::anyhow!("Burst shader: {e:?}"))?;
             m.set_uniform("Additive", 1_f32);
+            // White vertices carry the lifetime fade in alpha, not RGB.
+            m.set_uniform("Premultiply", 1_f32);
             let m = std::rc::Rc::new(m);
             *cache.borrow_mut() = std::rc::Rc::downgrade(&m);
             Ok(m)
@@ -2040,6 +2043,46 @@ impl PickupBurst {
         gl_use_default_material();
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires an X display and the original game data"]
+fn immediate_pickup_burst_fades_in_and_out() {
+    let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").expect("game archive directory");
+    macroquad::Window::new("Immediate pickup burst regression", async move {
+        assert!(!crate::render_fx::active());
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let burst = PickupBurst::load(&mut assets).unwrap();
+        let target = render_target_ex(320, 240, RenderTargetParams { depth: true, ..Default::default() });
+        let lens = Camera3D {
+            position: vec3(-800., 0., 180.),
+            target: vec3(0., 0., 180.),
+            up: Vec3::Z,
+            aspect: Some(4. / 3.),
+            render_target: Some(target.clone()),
+            ..Default::default()
+        };
+        async fn draw(burst: &PickupBurst, lens: &Camera3D, target: &RenderTarget, age: f32) -> u64 {
+            set_camera(lens);
+            clear_background(BLACK);
+            burst.draw(Vec3::ZERO, age, lens.position, &Atmosphere::default());
+            set_default_camera();
+            let pixels = target.texture.get_texture_data();
+            // The readback binds a texture. Let the backend retire it before the next sample.
+            next_frame().await;
+            pixels.bytes.chunks_exact(4).flat_map(|p| &p[..3]).map(|&v| u64::from(v)).sum()
+        }
+        let first = draw(&burst, &lens, &target, 0.).await;
+        let peak = draw(&burst, &lens, &target, 0.2).await;
+        let tail = draw(&burst, &lens, &target, 3.75).await;
+        let ended = draw(&burst, &lens, &target, 4.).await;
+        assert_eq!(first, 0, "age zero must not add colour");
+        assert!(0 < tail && tail < peak, "tail {tail}, peak {peak}");
+        assert_eq!(ended, 0, "the ended burst must not draw");
+        println!("PASS immediate PickupBurst: RGB sum first={first}, peak={peak}, tail={tail}, ended={ended}");
+        std::process::exit(0);
+    });
+}
+
 pub fn check(assets: &mut Assets) -> Result<()> {
     let names = assets
         .names()

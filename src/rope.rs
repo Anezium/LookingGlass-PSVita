@@ -90,11 +90,21 @@ struct Swing {
     // Stored in radians per think for compatibility with existing saves.
     rate: Vec2,
     span: f32,
+    /// Imported Cartesian holds retain their physical tangent through release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    imported: bool,
 }
 
 impl Swing {
     fn direction(&self) -> Vec3 {
         vec3(self.angle.x.sin(), self.angle.y.sin(), -1.).normalize()
+    }
+
+    fn tangential_velocity(&self) -> Vec3 {
+        let direction = self.direction();
+        let change = (self.rate * vec2(self.angle.x.cos(), self.angle.y.cos())).extend(0.);
+        // Differentiate the normalized grip direction at a fixed span.
+        (change - direction * direction.dot(change)) * (-direction.z * self.span / ROPE_THINK)
     }
 
     fn drift(&mut self, dt: f32) {
@@ -293,8 +303,9 @@ impl Swings {
     /// from the legacy movement policy to the retail one. The body stays where
     /// it is: the retail grip point sits `GRIP_HEIGHT` above the feet, so the
     /// lean and span come from that point, and the feet are not rewritten.
-    /// The saved Cartesian velocity enters through the same one-shot rule as a
-    /// fresh grab. `None` when the angular model cannot hold this exact pose (a
+    /// Convert the saved tangential motion with the inverse pose derivative,
+    /// without applying the damping of a new grab. `None` when the angular
+    /// model cannot hold this exact pose (a
     /// lean past its per-axis limit, a span outside the rope) or the body is
     /// not clear there.
     pub(crate) fn adopt(
@@ -320,11 +331,13 @@ impl Swings {
         if !(32. ..=r.length).contains(&span) {
             return None;
         }
-        let swing = Swing {
-            angle: vec2(lean.x.asin(), lean.y.asin()),
-            rate: grab_rate(velocity, span),
-            span,
-        };
+        let direction = offset / span;
+        let tangent = velocity - direction * direction.dot(velocity);
+        let angle = vec2(lean.x.asin(), lean.y.asin());
+        // lean = offset.xy / -offset.z and angle = asin(lean).
+        let lean_rate = (tangent.truncate() + lean * tangent.z) / depth;
+        let rate = lean_rate * ROPE_THINK / vec2(angle.x.cos(), angle.y.cos());
+        let swing = Swing { angle, rate, span, imported: true };
         let target = r.anchor + swing.direction() * span - Vec3::Z * GRIP_HEIGHT;
         if target.distance(feet) > 0.01 || !world.body_clear(feet) {
             return None;
@@ -354,14 +367,19 @@ impl Swings {
         }
         self.held = None;
         self.held_air_time = None;
+        let swing = self.ropes.get_mut(&id).unwrap();
+        let imported = std::mem::take(&mut swing.imported);
         launch.map(|(forward, rope_length)| {
-            let swing = self.ropes.get_mut(&id).unwrap();
             let kick = forward * 100.;
-            // Rad/s times grip span for the rider. Only the forward impulse
-            // acts back on the rope, divided by its full authored length.
-            let horizontal = swing.rate * (swing.span / ROPE_THINK);
+            let carry = if imported {
+                swing.tangential_velocity()
+            } else {
+                (swing.rate * (swing.span / ROPE_THINK)).extend(0.)
+            };
+            // Only the forward impulse acts back on the rope, divided by
+            // its full authored length.
             swing.rate -= kick.truncate() * (ROPE_THINK / rope_length);
-            horizontal.extend(300.) + kick
+            carry + Vec3::Z * 300. + kick
         })
     }
 
@@ -825,7 +843,7 @@ mod tests {
             let id = crate::entity::Id(1);
             let mut s = Swings {
                 held: Some(id),
-                ropes: [(id, Swing { angle: Vec2::X * angle, rate: Vec2::X * rate, span: 500. })].into(),
+                ropes: [(id, Swing { angle: Vec2::X * angle, rate: Vec2::X * rate, span: 500., imported: false })].into(),
                 ..Default::default()
             };
             let mut velocity = Vec3::X * -800.;
@@ -950,7 +968,7 @@ mod tests {
     #[test]
     fn angular_damping_and_limits_use_the_simulation_clock() {
         for (attached, damping) in [(true, 0.99), (false, 0.95)] {
-            let mut s = Swing { angle: Vec2::ZERO, rate: vec2(2., -2.), span: 300. };
+            let mut s = Swing { angle: Vec2::ZERO, rate: vec2(2., -2.), span: 300., imported: false };
             if attached {
                 s.drift(ROPE_THINK);
                 s.finish_held_think(Vec2::ZERO);
@@ -1189,7 +1207,7 @@ mod tests {
         for span in [120., 480.] {
             let rate = vec2(0.8, -0.6) * ROPE_THINK;
             let mut s = Swings { held: Some(id), held_air_time: Some(0.), ropes: [(id, Swing {
-                angle: vec2(0.6, -0.3), rate, span,
+                angle: vec2(0.6, -0.3), rate, span, imported: false,
             })].into(), ..Default::default() };
             let velocity = s.release(id, Some((Vec3::Y, 600.))).unwrap();
             assert!(velocity.abs_diff_eq(vec3(0.8 * span, 100. - 0.6 * span, 300.), 1e-4));
@@ -1197,6 +1215,22 @@ mod tests {
             assert!(!s.held(id));
             assert!(s.release(id, Some((Vec3::Y, 600.))).is_none());
         }
+    }
+
+    #[test]
+    fn adopted_oblique_grip_releases_with_the_saved_tangential_velocity() {
+        let id = crate::entity::Id(1);
+        let rope = Rope { id, model: 1, enabled: true, origin: Vec3::ZERO, anchor: Vec3::Z * 300., length: 350. };
+        let offset = vec3(52., -40., -200.);
+        let feet = rope.anchor + offset - Vec3::Z * GRIP_HEIGHT;
+        let saved = vec3(160., -70., 30.);
+        let unit = offset.normalize();
+        let tangent = saved - unit * unit.dot(saved);
+        let mut swings = Swings::default();
+        assert!(swings.adopt(&World::fixture(&[]), &rope, feet, saved).is_some());
+        let mut restored: Swings = serde_json::from_slice(&serde_json::to_vec(&swings).unwrap()).unwrap();
+        let velocity = restored.release(id, Some((Vec3::Y, rope.length))).unwrap();
+        assert!(velocity.abs_diff_eq(tangent + vec3(0., 100., 300.), 1e-3), "{velocity:?}");
     }
 
     #[test]

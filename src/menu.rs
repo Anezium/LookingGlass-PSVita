@@ -408,14 +408,21 @@ enum GameRow {
 }
 use GameRow::*;
 
+// Append W2's HUD Timers row here without moving any existing row or action.
+const GAME_HUD_TIMERS_Y: [f32; 2] = [348., 376.];
+
+fn game_header_art() -> Rect {
+    Rect::new(82., 10., 192., 48.)
+}
+
 fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
         &[(Look, 64.), (InvertLook, 88.), (Camera, 112.), (AlwaysRun, 136.),
           (Subtitles, 160.), (SubtitleStyle, 184.), (Touch, 208.), (InvertTouch, 232.),
-          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.), (ControlStyle, 352.)]
+          (Deadzone, 256.), (Language, 280.), (FrameLimit, 304.), (PromptDisplay, 328.), (ControlStyle, GAME_HUD_TIMERS_Y[1] - 24.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 166.), (AlwaysRun, 213.),
-          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.), (ControlStyle, 321.)]
+          (Subtitles, 240.), (SubtitleStyle, 267.), (Language, 294.), (ControlStyle, GAME_HUD_TIMERS_Y[0] - 27.)]
     }
 }
 
@@ -492,7 +499,11 @@ impl GameRow {
             InvertLook if vita => draft.invert_pad = !draft.invert_pad,
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
-            ControlStyle => draft.controls = draft.controls.next(),
+            ControlStyle => {
+                draft.controls = draft.controls.next();
+                let (min, max) = camera_distance_range(draft);
+                draft.camera_distance = draft.camera_distance.clamp(min, max);
+            }
             Subtitles => draft.subtitles = !draft.subtitles,
             SubtitleStyle => draft.subtitle_font = draft.subtitle_font.next(),
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
@@ -1467,7 +1478,7 @@ impl Menu {
             self.art(
                 canvas,
                 &format!("ui/control/head_2_{name}"),
-                Rect::new(48., if page == Page::Game && self.vita { 331. } else { 319. }, 256., 64.),
+                if page == Page::Game { game_header_art() } else { Rect::new(48., 319., 256., 64.) },
                 1.,
             );
         }
@@ -2130,6 +2141,43 @@ mod tests {
             assert_eq!(slider_pointer(true, rect, vec2(bar.right(), bar.center().y)), Some(1.));
             assert_eq!(slider_pointer(true, rect, rect.center()), None);
         }
+    }
+
+    #[test]
+    fn game_layout_reserves_hud_timers_without_covering_art_or_actions() {
+        for vita in [false, true] {
+            let buttons = game_buttons(vita, &Preferences::default(), &[], false);
+            let mut rects = vec![
+                game_header_art(),
+                Rect::new(65., GAME_HUD_TIMERS_Y[usize::from(vita)], 226., if vita { 23. } else { 26. }),
+            ];
+            rects.extend(buttons.iter().map(|b| b.rect));
+            for (i, rect) in rects.iter().enumerate() {
+                assert!(rect.x >= 0. && rect.y >= 0. && rect.right() <= 640. && rect.bottom() <= 480.);
+                assert!(!rects[..i].iter().any(|other| other.overlaps(rect)), "Vita={vita}: {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn switching_control_modes_normalizes_the_distance_before_adjusting() {
+        use crate::preferences::ControlMode;
+        let mut draft = Preferences { camera_distance: 220., ..Preferences::default() };
+        ControlStyle.adjust(&mut draft, false, 1., &[]);
+        assert_eq!(draft.controls, ControlMode::Original);
+        assert_eq!(draft.camera_distance, 192.);
+        assert_eq!(Camera.slider(&draft, false), Some(1.));
+        Camera.adjust(&mut draft, false, -1., &[]);
+        assert_eq!(draft.camera_distance, 182.);
+        assert!(Camera.slider(&draft, false).unwrap() < 1.);
+
+        Camera.drag(&mut draft, false, 0.);
+        assert_eq!(draft.camera_distance, 76.);
+        ControlStyle.adjust(&mut draft, false, 1., &[]);
+        assert_eq!(draft.controls, ControlMode::Modern);
+        assert_eq!(draft.camera_distance, 80.);
+        assert_eq!(draft.controls.camera_distance(draft.camera_distance), 80.);
+        assert_eq!(Camera.slider(&draft, false), Some(0.));
     }
 
     #[test]

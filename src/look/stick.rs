@@ -1,4 +1,5 @@
 //! Vita analog look. Input has already had its radial dead zone rescaled to [0,1].
+use crate::preferences::ControlMode;
 use macroquad::prelude::*;
 
 const CURVE: f32 = 1.7;
@@ -25,12 +26,15 @@ fn delta(axis: Vec2, sensitivity: f32, inverted: bool, elapsed: f32) -> Vec2 {
         * (std::f32::consts::PI / 180.) * seconds(elapsed)
 }
 
-pub fn turn(axis: Vec2, sensitivity: f32, inverted: bool, elapsed: f32, yaw: &mut f32, pitch: &mut f32) {
+pub fn turn(
+    axis: Vec2, sensitivity: f32, inverted: bool, elapsed: f32,
+    yaw: &mut f32, pitch: &mut f32, mode: ControlMode,
+) {
     let change = delta(axis, sensitivity, inverted, elapsed);
     // No arithmetic at neutral: replay angles (including signed zero) remain bit-identical.
     if change == Vec2::ZERO { return; }
     *yaw = (*yaw + change.x).rem_euclid(std::f32::consts::TAU);
-    *pitch = (*pitch + change.y).clamp(-1.5, 1.5);
+    *pitch = crate::input::look_pitch(*pitch + change.y, mode);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,7 +127,7 @@ mod tests {
                 let (mut yaw, mut pitch) = (0.01, 0.);
                 for _ in 0..hz / 2 {
                     let before = yaw;
-                    turn(Vec2::X, sensitivity, false, 1. / hz as f32, &mut yaw, &mut pitch);
+                    turn(Vec2::X, sensitivity, false, 1. / hz as f32, &mut yaw, &mut pitch, ControlMode::Modern);
                     log.sample(Vec2::X, 1. / hz as f32, before, yaw);
                 }
                 let measured = log.yaw.to_degrees() / log.seconds;
@@ -144,7 +148,7 @@ mod tests {
                 let mut completed = None;
                 for _ in 0..=hz {
                     let before = yaw;
-                    turn(vec2(x, 0.), 1., false, 1. / hz as f32, &mut yaw, &mut pitch);
+                    turn(vec2(x, 0.), 1., false, 1. / hz as f32, &mut yaw, &mut pitch, ControlMode::Modern);
                     if let Some(window) = log.window(vec2(x, 0.), 1. / hz as f32, before, yaw) {
                         completed = Some(window);
                         break;
@@ -180,9 +184,25 @@ mod tests {
     }
 
     #[test]
+    fn sustained_stick_motion_reaches_both_limits_for_each_mode() {
+        for (mode, endpoint) in [
+            (ControlMode::Modern, 1.5),
+            (ControlMode::Original, 1.5339808),
+        ] {
+            let (mut yaw, mut pitch) = (0., 0.);
+            for direction in [-1., 1.] {
+                for _ in 0..150 {
+                    turn(Vec2::Y * direction, 1., false, 1. / 60., &mut yaw, &mut pitch, mode);
+                }
+                assert!((pitch - direction * endpoint).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn neutral_inversion_wrap_limits_and_stalls() {
         let (mut yaw, mut pitch) = (-0.0_f32, -0.0_f32);
-        turn(Vec2::ZERO, 3., true, 0.038, &mut yaw, &mut pitch);
+        turn(Vec2::ZERO, 3., true, 0.038, &mut yaw, &mut pitch, ControlMode::Modern);
         assert_eq!(yaw.to_bits(), (-0.0_f32).to_bits());
         assert_eq!(pitch.to_bits(), (-0.0_f32).to_bits());
         for dt in [0., -1., f32::NAN, f32::INFINITY] {
@@ -191,10 +211,10 @@ mod tests {
         assert_eq!(delta(Vec2::X, 1., false, 5.), delta(Vec2::X, 1., false, 0.1));
         let normal = delta(Vec2::Y, 1., false, 0.025);
         assert_eq!(delta(Vec2::Y, 1., true, 0.025), -normal);
-        turn(Vec2::X, 1., false, 0.025, &mut yaw, &mut pitch);
+        turn(Vec2::X, 1., false, 0.025, &mut yaw, &mut pitch, ControlMode::Modern);
         assert!((yaw.to_degrees() - 354.75).abs() < 0.0001);
         pitch = 1.49;
-        turn(Vec2::Y, 3., false, 0.038, &mut yaw, &mut pitch);
+        turn(Vec2::Y, 3., false, 0.038, &mut yaw, &mut pitch, ControlMode::Modern);
         assert_eq!(pitch, 1.5);
     }
 }

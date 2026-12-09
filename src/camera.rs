@@ -20,9 +20,14 @@ pub(crate) fn gameplay_up(eye: Vec3, target: Vec3, yaw: f32) -> Vec3 {
     else { vec3(-yaw.cos(), -yaw.sin(), 0.) * dir.z.signum() }
 }
 
+/// Use the same projection aspect to derive and reconstruct the lens axes.
+pub(crate) fn viewport_aspect(aspect: f32) -> f32 {
+    if aspect.is_finite() && aspect > 0. { aspect.clamp(0.1, 10.) } else { 4. / 3. }
+}
+
 /// cgame `0x30026710`: vertical FOV from horizontal FOV and the aspect.
 pub(crate) fn horizontal_to_fovy(horizontal_degrees: f32, aspect: f32) -> f32 {
-    2. * ((horizontal_degrees.to_radians() * 0.5).tan() / aspect.max(0.1)).atan()
+    2. * ((horizontal_degrees.to_radians() * 0.5).tan() / viewport_aspect(aspect)).atan()
 }
 
 /// The unwarped gameplay lens: 90 degrees horizontal, vertical from the aspect.
@@ -74,7 +79,7 @@ impl LensWave {
     /// `aspect` the viewport's; the horizontal base comes from the two of them.
     pub(crate) fn axes(self, fovy: f32, aspect: f32, t: f32) -> (f32, f32) {
         let (dh, dv) = self.offsets(t);
-        let horizontal = 2. * ((fovy * 0.5).tan() * aspect).atan();
+        let horizontal = 2. * ((fovy * 0.5).tan() * viewport_aspect(aspect)).atan();
         (
             (horizontal + dh.to_radians()).clamp(0.01, 3.13),
             (fovy + dv.to_radians()).clamp(0.01, 3.13),
@@ -84,10 +89,11 @@ impl LensWave {
     /// Apply the wave to a camera holding the unwarped lens. A projection
     /// aspect carries the two independent axes.
     pub(crate) fn warp(self, camera: &mut Camera3D, t: f32) {
+        let aspect = viewport_aspect(camera.aspect.unwrap_or_else(|| screen_width() / screen_height()));
         if self == Self::None {
+            camera.aspect = Some(aspect);
             return;
         }
-        let aspect = camera.aspect.unwrap_or_else(|| screen_width() / screen_height());
         let (x, y) = self.axes(camera.fovy, aspect, t);
         camera.fovy = y;
         camera.aspect = Some((x * 0.5).tan() / (y * 0.5).tan());
@@ -607,6 +613,29 @@ mod tests {
             let mut dry = Camera3D { aspect: Some(aspect), fovy, ..Default::default() };
             LensWave::None.warp(&mut dry, 0.625);
             assert_eq!((dry.fovy, dry.aspect), (fovy, Some(aspect)));
+        }
+    }
+
+    #[test]
+    fn invalid_and_extremely_narrow_viewports_use_one_finite_aspect() {
+        let zero = Vec2::ZERO;
+        for (raw, expected) in [(zero.x / zero.y, 4. / 3.), (0.05, 0.1)] {
+            let aspect = viewport_aspect(raw);
+            assert_eq!(aspect, expected);
+            let fovy = gameplay_fovy(raw);
+            let (h, v) = LensWave::None.axes(fovy, raw, 0.);
+            assert!((h.to_degrees() - 90.).abs() < 0.001);
+            assert_eq!(v, fovy);
+
+            let mut camera = Camera3D { aspect: Some(raw), fovy, ..Default::default() };
+            LensWave::None.warp(&mut camera, 0.);
+            assert_eq!(camera.aspect, Some(aspect));
+            assert!((lens_degrees(&camera).0 - 90.).abs() < 0.001);
+            camera.aspect = Some(raw);
+            LensWave::Water.warp(&mut camera, 0.625);
+            let (h, v) = lens_degrees(&camera);
+            assert!((h - 91.).abs() < 0.001);
+            assert!((v - (fovy.to_degrees() - 1.)).abs() < 0.001);
         }
     }
 

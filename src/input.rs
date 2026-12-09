@@ -755,7 +755,9 @@ impl Input {
     pub fn vita_look(&self, prefs: &Preferences, elapsed: f32, yaw: &mut f32, pitch: &mut f32) {
         let axis = self.pad.look_axis;
         let before = *yaw;
-        crate::look::stick::turn(axis, prefs.pad_sensitivity, prefs.invert_pad, elapsed, yaw, pitch);
+        crate::look::stick::turn(
+            axis, prefs.pad_sensitivity, prefs.invert_pad, elapsed, yaw, pitch, prefs.controls,
+        );
         // Measure the applied, wrapped yaw change rather than printing the configured rate.
         self.vita_look_log.borrow_mut().sample(axis, elapsed, before, *yaw);
     }
@@ -786,8 +788,16 @@ impl Input {
 /// Retail Pmove clamps pitch to ±16000 signed short-angle units
 /// (`fgamex86.dll:0x1004a55f`). Keep the existing look rate and deadzone.
 pub(crate) fn original_pitch(pitch: f32) -> f32 {
-    const LIMIT: f32 = std::f32::consts::TAU * (16000. / 65536.);
-    pitch.clamp(-LIMIT, LIMIT)
+    look_pitch(pitch, crate::preferences::ControlMode::Original)
+}
+
+pub(crate) fn look_pitch(pitch: f32, mode: crate::preferences::ControlMode) -> f32 {
+    use crate::preferences::ControlMode;
+    let limit = match mode {
+        ControlMode::Modern => 1.5,
+        ControlMode::Original => std::f32::consts::TAU * (16000. / 65536.),
+    };
+    pitch.clamp(-limit, limit)
 }
 
 #[cfg(test)]

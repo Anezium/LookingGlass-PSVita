@@ -188,6 +188,8 @@ fn root_slice(clip: &crate::skeletal::Animation, phase: f32) -> Vec2 {
 #[derive(Clone, Copy, Default)]
 pub struct Controls {
     pub use_pressed: bool,
+    /// Current Use command, independent of the one-shot press.
+    pub use_held: bool,
     pub wish: Vec2,
     /// Full look-relative direction, used only in water.
     pub swim: Vec3,
@@ -811,9 +813,9 @@ impl Player {
     /// Stock `global/alice_torso.st` enters `ROPE_HANG` on `!ONGROUND
     /// TOUCHED_ROPE` and `ROPE_USE` on `ONGROUND USE TOUCHED_ROPE`. A rope
     /// touch therefore mounts automatically in the air or water, while a
-    /// grounded touch needs Use. The port's Use is the latched press edge.
-    pub(crate) fn rope_touch_admitted(&self, use_pressed: bool) -> bool {
-        !self.grounded || use_pressed
+    /// grounded touch needs the current Use command.
+    pub(crate) fn rope_touch_admitted(&self, use_active: bool) -> bool {
+        !self.grounded || use_active
     }
 
     pub(crate) fn retail_rope_prompt(&self) -> &'static str {
@@ -892,7 +894,7 @@ impl Player {
             }
         }
         if self.retail_motion && self.knockback_time <= 0. && self.ledge.is_none() && self.climb.is_none()
-            && self.rope_touch_admitted(input.use_pressed)
+            && self.rope_touch_admitted(input.use_held || input.use_pressed)
         {
             if let Some(r) = self.swings.available(world, self, self.facing_vector(input.wish), false) {
                 if let Some(length) = self.swings.mount(world, r, &mut self.feet, self.velocity) {
@@ -2858,6 +2860,24 @@ mod tests {
         // The press that mounted must not also count as a release.
         player.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
         assert!(player.swings.held(Id(1)));
+    }
+
+    #[test]
+    fn held_use_admits_a_later_ground_contact_without_releasing() {
+        use crate::entity::Id;
+        let (world, mut player) = grounded_retail_rope_fixture();
+        player.feet.x = -44.;
+        let mut clock = FixedClock::default();
+        let held = Controls { wish: Vec2::X, use_held: true, ..Default::default() };
+        clock.advance(1. / 120., &world, &mut player, Controls { use_pressed: true, ..held });
+        assert!(player.grounded && player.swings.owner().is_none());
+        for _ in 0..60 {
+            clock.advance(1. / 120., &world, &mut player, held);
+        }
+        assert!(player.swings.held(Id(1)));
+        assert!(!player.rope_locked(Id(1)));
+        clock.advance(1. / 120., &world, &mut player, Controls { use_pressed: true, ..held });
+        assert!(!player.swings.held(Id(1)) && player.rope_locked(Id(1)));
     }
 
     #[test]

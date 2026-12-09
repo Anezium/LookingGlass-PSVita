@@ -280,9 +280,10 @@ pub(super) struct CameraOut {
     pub(super) position: Vec3,
     pub(super) target: Vec3,
     pub(super) up: Vec3,
-    /// The unwarped vertical FOV; the view wave is applied with the camera.
+    /// The unwarped lens and the validated aspect used to derive it.
     pub(super) fovy: f32,
-    /// The gameplay lens is in use and the camera point is in a liquid.
+    pub(super) aspect: f32,
+    /// The camera point is in a liquid.
     pub(super) water_wave: bool,
 }
 
@@ -588,7 +589,7 @@ pub(super) fn step_a_in_place(
                     world_rope,
                     talk.is_some(),
                     sim.interactions
-                        .prompt(&sim.world, sim.player.eye(), aim, sim.player.uses_retail_motion())
+                        .prompt(&sim.world, sim.player, aim)
                         .is_some(),
                 );
                 let use_pressed = pressed!(KeyCode::E);
@@ -763,6 +764,7 @@ pub(super) fn step_a_in_place(
                 let mut control = Controls {
                     use_pressed: use_pressed
                         && matches!(owner, UseOwner::SharedRope | UseOwner::Traversal),
+                    use_held: held!(KeyCode::E) && !matches!(owner, UseOwner::Dialogue | UseOwner::None),
                     wish,
                     swim: movement.clamp_length_max(1.),
                     rise: f32::from(held!(KeyCode::Space)) - f32::from(held!(KeyCode::LeftControl)),
@@ -2118,6 +2120,9 @@ pub(super) fn step_b_in_place(
     #[cfg(target_os = "vita")]
     let quake = if bench_camera.is_some() { Vec3::ZERO } else { quake };
     let (target, up) = crate::camera::quake::shaken(camera, target, up, quake);
+    #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
+    let aspect = if crate::sim_maps::probe::enabled() { 960. / 544. } else { aspect };
+    let aspect = crate::camera::viewport_aspect(aspect);
     let scene_fovy = sim
         .interactions
         .beyond
@@ -2134,7 +2139,8 @@ pub(super) fn step_b_in_place(
         target,
         up,
         fovy: scene_fovy.unwrap_or_else(|| crate::camera::gameplay_fovy(aspect)),
-        water_wave: scene_fovy.is_none() && liquid_contents & crate::collision::LIQUID_MASK != 0,
+        aspect,
+        water_wave: liquid_contents & crate::collision::LIQUID_MASK != 0,
     };
     // Restore the pre-overlap census boundary: the transform capture keeps
     // billing to camera_transforms_ropes, under camera_scene, as it did
