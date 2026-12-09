@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 const FRAME_MS: u64 = 50;
 const FRAME: Duration = Duration::from_millis(FRAME_MS);
+const FRAME_SECONDS: f32 = 0.05;
+// A server-cadence timer within this of zero has expired: repeated f32 debits of 0.05 can
+// leave a residue that would otherwise cost one extra 50 ms frame.
+const EXPIRED_SECONDS: f32 = 1e-4;
 // Limit work per delivery. Outstanding whole frames stay in the save alongside
 // the sub-frame remainder and drain in timestamp order on later active calls.
 const MAX_FRAMES_PER_DELIVERY: usize = 8;
@@ -15,7 +19,67 @@ pub(crate) struct ServerClock {
     pending: Duration,
 }
 
+/// When AI owners think. `Step` is the S22 behavior: every fixed 120 Hz actor step thinks
+/// and debits its timers by that step. `Server` (`vita_sim.ai_server_clock`, default off)
+/// thinks once per 50 ms server frame; movement and collision stay on the fixed step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cadence {
+    Step,
+    Server,
+}
+
+impl Cadence {
+    pub(crate) fn configured() -> Self {
+        if crate::vita_sim::effective().ai_server_clock { Self::Server } else { Self::Step }
+    }
+}
+
+/// The think owed by one fixed actor step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Think {
+    /// Server boundaries completed by this step; always 1 for `Cadence::Step`.
+    pub(crate) ticks: u32,
+    /// Timer seconds to debit on this think.
+    pub(crate) dt: f32,
+    server: bool,
+}
+
+impl Think {
+    pub(crate) fn due(self) -> bool {
+        self.ticks > 0
+    }
+
+    /// Debit a countdown. The step cadence keeps the exact S22 arithmetic.
+    pub(crate) fn debit(self, timer: f32) -> f32 {
+        let left = (timer - self.dt).max(0.);
+        if self.server && left < EXPIRED_SECONDS { 0. } else { left }
+    }
+}
+
 impl ServerClock {
+    #[cfg(test)]
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// True for a clock that never ran, so owners can keep it out of key-off saves.
+    pub(crate) fn is_idle(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Account one fixed actor step of `step` seconds. The step cadence leaves the clock
+    /// untouched and thinks every step.
+    pub(crate) fn think(&mut self, cadence: Cadence, step: f32) -> Think {
+        match cadence {
+            Cadence::Step => Think { ticks: 1, dt: step, server: false },
+            Cadence::Server => {
+                let mut ticks = 0;
+                self.advance(Self::delivery(step), false, |_| ticks += 1);
+                Think { ticks, dt: ticks as f32 * FRAME_SECONDS, server: true }
+            }
+        }
+    }
+
     pub(crate) fn elapsed_secs(&self) -> f64 {
         self.now_ms as f64 / 1000.
     }
@@ -54,6 +118,8 @@ impl ServerClock {
     }
 }
 
+#[cfg(test)]
+mod ai_pilot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

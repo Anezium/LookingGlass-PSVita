@@ -22,6 +22,11 @@ pub struct Config {
     pub anim_far_distance: Option<f32>,
     pub anim_far_every: u32,
     pub mover_far_every: u32,
+    /// v1.3 pilot: Card Guard think, sight and pain/attack timers run on 50 ms server frames
+    /// while their movement stays at 120 Hz. Omitted when off so S22 configs, logs and
+    /// replay headers keep their exact bytes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ai_server_clock: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +38,7 @@ impl Default for Config {
             anim_far_distance: None,
             anim_far_every: 1,
             mover_far_every: 1,
+            ai_server_clock: false,
         }
     }
 }
@@ -138,6 +144,7 @@ mod tests {
         assert_eq!(Config::parse(bytes).unwrap(), Config {
             puff_cap: 128, puff_collide: PuffCollide::None, puff_sweep_every: 4,
             anim_cull: true, anim_far_distance: Some(800.), anim_far_every: 4, mover_far_every: 4,
+            ai_server_clock: false,
         });
     }
     #[test]
@@ -146,6 +153,18 @@ mod tests {
         let c = Config::parse(br#"{"puff_cap":128}"#).unwrap();
         assert_eq!(c, Config { puff_cap: 128, ..Config::default() });
         assert_eq!(Config::parse(&serde_json::to_vec(&c).unwrap()).unwrap(), c);
+    }
+    #[test]
+    fn ai_server_clock_is_opt_in_and_absent_from_key_off_bytes() {
+        let off = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!off.contains("ai_server_clock"));
+        let on = Config::parse(br#"{"ai_server_clock":true}"#).unwrap();
+        assert_eq!(on, Config { ai_server_clock: true, ..Config::default() });
+        assert!(serde_json::to_string(&on).unwrap().contains(r#""ai_server_clock":true"#));
+        assert_eq!(Config::parse(&serde_json::to_vec(&on).unwrap()).unwrap(), on);
+        assert!(Config::parse(br#"{"ai_server_clock":1}"#).is_err());
+        let release = Config::parse(include_bytes!("../configs/vita-sim/vita-sim-release.json")).unwrap();
+        assert!(!release.ai_server_clock);
     }
     #[test]
     fn invalid_config_rejects_whole_document() {

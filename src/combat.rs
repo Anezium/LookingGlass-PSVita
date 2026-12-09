@@ -532,6 +532,22 @@ pub struct Guard {
     /// (idle clip) instead of running in place (NAV-05).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
+    /// Opt-in server-frame think (`vita_sim.ai_server_clock`). Stays idle and out of the
+    /// save with the key off.
+    #[serde(default, skip_serializing_if = "ServerThink::is_idle")]
+    server_think: ServerThink,
+}
+/// The last server-frame sight decision, reused by the 120 Hz steps until the next frame.
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ServerThink {
+    clock: crate::server_clock::ServerClock,
+    aware: bool,
+    visible: bool,
+}
+impl ServerThink {
+    fn is_idle(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl Guard {
     pub fn validate_save(&self) -> anyhow::Result<()> {
@@ -611,6 +627,7 @@ impl Guard {
             diamond_melee: false,
             charging: false,
             held: false,
+            server_think: ServerThink::default(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -722,6 +739,13 @@ impl Guard {
     pub(crate) fn advance_aimed(
         &mut self, dt: f32, world: &World, aim: Vec3, alice_feet: Vec3, timing: Timing,
     ) -> Feedback {
+        self.advance_cadence(dt, world, aim, alice_feet, timing, crate::server_clock::Cadence::configured())
+    }
+
+    pub(crate) fn advance_cadence(
+        &mut self, dt: f32, world: &World, aim: Vec3, alice_feet: Vec3, timing: Timing,
+        cadence: crate::server_clock::Cadence,
+    ) -> Feedback {
         self.place(world);
         let mut out = Feedback::default();
         if !dt.is_finite() || dt <= 0. {
@@ -730,7 +754,7 @@ impl Guard {
         self.accumulator += dt.min(0.1) as f64;
         while self.accumulator + 1e-9 >= 1. / 120. {
             self.accumulator -= 1. / 120.;
-            self.step(1. / 120., world, aim, alice_feet, timing, &mut out);
+            self.step(1. / 120., world, aim, alice_feet, timing, cadence, &mut out);
         }
         out
     }
@@ -752,14 +776,30 @@ impl Guard {
         }
         self.placed = true;
     }
-    fn step(&mut self, dt: f32, world: &World, eye: Vec3, alice_feet: Vec3, timing: Timing, out: &mut Feedback) {
+    /// Server-time think milliseconds (0 with the key off).
+    #[cfg(test)]
+    pub(crate) fn think_ms(&self) -> u64 {
+        self.server_think.clock.now_ms()
+    }
+    fn step(
+        &mut self, dt: f32, world: &World, eye: Vec3, alice_feet: Vec3, timing: Timing,
+        cadence: crate::server_clock::Cadence, out: &mut Feedback,
+    ) {
         self.electric = (self.electric - dt).max(0.);
         if let Some(burst) = &mut self.burst {
             burst.step(dt, world);
         }
         self.feet += self.recoil.step(dt, world, self.target_for_rule(0, world.solid_actor_bodies()));
         self.time += dt;
-        self.cooldown = (self.cooldown - dt).max(0.);
+        // Sight, decisions and the attack cooldown run on think steps: every step with the
+        // key off, each 50 ms server frame with it on. Gravity, recoil, bolts, turning,
+        // walking and attack contacts stay on every 120 Hz step.
+        let think = self.server_think.clock.think(cadence, dt);
+        if think.due() {
+            self.cooldown = think.debit(self.cooldown);
+        }
+        let server = cadence == crate::server_clock::Cadence::Server;
+        let think = think.due();
         let bodies = self.opponents.bodies(eye);
         self.shots
             .retain_mut(|s| s.advance(dt, world, &bodies, out));
@@ -846,7 +886,7 @@ impl Guard {
             self.target(0).center.distance_squared(target.center) < (100. * self.scale).powi(2)
         };
         let club_in_range = victim_body.is_some_and(within_club_range);
-        let aware = !notarget
+        let aware = think && !notarget
             && delta.length_squared()
                 < if self.ranged {
                     900. * 900.
@@ -866,6 +906,16 @@ impl Guard {
             !sight.start_solid && sight.fraction >= 1.
         };
         let aware = aware && visible;
+        let (aware, visible) = if think {
+            if server {
+                self.server_think.aware = aware;
+                self.server_think.visible = visible;
+            }
+            (aware, visible)
+        } else {
+            // Between server frames reuse the last sight; a notarget change still cancels.
+            (self.server_think.aware && !notarget, self.server_think.visible && !notarget)
+        };
         if !matches!(self.state, State::Attack | State::Pain) && aware {
             let angle = delta.y.atan2(delta.x);
             let difference = (angle - self.yaw + std::f32::consts::PI)
@@ -874,7 +924,7 @@ impl Guard {
             self.yaw += difference.clamp(-dt * 4., dt * 4.);
         }
         match self.state {
-            State::Idle if aware => {
+            State::Idle if think && aware => {
                 self.set_state(State::Alert);
                 out.sounds.push(if self.ranged {
                     "sound/character/cardguard/diamond/alert1.wav"
@@ -882,8 +932,8 @@ impl Guard {
                     "sound/character/cardguard/club/alert1.wav"
                 });
             }
-            State::Alert if self.time >= timing.alert => self.set_state(State::Chase),
-            State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
+            State::Alert if think && self.time >= timing.alert => self.set_state(State::Chase),
+            State::Pain if think && self.time >= timing.pain => self.set_state(State::Chase),
             State::Attack => {
                 let _npc_attack = crate::npc::profile::work(crate::npc::profile::Phase::Combat);
                 let contact_time = if self.diamond_melee { 0.7 } else { timing.hit };
@@ -919,14 +969,16 @@ impl Guard {
                         out.strike(victim, if self.diamond_melee { 15. } else { 12. }, Vec3::ZERO, DamageKind::Other);
                     }
                 }
-                if self.time >= timing.attack.max(contact_time) {
+                if think && self.time >= timing.attack.max(contact_time) {
                     self.cooldown = 0.65;
                     self.set_state(State::Chase);
                 }
             }
             State::Chase => {
                 if !aware {
-                    self.set_state(State::Idle);
+                    if think {
+                        self.set_state(State::Idle);
+                    }
                 } else if (self.ranged && distance < 600.)
                     || if retail_club {
                         club_in_range && delta.z.abs() < 55. * self.scale + reach.z
@@ -934,7 +986,7 @@ impl Guard {
                         distance < 60. * self.scale + reach.x && delta.z.abs() < 55. * self.scale + reach.z
                     }
                 {
-                    if self.cooldown <= 0. {
+                    if think && self.cooldown <= 0. {
                         self.set_state(State::Attack);
                         self.diamond_melee = self.ranged
                             && distance < 100. * self.scale + reach.x
@@ -961,7 +1013,7 @@ impl Guard {
                     self.held = world.npc_ground() == NpcGround::Retail
                         && !step.moved()
                         && wish != Vec3::ZERO;
-                    if self.held && self.ranged && visible && self.cooldown <= 0. {
+                    if think && self.held && self.ranged && visible && self.cooldown <= 0. {
                         self.set_state(State::Attack);
                         out.sounds.push("sound/character/cardguard/diamond/stand_attack.wav");
                     }

@@ -3,6 +3,7 @@ use crate::{
     collision::World,
     combat::{self, DamageKind, Feedback, Hit, Opponents, Target},
     dismember,
+    server_clock::{Cadence, ServerClock},
 };
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
@@ -170,6 +171,10 @@ pub struct Guard {
     /// of running in place (NAV-05).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
+    /// Server frames for the opt-in think cadence (`vita_sim.ai_server_clock`). Never
+    /// advanced with the key off, so key-off saves keep their S22 bytes.
+    #[serde(default, skip_serializing_if = "ServerClock::is_idle")]
+    think_clock: ServerClock,
 }
 impl Guard {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -204,6 +209,7 @@ impl Guard {
             serial: 0,
             detour: Default::default(),
             held: false,
+            think_clock: Default::default(),
         }
     }
     pub(crate) fn hearing(&mut self) -> &mut combat::perception::Hearing {
@@ -518,7 +524,7 @@ impl Guard {
         &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
         paths: Option<combat::navigation::pth::Paths<'_>>,
     ) {
-        self.step_inner(world, eye, rig, out, paths, None);
+        self.step_inner(world, eye, rig, out, paths, None, Cadence::configured());
     }
     /// `step` with the movement sweeps answered through `nav`. The cache only narrows the
     /// static broad phase; every trace is bit-identical to the uncached one.
@@ -526,7 +532,19 @@ impl Guard {
         &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
         nav: Option<&mut crate::collision::NavSweepCache>,
     ) {
-        self.step_inner(world, eye, rig, out, None, nav);
+        self.step_inner(world, eye, rig, out, None, nav, Cadence::configured());
+    }
+    /// `step` with an explicit think cadence, for tests of both key states.
+    #[cfg(test)]
+    pub(crate) fn step_cadence(
+        &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback, cadence: Cadence,
+    ) {
+        self.step_inner(world, eye, rig, out, None, None, cadence);
+    }
+    /// Milliseconds of server time this guard has thought through (0 with the key off).
+    #[cfg(test)]
+    pub(crate) fn think_ms(&self) -> u64 {
+        self.think_clock.now_ms()
     }
     /// True when `step` would leave this guard unchanged: dead and placed, no shot or impact
     /// left, any severed piece gone, and the death clock already at the cap `step` holds it to.
@@ -545,6 +563,7 @@ impl Guard {
         &mut self, world: &World, eye: Vec3, rig: &impl Rig, out: &mut Feedback,
         paths: Option<combat::navigation::pth::Paths<'_>>,
         mut nav: Option<&mut crate::collision::NavSweepCache>,
+        cadence: Cadence,
     ) {
         crate::sim_maps::count("card_steps", 1);
         crate::sim_maps::count("card_dead_steps", u64::from(self.health <= 0.));
@@ -588,8 +607,14 @@ impl Guard {
         if self.loops() && self.time > 3600. {
             self.time = 0.;
         }
-        self.cooldown = (self.cooldown - STEP).max(0.);
-        self.memory = (self.memory - STEP).max(0.);
+        // Decisions and their countdowns run on think steps: every step with the key off,
+        // each 50 ms server frame with it on. Movement below stays on every 120 Hz step.
+        let think = self.think_clock.think(cadence, STEP);
+        if think.due() {
+            self.cooldown = think.debit(self.cooldown);
+            self.memory = think.debit(self.memory);
+        }
+        let think = think.due();
         let from = self.feet
             + Vec3::Z
                 * if self.kind == Kind::Heart {
@@ -630,22 +655,24 @@ impl Guard {
         let duration = rig.duration(self.kind.model(), self.clip());
         match self.phase {
             Phase::Idle => {
-                if visible {
+                if think && visible {
                     self.variant = self.random() % 12;
                     self.enter(Phase::Alert, out);
                 }
             }
             Phase::Alert => {
-                if self.time >= duration {
+                if think && self.time >= duration {
                     self.set(Phase::Chase);
                 }
             }
             Phase::Chase | Phase::Run | Phase::Flee => {
                 if !pursuing {
-                    self.set(Phase::Idle);
+                    if think {
+                        self.set(Phase::Idle);
+                    }
                     return;
                 }
-                if visible && facing > 0.65 && self.cooldown == 0. && self.phase != Phase::Flee {
+                if think && visible && facing > 0.65 && self.cooldown == 0. && self.phase != Phase::Flee {
                     self.variant = self.random() % 12;
                     if distance < 120. * self.scale {
                         self.enter(
@@ -672,15 +699,17 @@ impl Guard {
                     }
                     self.cooldown = 0.7;
                 }
-                let phase = if self.kind == Kind::Spade && self.health < 6. && distance < 400. {
-                    Phase::Flee
-                } else if distance > 250. {
-                    Phase::Run
-                } else {
-                    Phase::Chase
-                };
-                if self.phase != phase {
-                    self.set(phase);
+                if think {
+                    let phase = if self.kind == Kind::Spade && self.health < 6. && distance < 400. {
+                        Phase::Flee
+                    } else if distance > 250. {
+                        Phase::Run
+                    } else {
+                        Phase::Chase
+                    };
+                    if self.phase != phase {
+                        self.set(phase);
+                    }
                 }
                 if movement.truncate().length() > 50. {
                     let stride = rig.speed(self.kind.model(), self.clip()) * STEP * self.scale;
@@ -739,7 +768,8 @@ impl Guard {
                     self.held = !moved
                         && (blocked_body || !self.detour.has_waypoints())
                         && world.npc_ground() == crate::collision::NpcGround::Retail;
-                    if self.held
+                    if think
+                        && self.held
                         && self.kind == Kind::Spade
                         && visible
                         && self.cooldown == 0.
@@ -780,7 +810,7 @@ impl Guard {
                         }
                     }
                 }
-                if self.time >= duration {
+                if think && self.time >= duration {
                     if self.phase == Phase::Combo {
                         self.enter(Phase::ComboEnd, out);
                     } else {
@@ -790,18 +820,18 @@ impl Guard {
                 }
             }
             Phase::ComboStart => {
-                if self.time >= duration {
+                if think && self.time >= duration {
                     self.enter(Phase::Combo, out);
                 }
             }
             Phase::ComboEnd | Phase::Pain => {
-                if self.time >= duration {
+                if think && self.time >= duration {
                     self.set(Phase::Chase);
                     self.cooldown = 0.5;
                 }
             }
             Phase::Charge => {
-                if self.time >= duration.max(0.5) {
+                if think && self.time >= duration.max(0.5) {
                     self.enter(Phase::Fire, out);
                 }
             }
@@ -826,7 +856,7 @@ impl Guard {
                         }
                     }
                 }
-                if self.time >= duration {
+                if think && self.time >= duration {
                     self.set(Phase::Chase);
                     self.cooldown = 1.;
                 }
