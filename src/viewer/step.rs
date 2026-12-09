@@ -481,7 +481,9 @@ pub(super) fn step_a_in_place(
     }
     let result = (|| -> Result<_> {
         if gameplay && !sim.player.in_fatal_fall() {
-            if !scripted_view && !bench {
+            // A held facing (a lever pull) pins the view until control returns.
+            let look_free = !sim.interactions.hold_view_facing(sim.yaw, sim.player) && !scripted_view;
+            if look_free && !bench {
                 #[cfg(target_os = "vita")]
                 sim.input
                     .vita_look(preferences, elapsed, sim.yaw, sim.pitch);
@@ -495,16 +497,16 @@ pub(super) fn step_a_in_place(
                     *sim.pitch += look.y * dt * 2.;
                 }
             }
-            if !scripted_view && held!(KeyCode::Left) {
+            if look_free && held!(KeyCode::Left) {
                 *sim.yaw += dt * 1.3;
             }
-            if !scripted_view && held!(KeyCode::Right) {
+            if look_free && held!(KeyCode::Right) {
                 *sim.yaw -= dt * 1.3;
             }
-            if !scripted_view && held!(KeyCode::Up) {
+            if look_free && held!(KeyCode::Up) {
                 *sim.pitch += dt;
             }
-            if !scripted_view && held!(KeyCode::Down) {
+            if look_free && held!(KeyCode::Down) {
                 *sim.pitch -= dt;
             }
             *sim.pitch = if original {

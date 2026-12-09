@@ -295,6 +295,9 @@ const NOT_ON_VITA: &[(&str, &str)] = &[
     ("Type help. Enter runs; Tab completes; Up/Down history; PgUp/PgDn scroll.", "developer console"),
     ("save / F5  quick save    load / F9  quick load    load auto", "developer console"),
     // Engine checks and logs, not player text.
+    ("Bip01 R Finger01", "right-hand skeleton joint in the lever grip check"),
+    ("Bip01 R Finger11", "right-hand skeleton joint in the lever grip check"),
+    ("Bip01 R Finger21", "right-hand skeleton joint in the lever grip check"),
     ("Wheel Up", "binding name"),
     ("Wheel Down", "binding name"),
     ("Mouse 1", "binding name"),

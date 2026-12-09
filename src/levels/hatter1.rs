@@ -190,7 +190,7 @@ struct Clockwork {
     objects: Vec<motion::Object>,
     points: BTreeMap<String, Transform>,
     levers: Vec<Transform>,
-    pull_duration: f32,
+    pull_motion: lever::Motion,
     cameras: BTreeMap<String, crate::fortress::spline::Spline>,
     floater: crate::fortress::spline::Spline,
 }
@@ -269,7 +269,7 @@ impl Clockwork {
             cameras,
             floater,
             levers: LEVERS.into_iter().map(|i| at(&map.entities[i])).collect(),
-            pull_duration: lever::duration(a)?,
+            pull_motion: lever::Motion::load(a)?,
         };
         o.rebuild(map)?;
         Ok(o)
@@ -527,6 +527,7 @@ impl LevelController for Clockwork {
             .is_some_and(|s| !matches!(s.kind, Kind::Mirror | Kind::Hint))
     }
     fn controlled(&self) -> bool { self.saved.pull.is_some() }
+    fn held_facing(&self) -> Option<f32> { self.pull_facing() }
     fn hides_player(&self) -> bool { self.saved.pull.is_some() }
     fn blocks_weapons(&self) -> bool { self.saved.pull.is_some() }
     fn scene_id(&self) -> Option<&'static str> {
@@ -591,11 +592,11 @@ impl LevelController for Clockwork {
         _: &mut Vec<crate::audio::LoopCue>,
         clocks: &mut Vec<crate::audio::world::Clock>,
     ) {
-        for (k, start) in self.saved.levers.iter().enumerate() {
-            if let Some(start) = start {
+        for k in 0..LEVERS.len() {
+            if let Some(time) = self.lever_phase(k) {
                 clocks.push(crate::audio::world::Clock {
                     key: ["hatter1/lever0", "hatter1/lever1", "hatter1/lever2", "hatter1/lever3", "hatter1/lever4"][k],
-                    time: self.saved.age - start, period: None, origin: self.levers[k].translation,
+                    time, period: None, origin: self.levers[k].translation,
                     cues: &[(1.05, "sound/world/machine/lever1.wav")],
                 });
             }

@@ -169,20 +169,37 @@ impl std::fmt::Debug for RootClips {
     }
 }
 
-fn root_slice(clip: &crate::skeletal::Animation, phase: f32) -> Vec2 {
-    let start = phase / clip.frame_time;
-    let end = (phase + FIXED_DT) / clip.frame_time;
-    let mut delta = Vec2::ZERO;
+/// Integrate signed frame deltas, weighted by the fraction of each interval
+/// covered. A one-shot action clamps at the last pose, while gait can wrap.
+pub(crate) fn signed_root_interval<D>(
+    frames: usize,
+    frame_time: f32,
+    start_time: f32,
+    end_time: f32,
+    looping: bool,
+    mut frame_delta: impl FnMut(usize) -> D,
+) -> D
+where
+    D: Default + std::ops::AddAssign + std::ops::Mul<f32, Output = D>,
+{
+    let start = start_time / frame_time;
+    let end = end_time / frame_time;
+    let mut delta = D::default();
     for frame in start.floor() as usize..end.ceil() as usize {
         let overlap = (end.min(frame as f32 + 1.) - start.max(frame as f32)).max(0.);
-        let index = frame % clip.frames.len();
+        let index = if looping { frame % frames } else { frame };
         // The terminal export sample is not a displacement interval. The
         // signed sum up to it matches the stock SKA total-delta header.
-        if index + 1 < clip.frames.len() {
-            delta += clip.frames[index].delta.truncate() * overlap;
+        if index + 1 < frames {
+            delta += frame_delta(index) * overlap;
         }
     }
     delta
+}
+
+fn root_slice(clip: &crate::skeletal::Animation, phase: f32) -> Vec2 {
+    signed_root_interval(clip.frames.len(), clip.frame_time, phase, phase + FIXED_DT, true,
+        |frame| clip.frames[frame].delta.truncate())
 }
 
 #[derive(Clone, Copy, Default)]

@@ -3719,16 +3719,14 @@ pub async fn run(
                 .as_ref()
                 .and_then(|s| s.return_visit.as_ref())
                 .is_some_and(|s| s.camera().is_some());
-        if !scripted_view {
-            player.script_facing = yaw;
-        }
+        let look_free = interactions.sync_view_facing(scripted_view, &mut yaw, &mut player);
         mouse_look.update(
             physical_input && focused
                 && !paused
                 && !menu
                 && !inventory_menu
                 && !console_input
-                && !scripted_view
+                && look_free
                 && !bench
                 && !route_running
                 && stats.alive(),

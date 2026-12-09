@@ -257,6 +257,7 @@ fn all_compromises_preserve_player_contacts_transport_and_save_bytes() {
     assert_config_contacts_and_save(crate::vita_sim::Config {
         puff_cap:128,puff_collide:crate::vita_sim::PuffCollide::None,puff_sweep_every:4,
         anim_cull:true,anim_far_distance:Some(800.),anim_far_every:4,mover_far_every:4,
+        ..Default::default()
     });
 }
 

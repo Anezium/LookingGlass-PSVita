@@ -44,8 +44,30 @@ collision-checked oblique camera frames the interaction. The final clock scene
 follows the pull. Pause and optional saved action state retain the approach and
 animation phase; old saves do not replay already-used levers.
 
-The lever contract exercises all five contacts at 30/60/144 Hz, pause and
-restored continuation. Native captures cover approach, reach, pull and finish.
+With authored lever motion, Alice snaps to the exact use transform only if
+the player hull fits and the path is clear. Her feet then follow the signed,
+collision-resolved legs motion and release on the final legs pose at 3.75 s.
+Existing saves taken during a fixed-feet pull finish with their original motion
+policy. The port and stop-clock cinematics retain their separate input gates.
+From the snap until release, including a pull resumed from a save, the viewer
+holds the lever-relative yaw: look input waits, the view yaw follows it, and
+ordinary input after release, or the stop-clock scene's return position, uses
+that facing. The pull is still not a skippable scene. The prop and its 1.05 s
+cue share one clock: the legs phase during the pull, then never less than the
+3.75 s release phase, so the handle does not step back and the cue does not
+repeat at release.
+
+Authored lever motion is on by default on Vita and hosts, including
+`vita_sim.json` files and the packaged release fallback that omit the key.
+Set `"hatter1_lever_motion": false` in the private `vita_sim.json` to keep the
+fixed-feet pull for comparison or for replaying a tape recorded before this
+change. Tape headers do not record the resolved default, so lever replays
+should set the key explicitly.
+
+The lever contract exercises exact placement, grip contact, backward travel,
+pause, mid-pull restore and the first ordinary input tick for all five levers
+at 30/60/144 Hz. Host captures use fixed camera framing at clip phases
+0.75, 1.50, 2.75 and 3.75 s.
 The Clockwork Store suite includes an eighth case saved during the hand action.
 These are component and persistence checks, not a new full-map campaign run.
 
