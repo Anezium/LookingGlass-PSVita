@@ -14,8 +14,11 @@ pub(crate) struct Puff {
 }
 fn normalized(blend: Blend) -> Blend { if blend == Blend::Add { Blend::AlphaAdd } else { blend } }
 fn puff_key(p: &Puff) -> PacketKey {
+    puff_key_with_binding(p, p.texture.as_ref().map(merge_texture))
+}
+fn puff_key_with_binding(p: &Puff, texture: Option<MergeTexture>) -> PacketKey {
     let stage = Stage::default();
-    PacketKey { upload_identity: p.upload_identity, texture: p.texture.as_ref().map(merge_texture), state: [
+    PacketKey { upload_identity: p.upload_identity, texture, state: [
         crate::render::blend_index(normalized(p.blend)) as u32, 0, 0, u32::from(stage.clamp),
         (stage.alpha_test as f32).to_bits(), stage.alpha_reference.to_bits(),
         1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(),
@@ -76,21 +79,31 @@ impl Bank {
     fn plan(&mut self, groups: &[super::super::Group], puffs: &[Puff], list: &[(f32, Source)], material: bool) {
         self.live = 0;
         self.candidates.clear(); self.kept.clear();
-        // A cached key must include the original upload identity as well as the binding.
-        let reuse_key = crate::sim_maps::fx_attached_persist();
-        let mut last_puff: Option<(Option<MergeTexture>, Blend, Option<u64>, PacketKey)> = None;
+        // For consecutive identical quads, the previous first-fit candidate stays
+        // first while it has space. Earlier candidates can only get fuller. Any
+        // intervening kind of packet invalidates the remembered candidate.
+        let reuse = crate::sim_maps::fx_attached_persist();
+        let mut previous: Option<(usize, Blend)> = None;
         for &(depth, source) in list {
+            let last = previous.take();
             let puff_meta = match source {
-                Source::Puff(id) if reuse_key => {
+                Source::Puff(id) if reuse => {
                     let p = &puffs[id];
                     let texture = p.texture.as_ref().map(merge_texture);
-                    let hit = last_puff.as_ref().filter(|l| l.0 == texture && l.1 == p.blend && l.2 == p.upload_identity).map(|l| l.3.clone());
-                    let key = hit.unwrap_or_else(|| {
-                        let key = puff_key(p);
-                        last_puff = Some((texture.clone(), p.blend, p.upload_identity, key.clone()));
-                        key
-                    });
-                    Some((key, 4, 6))
+                    if let Some((index, blend)) = last {
+                        let c = &mut self.candidates[index];
+                        if blend == p.blend
+                            && c.3.upload_identity == p.upload_identity && c.3.texture == texture
+                            && c.1 + 4 <= 60000 && c.2 + 6 <= 180000
+                        {
+                            c.1 += 4;
+                            c.2 += 6;
+                            self.batches[c.0].members.push(source);
+                            previous = last;
+                            continue;
+                        }
+                    }
+                    Some((puff_key_with_binding(p, texture), 4, 6))
                 }
                 _ => meta(source, groups, puffs),
             };
@@ -101,8 +114,8 @@ impl Bank {
                 let last = self.candidates.pop().unwrap(); self.candidates.clear(); self.candidates.push(last);
             }
             let found = self.candidates.iter().position(|c| c.3 == key && c.1 + vc <= 60000 && c.2 + ic <= 180000);
-            let target = if let Some(i) = found {
-                let c = &mut self.candidates[i]; c.1 += vc; c.2 += ic; c.0
+            let index = if let Some(i) = found {
+                let c = &mut self.candidates[i]; c.1 += vc; c.2 += ic; i
             } else {
                 if !material { self.candidates.clear(); }
                 let id = self.live; self.live += 1;
@@ -110,9 +123,14 @@ impl Bank {
                 self.batches[id].members.clear();
                 self.candidates.push((id, vc, ic, key));
                 self.kept.push((depth, source, Some(id)));
-                id
+                self.candidates.len() - 1
             };
-            self.batches[target].members.push(source);
+            if reuse {
+                if let Source::Puff(id) = source {
+                    previous = Some((index, puffs[id].blend));
+                }
+            }
+            self.batches[self.candidates[index].0].members.push(source);
         }
     }
     fn pack(batch: &mut Batch, groups: &[super::super::Group], puffs: &[Puff]) -> Rc<super::super::prepared::Geometry> {
@@ -260,6 +278,31 @@ mod tests {
             }
         }
         result
+    }
+    #[test]
+    fn repeated_quads_keep_first_fit_caps_and_barriers() {
+        let _frame = frame();
+        let groups = groups(true);
+        let mut puffs: Vec<_> = (0..8).map(|i| puff(i, Blend::Alpha)).collect();
+        puffs[2].upload_identity = Some(42);
+        puffs[3].blend = Blend::Add;
+        puffs[4].blend = Blend::AlphaAdd;
+        let mut list = vec![(3., Source::Actor(0))];
+        // The large actor leaves room for one quad. The next one must split.
+        list.extend((0..8).map(|id| (2., Source::Puff(id))));
+        list.push((2., Source::World(0)));
+        list.extend((0..15001).map(|i| (1., Source::Puff(i % 2))));
+        list.push((1., Source::Actor(1)));
+        list.push((1., Source::Puff(0)));
+        for material in [true, false] {
+            let plan = |reuse| crate::sim_maps::with_fx_attached_persist(reuse, || {
+                let mut bank = Bank::default();
+                bank.plan(&groups, &puffs, &list, material);
+                let members = bank.batches.into_iter().map(|b| b.members).collect::<Vec<_>>();
+                (bank.kept, members)
+            });
+            assert_eq!(plan(true), plan(false));
+        }
     }
     #[test]
     fn direct_batches_match_legacy_material_order_barriers_equal_layers_and_u16_boundary() {
