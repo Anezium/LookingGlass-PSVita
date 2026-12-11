@@ -49,6 +49,18 @@ fn outcode(m: Mat4, p: Vec3) -> u8 {
 const PLANES: u8 = 0b11_1111;
 const PROBE_VERTICES: usize = 16;
 
+/// A zero intersection cannot acquire bits from the remaining corners. Most visible
+/// sprites therefore need a single projection. Keep the same margin as mesh probes.
+#[inline]
+fn puff_outside(m: Mat4, vertices: &[Vertex; 4]) -> bool {
+    let mut common = PLANES;
+    for v in vertices {
+        common &= outcode(m, v.position);
+        if common == 0 { return false; }
+    }
+    true
+}
+
 /// Vertex bounds of a published geometry, kept while its vertex generation repeats. A geometry
 /// keeps its identity across updates and takes a new vertex generation whenever any vertex bit
 /// changes, so an entry is exact for as long as both match.
@@ -130,12 +142,14 @@ pub(super) fn cull(bounds: &mut Bounds, groups: &mut [super::super::Group], puff
     }
     let (mut puffs_outside, mut puffs_small) = (0u64, 0u64);
     puffs.retain(|p| {
-        if cuts.frustum && p.vertices.iter().fold(PLANES, |common, v| common & outcode(m, v.position)) != 0 {
+        if cuts.frustum && puff_outside(m, &p.vertices) {
             puffs_outside += 1;
             return false;
         }
-        let (lo, hi) = extent(&p.vertices);
-        if small(m, lo, hi, cuts.min_pixels) { puffs_small += 1; return false; }
+        if cuts.min_pixels > 0. {
+            let (lo, hi) = extent(&p.vertices);
+            if small(m, lo, hi, cuts.min_pixels) { puffs_small += 1; return false; }
+        }
         true
     });
     count("vita_fx_packets_cut_outside", outside);
@@ -188,6 +202,20 @@ mod tests {
         assert_eq!(outcode(Mat4::IDENTITY, vec3(1. + 1e-7, 0., 0.)), 0, "within the margin counts as inside");
         assert_ne!(outcode(Mat4::IDENTITY, vec3(1.01, 0., 0.)), 0);
         assert_eq!(outcode(Mat4::IDENTITY, vec3(f32::NAN, 0., 0.)) & 0b11, 0, "NaN is never outside");
+    }
+    #[test]
+    fn puff_early_exit_matches_all_four_corners() {
+        let options = [Vec3::X * 100., Vec3::NEG_X * 10., vec3(50., 120., 0.),
+            vec3(50., -120., 0.), vec3(2., 0., 0.), Vec3::NAN];
+        for mut pattern in 0..options.len().pow(4) {
+            let quad = std::array::from_fn(|_| {
+                let p = options[pattern % options.len()];
+                pattern /= options.len();
+                Vertex::new(p.x, p.y, p.z, 0., 0., WHITE)
+            });
+            let expected = quad.iter().fold(PLANES, |bits, v| bits & outcode(view(), v.position));
+            assert_eq!(puff_outside(view(), &quad), expected != 0);
+        }
     }
     #[test]
     fn a_pass_is_outside_only_when_its_vertices_share_a_plane() {
