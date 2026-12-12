@@ -1,10 +1,9 @@
-> **Original PS Vita port by Anezium.** Based on the Looking Glass engine by
-> skulitom and contributors, with work from periodicalpanda's PS5 port.
+> **Original PS Vita port by Anezium.** Based on [Looking Glass](https://github.com/looking-glass-project/LookingGlass)
+> by **skulitom** and contributors, with work from
+> [periodicalpanda's PS5 port](https://github.com/periodicalpanda/LookingGlass-PS5).
 > See [NOTICE](NOTICE) and [licensing terms](LEGAL.md#playstation-vita-port).
 >
-> This fork of
-> [looking-glass-project/LookingGlass](https://github.com/looking-glass-project/LookingGlass)
-> holds an unofficial PlayStation Vita port in its `vita-*` branches; `main` is upstream as of `0220970`.
+> The unofficial PlayStation Vita port lives on the `vita` branch.
 > `tools/vita_release_build.sh` builds the Vita SELF and VPK. Notices for the Vita build are in
 > [THIRD_PARTY_NOTICES-vita.txt](THIRD_PARTY_NOTICES-vita.txt) and [LEGAL.md](LEGAL.md) covers the port.
 > Release builds require the explicitly selected library described in
