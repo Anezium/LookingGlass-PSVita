@@ -643,6 +643,7 @@ def main():
                 shutil.copy2(source, target)
         (bundle / "link/sources.txt").write_text("\n".join(source_lines) + "\n",
                                                  encoding="utf-8")
+        shutil.copy2(repo / "NOTICE", bundle / "NOTICE")
         credits = repo / "CREDITS.txt"
         if not credits.is_file():
             fail("missing CREDITS.txt")
@@ -796,6 +797,7 @@ American McGee's Alice links statically:
   raw member bytes, as the release tooling pins them.
 - `assets/sce_sys/` - the original LiveArea artwork of this port, needed by
   `link/package.sh`. It is project artwork, not game data.
+- `NOTICE` - Vita port attributions for the Apache 2.0 contributions.
 - `CREDITS.txt` - the attribution shipped at the VPK root for the linked files
   that state no licence (the newlib Vita glue and the red-black tree copied into
   SceShaccCgExt). It is an accepted risk recorded by the owner on 2026-11-15,
@@ -1040,7 +1042,7 @@ It runs, in this order:
    "American McGee's Alice" output/param.sfo`
 4. `vita-pack-vpk -s output/param.sfo -b output/eboot.bin` with the four
    LiveArea assets from `assets/`, plus `THIRD_PARTY_NOTICES-vita.txt`,
-   `CREDITS.txt`, `SOURCE-OFFER.txt` and every file in `licenses/` at the VPK
+   `NOTICE`, `CREDITS.txt`, `SOURCE-OFFER.txt` and every file in `licenses/` at the VPK
    root and under `licenses/`, producing `output/looking-glass.vpk`.
 
 These are the exact commands and flags from the release build log and
@@ -1337,6 +1339,8 @@ for asset in sce_sys/icon0.png sce_sys/livearea/contents/startup.png \\
     set -- "$@" --add "$here/assets/$asset=$asset"
 done
 set -- "$@" --add "$here/licenses/THIRD_PARTY_NOTICES-vita.txt=THIRD_PARTY_NOTICES-vita.txt"
+[ -f "$here/NOTICE" ] || { echo "missing $here/NOTICE" >&2; exit 1; }
+set -- "$@" --add "$here/NOTICE=NOTICE"
 [ -f "$here/CREDITS.txt" ] || { echo "missing $here/CREDITS.txt" >&2; exit 1; }
 set -- "$@" --add "$here/CREDITS.txt=CREDITS.txt"
 set -- "$@" --add "$here/SOURCE-OFFER.txt=SOURCE-OFFER.txt"

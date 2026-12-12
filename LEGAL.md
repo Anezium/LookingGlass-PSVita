@@ -63,6 +63,19 @@ the Windows package. Nothing here replaces those terms.
 
 ## PlayStation Vita port
 
+Copyright 2026 Anezium. Starting with the commit that introduces [NOTICE](NOTICE),
+Anezium licenses new PS Vita port code and documentation under the
+[Apache License, Version 2.0](tools/vita_licenses/Apache-2.0.txt). This includes
+Anezium's new changes to existing files. The earlier MIT code, including the
+v1.0 and v1.1 sources, remains under MIT. Other contributors' work retains
+its original terms.
+
+When redistributing derivatives containing these Apache-licensed contributions,
+include the licence, mark modified files and preserve applicable attributions
+from NOTICE as described in section 4. The Vita package ships NOTICE at its
+root and the licence in `licenses/Apache-2.0.txt`. Keep the upstream MIT
+copyright and permission notice with the MIT code.
+
 The PlayStation Vita port in the `vita-*` branches of the Anezium/LookingGlass
 fork is an unofficial community port. It is not reviewed or endorsed by the
 Looking Glass maintainers, and it is not affiliated with EA or Sony Interactive

@@ -1,4 +1,8 @@
-> **PS Vita port fork.** This fork of
+> **Original PS Vita port by Anezium.** Based on the Looking Glass engine by
+> skulitom and contributors, with work from periodicalpanda's PS5 port.
+> See [NOTICE](NOTICE) and [licensing terms](LEGAL.md#playstation-vita-port).
+>
+> This fork of
 > [looking-glass-project/LookingGlass](https://github.com/looking-glass-project/LookingGlass)
 > holds an unofficial PlayStation Vita port in its `vita-*` branches; `main` is upstream as of `0220970`.
 > `tools/vita_release_build.sh` builds the Vita SELF and VPK. Notices for the Vita build are in
@@ -69,7 +73,7 @@ project:
 | **Modern display and camera options** | Choose window resolutions including 1080p, 1440p and 4K, or borderless fullscreen at your desktop resolution. Adjust third-person camera distance, mouse sensitivity and look inversion in the settings. |
 | **Easy chapter replay** | Browse all 39 story visits, including return visits, and choose a difficulty from the chapter menu. Each selection starts a fresh visit; normal exits carry your campaign forward. |
 | **Save protection and recovery** | Four manual slots, quick save and a separate autosave have picture previews. Each slot keeps a previous validated copy, which the loader can recover if the current file is damaged. |
-| **Source that can be improved** | The newly written engine code is available in this project under MIT. Contributors can inspect behavior, fix bugs and extend it, with automated gameplay and save checks to help catch regressions. |
+| **Source that can be improved** | The upstream engine is available under MIT. Contributors can inspect behavior, fix bugs and extend it, with automated gameplay and save checks to help catch regressions. |
 
 Looking Glass retains the original artwork, models, music and voices from your
 game files. Its focus is rebuilding the engine and gameplay with these practical
@@ -184,9 +188,11 @@ and bug-report requirements. Development shortcuts are under
 
 ## License and independence
 
-Newly authored source and documentation use the [MIT license](LICENSE-MIT).
+The upstream engine uses the [MIT license](LICENSE-MIT). New Vita contributions
+by Anezium use [Apache 2.0](tools/vita_licenses/Apache-2.0.txt) as described in
+[LEGAL.md](LEGAL.md#playstation-vita-port).
 Original game assets, gameplay footage and third-party components are excluded
-from that license.
+from both grants.
 **This project is not endorsed by or affiliated with EA or its licensors.**
 EA and the respective rights holders retain all rights in the original game,
 its assets and trademarks. The project hosts no playable original game-data
