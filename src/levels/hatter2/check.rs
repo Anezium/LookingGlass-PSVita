@@ -39,22 +39,31 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         bytes.count(72, 10000)? == 100 && bytes.float(84)? == 5.,
         "Tea timer contract changed"
     );
-    for behind in [false, true] {
-        let mut b = battle::Boss::new(Transform {
-            translation: vec3(5664., 160., 0.),
-            rotation: Quat::IDENTITY,
-        });
-        b.set(battle::Action::Cane);
-        let eye = b.at + vec3(if behind { -110. } else { 110. }, 0., 48.);
-        let mut out = Feedback::default();
-        for _ in 0..(o.data.boss().duration("attack_cane") * 120.).floor() as usize {
-            b.step(&world, eye, true, false, false, &o.data, &mut out);
+    for (action, reach) in [(battle::Action::Cane, 110.), (battle::Action::Slap, 42.)] {
+        for (behind, distant, notarget) in [
+            (false, false, false), (true, false, false), (true, true, false), (true, false, true),
+        ] {
+            let mut b = battle::Boss::new(Transform {
+                translation: vec3(5664., 160., 0.),
+                rotation: Quat::IDENTITY,
+            });
+            b.set(action);
+            let distance = if distant { 220. } else { reach };
+            let eye = b.at + vec3(if behind { -distance } else { distance }, 0., 48.);
+            let mut out = Feedback::default();
+            let clip = b.clip();
+            let frame = if action == battle::Action::Cane { 12. } else { 14. };
+            let contact = frame * o.data.boss().frame(clip);
+            let expected = if distant || notarget { 0. } else { 15. };
+            for _ in 0..(o.data.boss().duration(clip) * 120.).floor() as usize {
+                let elapsed = b.time + battle::STEP;
+                b.step(&world, eye, true, false, notarget, &o.data, &mut out);
+                ensure!(out.damage == if elapsed < contact { 0. } else { expected },
+                    "{clip} contact at {elapsed} (rear={behind}, distant={distant}, hidden={notarget}) dealt {}", out.damage);
+                ensure!((b.yaw.cos() < 0.) == (behind && !notarget), "{clip} turned incorrectly");
+            }
+            ensure!(out.damage == expected, "{clip} delayed contact or duplicate strike");
         }
-        ensure!(
-            out.damage == if behind { 0. } else { 15. },
-            "Cane contact must be directional and fire only once: {}",
-            out.damage
-        );
     }
     let mut b = o.saved.boss.clone();
     for syringe in [false, true] {
@@ -78,7 +87,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         b.shots[0].age == 0. && b.shots[1].age > 0.,
         "Watch must stop cups, but not syringes"
     );
-    println!("PASS source attack frame, directional dodge and Watch projectile behavior");
+    println!("PASS Hatter attack tracking, timing, evasion and Pocket Watch projectile behavior");
     let initial = o.snapshot();
     o.event("EndPlats");
     o.event("ExitTest");

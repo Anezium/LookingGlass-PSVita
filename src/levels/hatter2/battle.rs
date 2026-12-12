@@ -93,6 +93,34 @@ impl Boss {
         self.action = a;
         self.time = 0.;
     }
+    /// The two melee clips and all six ranged clips use Watch in c_madhatter.st.
+    /// Watch takes the live target at entry and updates body yaw each 50 ms think.
+    /// Its 360 degree limit covers any shortest turn (fgame 1002ece0, 1002ed20,
+    /// 100ea650, 10003140). Sampling the saved clip clock needs no new save state.
+    fn face_enemy(&mut self, to: Vec3, old: f32, clear: bool) {
+        if to.x == 0. && to.y == 0. {
+            return;
+        }
+        match self.action {
+            Action::Cane | Action::Slap
+            | Action::RocketDraw | Action::Rocket | Action::RocketBack
+            | Action::CupOpen | Action::Cup | Action::CupClose => {
+                // Six 120 Hz substeps per think. Looking at the current enemy
+                // continues under cover. Damage still requires a clear trace.
+                if ((old / STEP).round() as u32).is_multiple_of(6) {
+                    self.yaw = to.y.atan2(to.x);
+                }
+            }
+            Action::Idle | Action::Ready | Action::Walk | Action::WalkCane | Action::Run if clear => {
+                let yaw = to.y.atan2(to.x);
+                let delta = (yaw - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                self.yaw += delta.clamp(-6. * STEP, 6. * STEP);
+            }
+            _ => {}
+        }
+    }
+
     fn rand(&mut self) -> f32 {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.random >> 8) as f32 / 16777216.
@@ -306,22 +334,8 @@ impl Boss {
         let distance = to.truncate().length();
         let trace = w.sweep(self.at + Vec3::Z * 110., eye, Vec3::ZERO);
         let clear = !notarget && !trace.start_solid && trace.fraction >= 1.;
-        if clear
-            && matches!(
-                self.action,
-                Action::Idle
-                    | Action::Ready
-                    | Action::Walk
-                    | Action::WalkCane
-                    | Action::Run
-                    | Action::RocketDraw
-                    | Action::CupOpen
-            )
-        {
-            let yaw = to.y.atan2(to.x);
-            let delta = (yaw - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI;
-            self.yaw += delta.clamp(-6. * dt, 6. * dt);
+        if !notarget {
+            self.face_enemy(to, old, clear);
         }
         let event = match self.action {
             Action::Cane => Some(12.),
@@ -504,6 +518,71 @@ impl Boss {
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+
+    fn still_boss() -> Boss {
+        Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY })
+    }
+
+    #[test]
+    fn watch_faces_a_live_enemy_on_all_eight_attack_clips() {
+        for action in [
+            Action::Cane, Action::Slap,
+            Action::RocketDraw, Action::Rocket, Action::RocketBack,
+            Action::CupOpen, Action::Cup, Action::CupClose,
+        ] {
+            let mut b = still_boss();
+            b.set(action);
+            let mut elapsed = 0.;
+            for i in 0..180 {
+                let expected = if (i / 6) % 2 == 0 { -Vec3::X } else { -Vec3::Y };
+                let target = if i % 6 == 0 { expected } else { Vec3::X };
+                b.face_enemy(target, elapsed, (i / 6) % 2 == 1);
+                let forward = b.pose().rotation * Vec3::X;
+                assert!(forward.dot(expected) > 0.99999, "{action:?} substep {i}");
+                elapsed += STEP;
+            }
+            b.face_enemy(Vec3::Y, elapsed, true);
+            assert!(b.yaw.sin() > 0.99999, "{action:?}");
+            assert_eq!(b.at, Vec3::ZERO);
+        }
+    }
+
+    #[test]
+    fn watch_resumes_on_the_same_think_after_a_restore() {
+        let mut b = still_boss();
+        b.set(Action::Slap);
+        for _ in 0..5 { b.time += STEP; }
+        let mut saved: Boss = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        for (i, dir) in [-Vec3::X, Vec3::Y, Vec3::X].into_iter().enumerate() {
+            for actor in [&mut b, &mut saved] {
+                actor.face_enemy(dir, actor.time, true);
+                actor.time += STEP;
+            }
+            assert_eq!(b.yaw.to_bits(), saved.yaw.to_bits());
+            if i == 0 { assert_eq!(b.yaw, 0.); } else { assert!(b.yaw.sin() > 0.99999); }
+        }
+        b.set(Action::Cane);
+        b.face_enemy(Vec3::Z, 0., true);
+        assert!(b.yaw.sin() > 0.99999);
+    }
+
+    #[test]
+    fn watch_does_not_override_other_states() {
+        let mut b = still_boss();
+        for action in [Action::Pain, Action::Stand, Action::DeathStart, Action::Malfunction, Action::DeathEnd, Action::Gone] {
+            b.set(action);
+            b.face_enemy(-Vec3::X, 0., true);
+            assert_eq!(b.yaw, 0.);
+        }
+        for action in [Action::Idle, Action::Ready, Action::Walk, Action::WalkCane, Action::Run] {
+            b.yaw = 0.;
+            b.set(action);
+            b.face_enemy(Vec3::Y, 0., false);
+            assert_eq!(b.yaw, 0.);
+            b.face_enemy(Vec3::Y, 0., true);
+            assert_eq!(b.yaw, 6. * STEP);
+        }
+    }
 
     fn shot(syringe: bool) -> Shot {
         Shot { at: Vec3::ZERO, velocity: Vec3::X * 500., age: 0., syringe, id: 1, ended: None }
