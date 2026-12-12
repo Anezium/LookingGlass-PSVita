@@ -13,6 +13,8 @@ use crate::{
 };
 use anyhow::Result;
 #[cfg(feature = "vita_renderer")]
+pub(crate) mod depth_order;
+#[cfg(feature = "vita_renderer")]
 pub(crate) mod retained;
 #[cfg(feature="vita_renderer")]
 mod actor_cache;

@@ -1773,6 +1773,27 @@ impl<'a> SteamDraw<'a> {
             self.art.quads.borrow_mut().prepare(self.puffs, &self.art.emitters, camera, direction);
         }
     }
+    /// Publish the prepared world set under a single frame borrow. The joint sort
+    /// computes depth later, so only the registration order matters here.
+    #[cfg(feature = "vita_renderer")]
+    pub(crate) fn register_world(&self, camera: Vec3, direction: Vec3) {
+        if !crate::render_fx::world_puff_batches_active() {
+            for (i, _) in self.depths(camera, direction) { self.draw_one(i, camera, direction); }
+            return;
+        }
+        // prepare_quads(Some(direction)) took prepare_world for this view.
+        let quads = self.art.quads.borrow();
+        crate::sim_maps::count("fx_funnel_registered_raw", self.puffs.len() as u64);
+        crate::render_fx::world_puff_quads((0..self.puffs.len()).map(|i| {
+            let p = self.puffs.at(i);
+            let sprite = self.art.emitters[p.emitter].sprite(p.variant);
+            let frame = sprite.stage.frame(p.age);
+            let blend = if sprite.additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha };
+            (quads.raw_ref(i).expect("prepared world quad"), sprite.textures.get(frame).cloned(),
+                sprite.upload_identities.get(frame).copied(), blend)
+        }));
+    }
+
     /// One attached set in registration order, when `prepare_quads` took the raw path. The
     /// frame's list receives what `draw_one` would have pushed, quad by quad.
     #[cfg(feature="vita_renderer")]
@@ -2372,7 +2393,9 @@ impl Attached {
         let register_time = crate::sim_maps::timer("r26_attached_register_ns");
         let _registration=crate::phase_census::span(crate::phase_census::Region::FxRegistration);
         crate::phase_census::count_under(crate::phase_census::Region::Fx,crate::phase_census::Counter::Registrations,1);
-        let mut order = if self.reuse_scratch { std::mem::take(&mut self.order) } else { Vec::new() };
+        let keep_order = self.reuse_scratch
+            || (cfg!(feature = "vita_renderer") && self.steam.sim.puffs.len() >= 384);
+        let mut order = if keep_order { std::mem::take(&mut self.order) } else { Vec::new() };
         order.clear();
         order.extend(self
             .steam
@@ -2381,6 +2404,9 @@ impl Attached {
             .enumerate()
             .map(|(i, p)| (i, p.position.distance_squared(camera)))
             );
+        #[cfg(feature = "vita_renderer")]
+        crate::render_fx::depth_order::attached(&mut order);
+        #[cfg(not(feature = "vita_renderer"))]
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
         #[cfg(feature="vita_renderer")]
         let registered = self.steam.live_draw().register_raw(&order);
@@ -2395,7 +2421,7 @@ impl Attached {
                 );
             }
         }
-        if self.reuse_scratch { self.order = order; }
+        if keep_order { self.order = order; }
         drop(register_time);
         gl_use_default_material();
     }

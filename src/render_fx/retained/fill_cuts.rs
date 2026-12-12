@@ -32,6 +32,8 @@ fn zero_alpha(texture: Option<&Texture2D>) -> bool {
 /// Drop additive puffs and all-additive effect groups whose texture has no alpha. Returns
 /// (groups, puffs) cut.
 pub(super) fn cut_zero_alpha(groups: &mut [super::super::Group], puffs: &mut Vec<world_puffs::Puff>, recycle: bool) -> (u64, u64) {
+    // Nothing qualifies when no fully transparent texture has been registered.
+    if ZERO_ALPHA.with(|z| z.borrow().1.is_empty()) { return (0, 0); }
     let add = crate::render::blend_index(Blend::AlphaAdd);
     let mut cut_groups = 0;
     for g in groups.iter_mut() {

@@ -403,14 +403,15 @@ mod tests {
         w.end(&serde_json::json!({"steps": 3})).unwrap();
         path
     }
-    fn scratch() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("lg-tape-test-{}", std::process::id()));
+    fn scratch(case: &str) -> std::path::PathBuf {
+        // Parallel replay tests share a process and remove their own directory.
+        let dir = std::env::temp_dir().join(format!("lg-tape-test-{}-{case}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
     #[test]
     fn frames_checks_and_events_round_trip_bit_exact() {
-        let dir = scratch();
+        let dir = scratch("round-trip");
         let path = write(&dir, "a.lgtape", chapter(), None);
         let mut r = Reader::open(&path).unwrap();
         assert_eq!(r.tape.frames, 3);
@@ -432,7 +433,7 @@ mod tests {
     }
     #[test]
     fn refuses_overwrite_bad_hash_and_unknown_fields() {
-        let dir = scratch();
+        let dir = scratch("refuses");
         let game = br#"{"current":"x"}"#;
         use sha2::{Digest, Sha256};
         let mut start = Start { kind: "save".into(), slot: Some("slot2".into()), map: "gvillage".into(), entry: None,
@@ -450,7 +451,7 @@ mod tests {
     }
     #[test]
     fn markers_added_after_recording_are_read_and_a_partial_tape_still_replays() {
-        let dir = scratch();
+        let dir = scratch("markers");
         let path = write(&dir, "d.lgtape", chapter(), None);
         let text = std::fs::read_to_string(&path).unwrap();
         let (body, _) = text.rsplit_once("END ").unwrap();
