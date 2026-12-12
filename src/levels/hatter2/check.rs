@@ -48,8 +48,9 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
                 rotation: Quat::IDENTITY,
             });
             b.set(action);
-            let distance = if distant { 220. } else { reach };
-            let eye = b.at + vec3(if behind { -distance } else { distance }, 0., 48.);
+            let distance = if distant { 300. } else { reach };
+            let eye = b.at + vec3(if behind { -distance } else { distance }, 0.,
+                crate::movement::STANDING_EYE_HEIGHT);
             let mut out = Feedback::default();
             let clip = b.clip();
             let frame = if action == battle::Action::Cane { 12. } else { 14. };
@@ -64,6 +65,36 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             }
             ensure!(out.damage == expected, "{clip} delayed contact or duplicate strike");
         }
+    }
+    // The full-size PC actor walks through the old stop distance before
+    // swinging. Move Alice to his rear during either clip as in the PC run.
+    for attack in [battle::Action::Slap, battle::Action::Cane] {
+        let mut b = battle::Boss::new(Transform {
+            translation: vec3(5664., 160., 0.125),
+            rotation: Quat::IDENTITY,
+        });
+        let mut out = Feedback::default();
+        let eye = b.at + vec3(149., 0., crate::movement::STANDING_EYE_HEIGHT);
+        b.set(battle::Action::Walk);
+        b.step(&world, eye, true, true, false, &o.data, &mut out);
+        ensure!(b.action == battle::Action::Walk && b.at.x > 5664.);
+        for _ in 0..120 {
+            if b.action != battle::Action::Walk { break; }
+            b.step(&world, eye, true, true, false, &o.data, &mut out);
+        }
+        ensure!(matches!(b.action, battle::Action::Cane | battle::Action::Slap));
+        ensure!((100.0..119.).contains(&(eye.x - b.at.x)));
+        b.set(attack);
+        let origin = b.at;
+        let mut furthest = 0.0_f32;
+        for i in 0..150 {
+            let x = if i < 17 { 105. } else { -105. };
+            let target = origin + vec3(x, 0., crate::movement::STANDING_EYE_HEIGHT);
+            b.step(&world, target, true, true, false, &o.data, &mut out);
+            furthest = furthest.max(b.at.truncate().distance(origin.truncate()));
+            if i >= 18 { ensure!(b.yaw.cos() < -0.98); }
+        }
+        ensure!(out.damage == 15. && furthest > 2., "Rear contact or attack motion lost");
     }
     let mut b = o.saved.boss.clone();
     for syringe in [false, true] {

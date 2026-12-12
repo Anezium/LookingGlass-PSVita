@@ -166,6 +166,60 @@ impl Boss {
             half: vec3(36., 36., 124.),
         }
     }
+    // HatterGrow restores the 248-high body. PC RANGE with no height arguments
+    // uses the centres of both live boxes, including Z (10064e30, 10006f90).
+    fn alice_center(eye: Vec3) -> Vec3 {
+        eye - Vec3::Z * crate::movement::STANDING_EYE_HEIGHT + crate::collision::PLAYER_CENTER
+    }
+
+    fn melee_range(delta: Vec3) -> bool {
+        delta.length_squared() < 150. * 150.
+    }
+
+    /// The small steps in both attack tracks move his body even though the
+    /// displacement of the complete clip is almost zero. Consume each authored
+    /// delta once, in his current heading, and respect the arena floor and walls.
+    fn melee_step(&mut self, d: &Data, clip: &str, old: f32) {
+        let rig = d.boss();
+        let animation = &rig.clips[clip];
+        let ticks = (animation.frame_time / STEP).round().max(1.) as usize;
+        let tick = (old / STEP).round() as usize + 1;
+        if !tick.is_multiple_of(ticks) {
+            return;
+        }
+        let Some(frame) = animation.frames.get(tick / ticks - 1) else { return };
+        let delta = frame.delta * rig.def.scale;
+        if delta.x == 0. && delta.y == 0. {
+            return;
+        }
+        let (s, c) = self.yaw.sin_cos();
+        let movement = vec3(c * delta.x - s * delta.y, s * delta.x + c * delta.y, 0.);
+        self.at = combat::walk_body(&d.arena, self.at, movement, self.target().half);
+    }
+
+    /// PC melee (10015440, 100fe6e0, 1007c810). The sixth argument tracks
+    /// pitch while keeping the body's yaw. The default 50-unit end offset
+    /// contributes to the length before re-aiming. Width pads BOTH world axes.
+    fn melee_contact(&self, world: &World, alice: Vec3) -> Option<Vec3> {
+        let size = match self.action {
+            Action::Cane => vec3(96., 128., 64.),
+            Action::Slap => Vec3::splat(48.),
+            _ => return None,
+        };
+        let from = self.target().center;
+        let delta = alice - from;
+        let horizontal = delta.truncate().length();
+        let (s, c) = self.yaw.sin_cos();
+        let aim = vec3(c * horizontal, s * horizontal, delta.z).normalize_or_zero();
+        let end = from + aim * (size.y * size.y + 50. * 50.).sqrt();
+        let trace = world.sweep(from, end, Vec3::ZERO);
+        if trace.start_solid {
+            return None;
+        }
+        let half = crate::collision::PLAYER_HALF + vec3(size.x, size.x, size.z);
+        combat::segment_box(from, from.lerp(end, trace.fraction), alice, half).map(|_| aim)
+    }
+
     pub fn hit(&mut self, h: Hit) {
         if self.dying() || !h.damage.is_finite() || h.damage <= 0. {
             return;
@@ -330,12 +384,17 @@ impl Boss {
             }
             return;
         }
-        let to = eye - (self.at + Vec3::Z * 100.);
-        let distance = to.truncate().length();
+        let alice = Self::alice_center(eye);
+        let to = alice - self.target().center;
+        let distance_sq = to.length_squared();
+        let close = Self::melee_range(to);
         let trace = w.sweep(self.at + Vec3::Z * 110., eye, Vec3::ZERO);
         let clear = !notarget && !trace.start_solid && trace.fraction >= 1.;
         if !notarget {
             self.face_enemy(to, old, clear);
+        }
+        if mobile && matches!(self.action, Action::Cane | Action::Slap) {
+            self.melee_step(d, clip, old);
         }
         let event = match self.action {
             Action::Cane => Some(12.),
@@ -348,17 +407,8 @@ impl Boss {
             && clear
         {
             if matches!(self.action, Action::Cane | Action::Slap) {
-                let size = if self.action == Action::Cane { vec3(96., 128., 64.) } else { Vec3::splat(48.) };
-                let origin = self.at + Vec3::Z * 100.;
-                let forward = vec3(self.yaw.cos(), self.yaw.sin(), 0.);
-                let left = Vec3::Z.cross(forward);
-                let offset = eye - Vec3::Z * 20. - origin;
-                let half = crate::collision::PLAYER_HALF;
-                if combat::segment_box(Vec3::ZERO, Vec3::X * size.y,
-                    vec3(offset.dot(forward), offset.dot(left), offset.z),
-                    vec3(half.dot(forward.abs()), half.dot(left.abs()) + size.x, half.z + size.z),
-                ).is_some() {
-                    out.strike(crate::dice::ALICE, 15., offset.normalize_or_zero() * 300., combat::DamageKind::Other);
+                if let Some(aim) = self.melee_contact(w, alice) {
+                    out.strike(crate::dice::ALICE, 15., aim * 300., combat::DamageKind::Other);
                 }
             } else if self.shots.len() < 24 {
                 let syringe = self.action == Action::Rocket;
@@ -387,7 +437,9 @@ impl Boss {
                 });
             }
         }
-        if mobile && clear && matches!(self.action, Action::Walk | Action::WalkCane | Action::Run) && distance > 135. {
+        // A 135-unit horizontal stop left him outside RANGE forever on level
+        // ground. Continue approaching until the same test can start a swing.
+        if mobile && clear && !close && matches!(self.action, Action::Walk | Action::WalkCane | Action::Run) {
             use crate::ant::Timing;
             self.at = combat::walk_body(
                 &d.arena,
@@ -399,8 +451,8 @@ impl Boss {
             );
         }
         if matches!(self.action, Action::Walk | Action::WalkCane) && mobile && !notarget {
-            if distance > 400. { self.set(Action::Run); return; }
-            if clear && distance < 150. {
+            if distance_sq >= 400. * 400. { self.set(Action::Run); return; }
+            if clear && close {
                 let next = if self.rand() < 0.4 { Action::Cane } else { Action::Slap };
                 self.set(next);
                 return;
@@ -431,9 +483,9 @@ impl Boss {
             }
             Action::Cane | Action::Slap | Action::RocketBack | Action::CupClose => self.set(Action::Walk),
             Action::Walk | Action::WalkCane | Action::Run if mobile && !notarget => {
-                let next = if (self.action == Action::Run || distance >= 150.) && self.rand() < 0.4 {
+                let next = if (self.action == Action::Run || !close) && self.rand() < 0.4 {
                     if self.rand() < 0.5 { Action::CupOpen } else { Action::RocketDraw }
-                } else if self.action == Action::Run && distance < 350. {
+                } else if self.action == Action::Run && distance_sq < 350. * 350. {
                     Action::Walk
                 } else if self.action == Action::Walk && self.rand() < 0.5 {
                     Action::WalkCane
@@ -445,7 +497,7 @@ impl Boss {
             _ => {
                 let next = if !clear {
                     Action::Ready
-                } else if distance < 150. && mobile {
+                } else if close && mobile {
                     if self.rand() < 0.4 {
                         Action::Cane
                     } else {
@@ -457,7 +509,7 @@ impl Boss {
                     } else {
                         Action::RocketDraw
                     }
-                } else if distance > 400. {
+                } else if distance_sq >= 400. * 400. {
                     Action::Run
                 } else {
                     Action::Walk
@@ -521,6 +573,43 @@ mod parity_tests {
 
     fn still_boss() -> Boss {
         Boss::new(Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY })
+    }
+
+    #[test]
+    fn hatter_range_uses_both_body_centres_and_a_strict_radius() {
+        let b = still_boss();
+        let offset = |x, height| {
+            let eye = vec3(x, 0., height + crate::movement::STANDING_EYE_HEIGHT);
+            Boss::alice_center(eye) - b.target().center
+        };
+        assert_eq!(offset(0., 0.), vec3(0., 0., -92.));
+        assert!(Boss::melee_range(offset(118., 0.)));
+        assert!(!Boss::melee_range(offset(119., 0.)));
+        assert!(!Boss::melee_range(offset(135., 0.)));
+        assert!(Boss::melee_range(offset(149., 92.)));
+        assert!(!Boss::melee_range(offset(150., 92.)));
+    }
+
+    #[test]
+    fn pc_melee_reaches_a_retreating_player_but_still_has_direction_and_cover() {
+        let w = World::fixture(&[]);
+        let mut b = still_boss();
+        let player = |x, y| vec3(x, y, 32.);
+        b.set(Action::Cane);
+        let aim = b.melee_contact(&w, player(149., 0.)).unwrap();
+        assert!(aim.x > 0.8 && aim.z < -0.5);
+        assert!(b.melee_contact(&w, player(0., 149.)).is_none());
+        assert!(b.melee_contact(&w, player(-149., 0.)).is_none());
+        assert!(b.melee_contact(&w, player(270., 0.)).is_none());
+        let wall = World::fixture(&[(vec3(16., -200., -10.), vec3(24., 200., 260.))]);
+        assert!(b.melee_contact(&wall, player(149., 0.)).is_none());
+        b.set(Action::Slap);
+        assert!(b.melee_contact(&w, player(105., 0.)).is_some());
+        assert!(b.melee_contact(&w, player(149., 0.)).is_none());
+        // A world-aligned volume also admits a diagonal corner.
+        b.yaw = std::f32::consts::FRAC_PI_4;
+        assert!(b.melee_contact(&w, player(95., 95.)).is_some());
+        assert!(b.melee_contact(&w, player(130., 130.)).is_none());
     }
 
     #[test]
