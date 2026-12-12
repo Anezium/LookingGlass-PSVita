@@ -2393,7 +2393,9 @@ impl Attached {
         let register_time = crate::sim_maps::timer("r26_attached_register_ns");
         let _registration=crate::phase_census::span(crate::phase_census::Region::FxRegistration);
         crate::phase_census::count_under(crate::phase_census::Region::Fx,crate::phase_census::Counter::Registrations,1);
-        let mut order = if self.reuse_scratch { std::mem::take(&mut self.order) } else { Vec::new() };
+        let keep_order = self.reuse_scratch
+            || (cfg!(feature = "vita_renderer") && self.steam.sim.puffs.len() >= 384);
+        let mut order = if keep_order { std::mem::take(&mut self.order) } else { Vec::new() };
         order.clear();
         order.extend(self
             .steam
@@ -2402,6 +2404,9 @@ impl Attached {
             .enumerate()
             .map(|(i, p)| (i, p.position.distance_squared(camera)))
             );
+        #[cfg(feature = "vita_renderer")]
+        crate::render_fx::depth_order::attached(&mut order);
+        #[cfg(not(feature = "vita_renderer"))]
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
         #[cfg(feature="vita_renderer")]
         let registered = self.steam.live_draw().register_raw(&order);
@@ -2416,7 +2421,7 @@ impl Attached {
                 );
             }
         }
-        if self.reuse_scratch { self.order = order; }
+        if keep_order { self.order = order; }
         drop(register_time);
         gl_use_default_material();
     }

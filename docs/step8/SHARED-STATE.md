@@ -441,6 +441,8 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx/corpse_opaque.rs:53` | `NOT` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 56. |
 | `src/render_fx/corpse_triangles.rs:8` | `ANT` | cache | Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. See line 10. |
 | `src/render_fx/corpse_triangles.rs:8` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
+| `src/render_fx/depth_order.rs:6` | `thread_local!` | cache | The renderer calls the attached particle sort synchronously. A borrow ends before registration or draw submission. |
+| `src/render_fx/depth_order.rs:7` | `ATTACHED` | cache | This thread reuses the temporary sort buffer across emitters. It holds indices and depth values only. Workers and snapshots receive no references. |
 | `src/render_fx/prepared.rs:7` | `NEXT` | counter | Prepared geometry creation assigns identity. Keep numbering in owner publication order. See line 8. |
 | `src/render_fx/prepared.rs:7` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |
 | `src/render_fx/retained/fill_cuts.rs:17` | `thread_local!` | cache | TLS block. Actor gather, publish or submit enters render-fx storage. Keep graphics cache lifetimes and publication on owner. |

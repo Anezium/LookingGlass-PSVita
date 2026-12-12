@@ -513,7 +513,7 @@ pub(crate) struct Gpu {
     range_storage: Vec<std::ops::Range<usize>>,
     shared_storage: std::collections::HashMap<usize, usize>,
     alpha_storage: Vec<(f32, Source)>,
-    alpha_sort: Vec<(f32, Source, usize)>,
+    alpha_sort: Vec<(f32, Source)>,
     opaque_storage: Vec<(f32, Source)>,
     recycle_storage: Vec<usize>,
     uniform_cache: UniformCache<UNIFORM_FLOATS>,
@@ -1245,16 +1245,8 @@ impl WorldContinuity {
         continuation
     }
 }
-fn order_with_scratch(list: &mut [(f32, Source)], scratch: &mut Vec<(f32, Source, usize)>, sort: bool) {
-    if !sort || list.len() < 2 { return; }
-    scratch.clear();
-    scratch.extend(list.iter().enumerate().map(|(i, &(depth, source))| (depth, source, i)));
-    // Include original ordinal as the tie-break. An unstable sort of this total order has
-    // the same output as the old stable sort, without allocating a temporary each frame.
-    scratch.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-    for (dst, &(depth, source, _)) in list.iter_mut().zip(scratch.iter()) {
-        *dst = (depth, source);
-    }
+fn order_with_scratch(list: &mut [(f32, Source)], scratch: &mut Vec<(f32, Source)>, sort: bool) {
+    if sort { super::depth_order::sort(list, scratch, |p| p.0); }
 }
 #[cfg(test)]
 fn order(mut list: Vec<(f32, Source)>, sort: bool) -> Vec<(f32, Source)> {
