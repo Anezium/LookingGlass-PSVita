@@ -6,6 +6,7 @@ assets. This tool repacks it with the same VitaSDK commands and flags the
 release used, adding:
 
   THIRD_PARTY_NOTICES-vita.txt
+  NOTICE
   CREDITS.txt
   SOURCE-OFFER.txt
   licenses/GPL-3.0.txt
@@ -69,7 +70,7 @@ LIVEAREA = [
 ]
 MPL_CRATES = ("symphonia", "symphonia-bundle-mp3", "symphonia-core", "symphonia-metadata")
 REQUIRED_MEMBERS = ["eboot.bin", "sce_sys/param.sfo",
-                    "THIRD_PARTY_NOTICES-vita.txt", "CREDITS.txt", "SOURCE-OFFER.txt"]
+                    "THIRD_PARTY_NOTICES-vita.txt", "CREDITS.txt", "NOTICE", "SOURCE-OFFER.txt"]
 REQUIRED_MEMBERS += ["licenses/" + name for name, _ in LICENCES]
 REQUIRED_MEMBERS += LIVEAREA
 
@@ -214,6 +215,11 @@ def stage(repo, stage_dir, notices, cargo_checksums, facts):
     notice_target = stage_dir / "THIRD_PARTY_NOTICES-vita.txt"
     shutil.copy2(notices, notice_target)
     extras.append((notice_target, "THIRD_PARTY_NOTICES-vita.txt"))
+    if not (Path(repo) / "NOTICE").is_file():
+        fail("missing NOTICE")
+    attribution = stage_dir / "NOTICE"
+    shutil.copy2(Path(repo) / "NOTICE", attribution)
+    extras.append((attribution, "NOTICE"))
     credits = Path(repo) / "CREDITS.txt"
     if not credits.is_file():
         fail("missing credits file: " + str(credits))

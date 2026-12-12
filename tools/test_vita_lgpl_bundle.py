@@ -519,6 +519,7 @@ class DocumentationControls(unittest.TestCase):
         self.assertNotIn("Permission is hereby granted", text)
 
     def test_bundle_ships_the_credits_file_and_packages_it(self):
+        self.assertIn('"$here/NOTICE=NOTICE"', BUNDLE.PACKAGE_TEMPLATE)
         self.assertIn("CREDITS.txt", BUNDLE.README_TEMPLATE)
         self.assertIn('"$here/CREDITS.txt=CREDITS.txt"', BUNDLE.PACKAGE_TEMPLATE)
         self.assertIn("CREDITS.txt", BUNDLE.PACKAGE_TEMPLATE)
@@ -638,6 +639,7 @@ with zipfile.ZipFile(out, 'w') as archive:
         with zipfile.ZipFile(vpk) as archive:
             self.assertEqual(archive.read("eboot.bin"), b"self bytes")
             self.assertEqual(archive.read("sce_sys/param.sfo"), b"sfo bytes")
+            self.assertEqual(archive.read("NOTICE"), (REPO / "NOTICE").read_bytes())
             self.assertEqual(archive.read("CREDITS.txt"),
                              (REPO / "CREDITS.txt").read_bytes())
             offer = archive.read("SOURCE-OFFER.txt").decode()
@@ -668,6 +670,8 @@ with zipfile.ZipFile(out, 'w') as archive:
     def test_missing_licence_is_refused(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
+            for name in ("NOTICE", "CREDITS.txt"):
+                shutil.copy2(REPO / name, repo / name)
             shutil.copytree(REPO / "tools/vita_licenses", repo / "tools/vita_licenses")
             (repo / "tools/vita_licenses/SceShaccCgExt-LICENSE").unlink()
             checksums = PACKAGE.mpl_checksums(REPO / "Cargo.lock")

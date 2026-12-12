@@ -41,6 +41,7 @@ CONFIG_FILES = {
 # an automatic pass. No directory, extension or size wildcard is granted here.
 PINNED_FILES = {
     # Release documents, notices and review fixtures.
+    "NOTICE": "56b97d4b7373ec3c8dc2a8fea0f45eeff2de4951b228d82401c7d06ef7ca49bf",
     "CREDITS.txt": "ccbc4212f9fc9a47cbcc3d0db285e3335a20041bc23996ca0f8169b289331b01",
     "THIRD_PARTY_NOTICES-vita.txt": "c66b2a55f3d1060c70bfb7bb30a5eb52f84addf5a5f25950f67b8e92e8b81706",
     "docs/NATIVE-TIMING-PAIR-SPEC.example.json": "0f95e537ad012d54dfba38c63cf3f33f77096688a6a9b296c8744a463a081d3b",
