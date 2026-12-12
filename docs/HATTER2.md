@@ -29,7 +29,7 @@ normal actor floor placement (arena cover z=0, Watch perch z=396) and use the li
 mouth-animated dissolve renderer. This is derived when loading the map, including
 existing saves; no save-format migration is needed.
 
-`--hatter2-check` checks clock timing at 30/60/144 Hz, reinforcement limits, pause, state restoration, death while on the tower, reward gates and rejected saves. `--hatter2-route-check` uses production movement and weapon inputs through the battle and departure. Set `LOOKING_GLASS_WATCH_SCENES=1` to watch instead of skipping the dialogue scenes during this route.
+`--hatter2-check` checks clock timing at 30/60/144 Hz, reinforcement limits, pause, state restoration, death while on the tower, reward gates and rejected saves. `--hatter2-route-check` uses production movement and weapon inputs through the battle and departure. The route saves will for the Jacks during the duel and can target the incoming Clockworks while the Hatter is on the tower. Jacks use their regular targeting, cost and timing, with a first-person launch from the route player's eye. Route checkpoints retain any pieces still in flight. Set `LOOKING_GLASS_WATCH_SCENES=1` to watch instead of skipping the dialogue scenes during this route.
 
 `--hatter2-render-check` creates native staged captures under `private/hatter2/captures`. With `LOOKING_GLASS_HATTER_SAVE=write` or `read`, it instead exercises native Store snapshots in separate processes. These staged checks are distinct from the input-driven route. Run native checks on the hidden test desktop with `--no-audio` when that desktop has no audio device.
 

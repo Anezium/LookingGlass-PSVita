@@ -55,6 +55,9 @@ pub struct Route {
     /// Optional Staff/cannon input for finale replays; effects use production physics.
     pub heavy_weapon: Option<usize>,
     pub heavy: crate::weapons::route_heavy::Heavy,
+    /// Optional use of the earned Jacks on a visible target.
+    pub jacks_input: bool,
+    jacks: Option<crate::weapons::RouteJacks>,
     pub map: Bsp,
     pub world: World,
     pub interactions: Interactions,
@@ -228,6 +231,8 @@ impl Route {
             aim_at: None,
             heavy_weapon: None,
             heavy: Default::default(),
+            jacks_input: false,
+            jacks: None,
             map,
             world,
             interactions,
@@ -740,6 +745,22 @@ impl Route {
         } else {
             None
         };
+        if self.jacks_input && self.stats.copies(5) > 0
+            && self.stats.will() >= self.will_reserve + crate::combat::will_cost(5, false)
+        {
+            if let (Some(p), Some(id)) = (plan.as_mut(), self.aim_at) {
+                let eye = self.player.eye();
+                if let Some(point) = targets.iter().find(|t| t.id == id)
+                    .and_then(|t| fight::aim_point(&ctx, eye, t))
+                    .filter(|point| point.distance_squared(eye) <= 460. * 460.)
+                {
+                    p.target = Some(id);
+                    p.weapon = 5;
+                    p.alternate = false;
+                    p.aim = (point - eye).normalize_or_zero();
+                }
+            }
+        }
         if self.ice_stream && self.stats.copies(4) > 0 && self.stats.will() >= self.will_reserve + 0.75
             && self.player.immersion.level == 0 {
             if let Some(p) = plan.as_mut() {
@@ -851,7 +872,11 @@ impl Route {
                     .filter(|p| matches!(p.action, crate::weapons::Action::Attack { .. }))
                     .map(|p| (p.alternate(), p.aim));
                 if let Some((alternate, aim)) = released {
-                    if self.tactics && !alternate && self.actions.selected == 4 {
+                    if self.actions.selected == 5 && !alternate {
+                        self.jacks.get_or_insert_with(Default::default)
+                            .release(&ctx, self.player.eye(), aim);
+                        self.shots += 1;
+                    } else if self.tactics && !alternate && self.actions.selected == 4 {
                         hits.extend(crate::weapons::ice_primary(&ctx, self.player.eye(), aim));
                     } else if self.tactics && !alternate && self.actions.selected == 1 {
                         let eye = self.player.eye();
@@ -905,6 +930,9 @@ impl Route {
                 &mut self.stats,
             ));
             self.actions.finish_frame();
+            if let Some(jacks) = &mut self.jacks {
+                hits.extend(jacks.advance(FIXED_DT, &ctx, self.player.eye(), aim));
+            }
             for p in &mut self.projectiles {
                 if let (Some(hit), _) = p.contact_step(FIXED_DT, &ctx) {
                     hits.push(hit);

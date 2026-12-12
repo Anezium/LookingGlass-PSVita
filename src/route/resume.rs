@@ -50,6 +50,8 @@ pub struct RouteState {
     pub projectiles: Vec<crate::weapons::Projectile>,
     #[serde(default)]
     pub heavy: crate::weapons::route_heavy::Heavy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jacks: Option<crate::weapons::RouteJacks>,
 }
 
 /// One saved moment of a route.
@@ -110,6 +112,7 @@ impl Route {
                 actions: self.actions.snapshot(),
                 projectiles: self.projectiles.clone(),
                 heavy: self.heavy.clone(),
+                jacks: self.jacks.clone(),
             },
         }
     }
@@ -160,6 +163,10 @@ impl Route {
         route.projectiles = saved.projectiles.clone();
         saved.heavy.validate()?;
         route.heavy = saved.heavy.clone();
+        if let Some(jacks) = &saved.jacks {
+            jacks.validate()?;
+        }
+        route.jacks = saved.jacks.clone();
         route.environment_clock = level.environment_clock;
         route.pickup_clock = level.pickup_clock;
         route.ticks = saved.ticks;
@@ -218,6 +225,7 @@ impl Route {
         self.fight = Default::default();
         self.aim_at = None;
         self.heavy_weapon = None;
+        self.jacks_input = false;
         self.use_pressed = false;
     }
 }

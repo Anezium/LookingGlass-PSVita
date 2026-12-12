@@ -485,13 +485,14 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
     );
     // Give near misses room to detonate against the arena walls, instead of
     // running the old route along the edges of the splash radii.
+    // Keep an inner path so a hit leaves room to dodge up to the lane edge.
     let goals = [
         vec2(1., -1.),
         Vec2::ONE,
         vec2(-1., 1.),
         -Vec2::ONE,
     ]
-    .map(|corner| ARENA_LANE_CENTER + ARENA_LANE_HALF * corner);
+    .map(|corner| ARENA_LANE_CENTER + vec2(240., 320.) * corner);
     let mut corner = 0;
     let mut wish = Vec2::ZERO;
     for tick in 0..120 * 600 {
@@ -531,7 +532,21 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
             corner = (corner + 1) % 4;
         }
         let targets = encounter.targets();
-        r.aim_at = targets.iter().find(|t| t.id == BASE).or_else(|| targets.first()).map(|t| t.id);
+        // Once the Hatter goes back up, fight the Automata on the floor.
+        // Leave the scripted burn and the next cycle to the encounter.
+        let eye = r.player.eye();
+        let wave = (6000..9000).contains(&encounter.saved.cycle);
+        r.aim_at = targets.iter()
+            .filter(|t| t.id != BASE || encounter.saved.cycle < 5760)
+            .min_by(|a, b| {
+                a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye))
+            })
+            .map(|t| t.id);
+        // Save will for Jacks during the duel. Once the doors open, switch
+        // to the usual close-range ice and ranged cards for the Automata.
+        r.jacks_input = true;
+        r.conserve_will = !wave;
+        r.ice_stream = wave;
         if tick % 8 == 0 {
             // Slow down before a pickup so momentum cannot carry Alice off
             // the platform after she enters its collection volume.
@@ -571,6 +586,10 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
         r.shots,
         r.player.feet
     );
+    r.jacks_input = false;
+    r.ice_stream = false;
+    r.conserve_will = false;
+    r.aim_at = None;
     r.navigate_until_scene(vec3(5664., 160., 0.))?;
     // The route walks onto a low disc, waits for its rise, then jumps to the Watch ledge.
     let b = owner(&r)
