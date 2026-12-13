@@ -77,7 +77,7 @@ pub(super) async fn run(a: &mut Assets, kind: Kind, write: bool) -> Result<()> {
             if kind == Kind::Lair && phase == Phase::Done {
                 o.saved.eye = true;
                 o.saved.exit.committed = true;
-                r.stats.apply(crate::inventory::PickupKind::Weapon(7), 100.);
+                r.stats.give_weapon(7);
             }
             o.saved.checkpoint = false;
             o.rebuild(&r.map)?;

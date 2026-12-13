@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     cinematic::Track,
+    collision::{PLAYER_CENTER, PLAYER_HALF},
     fortress::spline::Spline,
     skeletal::{Animation, Definition, Skeleton},
 };
@@ -71,11 +72,27 @@ pub(super) struct Brush {
     pub pose: Transform,
     pub slide: Vec3,
 }
+/// Both Lair triggers are unrotated BSP boxes. Retail checks Alice's current
+/// absolute box on each eligible frame, even when she was already touching
+/// the disabled trigger. Collision with the Eye altar is a separate concern.
+pub(super) struct TriggerBounds {
+    min: Vec3,
+    max: Vec3,
+}
+impl TriggerBounds {
+    pub fn touches_player(&self, feet: Vec3) -> bool {
+        let center = feet + PLAYER_CENTER;
+        // Retail expands the BSP submodel by one unit and each linked
+        // entity by another. Only the trigger comparison gets these margins.
+        let half = PLAYER_HALF + Vec3::splat(3.);
+        self.min.cmple(center + half).all() && self.max.cmpge(center - half).all()
+    }
+}
 pub(super) struct Data {
     pub eye_altar: Option<crate::entity::Id>,
     pub arena: World,
     pub points: BTreeMap<String, Transform>,
-    pub volumes: BTreeMap<String, Collider>,
+    pub triggers: BTreeMap<String, TriggerBounds>,
     pub brushes: Vec<Brush>,
     pub rigs: BTreeMap<String, Rig>,
     pub cameras: BTreeMap<String, Spline>,
@@ -120,8 +137,6 @@ impl Data {
                 "jabber_pos3",
                 "alice_dead_pos1",
                 "eye_altar",
-                "pickup_eye_trigger",
-                "end_trigger",
                 "help_me1",
                 "help_me2",
             ][..]
@@ -138,7 +153,7 @@ impl Data {
         } {
             ensure!(points.contains_key(*n), "Missing {} marker {n}", kind.map());
         }
-        let mut volumes = BTreeMap::new();
+        let mut triggers = BTreeMap::new();
         let mut brushes = Vec::new();
         for e in &map.entities {
             let Some(index) = e
@@ -177,13 +192,16 @@ impl Data {
                     pose: p,
                     slide,
                 });
-            } else if !name.is_empty() {
-                volumes.insert(
-                    name,
-                    Collider::model(map, index, p.translation, p.rotation, false)?,
-                );
+            } else if kind == Kind::Lair && matches!(name.as_str(), "end_trigger" | "pickup_eye_trigger") {
+                let model = map.models.get(index).context("Invalid Lair trigger model")?;
+                ensure!(p.rotation == Quat::IDENTITY, "Unexpected rotation of {name}");
+                triggers.insert(name, TriggerBounds {
+                    min: p.translation + model.min,
+                    max: p.translation + model.max,
+                });
             }
         }
+        ensure!(kind != Kind::Lair || triggers.len() == 2, "Missing Lair trigger");
         let mut rigs = BTreeMap::new();
         for (name, clips) in [
             ("c_jabberwock", &[][..]),
@@ -305,7 +323,7 @@ impl Data {
             eye_altar,
             arena,
             points,
-            volumes,
+            triggers,
             brushes,
             rigs,
             cameras,
