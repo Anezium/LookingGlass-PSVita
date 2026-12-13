@@ -31,7 +31,24 @@ const EXIT: crate::level::spec::ExitSpec = crate::level::spec::ExitSpec {
     map: "centipede2",
     entrance: "centipede2_start1",
 };
-const COUNTDOWN: f64 = 10.;
+const END_ANT_GROUP: u8 = 3;
+const SKIP_FADE: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum AmbushBranch {
+    #[default]
+    Watched,
+    Skipped,
+}
+
+impl AmbushBranch {
+    fn countdown(self) -> f64 {
+        match self {
+            Self::Watched => 10.,
+            Self::Skipped => 4.,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Phase {
     Explore,
@@ -50,6 +67,10 @@ struct Soldier {
 struct Saved {
     version: u8,
     phase: Phase,
+    #[serde(default)]
+    branch: AmbushBranch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_fade: Option<f64>,
     time: f64,
     clock: f64,
     talk: bool,
@@ -70,6 +91,12 @@ impl state::State for Saved {
             (0. ..=86400.).contains(&self.time) && (0. ..=86400.).contains(&self.clock),
             "Invalid Flora clock"
         );
+        ensure!(
+            self.skip_fade.is_none_or(|t| (0. ..SKIP_FADE).contains(&t)
+                && matches!(self.phase, Phase::Rush | Phase::Reveal | Phase::Outro)
+                && (self.phase != Phase::Rush || self.time >= 2.)),
+            "Invalid Flora skip fade"
+        );
         state::clock("Flora speech", self.speech, 120.)?;
         state::clock("Flora reveal", self.reveal_end, 120.)?;
         state::clock("Flora retry", self.exit.retry_time, 1.)?;
@@ -89,14 +116,15 @@ impl state::State for Saved {
             "Premature Flora departure"
         );
         ensure!(
-            matches!(self.phase, Phase::Countdown | Phase::Done) || self.wave == 0,
+            matches!(self.phase, Phase::Countdown | Phase::Done)
+                || (self.wave == 0 && self.branch == AmbushBranch::Watched),
             "Waves before ambush"
         );
         let mut ids = std::collections::BTreeSet::new();
         for s in &self.ants {
             s.ant.validate()?;
             ensure!(
-                s.group <= 2 && s.ant.id < 2000 && ids.insert(s.ant.id),
+                s.group <= END_ANT_GROUP && s.ant.id < 2000 && ids.insert(s.ant.id),
                 "Invalid Flora Ant identity"
             );
         }
@@ -121,6 +149,8 @@ impl Flora {
             saved: Saved {
                 version: 1,
                 phase: Phase::Explore,
+                branch: AmbushBranch::Watched,
+                skip_fade: None,
                 time: 0.,
                 clock: 0.,
                 talk: false,
@@ -140,13 +170,14 @@ impl Flora {
         self.saved.time = 0.;
     }
     fn skippable(&self) -> bool {
-        self.saved.phase == Phase::Rush && self.saved.time >= 2.
-            || matches!(self.saved.phase, Phase::Reveal | Phase::Outro)
+        self.saved.skip_fade.is_none()
+            && (self.saved.phase == Phase::Rush && self.saved.time >= 2.
+                || matches!(self.saved.phase, Phase::Reveal | Phase::Outro))
     }
     fn reveal(&self) -> bool {
         matches!(self.saved.phase, Phase::Reveal | Phase::Outro)
     }
-    fn commit(&mut self, w: &World, p: &mut Player) {
+    fn commit(&mut self, w: &World, p: &mut Player, branch: AmbushBranch) {
         if !self.alive || !matches!(self.saved.phase, Phase::Rush | Phase::Reveal | Phase::Outro) {
             return;
         }
@@ -161,10 +192,32 @@ impl Flora {
             }
         }
         p.velocity = Vec3::ZERO;
+        self.saved.branch = branch;
+        if branch == AmbushBranch::Skipped {
+            self.saved.ants.extend(self.data.end_ants.iter().cloned().map(|ant| Soldier {
+                ant,
+                group: END_ANT_GROUP,
+            }));
+        }
         self.phase(Phase::Countdown);
         self.saved.speech = 0.;
         self.saved.reveal_end = 0.;
         self.spawn_wave(w, p.feet + Vec3::Z * 32.);
+    }
+    fn advance_runners(&mut self, w: &World, dt: f32) {
+        for s in &mut self.saved.ants {
+            let Some(goal) = self.data.runners.get(&s.ant.id) else { continue };
+            if s.ant.health <= 0. {
+                continue;
+            }
+            let delta = goal.translation - s.ant.feet;
+            let step = delta.clamp_length_max(self.data.speed("c_armyant", "walk_fast") * dt);
+            s.ant.feet = crate::combat::walk_body(w, s.ant.feet, step, Vec3::splat(36.));
+            if delta.truncate().length_squared() > 0.001 {
+                s.ant.yaw = delta.y.atan2(delta.x);
+            }
+            s.ant.time += dt;
+        }
     }
     fn spawn_wave(&mut self, w: &World, eye: Vec3) {
         let _category=crate::phase_census::query_category(crate::phase_census::QueryCategory::Spawn);
@@ -255,7 +308,7 @@ impl LevelController for Flora {
         Some(Events::default())
     }
     fn dialogue_complete(&mut self, n: &str) -> Events {
-        if n == BEAT && self.saved.phase == Phase::Reveal {
+        if n == BEAT && self.saved.phase == Phase::Reveal && self.saved.skip_fade.is_none() {
             self.saved.reveal_end = self.saved.time as f32;
             self.phase(Phase::Outro);
         }
@@ -287,33 +340,33 @@ impl LevelController for Flora {
             return Ok(());
         }
         let dt = f64::from(dt.min(0.1));
-        self.saved.time = (self.saved.time + dt).min(86400.);
         self.saved.clock = (self.saved.clock + dt).min(86400.);
+        self.saved.time = (self.saved.time + dt).min(86400.);
         self.saved.exit.advance(dt as f32);
+        if self.saved.phase == Phase::Rush || self.saved.skip_fade.is_some() {
+            self.advance_runners(w, dt as f32);
+        }
+        // C1_End installs a fresh fade. The shot and runners retain their
+        // clocks, but the killed script threads cannot change the phase.
+        if let Some(fade) = self.saved.skip_fade {
+            let fade = fade + dt;
+            if fade + 1e-6 >= SKIP_FADE {
+                self.saved.skip_fade = None;
+                self.commit(w, p, AmbushBranch::Skipped);
+            } else {
+                self.saved.skip_fade = Some(fade);
+            }
+            return Ok(());
+        }
         match self.saved.phase {
             Phase::Rush => {
-                for s in &mut self.saved.ants {
-                    if let Some(goal) = self.data.runners.get(&s.ant.id) {
-                        if s.ant.health <= 0. {
-                            continue;
-                        }
-                        let delta = goal.translation - s.ant.feet;
-                        let step = delta.clamp_length_max(
-                            self.data.speed("c_armyant", "walk_fast") * dt as f32,
-                        );
-                        s.ant.feet =
-                            crate::combat::walk_body(w, s.ant.feet, step, Vec3::splat(36.));
-                        s.ant.yaw = delta.y.atan2(delta.x);
-                        s.ant.time += dt as f32;
-                    }
-                }
                 if self.saved.time >= 3. {
                     self.phase(Phase::Reveal);
                 }
             }
             Phase::Outro => {
                 if self.saved.time >= 0.5 {
-                    self.commit(w, p);
+                    self.commit(w, p, AmbushBranch::Watched);
                 }
             }
             Phase::Countdown => {
@@ -322,7 +375,7 @@ impl LevelController for Flora {
                 {
                     self.spawn_wave(w, p.feet + Vec3::Z * 32.);
                 }
-                if self.saved.time + 1e-6 >= COUNTDOWN {
+                if self.saved.time + 1e-6 >= self.saved.branch.countdown() {
                     self.phase(Phase::Done);
                     self.saved.exit.committed = true;
                 }
@@ -368,7 +421,7 @@ impl LevelController for Flora {
         self.scripted()
     }
     fn allow_cheshire(&self) -> bool {
-        self.saved.phase == Phase::Explore
+        matches!(self.saved.phase, Phase::Explore | Phase::Countdown)
     }
     fn scene_id(&self) -> Option<&'static str> {
         self.skippable().then_some(AMBUSH)
@@ -384,6 +437,7 @@ impl LevelController for Flora {
             Phase::Outro => (t * 2.).clamp(0., 1.),
             _ => 0.,
         };
+        let alpha = self.saved.skip_fade.map_or(alpha, |fade| (fade / SKIP_FADE) as f32);
         (alpha > 0.).then_some((WHITE, alpha))
     }
     fn prepare_story(&self, s: &mut Story) -> bool {
@@ -392,9 +446,19 @@ impl LevelController for Flora {
         }
         if self.scripted() {
             s.finish_sequence(TALK);
+            // Done is the timed map change. A late Cat hint must not keep
+            // Story's busy gate closed after the original exit time.
             s.finish_sequence("cheshire_hint");
         }
-        if self.saved.phase == Phase::Reveal {
+        if self.saved.phase == Phase::Countdown && self.saved.branch == AmbushBranch::Skipped {
+            if !s.has_seen(BEAT) {
+                s.trigger(BEAT);
+            }
+            if s.sequence_pending(BEAT) {
+                s.finish_sequence(BEAT);
+            }
+        }
+        if self.saved.phase == Phase::Reveal && self.saved.skip_fade.is_none() {
             if !s.has_seen(BEAT) {
                 s.trigger(BEAT);
             } else if !s.sequence_pending(BEAT) {
@@ -408,13 +472,11 @@ impl LevelController for Flora {
             self.saved.speech = t;
         }
     }
-    fn skip(&mut self, _: &Bsp, w: &mut World, p: &mut Player, s: &mut Story) -> Result<bool> {
+    fn skip(&mut self, _: &Bsp, _: &mut World, _: &mut Player, _: &mut Story) -> Result<bool> {
         if !self.skippable() || !self.alive {
             return Ok(false);
         }
-        s.trigger(BEAT);
-        s.finish_sequence(BEAT);
-        self.commit(w, p);
+        self.saved.skip_fade = Some(0.);
         Ok(true)
     }
     fn receivers(&self, _: &crate::entity::Registry) -> Vec<crate::entity::Id> {
@@ -551,13 +613,27 @@ impl LevelController for Flora {
                 .eq(self.data.placed.iter().map(|a| a.id)),
             "Flora placements changed"
         );
+        let end_ants = if s.branch == AmbushBranch::Skipped {
+            self.data.end_ants.as_slice()
+        } else {
+            &[]
+        };
+        ensure!(
+            s.ants
+                .iter()
+                .filter(|s| s.group == END_ANT_GROUP)
+                .map(|s| s.ant.id)
+                .eq(end_ants.iter().map(|ant| ant.id)),
+            "Flora skip placements changed"
+        );
         for ant in &s.ants {
             ensure!(
                 !ant.ant.corporal && ant.ant.scale == 1.,
                 "Flora Ant model changed"
             );
             ensure!(
-                ant.group == 0 || ant.ant.id >= 1000 && ant.ant.id < 1008,
+                matches!(ant.group, 0 | END_ANT_GROUP)
+                    || (1000..1008).contains(&ant.ant.id),
                 "Invalid wave identity"
             );
         }

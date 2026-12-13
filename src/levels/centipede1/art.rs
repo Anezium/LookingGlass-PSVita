@@ -133,7 +133,8 @@ fn boss_draw(o: &Flora) -> Option<BossDraw> {
 
 fn ant_draws(o: &Flora) -> impl Iterator<Item = (&crate::ant::Ant, bool, f32)> {
     o.saved.ants.iter().map(|s| &s.ant).filter(|ant| ant.enabled).map(|ant| {
-        let moving = o.saved.phase == Phase::Rush && o.data.runners.contains_key(&ant.id)
+        let moving = (o.saved.phase == Phase::Rush || o.saved.skip_fade.is_some())
+            && o.data.runners.contains_key(&ant.id)
             && ant.health > 0.;
         (ant, moving, ant.visual_scale(&o.data))
     })

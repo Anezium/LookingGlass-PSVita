@@ -40,7 +40,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     let start = vec3(-280., 4700., -600.);
     let mut reference = None;
     for hz in [30, 60, 144] {
-        for skip in [None, Some(2.1), Some(3.4), Some(5.)] {
+        for skip in [None, Some(2.1), Some(3.2), Some(5.)] {
             let mut o = Flora::load(a, &map)?;
             w.set_dynamic(o.colliders());
             let mut p = Player::spawn(&w, start).context("Ambush fixture blocked")?;
@@ -64,6 +64,44 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             for tick in 0..hz * 120 {
                 if skip.is_some_and(|t| tick as f32 / hz as f32 >= t) && !skipped {
                     skipped = o.skip(&map, &mut w, &mut p, &mut story)?;
+                    ensure!(skipped, "Expected skip acceptance");
+                    ensure!(o.fade().is_none(), "Skip adopted the old fade alpha");
+                    let runner = *o.data.runners.keys().next().unwrap();
+                    let runner_clock = o.saved.ants.iter().find(|s| s.ant.id == runner).unwrap().ant.time;
+                    let phase = o.saved.phase;
+                    let shot_time = o.saved.time;
+                    for fade_tick in 1..=hz / 2 {
+                        step(&mut o, &map, &mut w, &mut p, &mut stats, &mut story, 1. / hz as f32)?;
+                        if fade_tick < hz / 2 {
+                            ensure!(
+                                o.controlled() && o.scripted() && o.scene_id().is_none()
+                                    && !o.allow_cheshire() && o.saved.wave == 0
+                                    && o.saved.phase == phase
+                                    && (o.saved.time - shot_time - f64::from(fade_tick) / f64::from(hz)).abs() < 1e-6
+                                    && o.saved.ants.iter().find(|s| s.ant.id == runner).unwrap().ant.time > runner_clock,
+                                "Skip stopped the performance or committed before white"
+                            );
+                            let faded = o.fade().unwrap().1;
+                            ensure!((faded - 2. * fade_tick as f32 / hz as f32).abs() < 1e-5,
+                                "Skip did not use a fresh fade");
+                        }
+                        if fade_tick == hz / 4 {
+                            let saved = o.snapshot();
+                            let mut loaded = Flora::load(a, &map)?;
+                            loaded.restore(&saved, &map)?;
+                            ensure!(loaded.snapshot() == saved, "Skip fade changed on reload");
+                            ensure!(
+                                !loaded.skip(&map, &mut w, &mut p, &mut story)?,
+                                "A second skip restarted the restored fade"
+                            );
+                            o = loaded;
+                        }
+                    }
+                    ensure!(
+                        o.saved.phase == Phase::Countdown && !o.controlled()
+                            && o.saved.time == 0. && o.fade().unwrap().1 == 1.,
+                        "Skip did not hand back control at 0.5 s"
+                    );
                 }
                 if o.saved.phase == Phase::Countdown {
                     break;
@@ -88,15 +126,41 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
                 !o.reveal() && o.saved.ants.iter().all(|s| !s.ant.script_wait),
                 "Ambush left hidden AI locked"
             );
-            let mut equivalent = o.snapshot();
-            equivalent["clock"] = serde_json::json!(0.);
-            equivalent["speech"] = serde_json::json!(0.);
-            // Skips commit before the next simulation step; watched completion commits on it.
-            equivalent["time"] = serde_json::json!(0.);
+            let (branch, duration, waves, extra_ants) = if skipped {
+                (AmbushBranch::Skipped, 4, 2, &[394, 4][..])
+            } else {
+                (AmbushBranch::Watched, 10, 4, &[][..])
+            };
+            ensure!(skipped == skip.is_some() && o.saved.branch == branch, "Wrong ambush branch");
+            ensure!(
+                o.saved.ants.iter().filter(|s| s.group == END_ANT_GROUP)
+                    .map(|s| s.ant.id).eq(extra_ants.iter().copied()),
+                "Wrong retail skip Ant identities"
+            );
+            if skipped {
+                for (id, origin, degrees) in [
+                    (394, vec3(-552., 5416., -560.), 45_f32),
+                    (4, vec3(-64., 5320., -576.), 135_f32),
+                ] {
+                    let ant = &o.saved.ants.iter().find(|s| s.ant.id == id).unwrap().ant;
+                    ensure!(
+                        ant.enabled && ant.feet.truncate() == origin.truncate()
+                            && (ant.yaw - degrees.to_radians()).abs() < 1e-5,
+                        "Wrong retail skip Ant placement"
+                    );
+                }
+            }
+            let mut equivalent = o.saved.clone();
+            equivalent.branch = AmbushBranch::Watched;
+            equivalent.clock = 0.;
+            equivalent.speech = 0.;
+            equivalent.time = 0.;
+            equivalent.ants.retain(|s| s.group != END_ANT_GROUP);
+            let equivalent = state::save(&equivalent);
             if let Some(ref before) = reference {
                 ensure!(
                     &equivalent == before,
-                    "Watched/skipped ambush outcomes differ at {hz}Hz"
+                    "Shared ambush state differs at {hz}Hz"
                 );
             } else {
                 reference = Some(equivalent);
@@ -104,12 +168,30 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             let paused = o.snapshot();
             step(&mut o, &map, &mut w, &mut p, &mut stats, &mut story, 0.)?;
             ensure!(o.snapshot() == paused, "Paused ambush advanced");
+            let mut exit_ticks: i32 = 0;
+            while exit_ticks < hz / 2 {
+                step(&mut o, &map, &mut w, &mut p, &mut stats, &mut story, 1. / hz as f32)?;
+                exit_ticks += 1;
+            }
             let saved = o.snapshot();
-            o.restore(&saved, &map)?;
+            let mut restored = Flora::load(a, &map)?;
+            if !skipped {
+                let mut legacy = saved.clone();
+                legacy.as_object_mut().unwrap().remove("branch");
+                restored.restore(&legacy, &map)?;
+                ensure!(restored.snapshot() == saved, "Legacy save did not restore as watched");
+            } else {
+                let mut missing_ant = saved.clone();
+                let ants = missing_ant["ants"].as_array_mut().unwrap();
+                ants.retain(|s| s["ant"]["id"] != 394);
+                ensure!(restored.restore(&missing_ant, &map).is_err(), "Accepted missing skip Ant");
+            }
+            restored.restore(&saved, &map)?;
+            ensure!(restored.snapshot() == saved, "Countdown changed after restore");
+            o = restored;
             o.prepare_player(&mut stats, &mut p);
             stats.damage(10000.);
             ensure!(stats.sanity() == 10., "Countdown lost minimum sanity");
-            let mut exit_ticks = 0;
             while o.saved.phase != Phase::Done && exit_ticks < hz * 11 {
                 step(
                     &mut o,
@@ -123,10 +205,10 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
                 exit_ticks += 1;
             }
             ensure!(
-                (exit_ticks as i32 - hz as i32 * 10).abs() <= 1,
+                (exit_ticks - hz * duration).abs() <= 1,
                 "{hz}Hz countdown length {exit_ticks}"
             );
-            ensure!(o.saved.wave == 4, "Missing timed wave attempt");
+            ensure!(o.saved.wave == waves, "Wrong number of timed wave attempts");
             ensure!(
                 o.saved.ants.iter().any(|s| s.group == 1),
                 "Spawn chain produced no ambush pressure"
@@ -162,7 +244,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     let mut o = Flora::load(a, &map)?;
     let mut p = Player::spawn(&w, start).unwrap();
     o.phase(Phase::Reveal);
-    o.commit(&w, &mut p);
+    o.commit(&w, &mut p, AmbushBranch::Watched);
     let id = o
         .saved
         .ants
@@ -222,7 +304,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         .ant
         .feet;
     runners.phase(Phase::Reveal);
-    runners.commit(&w, &mut p);
+    runners.commit(&w, &mut p, AmbushBranch::Watched);
     let killed = &runners
         .saved
         .ants
@@ -243,9 +325,106 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         before == o.snapshot(),
         "Dead Alice completed the timed exit"
     );
-    println!("PASS Flora watched/skip equivalence, 30/60/144Hz, waves, damage, pause, validation and exit retry");
+    println!("PASS Flora watched/skip branches, 30/60/144Hz, waves, legacy and mid-countdown restore, damage, pause, validation and exit retry");
     Ok(())
 }
+#[test]
+#[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+fn retail_flora_ambush_handoff() -> Result<()> {
+    let path = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+    let mut assets = Assets::open(std::path::Path::new(&path))?;
+    check(&mut assets)
+}
+
+#[test]
+#[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+fn retail_flora_cheshire_can_speak_until_departure() -> Result<()> {
+    use crate::{cheshire::Hints, interaction::Interactions};
+
+    let path = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+    let mut assets = Assets::open(std::path::Path::new(&path))?;
+    let map = Bsp::parse(&assets.read("maps/centipede1.bsp")?)?;
+    let mut world = World::from_bsp(&map)?;
+    for branch in [AmbushBranch::Watched, AmbushBranch::Skipped] {
+        let mut i = Interactions::load(&map)?;
+        i.set_entry(&mut assets, &map, "centipede1", None)?;
+        i.sync(&mut world);
+        let mut p = Player::spawn(&world, vec3(-280., 4700., -600.))
+            .context("Ambush fixture blocked")?;
+        let owner = i.levels.iter_mut().find_map(|s| s.ctl.downcast_mut::<Flora>()).unwrap();
+        owner.phase(Phase::Reveal);
+        owner.commit(&world, &mut p, branch);
+        owner.saved.time = branch.countdown() - 0.02;
+
+        let mut story = Story::load(&mut assets, "centipede1");
+        i.prepare_story(&mut story);
+        story.take_completed(); // Consume the skipped cinematic's authored completion.
+        let mut hints = Hints::load(&mut assets, &map, "centipede1")?;
+        hints.sync(&i);
+        hints.summon(&mut story, &world, p.feet, 0., true).map_err(anyhow::Error::msg)?;
+        story.tick(1. / 120., false);
+        assert!(story.busy() && story.hint_active());
+        i.advance_school(0.01, &map, &mut world, &mut p)?;
+        let events = i.update(0.01, &map, &mut world, &p, Vec3::X, false)?;
+        assert!(events.transition.is_none(), "Cat changed the countdown");
+        i.advance_school(0.01, &map, &mut world, &mut p)?;
+        let events = i.update(0.01, &map, &mut world, &p, Vec3::X, false)?;
+        story.defer_exit(events.transition.context("Countdown never requested its exit")?);
+        assert!(i.take_story_exit(&mut story).is_none(), "Fixture did not hit the busy gate");
+        i.prepare_story(&mut story);
+        assert_eq!(i.take_story_exit(&mut story), Some(EXIT.destination()));
+        assert!(!story.hint_active() && story.take_completed().is_empty());
+        hints.sync(&i);
+        assert!(hints.summon(&mut story, &world, p.feet, 0., true).is_err());
+    }
+    Ok(())
+}
+
+/// The two branches use the same exit. Elapsed time needs its original
+/// interpretation even after the last scheduled wave has already spawned.
+#[test]
+#[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+fn retail_flora_countdown_after_resume() -> Result<()> {
+    let path = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+    let mut assets = Assets::open(std::path::Path::new(&path))?;
+    let map = Bsp::parse(&assets.read("maps/centipede1.bsp")?)?;
+    for (skip, seconds) in [(false, 10), (true, 4)] {
+        let mut world = World::from_bsp(&map)?;
+        let mut owner = Flora::load(&mut assets, &map)?;
+        world.set_dynamic(owner.colliders());
+        let mut player = Player::spawn(&world, vec3(-280., 4700., -600.))
+            .context("Ambush fixture blocked")?;
+        let mut stats = Stats::for_level("centipede1", None);
+        let mut story = Story::load(&mut assets, "centipede1");
+        owner.prepare_player(&mut stats, &mut player);
+        owner.event(AMBUSH);
+        for tick in 0..120 * 60 {
+            if skip && tick == 4 * 60 {
+                ensure!(owner.skip(&map, &mut world, &mut player, &mut story)?);
+            }
+            if owner.saved.phase == Phase::Countdown { break; }
+            step(&mut owner, &map, &mut world, &mut player, &mut stats, &mut story, 1. / 60.)?;
+        }
+        ensure!(owner.saved.phase == Phase::Countdown);
+        for _ in 0..192 {
+            step(&mut owner, &map, &mut world, &mut player, &mut stats, &mut story, 1. / 60.)?;
+        }
+        let bytes = serde_json::to_vec(&owner.snapshot())?;
+        let mut resumed = Flora::load(&mut assets, &map)?;
+        resumed.restore(&serde_json::from_slice(&bytes)?, &map)?;
+        ensure!(resumed.snapshot() == owner.snapshot());
+        let mut left = 0i32;
+        while resumed.saved.phase != Phase::Done && left < 11 * 60 {
+            step(&mut resumed, &map, &mut world, &mut player, &mut stats, &mut story, 1. / 60.)?;
+            left += 1;
+        }
+        let expected = 60 * seconds - 192;
+        ensure!((left - expected).abs() <= 1, "skip={skip}, {left} frames left, expected {expected}");
+        ensure!(resumed.update(&mut world, &player, Vec3::X, false).transition == Some(EXIT.destination()));
+    }
+    Ok(())
+}
+
 pub(super) fn route(a: &mut Assets) -> Result<()> {
     walk(a, false)
 }
@@ -448,7 +627,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
                 let mut stats = Stats::for_level("centipede1", None);
                 let mut story = Story::load(a, "centipede1");
                 o.saved.phase = Phase::Reveal;
-                o.commit(&world, &mut player);
+                o.commit(&world, &mut player, AmbushBranch::Watched);
                 for _ in 0..(time * 120.) as usize {
                     o.advance(1. / 120., &scene.map, &mut world, &mut player, &[])?;
                     o.combat(&mut Combat {

@@ -25,6 +25,7 @@ pub(super) struct Data {
     pub points: BTreeMap<String, Transform>,
     pub runners: BTreeMap<usize, Transform>,
     pub placed: Vec<Ant>,
+    pub end_ants: [Ant; 2],
     pub braves: Vec<Transform>,
     pub killers: Vec<Transform>,
     pub lid: Collider,
@@ -94,6 +95,25 @@ impl Data {
             }
             placed.push(ant);
         }
+        let end_ant = |name| -> Result<Ant> {
+            let (id, e) = map
+                .entities
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.get("targetname").is_some_and(|n| n == name))
+                .with_context(|| format!("Missing Flora skip spawn {name}"))?;
+            ensure!(
+                e.get("classname").is_some_and(|c| c == "func_spawn")
+                    && e.get("modelname").is_some_and(|m| m == "c_armyant.tik"),
+                "Unexpected Flora skip spawn {name}"
+            );
+            let p = at(e);
+            let feet = world
+                .actor_footing(p.translation, Vec3::Z * 36., Vec3::splat(36.), 256.)
+                .with_context(|| format!("No footing for Flora skip spawn {name}"))?;
+            Ok(Ant::new(id, false, feet, p.rotation.to_euler(EulerRot::ZYX).0))
+        };
+        let end_ants = [end_ant("ant_at_end1")?, end_ant("ant_at_end2")?];
         let mut clips = BTreeMap::new();
         for (model, names) in [
             ("c_armyant", crate::ant::REGULAR),
@@ -126,6 +146,7 @@ impl Data {
             points,
             runners,
             placed,
+            end_ants,
             lid,
             lid_pose,
             lid_model,
