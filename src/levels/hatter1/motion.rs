@@ -15,6 +15,8 @@ pub(super) struct Object {
     flags: u32,
     bounds: (Vec3, Vec3),
     slide: Vec3,
+    swing_normal: Vec3,
+    touch_field: Option<(Vec3, Vec3)>,
     duration: f32,
     wait: f32,
     speed: f32,
@@ -36,7 +38,7 @@ fn num(e: &super::super::Entity, n: &str, d: f32) -> f32 {
     e.get(n).and_then(|s| s.parse().ok()).unwrap_or(d)
 }
 pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
-    map.entities
+    let mut objects = map.entities
         .iter()
         .enumerate()
         .filter(|(_, e)| owns(e))
@@ -100,10 +102,40 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
                 key: None,
                 class,
                 slide,
+                swing_normal: vec3(-dir.y, dir.x, 0.),
+                touch_field: None,
             })
         })
-        .collect()
+        .collect::<Result<Vec<Object>>>()?;
+    link_touch_fields(&mut objects);
+    Ok(objects)
 }
+
+/// The clockwork room has eight usable double doors. Link closed leaves of
+/// the same class that meet on a seam, respecting the independent-door bit.
+/// Use the closed bounds once, before any animation moves the colliders.
+fn link_touch_fields(objects: &mut [Object]) {
+    let automatic = |o: &Object| {
+        o.class == "func_rotatingdoor" && o.flags & (64 | 8 | 128) == 64
+    };
+    for i in 0..objects.len() {
+        let o = &objects[i];
+        if !automatic(o) { continue; }
+        let (mut lo, mut hi) = o.bounds;
+        if o.flags & 4 == 0 {
+            for other in objects.iter().filter(|x| automatic(x) && x.flags & 4 == 0) {
+                if o.bounds.0.cmple(other.bounds.1).all() && o.bounds.1.cmpge(other.bounds.0).all() {
+                    lo = lo.min(other.bounds.0);
+                    hi = hi.max(other.bounds.1);
+                }
+            }
+        }
+        // Brush extent to contact threshold, measured against the player centre.
+        let reach = vec3(64., 64., 8.) + PLAYER_HALF;
+        objects[i].touch_field = Some((lo - reach, hi + reach));
+    }
+}
+
 fn approach(v: f32, t: f32, d: f32) -> f32 {
     if v < t {
         (v + d).min(t)
@@ -112,9 +144,25 @@ fn approach(v: f32, t: f32, d: f32) -> f32 {
     }
 }
 impl Object {
+    fn in_touch_field(&self, center: Vec3) -> bool {
+        self.touch_field.is_some_and(|(lo, hi)| center.cmpge(lo).all() && center.cmple(hi).all())
+    }
+
+    fn hinge_sign(&self) -> f32 {
+        let local = (self.bounds.0 + self.bounds.1) * 0.5 - self.base.translation;
+        let hinge = if local.x.abs() > local.y.abs() { local.x } else { -local.y };
+        if (hinge < 0.) != (self.flags & 2 != 0) { -1. } else { 1. }
+    }
+
+    fn swing(&self, saved: &Saved, i: usize) -> f32 {
+        let arc = saved.doors[i] * self.hinge_sign();
+        if saved.reverse_swing.contains(&(i as u16)) { -arc } else { arc }
+    }
+
     fn inputs(&self, s: &Saved, i: usize, stop: f32, stop_time: f32) -> crate::sim_maps::MechanismKey {
         let mut k = crate::sim_maps::MechanismKey::new();
-        if self.class == "func_rotatingdoor" || self.class == "func_door" { k.f(s.doors[i]); }
+        if self.class == "func_rotatingdoor" { k.f(self.swing(s, i)); }
+        if self.class == "func_door" { k.f(s.doors[i]); }
         if self.class == "func_sinkobject" { k.f(s.sinks[i]); }
         if let Some(j) = self.sink_index { k.f(s.sinks[j]); }
         match self.name.as_str() {
@@ -175,17 +223,8 @@ impl Clockwork {
             o.solid = true;
             let t = s.age;
             if o.class == "func_rotatingdoor" {
-                let sign = if o.flags & 2 != 0 { -1. } else { 1. };
-                // Paired leaves use their authored hinge sides, including unnamed partners.
-                let local = (o.bounds.0 + o.bounds.1) * 0.5 - o.base.translation;
-                let hinge = if local.x.abs() > local.y.abs() {
-                    local.x
-                } else {
-                    -local.y
-                };
-                let side = if hinge < 0. { -1. } else { 1. };
                 o.pose.rotation =
-                    Quat::from_rotation_z(s.doors[k] * sign * side * std::f32::consts::FRAC_PI_2);
+                    Quat::from_rotation_z(o.swing(s, k) * std::f32::consts::FRAC_PI_2);
             } else if o.class == "func_door" {
                 o.pose.translation += o.slide * s.doors[k];
             }
@@ -372,6 +411,17 @@ impl Clockwork {
             _ => None,
         }
     }
+    pub(super) fn validate_swing_leaves(&self, saved: &Saved) -> Result<()> {
+        for &idx in &saved.reverse_swing {
+            let leaf = &self.objects[usize::from(idx)];
+            ensure!(
+                leaf.class == "func_rotatingdoor" && self.door_target(leaf).is_none(),
+                "Saved swing does not belong to a usable leaf"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn door_pick(&self, w: &World, eye: Vec3, aim: Vec3) -> Option<usize> {
         self.door_pick_mode(w, eye, aim, crate::sim_maps::hatter_door_candidates())
     }
@@ -463,6 +513,48 @@ impl Clockwork {
             }
         }
     }
+    fn colliders_after(&self, fixed: &[Collider]) -> Vec<Collider> {
+        let mut colliders = Vec::with_capacity(fixed.len() + self.objects.len());
+        colliders.extend_from_slice(fixed);
+        colliders.extend(self.objects.iter().filter(|o| o.solid).map(|o| o.collider.clone()));
+        colliders
+    }
+    /// Only a moving leaf touching Alice can transfer an angular displacement.
+    /// The trace ignores that one pusher and keeps every other obstacle. The
+    /// final body must clear the complete publication, including the leaf.
+    fn pushed_by_leaf(&self, old: &Saved, feet: Vec3, w: &mut World, fixed: &[Collider]) -> Option<Vec3> {
+        let overlaps = |collider: &Collider| {
+            let at = feet + PLAYER_CENTER;
+            collider.trace(at, at, PLAYER_HALF).start_solid
+        };
+        let (k, leaf) = self.objects.iter().enumerate().find(|(k, o)| {
+            o.solid && o.touch_field.is_some() && self.saved.doors[*k] != old.doors[*k]
+                && overlaps(&o.collider)
+        })?;
+        let origin = leaf.base.translation;
+        let start = leaf.swing(old, k);
+        let rotation = Quat::from_rotation_z(start * std::f32::consts::FRAC_PI_2);
+        if overlaps(&leaf.shape.at_for_npcs(origin, rotation)) {
+            return None;
+        }
+        let delta = leaf.swing(&self.saved, k) - start;
+        // The PC pusher transfers one 20 Hz angular step on contact.
+        // Splitting that step into movement ticks changes the clearance at
+        // the tip of a leaf and can move a stationary player twice.
+        let quantum = (0.05 / leaf.duration).min(1.);
+        let turn = delta.signum() * delta.abs().max(quantum) * std::f32::consts::FRAC_PI_2;
+        let mut next = origin + Quat::from_rotation_z(turn) * (feet - origin);
+        next.z = feet.z;
+        if !w.body_clear(next) { return None; }
+        let mut obstacles = fixed.to_vec();
+        obstacles.extend(self.objects.iter().enumerate()
+            .filter(|(i, o)| *i != k && o.solid).map(|(_, o)| o.collider.clone()));
+        w.set_dynamic(obstacles);
+        let trace = w.body_trace(feet, next);
+        w.set_dynamic(self.colliders_after(fixed));
+        (!trace.start_solid && trace.fraction == 1.).then_some(next)
+    }
+
     pub(super) fn advance_motion(
         &mut self,
         dt: f32,
@@ -508,25 +600,34 @@ impl Clockwork {
             }
             let scripted = self.door_target(o);
             let center = p.feet + PLAYER_CENTER;
-            if scripted.is_none()
-                && o.flags & 64 != 0
-                && o.flags & (8 | 128) == 0
-                && center
-                    .cmpge(o.bounds.0 - vec3(60., 60., 8.) - PLAYER_HALF)
-                    .all()
-                && center
-                    .cmple(o.bounds.1 + vec3(60., 60., 8.) + PLAYER_HALF)
-                    .all()
-            {
+            if scripted.is_none() && o.in_touch_field(center) {
                 self.saved.holds[k] = o.wait.max(3.);
             }
             let open = scripted.unwrap_or(self.saved.holds[k] > 0.);
             self.saved.holds[k] = (self.saved.holds[k] - dt).max(0.);
-            self.saved.doors[k] = approach(
-                self.saved.doors[k],
-                if open { 1. } else { 0. },
-                dt / o.duration,
-            );
+            let previous = self.saved.doors[k];
+            let next = approach(previous, if open { 1. } else { 0. }, dt / o.duration);
+            self.saved.doors[k] = next;
+            if o.class == "func_rotatingdoor" && scripted.is_none() {
+                // The close timer starts at full opening. Touching again
+                // while open extends it from the most recent contact.
+                if previous < 1. && next == 1. {
+                    self.saved.holds[k] = o.wait.max(3.);
+                }
+                // RotatingDoor chooses the arc from the activator only when
+                // leaving CLOSED. A reversal during closing keeps that arc.
+                let index = k as u16;
+                if previous == 0. && next > 0. {
+                    let offset = center - o.base.translation;
+                    let positive = offset.dot(o.swing_normal) < 0.;
+                    if positive != (o.hinge_sign() > 0.) {
+                        let at = self.saved.reverse_swing.partition_point(|&j| j < index);
+                        self.saved.reverse_swing.insert(at, index);
+                    }
+                } else if previous > 0. && next == 0. {
+                    self.saved.reverse_swing.retain(|&j| j != index);
+                }
+            }
         }
         self.rebuild(map)?;
         let carry = support.map_or(Vec3::ZERO, |(k, old)| {
@@ -539,23 +640,29 @@ impl Clockwork {
             p.feet + carry + PLAYER_CENTER,
             PLAYER_HALF,
         );
-        w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        w.set_dynamic(self.colliders_after(fixed));
         if !self.scripted() && (tr.start_solid || tr.fraction < 1. || !w.body_clear(p.feet + carry))
         {
+            if support.is_none() && !tr.start_solid && tr.fraction == 1. {
+                if let Some(next) = self.pushed_by_leaf(&old, p.feet, w, fixed) {
+                    p.feet = next;
+                    return Ok(());
+                }
+            }
             // A cushion can reach fixed geometry before its authored sink limit.
             // Stop that rider's cushion without stopping the independent clock,
             // doors and scene clocks while Alice remains on the chair.
             if let Some((k, _)) = support.filter(|(k, _)| self.objects[*k].class == "func_sinkobject") {
                 self.saved.sinks[k] = old.sinks[k];
                 self.rebuild(map)?;
-                w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+                w.set_dynamic(self.colliders_after(fixed));
                 if w.body_clear(p.feet) {
                     return Ok(());
                 }
             }
             self.saved = old;
             self.rebuild(map)?;
-            w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+            w.set_dynamic(self.colliders_after(fixed));
         } else if !self.scripted() {
             p.feet += carry;
         }
@@ -570,5 +677,272 @@ pub(super) fn dunk(t: f32) -> f32 {
         300.
     } else {
         300. * (1. - ((t - 6.) / 3.6).min(1.))
+    }
+}
+
+#[cfg(test)]
+mod swing_tests {
+    use super::*;
+
+    fn corridor(a: &mut Assets, map: &Bsp) -> Result<(Clockwork, [usize; 2])> {
+        let room = Clockwork::load(a, map)?;
+        let pair = [60, 61].map(|model| {
+            room.objects.iter().position(|o| o.model == model).unwrap()
+        });
+        Ok((room, pair))
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn lateral_approach_opens_both_leaves_from_either_side() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        for (x, y, sign) in [
+            (-3312., 2792., 1.), (-3312., 2600., 1.), (-3312., 2696., 1.),
+            (-3440., 2792., -1.), (-3440., 2600., -1.), (-3440., 2696., -1.),
+            (-3282., 2696., 0.),
+            (-3293., 2696., 1.), (-3292.875, 2696., 0.),
+            (-3459., 2696., -1.), (-3459.125, 2696., 0.),
+        ] {
+            let (mut room, pair) = corridor(&mut a, &map)?;
+            let start = vec3(x, y, 192.125);
+            for leaf in pair {
+                let field = &room.objects[leaf];
+                assert!(field.in_touch_field(vec3(-3312., 2839., 208.125)));
+                assert!(!field.in_touch_field(vec3(-3312., 2839.125, 208.125)));
+            }
+            let mut player = Player::new(start);
+            world.set_dynamic(room.colliders());
+            assert!(world.body_clear(start), "blocked at {start:?}");
+            for _ in 0..60 {
+                room.advance_motion(1. / 30., &map, &mut world, &mut player, &[])?;
+            }
+            assert_eq!(pair.map(|i| room.objects[i].swing(&room.saved, i)), [-sign, sign],
+                "approach at {start:?}");
+            assert_eq!(player.feet, start);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn door_wait_starts_when_fully_open_and_extends_on_late_contact() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        for hz in [20, 30, 60, 120] {
+            for linger in [false, true] {
+                let (mut room, pair) = corridor(&mut a, &map)?;
+                let near = vec3(-3312., 2696., 192.125);
+                let mut player = Player::new(near);
+                world.set_dynamic(room.colliders());
+                let contact = if linger { 3 * hz } else { hz / 5 };
+                let mut full = None;
+                let mut closing = None;
+                for tick in 1..=8 * hz {
+                    if tick > contact { player.feet.x = -3272.; }
+                    room.advance_motion(1. / hz as f32, &map, &mut world, &mut player, &[])?;
+                    let [left, right] = pair.map(|i| room.saved.doors[i]);
+                    assert_eq!(left, right);
+                    if left == 1. { full.get_or_insert(tick); }
+                    if left < 1. && full.is_some() { closing.get_or_insert(tick); }
+                    if tick == hz || tick == 2 * hz {
+                        let resume = room.snapshot();
+                        room.restore(&resume, &map)?;
+                        assert_eq!(room.snapshot(), resume);
+                    }
+                }
+                let wait = closing.unwrap() - full.unwrap().max(contact);
+                assert!((3 * hz - 1..=3 * hz + 2).contains(&wait),
+                    "{hz} Hz, linger {linger}, hold of {wait} ticks");
+                assert_eq!(pair.map(|i| room.saved.doors[i]), [0., 0.]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn returning_to_the_arc_moves_alice_without_freezing_the_room() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        for (x, y, final_x, final_y) in [
+            (-3453.5635, 2775.2019, -3452.66, 2779.2468),
+            (-3449., 2776., -3448.061, 2779.8047),
+            (-3470., 2776., -3470., 2776.),
+            (-3432., 2778., -3430.9795, 2780.9106),
+        ] {
+            for hz in [20, 30, 60, 120] {
+                let (mut room, pair) = corridor(&mut a, &map)?;
+                let mut player = Player::new(vec3(-3312., 2696., 192.125));
+                world.set_dynamic(room.colliders());
+                let dt = 1. / hz as f32;
+                for tick in 0..2 * hz {
+                    if tick == hz / 2 {
+                        player.feet = vec3(x, y, 192.125);
+                        assert!(world.body_clear(player.feet));
+                    }
+                    let before = room.saved.age;
+                    room.advance_motion(dt, &map, &mut world, &mut player, &[])?;
+                    assert_eq!(room.saved.age, before + dt, "stalled at {hz} Hz, step {tick}, {x} {y}");
+                    assert!(world.body_clear(player.feet));
+                }
+                assert_eq!(pair.map(|i| room.saved.doors[i]), [1., 1.]);
+                let end = vec3(final_x, final_y, 192.125);
+                let error = player.feet.distance(end);
+                if x == -3470. {
+                    assert_eq!(player.feet, end);
+                } else {
+                    assert!(player.feet.y > y && player.feet.x > x);
+                    assert!(error < 0.02, "{hz} Hz, {x} {y}, {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn a_blocked_door_push_keeps_the_original_pose_and_player() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let (mut room, pair) = corridor(&mut a, &map)?;
+        let mut player = Player::new(vec3(-3312., 2696., 192.125));
+        let wall = [Collider::box_bounds(
+            vec3(-3500., 2793., 185.), vec3(-3400., 2800., 280.),
+        )];
+        world.set_dynamic(room.colliders_after(&wall));
+        for _ in 0..10 {
+            room.advance_motion(0.05, &map, &mut world, &mut player, &wall)?;
+        }
+        let contact = vec3(-3449., 2776., 192.125);
+        player.feet = contact;
+        assert!(world.body_clear(contact));
+        assert!(!world.body_clear(vec3(-3448.061, 2779.8047, 192.125)));
+        let mut blocked = false;
+        for _ in 0..30 {
+            let before = pair.map(|i| room.saved.doors[i]);
+            room.advance_motion(0.05, &map, &mut world, &mut player, &wall)?;
+            assert_eq!(contact, player.feet);
+            assert!(world.body_clear(contact));
+            if before == pair.map(|i| room.saved.doors[i]) {
+                assert!(before[0] < 1.);
+                blocked = true;
+                break;
+            }
+        }
+        assert!(blocked);
+        // Unblocking this door must also restore normal collision publication.
+        world.set_dynamic(room.colliders());
+        for _ in 0..10 {
+            room.advance_motion(0.05, &map, &mut world, &mut player, &[])?;
+        }
+        assert_eq!(pair.map(|i| room.saved.doors[i]), [1., 1.]);
+        assert!(player.feet.distance(vec3(-3448.061, 2779.8047, 192.125)) < 0.02);
+        assert!(world.body_clear(player.feet));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn laboratory_leaves_open_away_and_keep_their_arc_across_a_save() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        for hz in [30, 60, 144] {
+            for side in [1_f32, -1.] {
+                let mut room = Clockwork::load(&mut a, &map)?;
+                let [left, right] = [52, 53].map(|model| {
+                    room.objects.iter().position(|o| o.model == model).unwrap()
+                });
+                let start = vec3(-7245.58, 3920. + side * 41.23, 32.125);
+                let mut player = Player::new(start);
+                world.set_dynamic(room.colliders());
+                assert!(world.body_clear(start));
+                let dt = 1. / hz as f32;
+                for frame in 1..=2 * hz {
+                    let before = room.saved.age;
+                    room.advance_motion(dt, &map, &mut world, &mut player, &[])?;
+                    assert_eq!(room.saved.age, before + dt, "stalled at {hz} Hz, step {frame}");
+                    assert!(world.body_clear(start));
+                    assert_eq!(player.feet, start);
+                    if frame == hz / 2 {
+                        let poses = [left, right].map(|i| room.objects[i].pose.rotation);
+                        let saved = room.snapshot();
+                        let mut loaded = Clockwork::load(&mut a, &map)?;
+                        loaded.restore(&saved, &map)?;
+                        assert_eq!(poses, [left, right].map(|i| loaded.objects[i].pose.rotation));
+                        assert_eq!(loaded.snapshot(), saved);
+                        room = loaded;
+                    }
+                }
+                assert_eq!(room.objects[left].swing(&room.saved, left), -side);
+                assert_eq!(room.objects[right].swing(&room.saved, right), side);
+                if hz != 30 { continue; }
+
+                // Reopen while closing from the other side. The two leaves
+                // finish their current arc. Only full closure clears it.
+                player.feet = vec3(-7266.49, 4019.09, 32.125);
+                assert!(world.body_clear(player.feet));
+                for i in [left, right] { room.saved.holds[i] = 0.; }
+                for _ in 0..15 {
+                    room.advance_motion(dt, &map, &mut world, &mut player, &[])?;
+                }
+                assert!((0.6..0.7).contains(&room.saved.doors[left]));
+                let away = player.feet;
+                player.feet = vec3(-7266.33, 3920. - side * 98., 32.125);
+                assert!(world.body_clear(player.feet));
+                for i in [left, right] { room.saved.holds[i] = 1.; }
+                room.advance_motion(dt, &map, &mut world, &mut player, &[])?;
+                assert!(room.objects[left].swing(&room.saved, left) * side < -0.67);
+                player.feet = away;
+                for i in [left, right] { room.saved.holds[i] = 0.; }
+                for _ in 0..50 {
+                    room.advance_motion(dt, &map, &mut world, &mut player, &[])?;
+                }
+                assert_eq!(room.saved.doors[left], 0.);
+                assert_eq!(room.saved.doors[right], 0.);
+                assert!(room.saved.reverse_swing.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn legacy_mid_swing_uses_the_old_arc_and_invalid_leaf_sets_are_rejected() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&a.read("maps/hatter1.bsp")?)?;
+        let mut room = Clockwork::load(&mut a, &map)?;
+        let slot = |model| room.objects.iter().position(|o| o.model == model).unwrap();
+        let (i, j, fixed) = (slot(52), slot(53), slot(50));
+        room.saved.doors[i] = 0.5;
+        room.saved.doors[fixed] = 0.25;
+        let old = room.snapshot();
+        assert!(old.get("reverse_swing").is_none());
+        room.restore(&old, &map)?;
+        assert_eq!(room.objects[i].swing(&room.saved, i), 0.5);
+        let key = room.objects[i].inputs(&room.saved, i, 0., 0.);
+        let mut reversed = old.clone();
+        reversed["reverse_swing"] = serde_json::json!([i]);
+        room.restore(&reversed, &map)?;
+        assert_eq!(room.objects[i].swing(&room.saved, i), -0.5);
+        assert!(key != room.objects[i].inputs(&room.saved, i, 0., 0.));
+        for invalid in [vec![i, i], vec![j], vec![fixed], vec![room.objects.len()]] {
+            let mut bad = old.clone();
+            bad["reverse_swing"] = serde_json::json!(invalid);
+            assert!(room.restore(&bad, &map).is_err());
+            assert_eq!(room.snapshot(), reversed);
+        }
+        Ok(())
     }
 }
