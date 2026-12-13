@@ -348,7 +348,16 @@ impl Interactions {
             .map(|s| (s.reg.id.to_owned(), s.ctl.snapshot()))
             .collect()
     }
+    pub(crate) fn village_checkpoint_requested(&self) -> bool {
+        self.village.as_ref().is_some_and(|v| v.cinema.entry_save_due)
+    }
+    pub(crate) fn checkpoint_requested(&self) -> bool {
+        self.village_checkpoint_requested() || self.levels.iter().any(|slot| slot.ctl.checkpoint_requested())
+    }
     pub fn checkpoint_written(&mut self) {
+        if let Some(v) = &mut self.village {
+            v.cinema.entry_save_due = false;
+        }
         for slot in &mut self.levels {
             slot.ctl.checkpoint_written();
         }

@@ -1060,7 +1060,7 @@ fn finish_checkpoint(
     interactions: &mut Interactions,
     retry: &mut recovery::RetryPoint,
 ) -> Option<String> {
-    save::PendingCheckpoint::finish(pending, wait, &mut interactions.levels, retry).map(|result| {
+    save::PendingCheckpoint::finish(pending, wait, interactions, retry).map(|result| {
         match result {
             Ok(()) => "Checkpoint saved".into(),
             Err(error) => {
@@ -1339,11 +1339,9 @@ fn snapshot_retire_inputs(level_art: &mut LevelArt, npcs: &mut crate::npc::Npcs,
     steam.clear_render_input();
 }
 
-fn acknowledge_checkpoint(result: Result<()>, levels: &mut [crate::level::Slot]) -> Result<()> {
+fn acknowledge_checkpoint(result: Result<()>, interactions: &mut Interactions) -> Result<()> {
     result?;
-    for slot in levels {
-        slot.ctl.checkpoint_written();
-    }
+    interactions.checkpoint_written();
     Ok(())
 }
 
@@ -4325,7 +4323,10 @@ pub async fn run(
                 let game = save::CheckpointSubmitTiming::measure(&mut checkpoint_timing.snapshot_ms, || game_snapshot!());
                 submit_checkpoint!(writer, game, None, &mut checkpoint_timing);
             } else {
-                match acknowledge_checkpoint(store.write_finale_checkpoint(&game_snapshot!()), &mut interactions.levels) {
+                match acknowledge_checkpoint(
+                    store.write_story_checkpoint(&game_snapshot!(), None, &interactions),
+                    &mut interactions,
+                ) {
                     Ok(()) => {
                         retry.remember(game_snapshot!());
                         hud_ops.push(HudOp::Announce("Checkpoint saved".into()));
@@ -5894,8 +5895,8 @@ interactions
                     submit_checkpoint!(writer, game, readback, &mut checkpoint_timing);
                 } else {
                     match acknowledge_checkpoint(
-                        store.write_finale_checkpoint_with_preview(&game, save_frame.preview().as_ref()),
-                        &mut interactions.levels,
+                        store.write_story_checkpoint(&game, save_frame.preview().as_ref(), &interactions),
+                        &mut interactions,
                     ) {
                         Ok(()) => {
                             retry.remember(game_snapshot!());

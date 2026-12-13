@@ -1,7 +1,7 @@
 use super::*;
 use crate::collision::Trace;
 
-fn fixture() -> (Bsp, Village) {
+pub(crate) fn fixture() -> (Bsp, Village) {
     let mut map = crate::interaction::tests::fixture();
     for axis in 0..3 {
         let half = [48., 48., 4.][axis];

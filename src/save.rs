@@ -630,6 +630,13 @@ impl Store {
             discard_writes: self.discard_writes,
         }
     }
+    pub(crate) fn write_story_checkpoint(
+        &self, game: &Game, preview: Option<&crate::save_preview::Preview>, interactions: &Interactions,
+    ) -> Result<()> {
+        self.write_checkpoint_slots(CheckpointTarget::from_request(interactions), |store, _| {
+            store.write_with_preview(Slot::Auto, game, preview)
+        })
+    }
     pub fn write_finale_checkpoint(&self, game: &Game) -> Result<()> {
         self.write_finale_checkpoint_with_preview(game, None)
     }
@@ -638,10 +645,16 @@ impl Store {
         game: &Game,
         preview: Option<&crate::save_preview::Preview>,
     ) -> Result<()> {
-        self.write_checkpoint_pair(|store, _| store.write_with_preview(Slot::Auto, game, preview))
+        self.write_checkpoint_slots(CheckpointTarget::Pair, |store, _| {
+            store.write_with_preview(Slot::Auto, game, preview)
+        })
     }
-    fn write_checkpoint_pair(&self, mut write: impl FnMut(&Self, usize) -> Result<()>) -> Result<()> {
-        write(&self.finale_store(), 0)?;
+    fn write_checkpoint_slots(
+        &self, target: CheckpointTarget, mut write: impl FnMut(&Self, usize) -> Result<()>,
+    ) -> Result<()> {
+        if target == CheckpointTarget::Pair {
+            write(&self.finale_store(), 0)?;
+        }
         write(self, 1)
     }
     pub fn mark_complete(&self) -> Result<()> {
@@ -808,8 +821,26 @@ impl WriterTestGate {
     }
 }
 
-/// The frame captures both envelope timestamps before handing the checkpoint to the writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointTarget {
+    Pair,
+    // The opening requests a normal auto save. Preserve any pre-ending
+    // checkpoint from an earlier playthrough.
+    VillageAuto,
+}
+impl CheckpointTarget {
+    fn from_request(interactions: &Interactions) -> Self {
+        if interactions.village_checkpoint_requested() {
+            Self::VillageAuto
+        } else {
+            Self::Pair
+        }
+    }
+}
+
+/// The frame captures the envelope timestamps before handing the job to the writer.
 struct CheckpointJob {
+    target: CheckpointTarget,
     game: Box<Game>,
     readback: Option<Readback>,
     saved_at: [u64; 2],
@@ -819,6 +850,7 @@ struct CheckpointJob {
 }
 
 pub struct PendingCheckpoint {
+    target: CheckpointTarget,
     completed: Receiver<Result<()>>,
     retry_snapshot: Box<Game>,
     requesters: Vec<&'static str>,
@@ -831,7 +863,7 @@ impl PendingCheckpoint {
     pub fn finish(
         pending: &mut Option<Self>,
         wait: bool,
-        levels: &mut [crate::level::Slot],
+        interactions: &mut Interactions,
         retry: &mut crate::recovery::RetryPoint,
     ) -> Option<Result<()>> {
         let job = pending.as_ref()?;
@@ -864,7 +896,12 @@ impl PendingCheckpoint {
         if result.is_ok() {
             retry.remember(*job.retry_snapshot);
         } else {
-            for slot in levels.iter_mut().filter(|slot| job.requesters.contains(&slot.reg.id)) {
+            if job.target == CheckpointTarget::VillageAuto {
+                if let Some(v) = &mut interactions.village {
+                    v.cinema.entry_save_due = true;
+                }
+            }
+            for slot in interactions.levels.iter_mut().filter(|slot| job.requesters.contains(&slot.reg.id)) {
                 slot.ctl.checkpoint_failed();
             }
         }
@@ -899,7 +936,7 @@ impl CheckpointWriter {
                     anyhow::bail!("injected checkpoint writer failure");
                 }
             }
-            store.write_checkpoint_pair(|destination, index| {
+            store.write_checkpoint_slots(job.target, |destination, index| {
                 destination.write_with_preview_saved_at(
                     Slot::Auto, &job.game, preview, SavedAt::At(job.saved_at[index]),
                     SaveWriter::Background,
@@ -979,7 +1016,9 @@ impl CheckpointWriter {
         Timing::measure(&mut timing.permit_ms, || self.idle.recv()).context("The save writer stopped")?;
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         let test_gate = self.test_config.map(|(polls, fail)| WriterTestGate::new(polls, fail));
+        let target = CheckpointTarget::from_request(interactions);
         let job = Timing::measure(&mut timing.job_ms, || CheckpointJob {
+            target,
             game: Box::new(game),
             readback,
             saved_at,
@@ -999,6 +1038,7 @@ impl CheckpointWriter {
         });
         let retry_snapshot = Timing::measure(&mut timing.retry_ms, || Box::new(snapshot(interactions)));
         Ok(PendingCheckpoint {
+            target,
             completed: result,
             retry_snapshot,
             requesters,
@@ -2227,7 +2267,7 @@ pub(crate) mod tests {
         assert_ne!(visit_key("skool1", None), visit_key("skool2", None));
     }
     fn finish(pending: &mut Option<PendingCheckpoint>) -> Result<()> {
-        PendingCheckpoint::finish(pending, true, &mut [], &mut Default::default()).unwrap()
+        PendingCheckpoint::finish(pending, true, &mut Interactions::empty(), &mut Default::default()).unwrap()
     }
 
     // Pause an active pair immediately before auto, after the finale write committed.
@@ -2236,7 +2276,7 @@ pub(crate) mod tests {
         let (entered, active) = mpsc::sync_channel(1);
         let (release, proceed) = mpsc::sync_channel(1);
         let writer = CheckpointWriter::spawn(move |job, preview| {
-            store.write_checkpoint_pair(|destination, index| {
+            store.write_checkpoint_slots(job.target, |destination, index| {
                 if index == 1 {
                     entered.send(())?;
                     proceed.recv_timeout(Duration::from_secs(5))?;
@@ -2281,6 +2321,49 @@ pub(crate) mod tests {
     fn snapshot_game(mut game: Game, interactions: &Interactions) -> Game {
         game.campaign.levels.get_mut(&game.current).unwrap().interactions = interactions.snapshot();
         game
+    }
+
+    #[test]
+    fn village_entry_checkpoint_retries_only_its_auto_save_and_preserves_the_finale() -> Result<()> {
+        let scratch = format12::Scratch::new("village-entry-retry");
+        let store = scratch.store();
+        store.write_finale_checkpoint(&jlair2_game())?;
+        let finale = fs::read(finale_file(&scratch.0))?;
+        let frame = format12::game(vec![format12::level("gvillage", None, serde_json::Value::Null)]);
+        let mut live = Interactions::empty();
+        let (_, mut village) = crate::village::tests::fixture();
+        village.cinema.entry_save_due = true;
+        live.village = Some(village);
+        assert!(live.checkpoint_requested());
+
+        let failed = CheckpointWriter::spawn(|_, _| anyhow::bail!("village test write"))?;
+        let mut pending = Some(failed.submit(frame.clone(), None, &mut live, |_| frame.clone())?);
+        assert!(!live.checkpoint_requested());
+        let mut retry = crate::recovery::RetryPoint::default();
+        let error = PendingCheckpoint::finish(&mut pending, true, &mut live, &mut retry)
+            .unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("village test write"));
+        assert!(live.checkpoint_requested() && retry.game_for(&frame.current).is_err());
+        assert_eq!(store.read(Slot::Auto)?.game.level()?.map, "jlair2");
+
+        let writer = CheckpointWriter::start(&store)?;
+        let mut pending = Some(writer.submit(frame.clone(), None, &mut live, |_| frame.clone())?);
+        PendingCheckpoint::finish(&mut pending, true, &mut live, &mut retry).unwrap()?;
+        assert!(!live.checkpoint_requested());
+        assert_eq!(retry.game_for(&frame.current)?.level()?.map, "gvillage");
+        assert_eq!(store.read(Slot::Auto)?.game.level()?.map, "gvillage");
+        assert_eq!(fs::read(finale_file(&scratch.0))?, finale);
+
+        live.village.as_mut().unwrap().cinema.entry_save_due = true;
+        let mut next = frame;
+        next.view.yaw = 0.75;
+        store.write_story_checkpoint(&next, None, &live)?;
+        live.checkpoint_written();
+        assert!(!live.checkpoint_requested());
+        assert_eq!(store.read(Slot::Auto)?.game.view.yaw, 0.75);
+        assert_eq!(fs::read(finale_file(&scratch.0))?, finale);
+        assert!(!store.finale_store().path(Slot::Auto, true).exists());
+        Ok(())
     }
 
     #[test]
@@ -2399,14 +2482,14 @@ pub(crate) mod tests {
         for yaw in [1.25, 1.3, 1.4] {
             frame.view.yaw = yaw;
             assert!(PendingCheckpoint::finish(
-                &mut pending, false, &mut interactions.levels, &mut retry,
+                &mut pending, false, &mut interactions, &mut retry,
             ).is_none());
             assert_eq!(state(&foreground, &frame), state(&interactions, &frame));
             assert_eq!(retry.game_for(&initial.current).unwrap().view.yaw, 0.);
         }
 
         release.send(()).unwrap();
-        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions, &mut retry)
             .unwrap().unwrap();
         assert_eq!(state(&foreground, &frame), state(&interactions, &frame));
         assert_eq!(serde_json::to_value(retry.game_for(&initial.current).unwrap()).unwrap(), expected_retry);
@@ -2432,7 +2515,7 @@ pub(crate) mod tests {
         interactions.levels[0].ctl.as_any_mut().downcast_mut::<Request>().unwrap().0 = true;
         frame.view.yaw = 1.25;
         release.send(()).unwrap();
-        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions, &mut retry)
             .unwrap().unwrap();
         assert!(interactions.levels[0].ctl.checkpoint_requested());
         assert_eq!(retry.game_for(&frame.current).unwrap().view.yaw, 0.);
@@ -2443,7 +2526,7 @@ pub(crate) mod tests {
         ).unwrap());
         active.recv_timeout(Duration::from_secs(5)).unwrap();
         release.send(()).unwrap();
-        PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+        PendingCheckpoint::finish(&mut pending, true, &mut interactions, &mut retry)
             .unwrap().unwrap();
         assert!(!interactions.levels[0].ctl.checkpoint_requested());
         assert_eq!(retry.game_for(&frame.current).unwrap().view.yaw, frame.view.yaw);
@@ -2476,7 +2559,7 @@ pub(crate) mod tests {
         });
         let mut pending = Some(writer.submit(next.clone(), None, &mut interactions, |_| next).unwrap());
         assert!(interactions.levels.iter().all(|slot| !slot.ctl.checkpoint_requested()));
-        let error = PendingCheckpoint::finish(&mut pending, true, &mut interactions.levels, &mut retry)
+        let error = PendingCheckpoint::finish(&mut pending, true, &mut interactions, &mut retry)
             .unwrap().unwrap_err();
         assert!(format!("{error:#}").contains("Cannot create save folder"));
         assert!(interactions.levels[0].ctl.checkpoint_requested());

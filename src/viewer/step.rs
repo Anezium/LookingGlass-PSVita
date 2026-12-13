@@ -290,13 +290,7 @@ pub(super) fn step_due(
     pending_transition: &mut Option<LevelExit>,
     host_natural_exit: Option<String>,
 ) -> Due {
-    if checkpoint_allowed
-        && story_active
-        && interactions
-            .levels
-            .iter()
-            .any(|s| s.ctl.checkpoint_requested())
-    {
+    if checkpoint_allowed && story_active && interactions.checkpoint_requested() {
         return Due::Checkpoint;
     }
     if story_active && interactions.levels.iter().any(|s| s.ctl.ending_ready()) && !post_game {
@@ -2208,7 +2202,7 @@ mod tests {
             Due::Checkpoint
         ));
         assert_eq!(story.pending_exit_map(), Some("song"));
-        super::super::acknowledge_checkpoint(Ok(()), &mut interactions.levels).unwrap();
+        super::super::acknowledge_checkpoint(Ok(()), &mut interactions).unwrap();
         assert!(matches!(
             step_due(
                 false,
@@ -2237,7 +2231,7 @@ mod tests {
 
         assert!(super::super::acknowledge_checkpoint(
             Err(anyhow::anyhow!("write failed")),
-            &mut interactions.levels
+            &mut interactions
         )
         .is_err());
         assert!(matches!(
