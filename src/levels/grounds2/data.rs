@@ -95,9 +95,16 @@ impl Data {
         ] {
             let at = pose(&map.entities[id]);
             let goal = pose(&map.entities[target]).translation;
+            let name = map.entities[target].get("targetname").context("Unnamed guard destination")?;
+            let pad = map.entities.iter().find(|e| {
+                e.get("classname").is_some_and(|s| s == "trigger_push")
+                    && e.get("target") == Some(name)
+            }).context("Missing guard launch pad")?;
+            let origin = pad.get("origin").and_then(|s| interaction::vector(s))
+                .context("Missing guard launch origin")?;
             spawns.push(at);
             launches.push(
-                crate::traversal::launch_velocity(at.translation, goal)
+                crate::traversal::launch_velocity(origin, goal)
                     .context("Invalid guard launch pad")?,
             );
         }
