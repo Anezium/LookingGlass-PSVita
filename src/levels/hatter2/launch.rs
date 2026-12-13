@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 const RETAIL_CLIP_EPSILON: f32 = 0.125;
 const DT: f32 = 1. / 20.;
 const SUBSTEPS: u16 = 6;
-const MAX_TICKS: usize = 48;
-pub(super) const MAX_STEP: u16 = MAX_TICKS as u16 * SUBSTEPS;
+const MAX_STEPS: u16 = 96 * SUBSTEPS;
 
 pub(super) struct Launch {
-    feet: Vec<Vec3>,
+    pub start: Vec3,
+    pub end: Vec3,
+    initial: Vec3,
 }
 
 impl Launch {
@@ -41,76 +42,111 @@ impl Launch {
         let down = arena.sweep(top + offset, end + offset, HALF);
         ensure!(!down.start_solid, "Obstructed Clockwork spawn {spawn}");
         let at = top.lerp(end, down.fraction) - Vec3::Z * ((1. + GRAVITY * DT) * DT);
-        Self::build(at, speed, |a, b| {
-            let tr = arena.sweep(a + offset, b + offset, HALF);
-            if tr.start_solid || tr.fraction >= 1. || tr.normal.z < 0.999 {
-                return None;
+        // The unopposed endpoint is useful for constructing an encounter
+        // already in progress. Never snap a live actor to that point.
+        let mut path = Flight::new(at, speed);
+        for _ in 0..48 {
+            path.tick(arena, Vec3::ZERO);
+            if path.stopped() {
+                return Ok(Self { start: at, end: path.to, initial: speed });
             }
-            // The flat arena deck uses the PC actor trace margin. The
-            // general box sweep stops a little closer to the same plane.
-            Some(a.lerp(b, tr.fraction).z + (RETAIL_CLIP_EPSILON - SKIN))
-        })
-    }
-
-    fn build(
-        mut at: Vec3,
-        mut v: Vec3,
-        mut floor: impl FnMut(Vec3, Vec3) -> Option<f32>,
-    ) -> Result<Self> {
-        let mut feet = Vec::with_capacity(MAX_TICKS + 1);
-        feet.push(at);
-        let mut landed = None;
-        for _ in 0..MAX_TICKS {
-            if let Some(deck) = landed {
-                let speed = v.truncate().length();
-                if speed <= f32::EPSILON {
-                    return Ok(Self { feet });
-                }
-                let remaining = (speed - DT * speed.max(100.) * 4.).max(0.);
-                v = (v.truncate() * (remaining / speed)).extend(0.);
-                at += v * DT;
-                at.z = deck;
-                feet.push(at);
-                if remaining == 0. {
-                    return Ok(Self { feet });
-                }
-                continue;
-            }
-            v.z -= GRAVITY * DT;
-            let mut next = at + v * DT;
-            if v.z < 0. {
-                if let Some(deck) = floor(at, next) {
-                    // Clip the vertical component with 1.01 overbounce and
-                    // spend the remainder of this server step after impact.
-                    next.z = deck + (deck - next.z).max(0.) * 0.01;
-                    landed = Some(deck);
-                }
-            }
-            at = next;
-            feet.push(at);
         }
         anyhow::bail!("Clockwork launch did not settle on the arena deck")
     }
 
-    pub(super) fn start(&self) -> Vec3 { self.feet[0] }
+    pub(super) fn flight(&self) -> Flight {
+        Flight::new(self.start, self.initial)
+    }
+}
 
-    pub(super) fn end(&self) -> Vec3 { *self.feet.last().unwrap() }
+/// One server step is interpolated over six physics substeps. Hits received
+/// partway through it stay on the actor until the next velocity update.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Flight {
+    from: Vec3,
+    to: Vec3,
+    velocity: Vec3,
+    grounded: bool,
+    elapsed: u16,
+}
 
-    pub(super) fn sample(&self, step: u16) -> Vec3 {
-        let i = (step / SUBSTEPS) as usize;
-        let part = step % SUBSTEPS;
-        if i + 1 >= self.feet.len() {
-            return self.end();
-        }
-        if part == 0 {
-            self.feet[i]
-        } else {
-            self.feet[i].lerp(self.feet[i + 1], part as f32 / SUBSTEPS as f32)
-        }
+impl Flight {
+    fn new(at: Vec3, velocity: Vec3) -> Self {
+        Self { from: at, to: at, velocity, grounded: false, elapsed: 0 }
     }
 
-    pub(super) fn moving(&self, step: u16) -> bool {
-        usize::from(step / SUBSTEPS) + 1 < self.feet.len()
+    fn stopped(&self) -> bool {
+        self.grounded && self.velocity.truncate().length_squared() == 0.
+    }
+
+    fn position(&self) -> Vec3 {
+        let part = self.elapsed % SUBSTEPS;
+        if part == 0 { self.to }
+        else { self.from.lerp(self.to, part as f32 / SUBSTEPS as f32) }
+    }
+
+    pub(super) fn valid(&self, feet: Vec3) -> bool {
+        self.elapsed < MAX_STEPS
+            && self.from.is_finite() && self.to.is_finite()
+            && self.velocity.length_squared() <= 4000_f32.powi(2)
+            && self.from.distance_squared(self.to) <= 201_f32.powi(2)
+            && !(self.elapsed % SUBSTEPS == 0 && self.stopped())
+            && self.position().distance_squared(feet) < 0.0001
+    }
+
+    pub(super) fn advance(
+        &mut self, world: &World, actor: &mut crate::clockwork::Automaton,
+    ) -> bool {
+        if self.elapsed % SUBSTEPS == 0 {
+            self.tick(world, actor.take_push_impulse());
+        }
+        self.elapsed += 1;
+        actor.feet = self.position();
+        self.elapsed < MAX_STEPS && (self.elapsed % SUBSTEPS != 0 || !self.stopped())
+    }
+
+    fn tick(&mut self, world: &World, impulse: Vec3) {
+        self.from = self.to;
+        let mut v = self.velocity + impulse;
+        // A hit changes the actual velocity. In the air there is no ground
+        // friction, including between two successive impacts.
+        let sliding = self.grounded && impulse.z <= 0.;
+        if sliding {
+            let speed = v.truncate().length();
+            let remaining = (speed - DT * speed.max(100.) * 4.).max(0.);
+            let scale = if remaining > 0. { remaining / speed } else { 0. };
+            v = (v.truncate() * scale).extend(0.);
+        }
+        v.z -= GRAVITY * DT;
+        v = v.clamp_length_max(4000.);
+        let end = self.from + v * DT;
+        let offset = Vec3::Z * HALF.z;
+        let tr = world.sweep(self.from + offset, end + offset, HALF);
+        self.grounded = false;
+        self.velocity = v;
+        if tr.start_solid {
+            self.velocity = Vec3::ZERO;
+            self.grounded = true;
+        } else if tr.fraction >= 1. {
+            self.to = end;
+        } else if v.z < 0. && tr.normal.z >= 0.999 {
+            // Recover the PC box margin on this flat deck. Clip the
+            // vertical component with 1.01 overbounce, then spend the
+            // remaining fraction of the server step along the surface.
+            let deck = self.from.lerp(end, tr.fraction).z + (RETAIL_CLIP_EPSILON - SKIN);
+            self.to = end;
+            if !sliding {
+                self.to.z = deck + (deck - end.z).max(0.) * 0.01;
+                self.velocity.z -= v.z * 1.01;
+            } else {
+                self.to.z = deck;
+                self.velocity.z = 0.;
+            }
+            self.grounded = true;
+        } else {
+            self.to = self.from.lerp(end, tr.fraction);
+            self.velocity -= tr.normal * v.dot(tr.normal).min(0.);
+        }
     }
 }
 
@@ -120,6 +156,7 @@ mod tests {
 
     #[test]
     fn push_uses_the_launcher_origin_and_continues_past_the_apex() {
+        let w = World::fixture(&[(vec3(4600., -200., -24.), vec3(6700., 500., 0.))]);
         for (x, launcher, target, sign) in [
             (6528., 6536., 6332., -1.),
             (4800., 4800., 5004., 1.),
@@ -127,9 +164,9 @@ mod tests {
             let velocity = crate::traversal::launch_velocity(
                 vec3(launcher, 160., 16.), vec3(target, 160., 164.),
             ).unwrap();
-            let flight = Launch::build(vec3(x, 160., 29.95), velocity, |_, b| {
-                (b.z <= 0.125).then_some(0.125)
-            }).unwrap();
+            let start = vec3(x, 160., 29.95);
+            let mut flight = Flight::new(start, velocity);
+            let mut bot = crate::clockwork::Automaton::new(start, 0., 1., 7, true);
             for (tick, horizontal, z) in [
                 (0, 0., 29.95),
                 (1, 16.768555, 52.281052),
@@ -140,14 +177,17 @@ mod tests {
                 (33, 474.497559, 0.125),
                 (36, 476.289551, 0.125),
             ] {
-                let actual = flight.sample(tick * SUBSTEPS);
+                while flight.elapsed < tick * SUBSTEPS {
+                    assert!(flight.valid(bot.feet));
+                    let moving = flight.advance(&w, &mut bot);
+                    assert_eq!(moving, flight.elapsed < 216);
+                    if flight.elapsed == 3 {
+                        assert_eq!(bot.feet, start.lerp(flight.to, 0.5));
+                    }
+                }
                 let expected = vec3(x + horizontal * sign, 160., z);
-                assert!(expected.distance(actual) < 0.002, "tick {tick}: {actual:?}");
+                assert!(expected.distance(bot.feet) < 0.002, "tick {tick}: {:?}", bot.feet);
             }
-            assert!(flight.moving(215));
-            assert!(!flight.moving(216));
-            assert_eq!(flight.sample(u16::MAX), flight.end());
-            assert_eq!(flight.sample(3), flight.sample(0).lerp(flight.sample(6), 0.5));
         }
     }
 }

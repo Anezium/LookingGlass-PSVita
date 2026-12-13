@@ -349,6 +349,12 @@ impl Automaton {
         self.step_motion(world, eye, data, out, false);
     }
 
+    /// A launcher owns the complete velocity until the actor has come to
+    /// rest. Hand it the impacts once, without the regular steering decay.
+    pub(crate) fn take_push_impulse(&mut self) -> Vec3 {
+        std::mem::take(&mut self.recoil).velocity()
+    }
+
     /// The arena already moved the actor for this single 120 Hz step.
     pub(crate) fn step_on_push(
         &mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback,
@@ -368,7 +374,9 @@ impl Automaton {
         self.time += STEP;
         self.cooldown = (self.cooldown - STEP).max(0.);
         let _npc_gravity = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
-        self.feet += self.recoil.step(STEP, world, self.target(0));
+        if !carried {
+            self.feet += self.recoil.step(STEP, world, self.target(0));
+        }
         let body = self.target(0);
         if !carried {
             self.falling = (self.falling + 800. * STEP).min(800.);

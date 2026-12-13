@@ -143,6 +143,10 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     o.saved.cycle = 6024;
     o.saved.boss.at = o.data.points["tower_up"].translation;
     for step in 1..=216 {
+        // This fixture advances combat separately from the map owner.
+        // Publish the doors at their live angle before tracing each step.
+        o.rebuild(&map)?;
+        world.set_dynamic(o.colliders());
         o.combat(&mut Combat {
             dt: battle::STEP, world: &world, player: &mut player, stats: &mut stats,
             story: &mut story, notarget: true, summon: None, threatens: &|_| false,
@@ -177,31 +181,89 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             o.restore(&saved, &map)?;
             ensure!(o.snapshot() == saved, "Clockwork launch changed on restore");
             let mut bad = o.saved.clone();
-            bad.waves[0].entry_step = Some(216);
+            bad.waves[0].actor.feet.z += 50.;
             ensure!(
                 o.restore(&state::save(&bad), &map).is_err() && o.snapshot() == saved,
                 "Invalid Clockwork launch accepted or partially applied"
             );
         }
     }
-    // Old saves lack entry_step. A suspended legacy launch must finish
+    // Old saves lack flight. A suspended legacy launch must finish
     // using the stored endpoints, not jump into a new launch or replay it.
     o.saved.waves[0].launch = 0.75;
     let legacy = o.snapshot();
     o.restore(&legacy, &map)?;
     ensure!(
-        o.saved.waves[0].entry_step.is_none() && !o.targets().iter().any(|t| t.id == BASE + 100),
+        o.saved.waves[0].flight.is_none() && !o.targets().iter().any(|t| t.id == BASE + 100),
         "Legacy launch changed on restore"
     );
     let mut feedback = Feedback::default();
     let wave = &mut o.saved.waves[0];
     for _ in 0..=90 {
         if wave.launch >= 1.5 { break; }
-        wave.advance(0, &world, player.eye(), true, &o.data, &mut feedback);
+        wave.advance(&world, player.eye(), true, &o.data, &mut feedback);
     }
     ensure!(wave.launch == 1.5 && wave.actor.feet.distance(wave.to) < 0.002,
         "Legacy Clockwork launch failed to finish");
     println!("PASS Clockwork launch, airborne hits, landing and resume");
+    // Recorded impulses from two different volleys. Only the velocity
+    // change at each hit is input. Landing position and timing are observed
+    // separately, including the earlier contact caused by downward kicks.
+    let trials = [
+        (
+            [(8, vec3(41.952209, 37.096905, -21.536774)),
+             (11, vec3(44.787811, 39.923534, -0.404152)),
+             (18, vec3(53.086761, 19.314415, -20.217529)),
+             (21, vec3(36.586716, 16.275711, -44.682343))],
+            vec3(6209.641113, 223.863525, 0.289894),
+        ),
+        (
+            [(8, vec3(50.499756, -8.30826, -31.316864)),
+             (11, vec3(55.967361, -18.385468, -11.385475)),
+             (13, vec3(56.934235, -18.633398, -3.359894)),
+             (17, vec3(56.290894, -16.303719, -12.865631))],
+            vec3(6253.346191, 125.448128, 0.375347),
+        ),
+    ];
+    for (hits, expected) in trials {
+        o.spawn_wave();
+        for step in 0..144 {
+            o.saved.cycle = 6024 + step;
+            o.rebuild(&map)?;
+            world.set_dynamic(o.colliders());
+            if let Some((_, impulse)) = hits.iter().find(|(t, _)| step == 6 * t) {
+                o.hit(Hit {
+                    id: BASE + 100, damage: 7., kind: crate::combat::DamageKind::Other,
+                    knockback: *impulse,
+                });
+            }
+            if matches!(step, 48 | 89 | 137) {
+                let saved = o.snapshot();
+                o.restore(&saved, &map)?;
+                ensure!(o.snapshot() == saved, "Hit on launch changed across a restore");
+            }
+            let mut out = Feedback::default();
+            for wave in &mut o.saved.waves {
+                wave.advance(&world, player.eye(), true, &o.data, &mut out);
+            }
+            if step == 137 {
+                ensure!(o.saved.waves[0].actor.feet.z > 1., "Landed a tick early after impacts");
+            }
+        }
+        let landed = &o.saved.waves[0].actor;
+        ensure!(
+            landed.health == 372. && landed.feet.distance(expected) < 0.003,
+            "Clockwork after impacts at {:?}, expected {expected:?}", landed.feet,
+        );
+        let other = &o.saved.waves[1].actor;
+        ensure!(
+            other.health == 400. && (other.feet.z - 13.895243).abs() < 0.003,
+            "Impulses leaked into the second launch"
+        );
+    }
+    println!("PASS Clockwork flight under repeated impacts");
+    o.restore(&start, &map)?;
+    world.set_dynamic(o.colliders());
     for hz in [30, 60, 144] {
         o.restore(&start, &map)?;
         let mut waves = false;
@@ -375,7 +437,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
             if name == "clockworks" {
                 o.spawn_wave();
                 for w in &mut o.saved.waves {
-                    w.entry_step = None;
+                    w.flight = None;
                     w.actor.feet = w.to;
                 }
             }
@@ -477,9 +539,8 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
             shot.ended.is_none() && shot.at.distance_squared(eye) < 560. * 560.
         });
         let mut clockworks: Vec<_> = encounter.saved.waves.iter()
-            .enumerate()
-            .filter(|(_, wave)| wave_in_range(wave))
-            .map(|(index, wave)| (index, wave.clone()))
+            .filter(wave_in_range)
+            .cloned()
             .collect();
         let mut hits = Feedback::default();
         for _ in 0..72 {
@@ -488,8 +549,8 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
                 Controls { wish: heading, run: true, ..Default::default() },
             );
             preview.projectile_step(battle::STEP, &r.world, player.eye(), false, &mut hits);
-            for (index, wave) in &mut clockworks {
-                wave.advance(*index, &r.world, player.eye(), false, &encounter.data, &mut hits);
+            for wave in &mut clockworks {
+                wave.advance(&r.world, player.eye(), false, &encounter.data, &mut hits);
             }
             if player.feet.z < r.player.feet.z - 24. {
                 return 200. + hits.damage;
@@ -506,8 +567,8 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
         };
         let crowding = clockworks
             .iter()
-            .filter(|(_, wave)| wave.actor.health > 0.)
-            .map(|(_, wave)| (400. - end.distance(wave.actor.feet.truncate())).max(0.) / 45.)
+            .filter(|wave| wave.actor.health > 0.)
+            .map(|wave| (400. - end.distance(wave.actor.feet.truncate())).max(0.) / 45.)
             .sum::<f32>();
         hits.damage
             + crowding

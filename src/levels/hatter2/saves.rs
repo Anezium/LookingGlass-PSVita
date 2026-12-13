@@ -53,7 +53,7 @@ pub(super) async fn run(a: &mut Assets, write: bool) -> Result<()> {
                 o.saved.boss.at = o.data.points["tower_up"].translation;
                 o.spawn_wave();
                 for w in &mut o.saved.waves {
-                    w.entry_step = None;
+                    w.flight = None;
                     w.actor.feet = w.to;
                 }
             }
