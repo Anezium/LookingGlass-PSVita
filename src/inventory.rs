@@ -669,6 +669,16 @@ impl Stats {
             ..Self::default()
         }
     }
+    /// A scripted give changes ownership and selection. An altar also refills Will.
+    pub(crate) fn give_weapon(&mut self, slot: usize) {
+        if !self.alive() || slot >= self.owned.len() {
+            return;
+        }
+        if self.owned[slot] == 0 {
+            self.selected = slot;
+        }
+        self.owned[slot] = (self.owned[slot] + 1).min(if slot == 6 { 3 } else { 1 });
+    }
     pub fn apply(&mut self, kind: PickupKind, amount: f32) -> bool {
         if !self.alive() || !amount.is_finite() || amount < 0. {
             return false;
@@ -682,13 +692,9 @@ impl Stats {
                 self.sanity = self.sanity.max((self.sanity + amount).min(100.));
                 self.will = (self.will + amount).min(100.);
             }
-            PickupKind::Weapon(i) if i < 10 => {
-                let new = self.owned[i] == 0;
-                self.owned[i] = (self.owned[i] + 1).min(if i == 6 { 3 } else { 1 });
+            PickupKind::Weapon(i) if i < self.owned.len() => {
+                self.give_weapon(i);
                 self.will = 100.;
-                if new {
-                    self.selected = i;
-                }
             }
             _ => return false,
         }
@@ -1220,6 +1226,30 @@ mod tests {
         assert!((0..10).all(|i| preview.copies(i) > 0));
         assert_eq!(preview.sanity(), 100.);
         assert!(Stats::preview().sanity() < 100.);
+    }
+    #[test]
+    fn jlair2_scripted_give_and_altar_only_differ_in_will_refill() {
+        let mut s = Stats::default();
+        assert!(s.spend_will(62.625));
+        for slot in [10, usize::MAX] {
+            s.give_weapon(slot);
+            assert!(!s.apply(PickupKind::Weapon(slot), 100.));
+        }
+        assert_eq!((s.selected(), s.will()), (0, 37.375));
+        let mut altar = s.clone();
+        assert!(altar.apply(PickupKind::Weapon(7), 100.));
+        s.give_weapon(7);
+        assert_eq!((s.selected(), s.owned), (altar.selected(), altar.owned));
+        assert_eq!((s.will(), altar.will()), (37.375, 100.));
+        assert!(s.select(0));
+        s.give_weapon(7);
+        assert_eq!((s.copies(7), s.selected(), s.will()), (1, 0, 37.375));
+        assert!(s.apply(PickupKind::Weapon(7), 100.));
+        assert_eq!((s.copies(7), s.selected(), s.will()), (1, 0, 100.));
+        assert!(!s.apply(PickupKind::Weapon(7), 100.));
+        s.set_health(0.).unwrap();
+        s.give_weapon(3);
+        assert_eq!((s.copies(3), s.selected()), (0, 0));
     }
     #[test]
     fn ownership_selection_upgrades_and_resource_invariants() {

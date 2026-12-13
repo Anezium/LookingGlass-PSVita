@@ -5,6 +5,8 @@ mod battle;
 pub(crate) mod check;
 mod data;
 mod fire_check;
+#[cfg(test)]
+mod lair_trigger_tests;
 mod saves;
 mod scene;
 use crate::levels::state;
@@ -498,9 +500,10 @@ impl LevelController for Encounter {
         }
         if self.saved.phase == Phase::Reward
             && !self.saved.eye
-            && self.data.volumes["pickup_eye_trigger"].contains(p.feet + Vec3::Z * 20.)
+            && self.data.triggers["pickup_eye_trigger"].touches_player(p.feet)
         {
-            s.apply(crate::inventory::PickupKind::Weapon(7), 100.);
+            // pickup_eye gives w_eyestaff directly. It has no starting ammo.
+            s.give_weapon(7);
             self.saved.eye = true;
             self.saved.time = 0.;
         }
@@ -625,7 +628,7 @@ impl LevelController for Encounter {
             Phase::Fight
                 if self.saved.kind == Kind::Lair
                     && self.saved.ticks >= 10800
-                    && self.data.volumes["end_trigger"].contains(p.feet + Vec3::Z * 20.) =>
+                    && self.data.triggers["end_trigger"].touches_player(p.feet) =>
             {
                 self.saved.boss.shots.clear();
                 self.saved.boss.beam = None;
