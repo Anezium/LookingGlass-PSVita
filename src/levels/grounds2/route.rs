@@ -60,6 +60,40 @@ pub(super) fn check(a: &mut Assets) -> super::super::BoxFuture<'_> {
     })
 }
 
+// The reinforcements arrive in waves. Approach each bank in stages so
+// that the driver can collect the nearby drops before crossing the next
+// trigger. Each pair is a clearance radius and a pause in seconds.
+// This operates on controls only. Navigation still follows every marker.
+fn fight_on_banks(r: &mut Route, id: usize) -> Result<()> {
+    let stops: &[(f32, f32)] = match id {
+        183 => &[(340., 0.8), (395., 0.9), (450., 1.), (450., 0.)],
+        193 => &[(350., 0.7), (395., 0.)],
+        194 => &[(420., 0.)],
+        203 | 239 => &[(310., 0.4), (340., 0.)],
+        204 => &[(390., 1.), (410., 1.), (380., 1.), (445., 0.)],
+        221 | 238 => &[(535., 1.2), (535., 0.)],
+        222 => &[(410., 0.7), (465., 0.)],
+        223 => &[(450., 2.), (445., 0.)],
+        224 => &[(425., 2.), (425., 0.)],
+        225 => &[(450., 3.); 4],
+        240 => &[(450., 0.)],
+        351 => &[(425., 2.), (425., 1.3), (425., 0.)],
+        361 => return r.wait(0.4),
+        362 => &[(530., 1.), (525., 0.)],
+        364 => &[(500., 0.)],
+        365 => &[(480., 0.)],
+        368 => &[(480., 1.), (530., 0.)],
+        _ => return Ok(()),
+    };
+    for &(radius, pause) in stops {
+        r.clear(radius)?;
+        if pause > 0. {
+            r.wait(pause)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn drive(r: &mut Route) -> Result<()> {
         r.tactics = true;
         r.heavy_weapon = Some(7);
@@ -107,6 +141,7 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
                 );
             }
         } else {
+            let mut used_watch = false;
             let nodes = [267, 273, 275]
                 .into_iter()
                 .chain(183..=240)
@@ -142,6 +177,18 @@ pub(crate) fn drive(r: &mut Route) -> Result<()> {
                     r.heavy_weapon = None;
                     r.ice_stream = false;
                     r.conserve_will = true;
+                    // Walk to the near bank while the Watch is active.
+                    // A boss transfer can bring less Will than a chapter start.
+                    r.navigate(Vec3::new(-2600., 1005., -640.))?;
+                    r.heavy_weapon = Some(7);
+                    r.ice_stream = true;
+                    r.conserve_will = false;
+                    r.clear(300.)?;
+                    used_watch = true;
+                }
+                if used_watch {
+                    fight_on_banks(r, id)?;
+                    continue;
                 }
                 if id == 183 {
                     r.clear(450.)?;
