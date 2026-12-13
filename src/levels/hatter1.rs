@@ -5,6 +5,7 @@ mod route;
 pub(crate) use route::drive as drive_route;
 mod check;
 mod motion;
+mod port;
 mod saves;
 mod scene;
 use super::{state, Beat, Check, Registration, Run};
@@ -47,6 +48,9 @@ struct Saved {
     floater: Option<f32>,
     hare: Option<f32>,
     port: Option<f32>,
+    // Late skips can leave the key turned again or one storey lower.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port_restart: Option<f32>,
     gryphon: Option<f32>,
     extendo: Option<f32>,
     cubes: [bool; 4],
@@ -74,6 +78,7 @@ impl Saved {
             floater: None,
             hare: None,
             port: None,
+            port_restart: None,
             gryphon: None,
             extendo: None,
             cubes: [false; 4],
@@ -179,6 +184,10 @@ impl state::State for Saved {
             self.clockroom_closed.is_none() || self.levers[2].is_some(),
             "Clockroom closed before opened"
         );
+        if let Some(t) = self.port_restart {
+            state::clock("machine restart", t, 14.75)?;
+            ensure!(self.port.is_some() && t >= port::TURN, "Invalid machine restart");
+        }
         if let Some(s) = &self.scene {
             s.validate()?;
         }
@@ -599,6 +608,15 @@ impl LevelController for Clockwork {
                     cues: &[(1.05, "sound/world/machine/lever1.wav")],
                 });
             }
+        }
+        if let Some(s) = self.saved.scene.as_ref().filter(|s| s.kind == Kind::Port && s.skip.is_none()) {
+            clocks.push(crate::audio::world::Clock {
+                key: "hatter1/machine-key",
+                time: s.time,
+                period: None,
+                origin: Vec3::ZERO, // non-spatial
+                cues: &[(port::TURN, crate::audio::world::MACHINE_TURN)],
+            });
         }
         if let Some(s) = self
             .saved

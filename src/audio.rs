@@ -1026,6 +1026,10 @@ fn prefetch_level_clips(
             admit(*path);
         }
     }
+    // Leave the existing cue priority and admission limits intact.
+    if name == "hatter1" {
+        admit(world::MACHINE_TURN);
+    }
     (clips, bytes)
 }
 /// `audio_cue_prefetch` retains at most this many decoded bytes of level cue
@@ -2590,9 +2594,9 @@ impl Audio {
             }
         }
         for (path, origin) in self.world_sounds.update(clocks) {
-            // The village introduction declares this cry level-wide. Its camera
-            // is high above the playable landing, outside ordinary falloff.
-            if path == "sound/character/alice/death_fall.wav" {
+            // The village fall and the Hatter's machine key are both
+            // explicitly level-wide in the camera scripts.
+            if matches!(path, "sound/character/alice/death_fall.wav" | world::MACHINE_TURN) {
                 self.world_effect(path);
             } else {
                 self.world_effect_at(path, origin);

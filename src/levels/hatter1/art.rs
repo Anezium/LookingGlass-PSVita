@@ -205,7 +205,7 @@ impl LevelArt for Art {
             self.hatter.atmosphere(atmo, camera);
             self.hatter.draw(
                 clip,
-                (sc.time - epoch).max(0.),
+                (sc.path_clock() - epoch).max(0.),
                 false,
                 o.point("loco_hatter"),
                 1.,
