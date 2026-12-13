@@ -322,15 +322,8 @@ pub struct NextVisit {
     pub yaw: f32,
 }
 
-/// The transition semantics of a normal exit, shared by the viewer and the headless routes so that
-/// they cannot drift: the next visit starts at `stats.difficulty`, the visit that was left is
-/// recorded as completed in the ledger, the campaign baseline loadout is filled in (`strict`
-/// keeps only authored arrival grants, such as the Mock Turtle's shell in the temple), the
-/// destination's opening scene plays only when it is not cached, and an obstructed entrance
-/// fails the exit instead of dropping Alice into flight.
-///
-/// The exit either happens completely or not at all: `stats` and `ledger` change only after the
-/// destination has loaded and its entrance has proven clear.
+/// Non-strict headless routes can request a chapter kit after a successful exit.
+/// Interactive play goes through `arrive_async` directly.
 pub fn arrive(
     assets: &mut Assets,
     stats: &mut Stats,
@@ -339,17 +332,24 @@ pub fn arrive(
     exit: &Exit,
     strict: bool,
 ) -> Result<NextVisit> {
-    crate::loading_screen::run_ready(arrive_async(assets, stats, ledger, leaving, exit, strict, false))
+    let next = crate::loading_screen::run_ready(arrive_async(
+        assets, stats, ledger, leaving, exit, false,
+    ))?;
+    if !strict {
+        stats.fill_chapter_kit(&next.map, next.entry.as_deref());
+    }
+    Ok(next)
 }
 
-/// `arrive` with `load_visit`'s stage boundaries open to a loading frame.
+/// Carry Alice's inventory through a normal exit and apply only authored arrival grants.
+/// The new level loads at the current difficulty. An obstructed entrance fails before
+/// the visit ledger or inventory changes. A cached visit keeps its existing resources.
 pub async fn arrive_async(
     assets: &mut Assets,
     stats: &mut Stats,
     ledger: &mut Campaign,
     leaving: Level,
     exit: &Exit,
-    strict: bool,
     install_voices: bool,
 ) -> Result<NextVisit> {
     let (name, entry) = (exit.0.as_str(), exit.1.as_deref());
@@ -360,11 +360,7 @@ pub async fn arrive_async(
     let player = clear_entrance(&loaded.world, eye, &key)?;
     ledger.completed.insert(leaving.key());
     ledger.levels.insert(leaving.key(), leaving);
-    if strict {
-        stats.arrival_grants(name);
-    } else {
-        stats.ensure_level_weapons(name, entry);
-    }
+    stats.arrival_grants(name);
     if cached.is_none() {
         stats.apply_entry_resources(name);
     }
