@@ -114,6 +114,25 @@ EXTRA_TEXTS = {
     "dasp_sample": ["dasp-LICENSE-MIT", "dasp-LICENSE-APACHE"],
 }
 
+# The optional updater is linked only in the distribution built for in-place
+# updates. All texts below are embedded in THIRD_PARTY_NOTICES-vita.txt.
+UPDATER_LIBRARIES = [
+    dict(name="curl 8.23.0 (VitaSDK curl-mbedtls)", archives=["libcurl.a"], licence="curl",
+         source="https://github.com/curl/curl/tree/curl-8_23_0", files=["curl-LICENSE"]),
+    dict(name="Mbed TLS 3.6.5", archives=["libmbedtls.a", "libmbedx509.a", "libmbedcrypto.a"],
+         licence="Apache-2.0", source="https://github.com/Mbed-TLS/mbedtls/tree/v3.6.5",
+         files=["Apache-2.0.txt"]),
+    dict(name="Zstandard 1.5.7", archives=["libzstd.a"], licence="BSD-3-Clause",
+         source="https://github.com/facebook/zstd/tree/v1.5.7", files=["zstd-LICENSE"]),
+    dict(name="zlib 1.3.2", archives=["libz.a"], licence="Zlib",
+         source="https://github.com/madler/zlib/tree/v1.3.2", files=["zlib-LICENSE"]),
+    dict(name="Selected Mozilla trust anchors", archives=[], licence="MPL-2.0",
+         source="https://github.com/Anezium/LookingGlass-PSVita/blob/vita/src/vita_update/roots.pem",
+         notes=["PEM certificates from the Mozilla CA program. See licenses/MPL-2.0.txt.",
+                "The updater uses ISRG Root X1 and X2, Sectigo Public Server Authentication",
+                "Root E46 and R46, and USERTrust ECC and RSA Certification Authority."], files=[]),
+]
+
 # C libraries in the link. Archives match the linker map by file name.
 C_LIBRARIES = [
     {
@@ -479,7 +498,9 @@ def credits_text():
 
 def main():
     parser = argparse.ArgumentParser()
+    global FEATURES
     parser.add_argument("--link-map")
+    parser.add_argument("--with-updater", action="store_true")
     parser.add_argument("--output", default="THIRD_PARTY_NOTICES-vita.txt")
     parser.add_argument("--credits-output",
                         help="also write the short CREDITS.txt shipped at the VPK root")
@@ -488,11 +509,20 @@ def main():
     texts = repo / "tools" / "vita_licenses"
     os.chdir(repo)
 
+    if args.with_updater:
+        FEATURES += ",vita_updater"
+        C_LIBRARIES.extend(UPDATER_LIBRARIES)
     linked_archives = set()
     vita_objects = []
     if args.link_map:
         linked_archives = archives_in_map(args.link_map)
         vita_objects = vita_glue_objects(args.link_map)
+        if args.with_updater:
+            required = {a for entry in UPDATER_LIBRARIES for a in entry["archives"]}
+            missing = sorted(required - linked_archives)
+            if missing:
+                print("missing updater archives: " + ", ".join(missing), file=sys.stderr)
+                return 1
         missing = sorted(a for a in linked_archives if not covered(a))
         if missing:
             print("archives in the link map without a notice entry: " + ", ".join(missing), file=sys.stderr)

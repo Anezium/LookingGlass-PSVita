@@ -12,3 +12,12 @@ vita/sce_sys/livearea/contents/template.xml -text
 
 # Unified patch context includes space-prefixed blank lines.
 tools/patches/*.patch -whitespace
+
+# Keep the byte-checked updater sources and release inputs identical across hosts.
+src/vita_update/* text eol=lf
+tools/vita_release_build.sh text eol=lf
+tools/vita_licenses/SOURCES.txt text eol=lf
+tools/vita_licenses/curl-LICENSE text eol=lf
+tools/vita_licenses/zlib-LICENSE text eol=lf
+tools/vita_licenses/zstd-LICENSE text eol=lf
+tools/vita_licenses/updater-notices.sha256 text eol=lf

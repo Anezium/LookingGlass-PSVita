@@ -40,6 +40,15 @@ CONFIG_FILES = {
 # These were reviewed for the Vita release; a changed byte is a new review, not
 # an automatic pass. No directory, extension or size wildcard is granted here.
 PINNED_FILES = {
+    # Optional updater C sources, public CA roots, application file list and licence material.
+    "src/vita_update/dialog.c": "b1e7f1c1848380e824ebf5d5a25c3e3111219d4844984f70e6ab8a3f8104e3e2",
+    "src/vita_update/files.txt": "a4aba3df01465447ca4cbef717577e3e2f6448d9ecd7dcefe5f8c2f39382a39d",
+    "src/vita_update/http.c": "7c5dff115df61239d0b91e73fb516933882b498f148fb6cedf0d23fe72042646",
+    "src/vita_update/roots.pem": "7937a9a3a2eb3f062d0790cd7893126234de068e10fd938c850a027ae89f034f",
+    "tools/vita_licenses/curl-LICENSE": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681",
+    "tools/vita_licenses/updater-notices.sha256": "e0e19254feb5e4d5a271ab4770110bf08f38ad2ea194f80d57bdbedea6021d7e",
+    "tools/vita_licenses/zlib-LICENSE": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+    "tools/vita_licenses/zstd-LICENSE": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
     # Release documents, notices and review fixtures.
     "NOTICE": "56b97d4b7373ec3c8dc2a8fea0f45eeff2de4951b228d82401c7d06ef7ca49bf",
     "CREDITS.txt": "ccbc4212f9fc9a47cbcc3d0db285e3335a20041bc23996ca0f8169b289331b01",
@@ -257,7 +266,7 @@ PINNED_FILES = {
     "tools/vita_licenses/GPL-3.0.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "tools/vita_licenses/LookingGlass-LICENSE-MIT.txt": "8e8860a5d3823a31624ca7c8ea27681098be8bbb94778742938b6fbf30fd2f25",
     "tools/vita_licenses/MIT.txt": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
-    "tools/vita_licenses/SOURCES.txt": "2ffc4928deed415ea74d6f919041cd4c414e336887ff0db32f05c2a99a410a9e",
+    "tools/vita_licenses/SOURCES.txt": "9e199c5b641babf218d4311af1ecc1fa54ea9a3be123594071f22b6ae383acd5",
     "tools/vita_licenses/SceShaccCgExt-LICENSE": "20c17d8b8c48a600800dfd14f95d5cb9ff47066a9641ddeab48dc54aec96e331",
     "tools/vita_licenses/SceShaccCgExt-release.json": "5b00e203c32c75dd7e794ea021c8c53ae8c8009e168b25ec97d3600fc7817dfd",
     "tools/vita_licenses/dasp-LICENSE-APACHE": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
@@ -276,7 +285,7 @@ PINNED_FILES = {
     "tools/vita_licenses/vitaGL-COPYING": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "tools/vita_licenses/vitaGL-COPYING.LESSER": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
     "tools/vita_licenses/vitaShaRK-LICENSE": "6557adc4bc1d59232e27567a185dd70cf2ecca3154018b0be61ea29cf9e814e2",
-    "tools/vita_release_build.sh": "dd990483eb0e3981ebc09fe295aa66650f106a758118ac5d881161fea39af307",
+    "tools/vita_release_build.sh": "1799ab69d8829c9e5e0e0afe998ac8a242e9ce3e1a0a3fc095e9dd4a99156506",
     # Vita package metadata and LiveArea art.
     "vita/sce_sys/icon0.png": "d5256f237e6edad52663bb1f368f3aab52e9b362634dace335266a71c3d2d315",
     "vita/sce_sys/livearea/contents/bg.png": "f74576c9c80183e226bfb0fd7ee69588d7242bd0f62d0c157916762e47b9598d",

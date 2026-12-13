@@ -405,6 +405,10 @@ def copy_assets(repo, bundle):
 
 def write_readme(bundle, facts):
     text = README_TEMPLATE
+    if facts.get("updater"):
+        text = text.replace("vita-make-fself -s ", "vita-make-fself ")
+        text += ("\nThis updater build uses extended homebrew permissions to replace its own "
+                 "application files after confirmation. The default edition uses safe mode.\n")
     for key, value in facts.items():
         text = text.replace("@@%s@@" % key.upper(), str(value))
     (bundle / "README.md").write_text(text, encoding="utf-8")
@@ -428,8 +432,10 @@ def append_build_recipe(path, facts):
         stream.write(text)
 
 
-def write_scripts(bundle):
+def write_scripts(bundle, updater=False):
     for name, text in (("relink.sh", RELINK_TEMPLATE), ("package.sh", PACKAGE_TEMPLATE)):
+        if updater and name == "package.sh":
+            text = text.replace('vita-make-fself" -s ', 'vita-make-fself" ')
         path = bundle / "link" / name
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
@@ -656,7 +662,11 @@ def main():
                                   ("libraries.txt", "link/libraries.txt")):
             if (release / name).is_file():
                 shutil.copy2(release / name, bundle / destination)
-        notices = repo / "THIRD_PARTY_NOTICES-vita.txt"
+        updater = bool(re.search(r"^features .*\bvita_updater\b", build_text, re.M))
+        notices = (release if updater else repo) / "THIRD_PARTY_NOTICES-vita.txt"
+        if updater and (not notices.is_file() or sha256(notices) !=
+                        (repo / "tools/vita_licenses/updater-notices.sha256").read_text().strip()):
+            fail("updater notices do not match the reviewed release pin")
         if not notices.is_file():
             notices = release / "THIRD_PARTY_NOTICES-vita.txt"
         if notices.is_file():
@@ -698,6 +708,7 @@ def main():
             "elf": elf_hash,
             "self": self_hash,
             "bundle_name": bundle.name + ".tar.gz",
+            "updater": updater,
             "library": shacccg_pin["archive_sha256"],
             "revision": shacccg_pin["revision"],
             "objects": len(copies),
@@ -712,7 +723,7 @@ def main():
             "vdpm_packages": VDPM_PACKAGES,
         }
         write_source_offer(bundle, facts)
-        write_scripts(bundle)
+        write_scripts(bundle, updater)
         append_build_recipe(bundle / "link/BUILD.txt", facts)
         write_readme(bundle, facts)
         check_bundle(bundle, mapped, ("eboot.bin", "looking-glass.vpk", "looking-glass.self"))

@@ -16,3 +16,10 @@ pthread-embedded-COPYING, -COPYING.LIB, -COPYING.vita
 gcc-COPYING.RUNTIME                      gcc-mirror/gcc at f595792, COPYING.RUNTIME
 symphonia-LICENSE                        pdeljanov/Symphonia tag v0.5.5, LICENSE (the crates ship none)
 dasp-LICENSE-MIT, dasp-LICENSE-APACHE    RustAudio/dasp at d089297, LICENSE-MIT and LICENSE-APACHE (dasp_sample ships none)
+curl-LICENSE                             curl/curl at curl-8_23_0, COPYING
+zstd-LICENSE                             facebook/zstd at v1.5.7, LICENSE
+zlib-LICENSE                             madler/zlib at v1.3.2, LICENSE
+
+The optional updater also uses Mbed TLS 3.6.5 under Apache-2.0 and six unmodified
+public root certificates from the Mozilla CA store via Ubuntu ca-certificates.
+The certificate names and MPL-2.0 source location are in docs/VITA-UPDATER.md.

@@ -94,6 +94,8 @@ mod loot_art;
 mod magma;
 mod materials;
 mod menu;
+#[cfg(any(test, all(target_os = "vita", feature = "vita_updater")))]
+mod vita_update;
 mod model_detail;
 mod movement;
 mod movie;

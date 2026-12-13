@@ -12,6 +12,8 @@ path = "src/render/vita_renderer/fast_pvs_test.rs"
 required-features = ["vita_renderer"]
 
 [features]
+# Selected explicitly by tools/vita_release_build.sh --with-updater.
+vita_updater = ["vita_renderer"]
 default = []
 # Local A/B experiment: only frame-boundary wall timing, no GL observers.
 frame_total_only = ["vita_renderer"]

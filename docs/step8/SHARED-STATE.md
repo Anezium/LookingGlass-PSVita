@@ -768,3 +768,5 @@ The step 7c owner-fence analysis supplies the routes for graphics caches, probe 
 | `src/render_fx/retained/gpu_gate.rs:52` | `thread_local!` | state | TLS block. The `actor_fogfree_gpu_gate` state lives on the game thread that runs the viewer frame and the retained draw. |
 | `src/render_fx/retained/gpu_gate.rs:52` | `STATE` | state | Gate hysteresis and the previous EndScene total, set once per viewer frame and read by the retained draw on the same thread. Routes only, never pixels. No simulation state. |
 | `src/render_fx/retained/gpu_gate.rs:69` | `FORCED` | diagnostic | Host-only override of the gate, read once from `LOOKING_GLASS_FOGFREE_GATE`. Absent from Vita builds. No simulation state. |
+| `src/vita_update/tests.rs:175` | `SERIAL` | counter | Host tests allocate a unique scratch directory per fixture. Relaxed increments provide distinct identifiers within the process. |
+| `src/vita_update/vita.rs:202` | `DIALOG` | state | The title menu marks the lifetime of a native dialog for the Vita buffer swap. The flag carries no pointers. The download worker only writes the separate per-job progress counter. |
