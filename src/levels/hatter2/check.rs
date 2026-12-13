@@ -137,6 +137,71 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     }
     o.start_fight();
     let start = o.snapshot();
+    // The launcher markers are near the top of the arc, not the landing.
+    // These are the PC positions at the server step boundaries. Account for
+    // both the first collision and the subsequent movement along the deck.
+    o.saved.cycle = 6024;
+    o.saved.boss.at = o.data.points["tower_up"].translation;
+    for step in 1..=216 {
+        o.combat(&mut Combat {
+            dt: battle::STEP, world: &world, player: &mut player, stats: &mut stats,
+            story: &mut story, notarget: true, summon: None, threatens: &|_| false,
+        });
+        ensure!(o.saved.waves.len() == 2, "Missing Clockworks at step {step}");
+        if let Some((x, z)) = match step {
+            6 => Some((6511.231445, 52.281052)),
+            72 => Some((6326.777344, 165.922638)),
+            144 => Some((6125.554688, 13.895243)),
+            150 => Some((6108.786133, 0.243989)),
+            156 => Some((6095.371094, 0.125)),
+            216 => Some((6051.710449, 0.125)),
+            _ => None,
+        } {
+            for (wave, expected) in o.saved.waves.iter().zip([x, 11328. - x]) {
+                let at = wave.actor.feet;
+                ensure!(at.distance(vec3(expected, 160., z)) < 0.003,
+                    "Clockwork trajectory step {step}: {at:?}, expected ({expected}, 160, {z})");
+            }
+        }
+        if step == 36 {
+            ensure!(o.targets().iter().any(|t| t.id == BASE + 100), "Missing airborne target");
+            o.hit(Hit {
+                id: BASE + 100, damage: 1., kind: crate::combat::DamageKind::Other,
+                knockback: Vec3::ZERO,
+            });
+            ensure!(o.saved.waves[0].actor.health == 399. && o.saved.waves[1].actor.health == 400.,
+                "Airborne hit did not reach just the intended actor");
+        }
+        if step == 77 || step == 153 {
+            let saved = o.snapshot();
+            o.restore(&saved, &map)?;
+            ensure!(o.snapshot() == saved, "Clockwork launch changed on restore");
+            let mut bad = o.saved.clone();
+            bad.waves[0].entry_step = Some(216);
+            ensure!(
+                o.restore(&state::save(&bad), &map).is_err() && o.snapshot() == saved,
+                "Invalid Clockwork launch accepted or partially applied"
+            );
+        }
+    }
+    // Old saves lack entry_step. A suspended legacy launch must finish
+    // using the stored endpoints, not jump into a new launch or replay it.
+    o.saved.waves[0].launch = 0.75;
+    let legacy = o.snapshot();
+    o.restore(&legacy, &map)?;
+    ensure!(
+        o.saved.waves[0].entry_step.is_none() && !o.targets().iter().any(|t| t.id == BASE + 100),
+        "Legacy launch changed on restore"
+    );
+    let mut feedback = Feedback::default();
+    let wave = &mut o.saved.waves[0];
+    for _ in 0..=90 {
+        if wave.launch >= 1.5 { break; }
+        wave.advance(0, &world, player.eye(), true, &o.data, &mut feedback);
+    }
+    ensure!(wave.launch == 1.5 && wave.actor.feet.distance(wave.to) < 0.002,
+        "Legacy Clockwork launch failed to finish");
+    println!("PASS Clockwork launch, airborne hits, landing and resume");
     for hz in [30, 60, 144] {
         o.restore(&start, &map)?;
         let mut waves = false;
@@ -310,7 +375,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
             if name == "clockworks" {
                 o.spawn_wave();
                 for w in &mut o.saved.waves {
-                    w.launch = 1.5;
+                    w.entry_step = None;
                     w.actor.feet = w.to;
                 }
             }
@@ -412,8 +477,9 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
             shot.ended.is_none() && shot.at.distance_squared(eye) < 560. * 560.
         });
         let mut clockworks: Vec<_> = encounter.saved.waves.iter()
-            .filter(wave_in_range)
-            .map(|wave| wave.actor.clone())
+            .enumerate()
+            .filter(|(_, wave)| wave_in_range(wave))
+            .map(|(index, wave)| (index, wave.clone()))
             .collect();
         let mut hits = Feedback::default();
         for _ in 0..72 {
@@ -422,8 +488,8 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
                 Controls { wish: heading, run: true, ..Default::default() },
             );
             preview.projectile_step(battle::STEP, &r.world, player.eye(), false, &mut hits);
-            for actor in &mut clockworks {
-                actor.update(battle::STEP, &r.world, player.eye(), &encounter.data, &mut hits);
+            for (index, wave) in &mut clockworks {
+                wave.advance(*index, &r.world, player.eye(), false, &encounter.data, &mut hits);
             }
             if player.feet.z < r.player.feet.z - 24. {
                 return 200. + hits.damage;
@@ -433,17 +499,19 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
             }
         }
         let end = player.feet.truncate();
-        let beyond_lane = if collecting { 0. } else {
+        // Aiming for a pickup should not pull the escape path off the
+        // deck when both Clockworks close in. Reserve braking distance.
+        let beyond_lane = if collecting && clockworks.is_empty() { 0. } else {
             ((end - ARENA_LANE_CENTER).abs() - ARENA_LANE_HALF).max(Vec2::ZERO).length()
         };
         let crowding = clockworks
             .iter()
-            .filter(|actor| actor.health > 0.)
-            .map(|actor| (400. - end.distance(actor.feet.truncate())).max(0.) / 45.)
+            .filter(|(_, wave)| wave.actor.health > 0.)
+            .map(|(_, wave)| (400. - end.distance(wave.actor.feet.truncate())).max(0.) / 45.)
             .sum::<f32>();
         hits.damage
             + crowding
-            + beyond_lane / 120.
+            + beyond_lane / if clockworks.is_empty() { 120. } else { 32. }
             + (heading - wish).length_squared() * 0.5
     };
     let normal_score = score(wish);

@@ -345,7 +345,21 @@ impl Automaton {
             }
         }
     }
-    fn step(&mut self, world: &World, player_eye: Vec3, data: &impl Rig, out: &mut Feedback) {
+    fn step(&mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback) {
+        self.step_motion(world, eye, data, out, false);
+    }
+
+    /// The arena already moved the actor for this single 120 Hz step.
+    pub(crate) fn step_on_push(
+        &mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback,
+    ) {
+        self.step_motion(world, eye, data, out, true);
+    }
+
+    fn step_motion(
+        &mut self, world: &World, player_eye: Vec3, data: &impl Rig,
+        out: &mut Feedback, carried: bool,
+    ) {
         self.projectiles(world, player_eye, out);
         let duration = data.duration(MODEL, self.clip());
         if self.phase == Phase::Dead && self.time >= duration + 7. {
@@ -355,18 +369,20 @@ impl Automaton {
         self.cooldown = (self.cooldown - STEP).max(0.);
         let _npc_gravity = crate::npc::profile::work(crate::npc::profile::Phase::Movement);
         self.feet += self.recoil.step(STEP, world, self.target(0));
-        self.falling = (self.falling + 800. * STEP).min(800.);
         let body = self.target(0);
-        let down = world.sweep(
-            body.center,
-            body.center - Vec3::Z * self.falling * STEP,
-            body.half,
-        );
-        if !down.start_solid {
-            self.feet.z -= self.falling * STEP * down.fraction;
-        }
-        if down.start_solid || down.fraction < 1. {
-            self.falling = 0.;
+        if !carried {
+            self.falling = (self.falling + 800. * STEP).min(800.);
+            let down = world.sweep(
+                body.center,
+                body.center - Vec3::Z * self.falling * STEP,
+                body.half,
+            );
+            if !down.start_solid {
+                self.feet.z -= self.falling * STEP * down.fraction;
+            }
+            if down.start_solid || down.fraction < 1. {
+                self.falling = 0.;
+            }
         }
         drop(_npc_gravity);
         if self.phase == Phase::Dead {
@@ -405,7 +421,7 @@ impl Automaton {
         } else {
             self.last_seen - body.center
         };
-        if pursuing && self.phase != Phase::Pain {
+        if pursuing && self.phase != Phase::Pain && (!carried || committed) {
             let angle = (toward.y.atan2(toward.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
@@ -543,7 +559,9 @@ impl Automaton {
                         self.phase = phase;
                     }
                     if toward.truncate().length() > 24. {
-                        self.walk(world, toward, data.speed(MODEL, self.clip()) * STEP);
+                        if !carried {
+                            self.walk(world, toward, data.speed(MODEL, self.clip()) * STEP);
+                        }
                     } else if !visible {
                         self.memory = 0.;
                     }

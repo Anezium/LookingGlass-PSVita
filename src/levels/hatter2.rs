@@ -3,6 +3,7 @@ mod art;
 mod battle;
 mod check;
 mod data;
+mod launch;
 mod saves;
 mod scene;
 use super::state;
@@ -108,9 +109,39 @@ enum Phase {
 struct Wave {
     rewarded: bool,
     actor: crate::clockwork::Automaton,
+    // A previous save may still be part-way along the old, protected arc.
     launch: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_step: Option<u16>,
     from: Vec3,
     to: Vec3,
+}
+impl Wave {
+    // Shared by real combat and the route driver's short movement preview.
+    fn advance(
+        &mut self, index: usize, world: &World, eye: Vec3, notarget: bool,
+        data: &Data, out: &mut Feedback,
+    ) {
+        if let Some(step) = self.entry_step {
+            // Preserve any displacement due to a real hit. The push
+            // supplies movement but does not suppress thinking or pain.
+            let launch = &data.launches[index];
+            let offset = self.actor.feet - launch.sample(step);
+            self.actor.feet = launch.sample(step + 1) + offset;
+            self.entry_step = launch.moving(step + 1).then_some(step + 1);
+            self.actor.notarget = notarget;
+            self.actor.step_on_push(world, eye, data, out);
+        } else if self.launch < 1.5 {
+            self.launch = (self.launch + battle::STEP).min(1.5);
+            let t = self.launch / 1.5;
+            self.actor.feet =
+                self.from.lerp(self.to, t) + Vec3::Z * (4. * t * (1. - t) * 100.);
+        } else {
+            self.actor.notarget = notarget;
+            self.actor
+                .update(battle::STEP, world, eye, data, out);
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
@@ -186,7 +217,8 @@ impl state::State for Saved {
         for w in &self.waves {
             w.actor.validate()?;
             ensure!(
-                (0. ..=1.5).contains(&w.launch) && w.from.is_finite() && w.to.is_finite(),
+                (0. ..=1.5).contains(&w.launch) && w.from.is_finite() && w.to.is_finite()
+                    && w.entry_step.is_none_or(|t| t < launch::MAX_STEP && w.launch == 1.5),
                 "Invalid reinforcement"
             );
         }
@@ -325,26 +357,22 @@ impl Encounter {
     }
     fn spawn_wave(&mut self) {
         self.saved.waves.clear();
-        for (n, to) in [("clockwork_east", "t85"), ("clockwork_west", "t86")] {
+        for (index, n) in ["clockwork_east", "clockwork_west"].into_iter().enumerate() {
             let p = self.data.points[n];
-            let mut landing = self.data.points[to].translation;
-            landing = self
-                .data
-                .arena
-                .actor_footing(landing, Vec3::Z * 43., crate::clockwork::HALF, 512.)
-                .unwrap_or(landing);
+            let launch = &self.data.launches[index];
             self.saved.waves.push(Wave {
                 rewarded: false,
                 actor: crate::clockwork::Automaton::new(
-                    p.translation,
+                    launch.start(),
                     p.rotation.to_euler(EulerRot::ZYX).0,
                     1.,
                     self.saved.waves.len() + 31,
                     true,
                 ),
-                launch: 0.,
-                from: p.translation,
-                to: landing,
+                launch: 1.5,
+                entry_step: Some(0),
+                from: launch.start(),
+                to: launch.end(),
             });
         }
     }
@@ -862,17 +890,8 @@ impl LevelController for Encounter {
                 &self.data,
                 &mut out,
             );
-            for wave in &mut self.saved.waves {
-                if wave.launch < 1.5 {
-                    wave.launch = (wave.launch + battle::STEP).min(1.5);
-                    let t = wave.launch / 1.5;
-                    wave.actor.feet =
-                        wave.from.lerp(wave.to, t) + Vec3::Z * (4. * t * (1. - t) * 100.);
-                } else {
-                    wave.actor.notarget = c.notarget;
-                    wave.actor
-                        .update(battle::STEP, c.world, c.player.eye(), &self.data, &mut out);
-                }
+            for (index, wave) in self.saved.waves.iter_mut().enumerate() {
+                wave.advance(index, c.world, c.player.eye(), c.notarget, &self.data, &mut out);
             }
             for wave in &mut self.saved.waves {
                 if wave.actor.health == 0. && !wave.rewarded {
@@ -908,7 +927,13 @@ impl LevelController for Encounter {
         state::save(&self.saved)
     }
     fn restore(&mut self, v: &serde_json::Value, map: &Bsp) -> Result<()> {
-        let next = state::load(v, state::Visit { returning: false })?;
+        let next: Saved = state::load(v, state::Visit { returning: false })?;
+        for (wave, path) in next.waves.iter().zip(&self.data.launches) {
+            ensure!(
+                wave.entry_step.is_none_or(|step| path.moving(step)),
+                "Invalid Clockwork launch progress"
+            );
+        }
         let old = std::mem::replace(&mut self.saved, next);
         if let Err(e) = self.rebuild(map) {
             self.saved = old;
