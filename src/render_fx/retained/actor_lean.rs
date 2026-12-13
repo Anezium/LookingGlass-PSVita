@@ -109,9 +109,38 @@ pub(super) fn has_lights(u: &[f32; UNIFORM_FLOATS], first: usize) -> bool {
 }
 
 pub(super) fn lean_material(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool {
+    !p.effect && model_material(u)
+}
+
+/// Effect models can be vertex-lit even when the fragment lighting block
+/// is empty. Keep the original Lit, Fullbright, UV, Gain and vertex colour
+/// operations. The two discard lines are inert only without a cutout.
+pub(super) fn alpha_effect(p: &Pass, u: &[f32; UNIFORM_FLOATS], depth_write: bool) -> bool {
+    !depth_write && add_program::alpha(p.blend_index) && u[37] == 0. && neutral_effect(p, u)
+}
+
+pub(super) fn solid_effect(p: &Pass, u: &[f32; UNIFORM_FLOATS],
+    depth_write: bool, programs: [bool; 2]) -> Option<Route> {
+    if !depth_write || p.blend_index != 0 || !neutral_effect(p, u) {
+        return None;
+    }
+    if programs[1] && p.cutout == 0. && u[37] == 0. {
+        Some(Route::ActorLeanOpaqueFogFree)
+    } else {
+        programs[0].then_some(Route::ActorLeanFogFree)
+    }
+}
+
+fn neutral_effect(p: &Pass, u: &[f32; UNIFORM_FLOATS]) -> bool {
+    p.effect && p.model && p.lit && !p.unlit_white && p.gpu_skin.is_none()
+        && !p.depth_equal && u[35] == 1. && u[FX_MODEL] == 1.
+        && model_material(u) && !has_lights(u, 0)
+        && fog_free(p, u, FogEnvironment::from_payload(u)).0
+}
+
+fn model_material(u: &[f32; UNIFORM_FLOATS]) -> bool {
     let a = &u[APPEARANCE..APPEARANCE + 4];
-    !p.effect
-        && !(a[0] > 0.) && !(a[1] > 0.5) && !(a[2] > 0.5) && !(a[3] > 0.) && !(a[3] < 0.)
+    !(a[0] > 0.) && !(a[1] > 0.5) && !(a[2] > 0.5) && !(a[3] > 0.) && !(a[3] < 0.)
         && !(u[FX_MODEL] < 0.5)
         && !(u[FOG_MODE] > 3.5)
         && !(u[SKY_FADE] > 0.5)
@@ -274,6 +303,71 @@ mod tests {
             &[p.appearance.dissolve, f32::from(p.appearance.ghost), p.appearance.power, p.filter_fade]);
         u
     }
+    #[test]
+    fn alpha_model_keeps_the_vertex_lighting_and_rejects_non_identity_inputs() {
+        let mut p = pass();
+        p.effect = true;
+        p.cutout = 0.;
+        p.blend_index = 1;
+        let mut u = payload(&p);
+        u[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        assert!(alpha_effect(&p, &u, false));
+        // A model effect must never become eligible for the regular actor path.
+        assert!(!lean_material(&p, &u));
+        assert!(!alpha_effect(&p, &u, true));
+        for (i, value) in [
+            (0, 0.), (35, 0.), (37, 1.), (FX_MODEL, 0.), (FOG_MODE, 4.), (SKY_FADE, 1.),
+            (APPEARANCE, 0.1), (APPEARANCE+1, 1.), (APPEARANCE+2, 1.), (APPEARANCE+3, -0.5),
+            (LIGHTS+7, 1.), (LIGHTS+63, 2.), (DISTANCE+3, 10.), (LIQUID_W, 10.),
+            (FOG_A_W, 10.), (FOG_B_W, 10.), (GAIN, f32::NAN),
+        ] {
+            let mut other = u;
+            other[i] = value;
+            assert!(!alpha_effect(&p, &other, false), "accepted changed uniform {i}");
+        }
+        p.depth_equal = true;
+        assert!(!alpha_effect(&p, &u, false));
+        p.depth_equal = false;
+        p.blend_index = 0;
+        assert!(!alpha_effect(&p, &u, false));
+        p.blend_index = 1;
+        p.effect = false;
+        assert!(!alpha_effect(&p, &u, false));
+        assert!(lean_material(&p, &u));
+    }
+
+    #[test]
+    fn solid_effect_preserves_cutouts_and_never_uses_an_absent_program() {
+        let mut p = pass();
+        p.effect = true;
+        let mut u = payload(&p);
+        u[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        let both = [true, true];
+        let cutout = Some(Route::ActorLeanFogFree);
+        assert_eq!(solid_effect(&p, &u, true, both), cutout);
+        assert_eq!(solid_effect(&p, &u, true, [false, true]), None);
+        p.cutout = 0.;
+        assert_eq!(solid_effect(&p, &u, true, both), cutout);
+        u[37] = 0.;
+        assert_eq!(solid_effect(&p, &u, true, both), Some(Route::ActorLeanOpaqueFogFree));
+        assert_eq!(solid_effect(&p, &u, true, [true, false]), cutout);
+        assert_eq!(solid_effect(&p, &u, true, [false, false]), None);
+        assert_eq!(solid_effect(&p, &u, false, both), None);
+        for (index, word) in [(0, 0.), (FOG_A_W, 1.), (LIGHTS+7, 1.), (APPEARANCE, 0.5)] {
+            let mut other = u;
+            other[index] = word;
+            assert_eq!(solid_effect(&p, &other, true, both), None);
+        }
+        p.blend_index = 1;
+        assert_eq!(solid_effect(&p, &u, true, both), None);
+        p.blend_index = 0;
+        p.depth_equal = true;
+        assert_eq!(solid_effect(&p, &u, true, both), None);
+        p.depth_equal = false;
+        p.effect = false;
+        assert_eq!(solid_effect(&p, &u, true, both), None);
+    }
+
     #[test]
     fn offsets_name_the_fields_of_the_retained_block() {
         let end = |name: &str| UNIFORM_FIELDS.iter().find(|f| f.0 == name).unwrap().1;

@@ -687,6 +687,14 @@ pub struct Config {
     /// Draw plain alpha-blended effect packets with the `fx_add_lean` programs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fx_alpha_lean: bool,
+    /// Reuse the prewarmed fog-free actor program for eligible vertex-lit alpha
+    /// effects. No change if that program or the matching blend key is absent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fx_model_lean: bool,
+    /// Reuse prewarmed model programs on opaque depth-writing effect models.
+    /// Keep the cutout program on any material with an alpha test.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fx_solid_model_lean: bool,
     /// Stream the single Vale of Tears rope after the player first grabs it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub potears1_rope_strand: bool,
@@ -1095,6 +1103,7 @@ impl Default for Config {
             world_alpha_lean: false,
             world_alpha_lean_fogfree: false,
             fx_alpha_lean: false,
+            fx_model_lean: false, fx_solid_model_lean: false,
             potears1_rope_strand: false,
             gamma_option: false,
             hide_pc_video_options: false,
