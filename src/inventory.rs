@@ -426,7 +426,10 @@ impl Stats {
             return false;
         }
         let before = self.sanity;
-        self.sanity = (before - amount * self.difficulty.incoming()).max(self.minimum_sanity.clamp(0., before.min(100.)));
+        // The script floor is applied to an accepted hit, even when Alice
+        // reached this part of the level below that floor.
+        let floor = self.minimum_sanity.clamp(0., 100.);
+        self.sanity = (before - amount * self.difficulty.incoming()).max(floor);
         if !self.alive() {
             self.powers.clear_effects();
             self.invisible = 0.;
@@ -1028,10 +1031,30 @@ mod tests {
         assert_eq!(restored.sanity(), stats.sanity());
     }
     #[test]
-    fn scripted_minimum_preserves_a_slide_without_healing_or_protecting_later_combat() {
+    fn slide_minimum_takes_effect_only_on_an_admitted_hit() -> Result<()> {
+        for (start, floor, expected) in [(12., 30., 30.), (32., 30., 30.), (42., 30., 37.), (12., 0., 7.)] {
+            let mut s = Stats::default();
+            s.difficulty = crate::powerups::Difficulty::Normal;
+            s.set_health(start)?;
+            s.minimum_sanity = floor;
+            s.damage(0.);
+            s.damage(f32::NAN);
+            assert_eq!(s.sanity(), start);
+            s.scripted_immunity = 1.;
+            s.damage(5.);
+            assert_eq!(s.sanity(), start);
+            s.scripted_immunity = 0.;
+            s.damage(5.);
+            assert_eq!(s.sanity(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scripted_minimum_does_not_protect_later_combat_or_revive_alice() {
         let mut s=Stats::default();s.minimum_sanity=30.;
         s.damage(1000.);assert_eq!(s.sanity(),30.);
-        s.set_health(12.).unwrap();s.damage(1000.);assert_eq!(s.sanity(),12.);
+        s.set_health(12.).unwrap();s.damage(1000.);assert_eq!(s.sanity(),30.);
         s.minimum_sanity=0.;s.damage(1000.);assert!(!s.alive());
         s.minimum_sanity=30.;s.damage(1.);assert!(!s.alive());
         let restored:Stats=serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();

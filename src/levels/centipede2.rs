@@ -53,6 +53,10 @@ struct Saved {
     battle: battle::Battle,
     essence: usize,
     essence_wait: f32,
+    // Only the skipped introduction schedules a refill. Zero is due at the
+    // next player update. Older saves never scheduled this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slide_refill: Option<f32>,
     exit: crate::level::exit::ExitState,
     checkpoint: bool,
 }
@@ -65,6 +69,13 @@ impl state::State for Saved {
         state::clock("Centipede scene", self.time, 3600.)?;
         state::clock("Centipede clock", self.clock, 86400.)?;
         state::clock("Centipede essence", self.essence_wait, 10.)?;
+        if let Some(wait) = self.slide_refill {
+            state::clock("Centipede slide refill", wait, 1.)?;
+            ensure!(
+                matches!(self.phase, Phase::Slide | Phase::Fight),
+                "Refill outside the slide or its landing"
+            );
+        }
         state::clock("Centipede exit retry", self.exit.retry_time, 1.)?;
         ensure!(self.essence < 3, "Invalid essence station");
         self.battle.validate()?;
@@ -117,6 +128,7 @@ impl Centipede {
                 battle,
                 essence: 2,
                 essence_wait: 0.,
+                slide_refill: None,
                 exit: Default::default(),
                 checkpoint: false,
             },
@@ -209,6 +221,12 @@ impl LevelController for Centipede {
     }
     fn prepare_player(&mut self, s: &mut Stats, p: &mut Player) {
         self.alive = s.alive();
+        if self.saved.slide_refill == Some(0.) {
+            self.saved.slide_refill = None;
+            if self.alive {
+                s.full_stats();
+            }
+        }
         s.minimum_sanity = if self.saved.phase == Phase::Slide {
             30.
         } else {
@@ -247,6 +265,13 @@ impl LevelController for Centipede {
         let dt = dt.min(0.1);
         self.saved.clock = (self.saved.clock + dt).min(86400.);
         self.saved.time = (self.saved.time + dt).min(3600.);
+        if let Some(remaining) = &mut self.saved.slide_refill {
+            *remaining -= dt;
+            // Keep the one-second boundary stable at 120 Hz.
+            if *remaining < 0.000_001 {
+                *remaining = 0.;
+            }
+        }
         self.saved.essence_wait = (self.saved.essence_wait - dt).max(0.);
         self.saved.exit.advance(dt);
         self.advance_scene(map, w, p)?;
@@ -325,6 +350,7 @@ impl LevelController for Centipede {
             return Ok(false);
         }
         self.finish_intro(w, p)?;
+        self.saved.slide_refill = Some(1.);
         self.rebuild(map)?;
         Ok(true)
     }
@@ -486,3 +512,65 @@ pub static REGISTRATION: super::Registration = super::Registration {
     save_cases: &[],
     visibility: &[],
 };
+
+#[cfg(test)]
+mod slide_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn slide_refill_follows_only_a_skipped_intro_and_survives_resume() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .context("Set LOOKING_GLASS_TEST_DATA to the installation's base folder")?;
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/centipede2.bsp")?)?;
+        let mut world = World::from_bsp(&map)?;
+        let mut story = Story::load(&mut assets, "centipede2");
+        let mut arena = Centipede::load(&mut assets, &map)?;
+        let mut player = Player::spawn(&world, arena.data.points["centipede2_start1"].translation)
+            .context("Entry obstructed")?;
+        let intro = arena.snapshot();
+        assert!(intro.get("slide_refill").is_none());
+        for skipped in [false, true] {
+            arena.restore(&intro, &map)?;
+            if skipped {
+                assert!(arena.skip(&map, &mut world, &mut player, &mut story)?);
+            } else {
+                arena.saved.time = arena.slide_start() + 3.5;
+                arena.advance_scene(&map, &mut world, &mut player)?;
+            }
+            assert_eq!(arena.saved.phase, Phase::Slide);
+            let mut stats = Stats::default();
+            stats.set_health(10.)?;
+            assert!(stats.spend_will(67.));
+            // No movement here. Keep the three authored pickups out of this check.
+            for tick in 0..120 {
+                if tick == 66 {
+                    let mid = arena.snapshot();
+                    if skipped {
+                        let mut damaged = mid.clone();
+                        damaged["slide_refill"] = serde_json::json!(1.25);
+                        assert!(arena.restore(&damaged, &map).is_err());
+                    }
+                    arena.restore(&intro, &map)?;
+                    arena.restore(&mid, &map)?;
+                    assert!(!arena.skip(&map, &mut world, &mut player, &mut story)?);
+                }
+                arena.prepare_player(&mut stats, &mut player);
+                assert_eq!((stats.sanity(), stats.will()), (10., 33.));
+                arena.advance(1. / 120., &map, &mut world, &mut player, &[])?;
+            }
+            let due = arena.snapshot();
+            arena.restore(&due, &map)?;
+            arena.prepare_player(&mut stats, &mut player);
+            let expected = if skipped { (100., 100.) } else { (10., 33.) };
+            assert_eq!((stats.sanity(), stats.will()), expected);
+            stats.set_health(23.)?;
+            assert!(stats.spend_will(9.));
+            let spent = arena.snapshot();
+            arena.restore(&spent, &map)?;
+            arena.prepare_player(&mut stats, &mut player);
+            assert_eq!((stats.sanity(), stats.will()), (23., expected.1 - 9.));
+        }
+        Ok(())
+    }
+}
