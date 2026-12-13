@@ -82,6 +82,7 @@ impl state::State for Saved {
                         "Invalid launch velocity"
                     );
                     state::clock("launch", f.time, 12.)?;
+                    ensure!(f.valid_for(a.body.feet), "Invalid guard flight segment");
                 }
                 if a.spawned && a.body.health > 0. {
                     alive += 1;

@@ -1,4 +1,6 @@
 use super::*;
+mod flight;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Group {
     pub started: bool,
@@ -9,6 +11,14 @@ pub(super) struct Group {
 pub(super) struct Flight {
     pub velocity: Vec3,
     pub time: f32,
+    // Preserve the original integrator for flights saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    segment: Option<flight::Segment>,
+}
+impl Flight {
+    pub(super) fn valid_for(&self, feet: Vec3) -> bool {
+        self.segment.as_ref().is_none_or(|frame| frame.valid(feet))
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Actor {
@@ -46,7 +56,8 @@ impl Actor {
         self.body.place(w);
         self.body.feet = feet;
         self.body.set(crate::cards::Phase::Run);
-        self.flight = Some(Flight { velocity, time: 0. });
+        let segment = Some(flight::Segment::start(w, &mut self.body));
+        self.flight = Some(Flight { velocity, time: 0., segment });
     }
     fn hazards(&mut self, w: &World) {
         if self.body.health > 0.
@@ -70,25 +81,32 @@ impl Actor {
             self.body.time += dt;
         }
         f.time = (f.time + dt).min(12.);
-        f.velocity.z -= crate::movement::GRAVITY * dt;
-        // Slide along solid sides while retaining the remaining fraction of the step.
-        let mut remaining = dt;
-        for _ in 0..4 {
-            let b = self.body.target(0);
-            let tr = w.sweep(b.center, b.center + f.velocity * remaining, b.half);
-            if tr.start_solid {
-                break;
-            }
-            self.body.feet += f.velocity * remaining * tr.fraction;
-            if tr.fraction >= 1. {
-                break;
-            }
-            if tr.normal.z > 0.65 && f.velocity.z <= 0. {
+        if let Some(frame) = &mut f.segment {
+            if frame.advance(w, &mut self.body, &mut f.velocity) {
                 self.flight = None;
                 return;
             }
-            remaining *= 1. - tr.fraction;
-            f.velocity -= tr.normal * f.velocity.dot(tr.normal).min(0.);
+        } else {
+            f.velocity.z -= crate::movement::GRAVITY * dt;
+            // Slide along solid sides while retaining the remaining fraction of the step.
+            let mut remaining = dt;
+            for _ in 0..4 {
+                let b = self.body.target(0);
+                let tr = w.sweep(b.center, b.center + f.velocity * remaining, b.half);
+                if tr.start_solid {
+                    break;
+                }
+                self.body.feet += f.velocity * remaining * tr.fraction;
+                if tr.fraction >= 1. {
+                    break;
+                }
+                if tr.normal.z > 0.65 && f.velocity.z <= 0. {
+                    self.flight = None;
+                    return;
+                }
+                remaining *= 1. - tr.fraction;
+                f.velocity -= tr.normal * f.velocity.dot(tr.normal).min(0.);
+            }
         }
         if self.body.feet.z < -1080. || f.time >= 12. {
             self.body.hit(Hit {
@@ -246,5 +264,73 @@ mod tests {
         for _ in 0..300 {
             assert_eq!(catch_up(&mut a, 1. / 30.), old_catch_up(&mut b, 1. / 30.));
         }
+    }
+}
+
+#[cfg(test)]
+mod shore_tests {
+    use super::*;
+
+    #[test]
+    fn old_launches_do_not_gain_a_segment_on_load() -> Result<()> {
+        let wire = serde_json::json!({"velocity":[2., -4., 3.], "time":0.5});
+        let f: Flight = serde_json::from_value(wire.clone())?;
+        assert!(f.segment.is_none());
+        assert_eq!(serde_json::to_value(f)?, wire);
+        Ok(())
+    }
+
+    // Unobstructed 20 Hz PC landings, including the part of the server tick
+    // left over after the floor hit. Use the live BSP and a save in mid-air.
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA for the eight river launchers"]
+    fn all_eight_landings_and_mid_flight_saves_match() -> Result<()> {
+        let base = std::env::var("LOOKING_GLASS_TEST_DATA")?;
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let map = Bsp::parse(&assets.read("maps/grounds2.bsp")?)?;
+        let data = data::Data::load(&mut assets, &map)?;
+        let w = World::actor_world(&map)?;
+        let expected = [
+            (50, vec3(-2917.04004, 1551.61890, -639.63953)),
+            (46, vec3(-3005.48535, 1155.18164, -639.61762)),
+            (54, vec3(243.08719, 3154.77051, -722.14789)),
+            (55, vec3(689.43091, 3198.47852, -767.42291)),
+            (55, vec3(2474.54517, 3198.47852, -758.00195)),
+            (54, vec3(2736.74805, 3183.37891, -725.70429)),
+            (54, vec3(4461.89844, 2349.89014, -703.58087)),
+            (54, vec3(4739.72852, 2243.72388, -703.58087)),
+        ];
+        let mut errors = Vec::new();
+        for (k, (ticks, landing)) in expected.into_iter().enumerate() {
+            let mut a = Actor::new(data.spawns[k], k * 8);
+            a.launch(data.launches[k], &w);
+            let mut restored: Option<Actor> = None;
+            let mut first = None;
+            for i in 1..=ticks * 6 {
+                a.fly(&w);
+                if let Some(b) = restored.as_mut() {
+                    b.fly(&w);
+                    assert_eq!(a.body.feet, b.body.feet, "restored group {k} step {i}");
+                    assert_eq!(a.flight.is_some(), b.flight.is_some());
+                }
+                if let Some(f) = &a.flight {
+                    assert!(f.valid_for(a.body.feet), "group {k} save at {i}");
+                }
+                if i == 83 || i == ticks * 6 - 1 {
+                    let copy: Actor = serde_json::from_slice(&serde_json::to_vec(&a)?)?;
+                    assert!(copy.flight.as_ref().unwrap().valid_for(copy.body.feet));
+                    restored = Some(copy);
+                }
+                if a.flight.is_none() {
+                    first = Some(i);
+                    break;
+                }
+            }
+            if first != Some(ticks * 6) || a.body.feet.distance(landing) > 0.02 {
+                errors.push((k + 1, first, a.body.feet, a.body.feet - landing));
+            }
+        }
+        assert!(errors.is_empty(), "group, step, feet, error {errors:?}");
+        Ok(())
     }
 }
