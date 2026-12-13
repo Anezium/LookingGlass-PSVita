@@ -135,7 +135,11 @@ impl Object {
                 k.f(stop); k.f(stop_time); k.f(s.age); k.option(s.gryphon);
                 k.option(s.scene.as_ref().filter(|sc| sc.kind == Kind::Gryphon).map(|sc| sc.time));
             }
-            "loco_hatter_key" => { k.u(s.port.is_some() as u32); k.option(s.scene.as_ref().filter(|sc| sc.kind == Kind::Port).map(|sc| sc.time)); }
+            "loco_hatter_key" => {
+                let (spin, down) = s.machine_key();
+                k.f(spin);
+                k.f(down);
+            }
             "dunkpanel" | "dormouse_beam_wand" => { k.option(s.hare); if s.hare.is_some() { k.f(s.age); } }
             _ => (),
         }
@@ -308,22 +312,9 @@ impl Clockwork {
                         Quat::from_rotation_z((angle + (end - angle) * stop).to_radians());
                 }
                 "loco_hatter_key" => {
-                    let pt = scene
-                        .filter(|s| s.kind == Kind::Port)
-                        .map_or(0., |s| s.time);
-                    let spin = (if s.port.is_some() {
-                        540.
-                    } else {
-                        (pt - 11.25).clamp(0., 0.5) * 1080.
-                    })
-                    .to_radians();
-                    o.pose.rotation = Quat::from_rotation_z(std::f32::consts::PI + spin);
-                    o.pose.translation.z -= 130.
-                        * if s.port.is_some() {
-                            1.
-                        } else {
-                            ((pt - 12.65) / 1.).clamp(0., 1.)
-                        };
+                    let (spin, down) = s.machine_key();
+                    o.pose.rotation = Quat::from_rotation_z(std::f32::consts::PI + spin.to_radians());
+                    o.pose.translation.z -= down;
                 }
                 "dunkpanel" => {
                     if let Some(a) = s.hare {
@@ -367,7 +358,7 @@ impl Clockwork {
                         .saved
                         .scene
                         .as_ref()
-                        .is_some_and(|s| s.kind == Kind::Port && s.time >= 1.),
+                        .is_some_and(|s| s.kind == Kind::Port && (s.time >= 1. || s.skip.is_some())),
             ),
             _ => None,
         }

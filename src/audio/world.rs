@@ -3,6 +3,9 @@ use super::LoopCue;
 use macroquad::prelude::Vec3;
 use std::collections::BTreeMap;
 
+/// Port_Cine plays this sound level-wide at the start of the key rotation.
+pub(crate) const MACHINE_TURN: &str = "sound/ambience/special/key_turn.wav";
+
 pub struct Clock {
     pub key: &'static str,
     pub time: f32,
