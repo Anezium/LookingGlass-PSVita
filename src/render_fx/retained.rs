@@ -969,7 +969,15 @@ impl Gpu {
         actor_lean::census(p, u, depth_write, drawn, culled_to_zero);
         // Retain the original depth and blend state. Only the fragment program
         // changes, and only when its matching pipeline was created at load time.
-        let drawn = if c.fx_model_lean && drawn == Route::Full && lean[5]
+        let solid_model = if c.fx_solid_model_lean && drawn == Route::Full {
+            actor_lean::solid_effect(p, u, depth_write, [lean[4], lean[5]])
+        } else {
+            None
+        };
+        let drawn = if let Some(model) = solid_model {
+            count("vita_fx_solid_model_lean_draws", 1);
+            model
+        } else if c.fx_model_lean && drawn == Route::Full && lean[5]
             && actor_lean::alpha_effect(p, u, depth_write)
         {
             count("vita_fx_model_lean_draws", 1);
