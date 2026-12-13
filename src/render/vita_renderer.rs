@@ -717,6 +717,12 @@ pub struct Config {
     /// Prefetch measured first-use effects with a separate per-map allowance
     /// inside the shared PCM cache cap.
     pub audio_named_prefetch: bool,
+    /// With audio_named_prefetch, warm the measured hatter2 wave and available ice wand.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub audio_gear_prefetch: bool,
+    /// Rebalance the laboratory's dialogue and effect PCM when both are prefetched.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub audio_lab_prefetch: bool,
     /// Decode Alice's measured global player cues once into a resident cache
     /// that survives map loads.
     pub audio_player_prefetch: bool,
@@ -1106,6 +1112,8 @@ impl Default for Config {
             audio_level_cues_extra: false,
             audio_voice_prefetch: false,
             audio_named_prefetch: false,
+            audio_gear_prefetch: false,
+            audio_lab_prefetch: false,
             audio_player_prefetch: false,
             voice_wav_cap_1_25: false,
             wav_direct_decode: false,
@@ -6014,6 +6022,26 @@ mod tests {
             assert!(rejected.is_none());
             assert!(c.audio_loop_resident && c.audio_cue_prefetch);
         }
+    }
+    #[test]
+    fn audio_gear_prefetch_is_opt_in() {
+        for json in ["{}", r#"{"audio_gear_prefetch":false}"#] {
+            let off = serde_json::from_str::<Config>(json).unwrap();
+            assert!(!off.audio_gear_prefetch);
+            assert!(serde_json::to_value(&off).unwrap().get("audio_gear_prefetch").is_none());
+        }
+        let on = serde_json::from_str::<Config>(r#"{"audio_gear_prefetch":true}"#).unwrap();
+        assert!(on.audio_gear_prefetch);
+        assert!(serde_json::from_str::<Config>(r#"{"audio_gear_prefetch":1}"#).is_err());
+    }
+    #[test]
+    fn audio_lab_prefetch_is_opt_in() {
+        let off = serde_json::from_str::<Config>("{}").unwrap();
+        assert!(!off.audio_lab_prefetch);
+        assert!(serde_json::to_value(&off).unwrap().get("audio_lab_prefetch").is_none());
+        let on = serde_json::from_str::<Config>(r#"{"audio_lab_prefetch":true}"#).unwrap();
+        assert!(on.audio_lab_prefetch);
+        assert!(serde_json::from_str::<Config>(r#"{"audio_lab_prefetch":1}"#).is_err());
     }
     #[test]
     fn audio_named_prefetch_is_opt_in() {

@@ -127,6 +127,7 @@ pub(crate) struct Cache {
     decode_time: Duration,
     first_lines: (usize, usize),
     wav_cap: usize,
+    pcm_cap: usize,
 }
 
 #[cfg(feature = "vita_renderer")]
@@ -146,12 +147,22 @@ impl Cache {
             decode_time: Duration::ZERO,
             first_lines: (0, 0),
             wav_cap,
+            pcm_cap: PCM_BYTES,
         }
     }
 
     /// The cache for this run's config: `voice_wav_cap_1_25` raises the largest admitted WAV.
-    pub(crate) fn configured() -> Self {
-        Self::for_cap(crate::render::vita_renderer::config().voice_wav_cap_1_25)
+    pub(crate) fn configured(map: &str) -> Self {
+        let c = crate::render::vita_renderer::config();
+        Self::for_level(c.voice_wav_cap_1_25, super::lab::active(map))
+    }
+
+    pub(crate) fn for_level(raised: bool, laboratory: bool) -> Self {
+        let mut cache = Self::for_cap(raised);
+        if laboratory {
+            cache.pcm_cap += super::lab::STORY_ROOM;
+        }
+        cache
     }
 
     pub(crate) fn for_cap(raised: bool) -> Self {
@@ -171,7 +182,7 @@ impl Cache {
             }
             return;
         }
-        if wav.len() > self.wav_cap || (!first_line && self.bytes == PCM_BYTES) {
+        if wav.len() > self.wav_cap || (!first_line && self.bytes == self.pcm_cap) {
             return;
         }
         let started = std::time::Instant::now();
@@ -186,7 +197,7 @@ impl Cache {
     }
 
     fn reserve(&mut self, size: usize, first_line: bool) -> bool {
-        let mut remaining = PCM_BYTES - self.bytes;
+        let mut remaining = self.pcm_cap - self.bytes;
         if size <= remaining {
             return true;
         }
@@ -230,9 +241,10 @@ impl Cache {
     pub(super) fn install(self, map: &str) -> BTreeMap<String, Pcm> {
         let (cached, total) = self.first_lines;
         eprintln!(
-            "[lg/story-voice-prefetch] map={map} clips={} bytes={} cap_bytes={PCM_BYTES} ms={:.3} first_lines={cached}/{total}",
+            "[lg/story-voice-prefetch] map={map} clips={} bytes={} cap_bytes={} ms={:.3} first_lines={cached}/{total}",
             self.clips.len(),
             self.bytes,
+            self.pcm_cap,
             self.decode_time.as_secs_f64() * 1000.
         );
         self.clips

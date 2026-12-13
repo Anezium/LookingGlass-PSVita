@@ -1,4 +1,5 @@
 //! Crazed Clockwork: persistent machinery and reviewed scene handoffs.
+pub(crate) const PUPPET_CLIPS: &[&str] = &["stand_base", "stand_alert02", "attack_cane"];
 mod art;
 mod lever;
 mod route;
