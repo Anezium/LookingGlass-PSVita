@@ -128,6 +128,47 @@ mod tests {
         }
     }
     #[test]
+    fn route_primary_resumes_in_flight_with_the_same_hits_as_live_play() {
+        let world = World::fixture(&[(vec3(-5000., -5000., -20.), vec3(5000., 5000., 0.))]);
+        let targets = [Target {
+            id: 2,
+            center: vec3(250., 0., 40.),
+            half: vec3(24., 24., 40.),
+        }];
+        let ctx = Context { world: &world, targets: &targets };
+        let eye = vec3(0., 0., 50.);
+        let player = Target {
+            id: crate::dice::ALICE,
+            center: eye - Vec3::Z * 20.,
+            half: vec3(15., 15., 28.),
+        };
+        let mut live = State::default();
+        live.launch(eye, Vec3::X, Some(2), false);
+        let mut route = crate::weapons::RouteJacks::default();
+        route.release(&ctx, eye, Vec3::X);
+        let mut count = 0;
+        for tick in 0..700 {
+            if tick == 8 || tick == 68 {
+                let data = serde_json::to_string(&route).unwrap();
+                route = serde_json::from_str(&data).unwrap();
+                route.validate().unwrap();
+            }
+            let expected = live.advance(1. / 120., &ctx, player, Vec3::X).hits;
+            let actual = route.advance(1. / 120., &ctx, eye, Vec3::X);
+            assert_eq!(actual.len(), expected.len());
+            for (hit, reference) in actual.iter().zip(expected) {
+                assert_eq!(
+                    (hit.id, hit.damage, hit.kind),
+                    (reference.id, reference.damage, reference.kind)
+                );
+                assert_eq!(hit.knockback, reference.knockback);
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
     fn primary_bounces_seeks_and_damages() {
         let world = World::fixture(&[(vec3(-5000., -5000., -20.), vec3(5000., 5000., 0.))]);
         let targets = [Target {

@@ -202,6 +202,9 @@ pub struct Recoil {
     velocity: Vec3,
 }
 impl Recoil {
+    pub(crate) fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
     pub fn valid(&self) -> bool {
         self.velocity.is_finite() && self.velocity.length_squared() <= 4000_f32.powi(2)
     }

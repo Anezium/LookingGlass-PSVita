@@ -37,6 +37,32 @@ use macroquad::{
 pub(crate) use projectile::Projectile;
 use std::sync::Arc;
 
+/// The input-route harness has an eye and an aim vector, but no rendered hand.
+/// Use its first-person origin and run the same carrier and children as the game.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RouteJacks(jacks::State);
+
+impl RouteJacks {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        self.0.validate()
+    }
+
+    pub(crate) fn release(&mut self, ctx: &CombatContext<'_>, eye: Vec3, aim: Vec3) {
+        self.0.launch(eye, aim, acquire_target(ctx, eye, aim), false);
+    }
+
+    pub(crate) fn advance(
+        &mut self, dt: f32, ctx: &CombatContext<'_>, eye: Vec3, aim: Vec3,
+    ) -> Vec<crate::combat::Hit> {
+        let owner = crate::combat::Target {
+            id: crate::dice::ALICE,
+            center: eye - Vec3::Z * 20.,
+            half: vec3(15., 15., 28.),
+        };
+        self.0.advance(dt, ctx, owner, aim).hits
+    }
+}
+
 /// The Vorpal Blade's melee volume (40 units, native +-15 X/Y and 0..24 Z) for
 /// headless route drivers, which use the same contact rules as the live weapon.
 pub(crate) fn blade_melee(ctx: &CombatContext<'_>, origin: Vec3, aim: Vec3) -> Vec<Hit> {

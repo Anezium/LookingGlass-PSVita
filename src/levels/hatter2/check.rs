@@ -39,22 +39,62 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         bytes.count(72, 10000)? == 100 && bytes.float(84)? == 5.,
         "Tea timer contract changed"
     );
-    for behind in [false, true] {
+    for (action, reach) in [(battle::Action::Cane, 110.), (battle::Action::Slap, 42.)] {
+        for (behind, distant, notarget) in [
+            (false, false, false), (true, false, false), (true, true, false), (true, false, true),
+        ] {
+            let mut b = battle::Boss::new(Transform {
+                translation: vec3(5664., 160., 0.),
+                rotation: Quat::IDENTITY,
+            });
+            b.set(action);
+            let distance = if distant { 300. } else { reach };
+            let eye = b.at + vec3(if behind { -distance } else { distance }, 0.,
+                crate::movement::STANDING_EYE_HEIGHT);
+            let mut out = Feedback::default();
+            let clip = b.clip();
+            let frame = if action == battle::Action::Cane { 12. } else { 14. };
+            let contact = frame * o.data.boss().frame(clip);
+            let expected = if distant || notarget { 0. } else { 15. };
+            for _ in 0..(o.data.boss().duration(clip) * 120.).floor() as usize {
+                let elapsed = b.time + battle::STEP;
+                b.step(&world, eye, true, false, notarget, &o.data, &mut out);
+                ensure!(out.damage == if elapsed < contact { 0. } else { expected },
+                    "{clip} contact at {elapsed} (rear={behind}, distant={distant}, hidden={notarget}) dealt {}", out.damage);
+                ensure!((b.yaw.cos() < 0.) == (behind && !notarget), "{clip} turned incorrectly");
+            }
+            ensure!(out.damage == expected, "{clip} delayed contact or duplicate strike");
+        }
+    }
+    // The full-size PC actor walks through the old stop distance before
+    // swinging. Move Alice to his rear during either clip as in the PC run.
+    for attack in [battle::Action::Slap, battle::Action::Cane] {
         let mut b = battle::Boss::new(Transform {
-            translation: vec3(5664., 160., 0.),
+            translation: vec3(5664., 160., 0.125),
             rotation: Quat::IDENTITY,
         });
-        b.set(battle::Action::Cane);
-        let eye = b.at + vec3(if behind { -110. } else { 110. }, 0., 48.);
         let mut out = Feedback::default();
-        for _ in 0..(o.data.boss().duration("attack_cane") * 120.).floor() as usize {
-            b.step(&world, eye, true, false, false, &o.data, &mut out);
+        let eye = b.at + vec3(149., 0., crate::movement::STANDING_EYE_HEIGHT);
+        b.set(battle::Action::Walk);
+        b.step(&world, eye, true, true, false, &o.data, &mut out);
+        ensure!(b.action == battle::Action::Walk && b.at.x > 5664.);
+        for _ in 0..120 {
+            if b.action != battle::Action::Walk { break; }
+            b.step(&world, eye, true, true, false, &o.data, &mut out);
         }
-        ensure!(
-            out.damage == if behind { 0. } else { 15. },
-            "Cane contact must be directional and fire only once: {}",
-            out.damage
-        );
+        ensure!(matches!(b.action, battle::Action::Cane | battle::Action::Slap));
+        ensure!((100.0..119.).contains(&(eye.x - b.at.x)));
+        b.set(attack);
+        let origin = b.at;
+        let mut furthest = 0.0_f32;
+        for i in 0..150 {
+            let x = if i < 17 { 105. } else { -105. };
+            let target = origin + vec3(x, 0., crate::movement::STANDING_EYE_HEIGHT);
+            b.step(&world, target, true, true, false, &o.data, &mut out);
+            furthest = furthest.max(b.at.truncate().distance(origin.truncate()));
+            if i >= 18 { ensure!(b.yaw.cos() < -0.98); }
+        }
+        ensure!(out.damage == 15. && furthest > 2., "Rear contact or attack motion lost");
     }
     let mut b = o.saved.boss.clone();
     for syringe in [false, true] {
@@ -78,7 +118,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
         b.shots[0].age == 0. && b.shots[1].age > 0.,
         "Watch must stop cups, but not syringes"
     );
-    println!("PASS source attack frame, directional dodge and Watch projectile behavior");
+    println!("PASS Hatter attack tracking, timing, evasion and Pocket Watch projectile behavior");
     let initial = o.snapshot();
     o.event("EndPlats");
     o.event("ExitTest");
@@ -97,6 +137,133 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     }
     o.start_fight();
     let start = o.snapshot();
+    // The launcher markers are near the top of the arc, not the landing.
+    // These are the PC positions at the server step boundaries. Account for
+    // both the first collision and the subsequent movement along the deck.
+    o.saved.cycle = 6024;
+    o.saved.boss.at = o.data.points["tower_up"].translation;
+    for step in 1..=216 {
+        // This fixture advances combat separately from the map owner.
+        // Publish the doors at their live angle before tracing each step.
+        o.rebuild(&map)?;
+        world.set_dynamic(o.colliders());
+        o.combat(&mut Combat {
+            dt: battle::STEP, world: &world, player: &mut player, stats: &mut stats,
+            story: &mut story, notarget: true, summon: None, threatens: &|_| false,
+        });
+        ensure!(o.saved.waves.len() == 2, "Missing Clockworks at step {step}");
+        if let Some((x, z)) = match step {
+            6 => Some((6511.231445, 52.281052)),
+            72 => Some((6326.777344, 165.922638)),
+            144 => Some((6125.554688, 13.895243)),
+            150 => Some((6108.786133, 0.243989)),
+            156 => Some((6095.371094, 0.125)),
+            216 => Some((6051.710449, 0.125)),
+            _ => None,
+        } {
+            for (wave, expected) in o.saved.waves.iter().zip([x, 11328. - x]) {
+                let at = wave.actor.feet;
+                ensure!(at.distance(vec3(expected, 160., z)) < 0.003,
+                    "Clockwork trajectory step {step}: {at:?}, expected ({expected}, 160, {z})");
+            }
+        }
+        if step == 36 {
+            ensure!(o.targets().iter().any(|t| t.id == BASE + 100), "Missing airborne target");
+            o.hit(Hit {
+                id: BASE + 100, damage: 1., kind: crate::combat::DamageKind::Other,
+                knockback: Vec3::ZERO,
+            });
+            ensure!(o.saved.waves[0].actor.health == 399. && o.saved.waves[1].actor.health == 400.,
+                "Airborne hit did not reach just the intended actor");
+        }
+        if step == 77 || step == 153 {
+            let saved = o.snapshot();
+            o.restore(&saved, &map)?;
+            ensure!(o.snapshot() == saved, "Clockwork launch changed on restore");
+            let mut bad = o.saved.clone();
+            bad.waves[0].actor.feet.z += 50.;
+            ensure!(
+                o.restore(&state::save(&bad), &map).is_err() && o.snapshot() == saved,
+                "Invalid Clockwork launch accepted or partially applied"
+            );
+        }
+    }
+    // Old saves lack flight. A suspended legacy launch must finish
+    // using the stored endpoints, not jump into a new launch or replay it.
+    o.saved.waves[0].launch = 0.75;
+    let legacy = o.snapshot();
+    o.restore(&legacy, &map)?;
+    ensure!(
+        o.saved.waves[0].flight.is_none() && !o.targets().iter().any(|t| t.id == BASE + 100),
+        "Legacy launch changed on restore"
+    );
+    let mut feedback = Feedback::default();
+    let wave = &mut o.saved.waves[0];
+    for _ in 0..=90 {
+        if wave.launch >= 1.5 { break; }
+        wave.advance(&world, player.eye(), true, &o.data, &mut feedback);
+    }
+    ensure!(wave.launch == 1.5 && wave.actor.feet.distance(wave.to) < 0.002,
+        "Legacy Clockwork launch failed to finish");
+    println!("PASS Clockwork launch, airborne hits, landing and resume");
+    // Recorded impulses from two different volleys. Only the velocity
+    // change at each hit is input. Landing position and timing are observed
+    // separately, including the earlier contact caused by downward kicks.
+    let trials = [
+        (
+            [(8, vec3(41.952209, 37.096905, -21.536774)),
+             (11, vec3(44.787811, 39.923534, -0.404152)),
+             (18, vec3(53.086761, 19.314415, -20.217529)),
+             (21, vec3(36.586716, 16.275711, -44.682343))],
+            vec3(6209.641113, 223.863525, 0.289894),
+        ),
+        (
+            [(8, vec3(50.499756, -8.30826, -31.316864)),
+             (11, vec3(55.967361, -18.385468, -11.385475)),
+             (13, vec3(56.934235, -18.633398, -3.359894)),
+             (17, vec3(56.290894, -16.303719, -12.865631))],
+            vec3(6253.346191, 125.448128, 0.375347),
+        ),
+    ];
+    for (hits, expected) in trials {
+        o.spawn_wave();
+        for step in 0..144 {
+            o.saved.cycle = 6024 + step;
+            o.rebuild(&map)?;
+            world.set_dynamic(o.colliders());
+            if let Some((_, impulse)) = hits.iter().find(|(t, _)| step == 6 * t) {
+                o.hit(Hit {
+                    id: BASE + 100, damage: 7., kind: crate::combat::DamageKind::Other,
+                    knockback: *impulse,
+                });
+            }
+            if matches!(step, 48 | 89 | 137) {
+                let saved = o.snapshot();
+                o.restore(&saved, &map)?;
+                ensure!(o.snapshot() == saved, "Hit on launch changed across a restore");
+            }
+            let mut out = Feedback::default();
+            for wave in &mut o.saved.waves {
+                wave.advance(&world, player.eye(), true, &o.data, &mut out);
+            }
+            if step == 137 {
+                ensure!(o.saved.waves[0].actor.feet.z > 1., "Landed a tick early after impacts");
+            }
+        }
+        let landed = &o.saved.waves[0].actor;
+        ensure!(
+            landed.health == 372. && landed.feet.distance(expected) < 0.003,
+            "Clockwork after impacts at {:?}, expected {expected:?}", landed.feet,
+        );
+        let other = &o.saved.waves[1].actor;
+        ensure!(
+            other.health == 400. && (other.feet.z - 13.895243).abs() < 0.003,
+            "Impulses leaked into the second launch"
+        );
+    }
+    println!("PASS Clockwork flight under repeated impacts");
+    o.restore(&start, &map)?;
+    world.set_dynamic(o.colliders());
     for hz in [30, 60, 144] {
         o.restore(&start, &map)?;
         let mut waves = false;
@@ -270,7 +437,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
             if name == "clockworks" {
                 o.spawn_wave();
                 for w in &mut o.saved.waves {
-                    w.launch = 1.5;
+                    w.flight = None;
                     w.actor.feet = w.to;
                 }
             }
@@ -373,7 +540,7 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
         });
         let mut clockworks: Vec<_> = encounter.saved.waves.iter()
             .filter(wave_in_range)
-            .map(|wave| wave.actor.clone())
+            .cloned()
             .collect();
         let mut hits = Feedback::default();
         for _ in 0..72 {
@@ -382,8 +549,8 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
                 Controls { wish: heading, run: true, ..Default::default() },
             );
             preview.projectile_step(battle::STEP, &r.world, player.eye(), false, &mut hits);
-            for actor in &mut clockworks {
-                actor.update(battle::STEP, &r.world, player.eye(), &encounter.data, &mut hits);
+            for wave in &mut clockworks {
+                wave.advance(&r.world, player.eye(), false, &encounter.data, &mut hits);
             }
             if player.feet.z < r.player.feet.z - 24. {
                 return 200. + hits.damage;
@@ -393,17 +560,19 @@ fn dodge_projectiles(r: &crate::route::Route, wish: Vec2, collecting: bool) -> V
             }
         }
         let end = player.feet.truncate();
-        let beyond_lane = if collecting { 0. } else {
+        // Aiming for a pickup should not pull the escape path off the
+        // deck when both Clockworks close in. Reserve braking distance.
+        let beyond_lane = if collecting && clockworks.is_empty() { 0. } else {
             ((end - ARENA_LANE_CENTER).abs() - ARENA_LANE_HALF).max(Vec2::ZERO).length()
         };
         let crowding = clockworks
             .iter()
-            .filter(|actor| actor.health > 0.)
-            .map(|actor| (400. - end.distance(actor.feet.truncate())).max(0.) / 45.)
+            .filter(|wave| wave.actor.health > 0.)
+            .map(|wave| (400. - end.distance(wave.actor.feet.truncate())).max(0.) / 45.)
             .sum::<f32>();
         hits.damage
             + crowding
-            + beyond_lane / 120.
+            + beyond_lane / if clockworks.is_empty() { 120. } else { 32. }
             + (heading - wish).length_squared() * 0.5
     };
     let normal_score = score(wish);
@@ -445,13 +614,14 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
     );
     // Give near misses room to detonate against the arena walls, instead of
     // running the old route along the edges of the splash radii.
+    // Keep an inner path so a hit leaves room to dodge up to the lane edge.
     let goals = [
         vec2(1., -1.),
         Vec2::ONE,
         vec2(-1., 1.),
         -Vec2::ONE,
     ]
-    .map(|corner| ARENA_LANE_CENTER + ARENA_LANE_HALF * corner);
+    .map(|corner| ARENA_LANE_CENTER + vec2(240., 320.) * corner);
     let mut corner = 0;
     let mut wish = Vec2::ZERO;
     for tick in 0..120 * 600 {
@@ -491,7 +661,21 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
             corner = (corner + 1) % 4;
         }
         let targets = encounter.targets();
-        r.aim_at = targets.iter().find(|t| t.id == BASE).or_else(|| targets.first()).map(|t| t.id);
+        // Once the Hatter goes back up, fight the Automata on the floor.
+        // Leave the scripted burn and the next cycle to the encounter.
+        let eye = r.player.eye();
+        let wave = (6000..9000).contains(&encounter.saved.cycle);
+        r.aim_at = targets.iter()
+            .filter(|t| t.id != BASE || encounter.saved.cycle < 5760)
+            .min_by(|a, b| {
+                a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye))
+            })
+            .map(|t| t.id);
+        // Save will for Jacks during the duel. Once the doors open, switch
+        // to the usual close-range ice and ranged cards for the Automata.
+        r.jacks_input = true;
+        r.conserve_will = !wave;
+        r.ice_stream = wave;
         if tick % 8 == 0 {
             // Slow down before a pickup so momentum cannot carry Alice off
             // the platform after she enters its collection volume.
@@ -531,6 +715,10 @@ pub(crate) fn drive(r: &mut crate::route::Route) -> Result<()> {
         r.shots,
         r.player.feet
     );
+    r.jacks_input = false;
+    r.ice_stream = false;
+    r.conserve_will = false;
+    r.aim_at = None;
     r.navigate_until_scene(vec3(5664., 160., 0.))?;
     // The route walks onto a low disc, waits for its rise, then jumps to the Watch ledge.
     let b = owner(&r)

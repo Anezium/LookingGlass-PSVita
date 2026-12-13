@@ -74,6 +74,7 @@ pub(super) struct Brush {
 }
 pub(super) struct Data {
     pub arena: World,
+    pub launches: [launch::Launch; 2],
     pub points: BTreeMap<String, Transform>,
     pub volumes: BTreeMap<String, Collider>,
     pub brushes: Vec<Brush>,
@@ -292,8 +293,13 @@ impl Data {
                 .actor_footing(p.translation, Vec3::Z * 124., vec3(36., 36., 124.), 256.)
                 .with_context(|| format!("No Hatter footing at {name}"))?;
         }
+        let launches = [
+            launch::Launch::load(map, &arena, &points, "clockwork_east", "t85")?,
+            launch::Launch::load(map, &arena, &points, "clockwork_west", "t86")?,
+        ];
         Ok(Self {
             arena,
+            launches,
             points,
             volumes,
             brushes,
