@@ -6,6 +6,7 @@ mod proof;
 mod static_cache;
 mod director;
 mod dialogue;
+mod lab;
 mod spatial;
 pub(crate) mod footstep;
 pub(crate) use director::SavedMusic;
@@ -299,12 +300,113 @@ mod named_prefetch_tests {
     }
 
     #[test]
+    fn arena_sounds_fit_the_inventory_slot_exactly_and_are_optional() {
+        let map = crate::levels::synthetic::map();
+        let kit = LevelWeapons { jacks: true, ..LevelWeapons::default() };
+        for (enabled, inventory) in [(true, LevelWeapons::default()), (false, kit)] {
+            let group = NamedPrefetch::for_level("hatter2", &map, enabled, inventory);
+            assert!(group.cues.iter().all(|c| c.paths.is_empty()));
+        }
+        let mut cache = BTreeMap::new();
+        let mut samples = 0;
+        let arena = NamedPrefetch::for_level("hatter2", &map, true, kit);
+        let mut sizes = [141_684, 45_256, 80_188, 111_452].into_iter();
+        arena.finish("hatter2", &PlayerCache::default(), &mut cache, &mut samples, |path| {
+            assert!(JACKS_COMBAT.contains(&path));
+            Some(clip(0., sizes.next().unwrap() / 4))
+        });
+        assert_eq!(samples * 4, 378_580);
+        assert!(JACKS_COMBAT.iter().all(|path| cache.contains_key(*path)));
+    }
+
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn automaton_combat_cache_preserves_stock_pcm() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = Assets::open(&root)?;
+        let map = Bsp::parse(&assets.read("maps/hatter2.bsp")?)?;
+        let pre = NamedPrefetch::for_visit("hatter2", &map, true, LevelWeapons::default(), true);
+        let mut cache = BTreeMap::new();
+        let mut samples = 0;
+        pre.finish("hatter2", &PlayerCache::default(), &mut cache, &mut samples, |path| {
+            assets.read(path).and_then(decode_clip).ok()
+        });
+        let mut bytes = 0;
+        for &path in GEAR_COMBAT_CUES {
+            let sound = cache.get(path).and_then(Option::as_ref).context("missing clockwork sound")?;
+            let reference = decode_clip(assets.read(path)?)?;
+            assert_eq!(sound.rate, reference.rate, "{path}");
+            assert!(sound.samples.iter().map(|s| s.to_bits())
+                .eq(reference.samples.iter().map(|s| s.to_bits())), "{path}");
+            bytes += std::mem::size_of_val(&*sound.samples);
+        }
+        assert_eq!(bytes, 689_404);
+        Ok(())
+    }
+
+    #[test]
+    fn gear_prefetch_requires_both_flags_wave_markers_and_available_ice() {
+        let mut map = crate::levels::synthetic::map();
+        let kit = LevelWeapons { icewand: true, jacks: true, knife: false };
+        for key in ["clockwork_east", "clockwork_west", "t85", "t86"] {
+            let partial = NamedPrefetch::for_visit("hatter2", &map, true, kit, true);
+            assert!(partial.cues[GEAR_WAVE..].iter().all(|c| c.paths.is_empty()));
+            map.entities.push(BTreeMap::from([("targetname".into(), key.into())]));
+        }
+        for (name, enabled, gear) in [("hatter2", false, true), ("hatter2", true, false), ("hatter1", true, true)] {
+            let off = NamedPrefetch::for_visit(name, &map, enabled, kit, gear);
+            assert!(off.cues[GEAR_WAVE..].iter().all(|c| c.paths.is_empty()));
+        }
+        let bare = NamedPrefetch::for_visit("hatter2", &map, true, LevelWeapons::default(), true);
+        assert_eq!(bare.cues[GEAR_WAVE].paths, GEAR_CUES);
+        assert!(bare.cues[GEAR_ICE].paths.is_empty());
+        assert_eq!(bare.cues[GEAR_COMBAT].paths, GEAR_COMBAT_CUES);
+        let on = || NamedPrefetch::for_visit("hatter2", &map, true, kit, true);
+        let mut cache = BTreeMap::new();
+        let mut samples = 0;
+        let mut sizes = [141_684, 45_256, 80_188, 111_452, 136_712, 43_520, 95_612,
+            103_036, 82_428, 92_672, 214_216, 103_608, 88_312,
+            95_996, 283_136, 86_272, 224_000].into_iter();
+        on().finish("hatter2", &PlayerCache::default(), &mut cache, &mut samples, |_| {
+            Some(clip(0., sizes.next().unwrap() / 4))
+        });
+        assert_eq!(samples * 4, 378_580 + 960_116 + 689_404);
+        assert_eq!(cache.len(), 17);
+        assert!(JACKS_COMBAT.iter().chain(GEAR_CUES).chain(ICEWAND_CUES)
+            .chain(GEAR_COMBAT_CUES).all(|p| cache.contains_key(*p)));
+
+        // One sample short for the final group. The launch, inventory and
+        // earlier clips must still fit, and no new sound may even be read.
+        cache.clear();
+        let mut partial = CACHE_SAMPLES - RUNTIME_RESERVE - samples + 1;
+        let mut original = [141_684, 45_256, 80_188, 111_452, 136_712, 43_520, 95_612,
+            103_036, 82_428, 92_672, 214_216, 103_608, 88_312].into_iter();
+        on().finish("hatter2", &PlayerCache::default(), &mut cache, &mut partial, |path| {
+            assert!(!GEAR_COMBAT_CUES.contains(&path));
+            Some(clip(0., original.next().unwrap() / 4))
+        });
+        assert_eq!(cache.len(), 13);
+        assert_eq!(partial, CACHE_SAMPLES - RUNTIME_RESERVE - 689_404 / 4 + 1);
+        // Only the original jacks fit. The optional reads must not take their place.
+        let mut samples = CACHE_SAMPLES - RUNTIME_RESERVE - 378_580 / 4;
+        cache.clear();
+        let mut sizes = [141_684, 45_256, 80_188, 111_452].into_iter();
+        on().finish("hatter2", &PlayerCache::default(), &mut cache, &mut samples, |path| {
+            assert!(JACKS_COMBAT.contains(&path));
+            Some(clip(0., sizes.next().unwrap() / 4))
+        });
+        assert_eq!(samples, CACHE_SAMPLES - RUNTIME_RESERVE);
+        assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
     fn duplicate_reject_keeps_the_first_clip_and_counts_it_once() {
         let mut named = NamedPrefetch::for_map("utemple", true, false);
         let path = UTEMPLE_CUES[0];
         named.stage_reject(path, Some(clip(0.5, 20_000)));
         named.stage_reject(path, Some(clip(0.25, 20_000)));
-        assert_eq!(named.staged_bytes, [80_000, 0]);
+        assert_eq!(named.staged_bytes[0], 80_000);
+        assert!(named.staged_bytes[1..].iter().all(|&n| n == 0));
         let mut cache = BTreeMap::new();
         let mut samples = 0;
         named.finish("utemple", &PlayerCache::default(), &mut cache, &mut samples, |_| panic!("staged clip decoded again"));
@@ -391,7 +493,8 @@ mod named_prefetch_tests {
                 assert!(seen.insert(path), "{map} duplicate {path}");
                 named.stage_reject(path, Some(clip(0.25, len)));
             }
-            assert_eq!(named.staged_bytes, [limit, 0], "{map}");
+            assert_eq!(named.staged_bytes[0], limit, "{map}");
+            assert!(named.staged_bytes[1..].iter().all(|&n| n == 0));
             let mut cache = BTreeMap::new();
             let mut samples = 0;
             named.finish(map, &PlayerCache::default(), &mut cache, &mut samples, |_| panic!("staged clip decoded again"));
@@ -623,6 +726,7 @@ mod player_prefetch_tests {
             &mut samples,
             &audio.player_cache,
             &mut world_clips,
+            audio.cache_limit,
             true,
         ).expect("swimloop must hit resident player cache");
         assert!(std::sync::Arc::ptr_eq(
@@ -694,7 +798,7 @@ fn measured_level_cues(name: &str) -> &'static [&'static str] {
 }
 /// Every `sound` command of the animation models placed in this map, hostile
 /// actors first. Sorted so the retained prefix is identical for identical input.
-fn placed_actor_cues(assets: &mut Assets, map: &Bsp) -> Vec<String> {
+fn placed_actor_cues(assets: &mut Assets, map: &Bsp, laboratory: bool) -> Vec<String> {
     let mut actors: Vec<(bool, String, String)> = map
         .entities
         .iter()
@@ -716,9 +820,21 @@ fn placed_actor_cues(assets: &mut Assets, map: &Bsp) -> Vec<String> {
             "models/{}",
             model.trim_start_matches("models/").replace('\\', "/")
         );
-        let Ok(events) = events::Model::load(assets, &path) else {
+        let Ok(mut events) = events::Model::load(assets, &path) else {
             continue;
         };
+        // This visit only uses the Hatter as a puppet. Keep the same animation
+        // list as the scene loader. A second Hatter restores the full scan.
+        if laboratory && path == "models/c_madhatter.tik" {
+            let mut placed = map.entities.iter().filter(|e| e.get("model").is_some_and(|m| {
+                m.replace('\\', "/").to_ascii_lowercase().trim_start_matches("models/") == "c_madhatter.tik"
+            }));
+            if placed.next().is_some_and(|e| e.get("targetname").is_some_and(|n| n == "loco_hatter"))
+                && placed.next().is_none()
+            {
+                events.retain(crate::levels::hatter1::PUPPET_CLIPS);
+            }
+        }
         for sound in events.paths() {
             if seen.insert(sound.to_owned()) {
                 out.push(sound.to_owned());
@@ -760,6 +876,62 @@ const ALL_NAMED_CUES: &[&[&str]] = &[
     ROCK_CUES, GARDEN1_CUES, UTEMPLE_CUES, JLAIR2_CUES, SKOOL1_CUES, KNIFE_CUES,
 ];
 
+/// Availability at load time, including pickups on the destination map.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LevelWeapons {
+    pub knife: bool,
+    pub icewand: bool,
+    pub jacks: bool,
+}
+
+// Preserve the pre-existing cue priority. Optional combat sounds go last.
+const NAMED_GROUPS: usize = 9;
+const LAB_EFFECTS: usize = 8;
+const STAGED_ACTOR: usize = 4;
+const GEAR_WAVE: usize = 5;
+const GEAR_ICE: usize = 6;
+const GEAR_COMBAT: usize = 7;
+// A hit, a death and steam can occur in the same encounter. Keep both
+// death variants so the choice of a sound never depends on the replay.
+// Group admission leaves RUNTIME_RESERVE untouched even on a full level.
+const GEAR_COMBAT_CUES: &[&str] = &[
+    "sound/character/clockwork/clk_pain02.wav",
+    "sound/character/clockwork/clk_death01.wav",
+    "sound/character/clockwork/clk_steam_start.wav",
+    "sound/character/clockwork/clk_death02.wav",
+];
+const GEAR_CUES: &[&str] = &[
+    "sound/character/clockwork/clk_ready.wav",
+    "sound/character/clockwork/clk_steam_ready.wav",
+    "sound/character/clockwork/clk_projectile.wav",
+    "sound/character/clockwork/clk_pain03.wav",
+    "sound/character/clockwork/clk_pain01.wav",
+    "sound/character/clockwork/clk_attack_punch.wav",
+];
+const RUNTIME_RESERVE: usize = 320 * 1024 / std::mem::size_of::<f32>();
+const HATTER_LEVER: &[&str] = &["sound/world/machine/lever1.wav"];
+const JACKS_CUES: &[&str] = &[
+    "sound/weapon/jacks/jacks_toss.wav",
+    "sound/weapon/jacks/jacks_ball_bounce.wav",
+    "sound/weapon/jacks/jacks_ricochet1.wav",
+];
+const JACKS_COMBAT: &[&str] = &[
+    JACKS_CUES[0], JACKS_CUES[1], JACKS_CUES[2],
+    "sound/weapon/jacks/jacks_flesh1.wav",
+];
+const ICEWAND_CUES: &[&str] = &[
+    "sound/weapon/icewand/icewand_fire.wav",
+    "sound/weapon/icewand/icewand_flesh1.wav",
+    "sound/weapon/icewand/icewand_world1.wav",
+];
+const SPIDER_MOTION: &[&str] = &[
+    "sound/character/nightmare_spider/land.wav",
+    "sound/character/nightmare_spider/walk.wav",
+    "sound/character/nightmare_spider/run.wav",
+    "sound/character/nightmare_spider/fall.wav",
+    "sound/character/nightmare_spider/attack_pounce_land.wav",
+];
+
 #[derive(Clone, Copy, Default)]
 struct NamedCues {
     paths: &'static [&'static str],
@@ -768,8 +940,9 @@ struct NamedCues {
 
 #[derive(Default)]
 struct NamedPrefetch {
-    cues: [NamedCues; 2],
-    staged_bytes: [usize; 2],
+    laboratory: bool,
+    cues: [NamedCues; NAMED_GROUPS],
+    staged_bytes: [usize; NAMED_GROUPS],
     rejected: BTreeMap<&'static str, Option<Clip>>,
 }
 /// Global Alice player cues measured over 8 ms in the int2 logs and A2 scan,
@@ -879,7 +1052,57 @@ impl NamedPrefetch {
         } else {
             NamedCues::default()
         };
-        Self { cues: [flavor, knife], ..Self::default() }
+        let mut out = Self::default();
+        out.cues[0] = flavor;
+        out.cues[1] = knife;
+        out
+    }
+
+    fn for_level(name: &str, map: &Bsp, enabled: bool, weapons: LevelWeapons) -> Self {
+        let mut out = Self::for_map(name, enabled, weapons.knife);
+        if !enabled { return out; }
+        let placed = |field: &str, value: &str| map.entities.iter()
+            .any(|e| e.get(field).is_some_and(|s| s.eq_ignore_ascii_case(value)));
+        match name {
+            "hatter1" => {
+                if placed("classname", "Objects_Lever") {
+                    out.cues[2] = NamedCues { paths: HATTER_LEVER, limit: 274_724 };
+                }
+                if weapons.jacks {
+                    out.cues[3] = NamedCues { paths: JACKS_CUES, limit: 267_128 };
+                }
+                // Only retain cues already offered by the placed model's animation events.
+                out.cues[STAGED_ACTOR] = NamedCues { paths: SPIDER_MOTION, limit: 371_548 };
+            }
+            "hatter2" if weapons.jacks => {
+                // In the arena all four first-use sounds can occur in two
+                // seconds. Reserve no space on visits without this toy.
+                out.cues[3] = NamedCues { paths: JACKS_COMBAT, limit: 378_580 };
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn for_visit(name: &str, map: &Bsp, enabled: bool, weapons: LevelWeapons, gear: bool) -> Self {
+        let mut out = if gear && name == "hatter2" || lab::active(name) {
+            Self::for_level(name, map, enabled, weapons)
+        } else {
+            Self::for_map(name, enabled, weapons.knife)
+        };
+        // Only maps with both scripted launches need the automata's extra sounds.
+        if enabled && gear && name == "hatter2"
+            && ["clockwork_east", "clockwork_west", "t85", "t86"].iter().all(|&key| {
+                map.entities.iter().any(|e| e.get("targetname").is_some_and(|s| s == key))
+            })
+        {
+            out.cues[GEAR_WAVE] = NamedCues { paths: GEAR_CUES, limit: 553_980 };
+            out.cues[GEAR_COMBAT] = NamedCues { paths: GEAR_COMBAT_CUES, limit: 689_404 };
+            if weapons.icewand {
+                out.cues[GEAR_ICE] = NamedCues { paths: ICEWAND_CUES, limit: 406_136 };
+            }
+        }
+        out
     }
 
     fn stage_reject(&mut self, path: &str, clip: Option<Clip>) {
@@ -911,14 +1134,24 @@ impl NamedPrefetch {
         }
         // Give each group its own allowance after both legacy passes. They still
         // share the same level PCM cap and keep the map's original cue priority.
-        let mut clips = [0; 2];
-        let mut bytes = [0; 2];
+        let mut clips = [0; NAMED_GROUPS];
+        let mut bytes = [0; NAMED_GROUPS];
         for (group, cues) in self.cues.iter().enumerate() {
+            // Reserve room for later runtime cues. Decline an optional group
+            // before any new reads if its full allowance cannot fit.
+            if group >= 2 && *cache_samples + RUNTIME_RESERVE
+                + cues.limit / std::mem::size_of::<f32>() > CACHE_SAMPLES {
+                continue;
+            }
             for &path in cues.paths {
                 if cache.contains_key(path) {
                     continue;
                 }
-                let clip = self.rejected.remove(path).unwrap_or_else(|| decode(path));
+                let clip = match self.rejected.remove(path) {
+                    Some(staged) => staged,
+                    None if group == STAGED_ACTOR => continue,
+                    None => decode(path),
+                };
                 let Some(clip) = clip else { continue };
                 let size = std::mem::size_of_val(&*clip.samples);
                 if bytes[group] + size > cues.limit || *cache_samples + clip.samples.len() > CACHE_SAMPLES {
@@ -976,7 +1209,7 @@ fn prefetch_level_clips(
             candidates.push(path.to_owned());
         }
     }
-    for path in placed_actor_cues(assets, map) {
+    for path in placed_actor_cues(assets, map, named.laboratory) {
         if seen.insert(path.clone()) {
             candidates.push(path);
         }
@@ -1400,6 +1633,7 @@ fn looping_clip(
     cache_samples: &mut usize,
     player_cache: &PlayerCache,
     world_clips: &mut BTreeMap<String, Clip>,
+    cache_limit: usize,
     retain: bool,
 ) -> Option<Clip> {
     if let Some(clip) = player_cache.get(path) {
@@ -1415,7 +1649,7 @@ fn looping_clip(
             Some(path), decoded.as_ref().ok().map(|c| c.samples.len() * 4));
     }
     let clip = decoded.ok()?;
-    if retain && *cache_samples + clip.samples.len() <= CACHE_SAMPLES {
+    if retain && *cache_samples + clip.samples.len() <= cache_limit {
         *cache_samples += clip.samples.len();
         world_clips.insert(path.to_owned(), clip.clone());
         audio_memory(&format!("loop:{path}"), *cache_samples,
@@ -1791,6 +2025,7 @@ pub struct Audio {
     pending: Vec<Request>,
     missing: BTreeSet<String>,
     cache_samples: usize,
+    cache_limit: usize,
     limit_rejects: usize,
     transient_decodes: usize,
     prefetch_clips: usize,
@@ -1847,7 +2082,7 @@ impl Audio {
         payload
     }
     fn census_level_payload(&self)->serde_json::Value {
-        serde_json::json!({"cache_pcm_bytes":self.cache_samples*4,"cache_limit_bytes":CACHE_SAMPLES*4,
+        serde_json::json!({"cache_pcm_bytes":self.cache_samples*4,"cache_limit_bytes":self.cache_limit*4,
             "world_clips":self.world_clips.len(),"retiring_sinks":self.retiring.len(),
             "effects":self.effects.len(),"ambient_emitters":self.emitters.len(),
             "music_streams_sampled":music::STATS.streams.load(std::sync::atomic::Ordering::Relaxed),
@@ -1889,11 +2124,11 @@ impl Audio {
             checkpoint.music_position.map(|p|p.as_nanos()), self.music.as_ref().map(|(s,_)|s.get_pos().as_nanos()));
         let _ = checkpoint.music_position;
     }
-    pub(crate) fn reload_failed_transition(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) {
+    pub(crate) fn reload_failed_transition(&mut self, assets: &mut Assets, name: &str, map: &Bsp, weapons: LevelWeapons) {
         let music = self.music.take();
         let retiring = std::mem::take(&mut self.retiring);
         let cues = std::mem::take(&mut self.cues);
-        self.load(assets, name, map, knife_available);
+        self.load_for_inventory(assets, name, map, weapons);
         self.music = music;
         self.retiring = retiring;
         self.cues = cues;
@@ -1964,6 +2199,7 @@ impl Audio {
             pending: Vec::new(),
             missing: BTreeSet::new(),
             cache_samples: 0,
+            cache_limit: CACHE_SAMPLES,
             limit_rejects: 0,
             transient_decodes: 0,
             prefetch_clips: 0,
@@ -2000,6 +2236,10 @@ impl Audio {
         }
     }
     pub fn load(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) {
+        self.load_for_inventory(assets, name, map, LevelWeapons { knife: knife_available, ..Default::default() });
+    }
+
+    pub(crate) fn load_for_inventory(&mut self, assets: &mut Assets, name: &str, map: &Bsp, weapons: LevelWeapons) {
         let _r13_memory = crate::allocation_census::Scope::new(6);
         self.release_level();
         let started = std::time::Instant::now();
@@ -2007,7 +2247,7 @@ impl Audio {
             audio_memory(&format!("level:{name}:disabled"), self.cache_samples, self.player_pcm(), false);
             return;
         }
-        if let Err(e) = self.load_inner(assets, name, map, knife_available) {
+        if let Err(e) = self.load_inner(assets, name, map, weapons) {
             eprintln!("Audio level error in {name}: {e:#}");
             self.status = "Some level audio could not be loaded".into();
         }
@@ -2034,6 +2274,7 @@ impl Audio {
         self.pending.clear();
         self.missing.clear();
         self.cache_samples = 0;
+        self.cache_limit = CACHE_SAMPLES;
         self.limit_rejects = 0;
         self.transient_decodes = 0;
         self.prefetch_clips = 0;
@@ -2056,7 +2297,7 @@ impl Audio {
         self.fade_elapsed = 0.;
         self.swim_clock = 0.;
     }
-    fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, knife_available: bool) -> Result<()> {
+    fn load_inner(&mut self, assets: &mut Assets, name: &str, map: &Bsp, weapons: LevelWeapons) -> Result<()> {
         let spec = level_spec(assets, name, map)?;
         self.triggered = spec.triggered;
         // Player TIKI aliases are global; stock data registers no footstep_* alias.
@@ -2082,6 +2323,9 @@ impl Audio {
         });
         let mut cache: BTreeMap<String, Option<Clip>> = BTreeMap::new();
         let mut cache_samples = 0;
+        let laboratory = lab::active(name);
+        let story_room = if laboratory { lab::STORY_ROOM / std::mem::size_of::<f32>() } else { 0 };
+        self.cache_limit = CACHE_SAMPLES - story_room;
         #[cfg(feature = "vita_renderer")]
         let summary_only = crate::render::vita_renderer::config().load_audio_summary_only;
         #[cfg(not(feature = "vita_renderer"))]
@@ -2111,12 +2355,15 @@ impl Audio {
             } else {
                 (assets.read(path).and_then(decode_clip), false)
             };
-            let result = decoded.and_then(|clip| {
-                ensure!(
-                    cache_samples + clip.samples.len() <= CACHE_SAMPLES,
-                    "Level audio cache limit reached"
-                );
-                cache_samples += clip.samples.len();
+            let result = decoded.and_then(|mut clip| {
+                let shared = laboratory && lab::reuse_pickup(&cache, path, &mut clip);
+                if !shared {
+                    ensure!(
+                        cache_samples + clip.samples.len() <= self.cache_limit,
+                        "Level audio cache limit reached"
+                    );
+                    cache_samples += clip.samples.len();
+                }
                 if !summary_only {
                     audio_memory(&format!("preload:{path}"), cache_samples,
                         self.player_cache.pcm(|p| matches!(cache.get(p), Some(Some(_)))), false);
@@ -2145,23 +2392,37 @@ impl Audio {
                 }
             }
         }
-        let mut named = NamedPrefetch::for_map(name, block::settings().named_prefetch, knife_available);
+        let options = block::settings();
+        let mut named = NamedPrefetch::for_visit(
+            name, map, options.named_prefetch, weapons, options.gear_prefetch,
+        );
+        // The prefetch helpers check the original ceiling. Charge the story's
+        // reservation while they admit cues, then keep actual effect bytes.
+        cache_samples += story_room;
+        if laboratory {
+            lab::select(&mut named, weapons);
+        }
         if block::settings().cue_prefetch {
+            let limit = if laboratory { lab::CUE_LIMIT } else { PREFETCH_BYTES };
             let (clips, bytes) = prefetch_level_clips(
-                assets, name, map, &self.player_cache, &mut cache, &mut cache_samples, PREFETCH_BYTES,
+                assets, name, map, &self.player_cache, &mut cache, &mut cache_samples, limit,
                 block::settings().level_cues_extra, &mut named,
             );
             self.prefetch_clips = clips;
             self.prefetch_bytes = bytes;
             println!(
-                "[lg/audio-prefetch] map={name} clips={clips} bytes={bytes} cap_bytes={PREFETCH_BYTES} cache_bytes={}",
-                cache_samples * std::mem::size_of::<f32>()
+                "[lg/audio-prefetch] map={name} clips={clips} bytes={bytes} cap_bytes={limit} cache_bytes={}",
+                (cache_samples - story_room) * std::mem::size_of::<f32>()
             );
         }
         named.finish(name, &self.player_cache, &mut cache, &mut cache_samples, |path| {
             assets.read(path).and_then(decode_clip).ok()
         });
-        self.cache_samples = cache_samples;
+        self.cache_samples = cache_samples - story_room;
+        if laboratory {
+            println!("[lg/lab-audio] effects={} effect_limit={} story_reserve={}",
+                self.cache_samples * 4, self.cache_limit * 4, lab::STORY_ROOM);
+        }
         self.world_clips = cache
             .iter()
             .filter_map(|(path, clip)| clip.clone().map(|c| (path.clone(), c)))
@@ -2463,7 +2724,7 @@ impl Audio {
                 }
                 match decoded {
                     Ok(clip) => {
-                        if self.cache_samples + clip.samples.len() > CACHE_SAMPLES {
+                        if self.cache_samples + clip.samples.len() > self.cache_limit {
                             // Over the cap the clip still plays, from a transient
                             // allocation owned by its sink; count the attempt,
                             // it can never become resident.
@@ -2650,7 +2911,7 @@ impl Audio {
                 continue;
             }
             let clip = looping_clip(assets, cue.path, &mut self.cache_samples, &self.player_cache,
-                &mut self.world_clips, block::settings().loop_resident);
+                &mut self.world_clips, self.cache_limit, block::settings().loop_resident);
             if let Some(clip) = clip {
                 let index = cue
                     .clock
@@ -2722,6 +2983,7 @@ impl Audio {
                         &mut self.cache_samples,
                         &self.player_cache,
                         &mut self.world_clips,
+                        self.cache_limit,
                         block::settings().loop_resident,
                     ) {
                         let sink = playback.sink();
@@ -3603,7 +3865,7 @@ mod tests {
             let mut world = BTreeMap::new();
             let mut hashes = Vec::new();
             for _ in 0..33 {
-                let clip = looping_clip(assets, path, &mut cache_samples, &PlayerCache::default(), &mut world, retain)
+                let clip = looping_clip(assets, path, &mut cache_samples, &PlayerCache::default(), &mut world, CACHE_SAMPLES, retain)
                     .expect("cards_loop1 decodes");
                 let sink = control.sink();
                 play(clip, &sink);
@@ -3637,15 +3899,15 @@ mod tests {
         let mut off_map = BTreeMap::new();
         let mut off_samples = 0usize;
         let player = PlayerCache::default();
-        let first = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, false).unwrap();
-        let second = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, false).unwrap();
+        let first = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, CACHE_SAMPLES, false).unwrap();
+        let second = looping_clip(&mut assets, path, &mut off_samples, &player, &mut off_map, CACHE_SAMPLES, false).unwrap();
         ensure!(off_map.is_empty() && off_samples == 0, "off must not retain");
         ensure!(first.samples[..] == second.samples[..] && first.rate == second.rate,
             "loop playback samples differ between decodes");
         let mut on_map = BTreeMap::new();
         let mut on_samples = 0usize;
-        let retained = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, true).unwrap();
-        let reused = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, true).unwrap();
+        let retained = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, CACHE_SAMPLES, true).unwrap();
+        let reused = looping_clip(&mut assets, path, &mut on_samples, &player, &mut on_map, CACHE_SAMPLES, true).unwrap();
         ensure!(on_samples == retained.samples.len() && on_map.len() == 1,
             "residency did not retain exactly one clip");
         ensure!(std::sync::Arc::ptr_eq(&retained.samples, &reused.samples),

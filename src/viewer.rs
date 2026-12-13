@@ -1001,11 +1001,12 @@ pub async fn check_level_entry(assets: &mut Assets, options: &Options) -> Result
     Ok(())
 }
 
-/// Include Blade pickups so the first acquisition on an unarmed visit also
-/// has both code cues ready. A restored or earned Blade uses the same slot.
-fn knife_audio_available(stats: &Stats, pickups: &[inventory::Pickup]) -> bool {
-    stats.copies(0) > 0
-        || pickups.iter().any(|pickup| matches!(pickup.kind, inventory::PickupKind::Weapon(0)))
+/// Visit audio includes the toys Alice owns and those she can pick up here.
+fn level_audio_weapons(stats: &Stats, pickups: &[inventory::Pickup]) -> crate::audio::LevelWeapons {
+    let available = |slot| stats.copies(slot) > 0 || pickups.iter().any(|pickup| {
+        matches!(pickup.kind, inventory::PickupKind::Weapon(id) if id == slot)
+    });
+    crate::audio::LevelWeapons { knife: available(0), icewand: available(4), jacks: available(5) }
 }
 
 fn starting_stats(options: &Options, map: &str, entry: Option<&str>) -> Stats {
@@ -1887,7 +1888,7 @@ pub async fn run(
             install_timing.mark("level_art_models_textures");
             restore_install_yield!($($guards)?);
             skip_scene = crate::cinematic::Skip::default();
-            audio.load(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+            audio.load_for_inventory(&mut assets, &maps[current], &scene.map, level_audio_weapons(&stats, &pickups));
             if let Some(music) = level.story.music { audio.restore_music(&mut assets, music); }
             audio.install_story_voices(&mut story, &maps[current]);
             install_timing.mark("audio_load");
@@ -2039,7 +2040,7 @@ pub async fn run(
             inventory::pickups_for_visit(&scene.map, &maps[current], entry_spawn.as_deref(), &catalog);
         pickup_clock = 0.;
         environment_clock = 0.;
-        audio.load(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+        audio.load_for_inventory(&mut assets, &maps[current], &scene.map, level_audio_weapons(&stats, &pickups));
         {
             let _timing = crate::startup::Phase::new("startup_story_load");
             story = crate::story::Story::load_with_voices(&mut assets, &maps[current], true);
@@ -2303,7 +2304,7 @@ pub async fn run(
                 particles.restore_runtime($particles);
                 level_art = art; npcs = cast; steam = particles;
                 Loaded { scene, world } = level;
-                audio.reload_failed_transition(&mut assets, &maps[current], &scene.map, knife_audio_available(&stats, &pickups));
+                audio.reload_failed_transition(&mut assets, &maps[current], &scene.map, level_audio_weapons(&stats, &pickups));
                 audio.reload_story_voices(&mut assets, &maps[current]);
                 audio.restore_transition($audio);
                 scene.prepare_level_gpu();
@@ -4103,7 +4104,7 @@ pub async fn run(
                             entry_spawn.as_deref(),
                             &catalog,
                         );
-                        audio.load(&mut assets, &maps[selected], &scene.map, knife_audio_available(&stats, &pickups));
+                        audio.load_for_inventory(&mut assets, &maps[selected], &scene.map, level_audio_weapons(&stats, &pickups));
                         audio.install_story_voices(&mut story, &maps[selected]);
                         scene.prepare_level_gpu();
                         current = selected;
@@ -4454,7 +4455,7 @@ pub async fn run(
                         entry_spawn.as_deref(),
                         &catalog,
                     );
-                    audio.load(&mut assets, &name, &scene.map, knife_audio_available(&stats, &pickups));
+                    audio.load_for_inventory(&mut assets, &name, &scene.map, level_audio_weapons(&stats, &pickups));
                     audio.install_story_voices(&mut story, &name);
                     scene.prepare_level_gpu();
                     eprintln!("[lg/transition] destination={name} resources_audio_ms={:.3}", transition_started.elapsed().as_secs_f64()*1000.);

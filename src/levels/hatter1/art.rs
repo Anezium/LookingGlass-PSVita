@@ -39,7 +39,7 @@ impl Art {
             hatter: Puppet::load(
                 a,
                 "c_madhatter",
-                &["stand_base", "stand_alert02", "attack_cane"],
+                PUPPET_CLIPS,
                 &specs,
             )?,
             cat: Puppet::load(

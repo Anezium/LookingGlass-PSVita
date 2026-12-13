@@ -10,6 +10,7 @@ pub struct Settings {
     pub cue_prefetch: bool,
     pub level_cues_extra: bool,
     pub named_prefetch: bool,
+    pub gear_prefetch: bool,
     pub player_prefetch: bool,
     pub mix: bool,
     pub preresample: bool,
@@ -31,14 +32,15 @@ pub fn settings() -> Settings {
     {
         #[cfg(test)]
         let c = {
-            static TEST: std::sync::OnceLock<crate::render::vita_renderer::Config> =
+            // Keep the explicit fixture override. Otherwise read the same
+            // thread-local renderer test configuration as the voice cache.
+            static TEST: std::sync::OnceLock<Option<crate::render::vita_renderer::Config>> =
                 std::sync::OnceLock::new();
             TEST.get_or_init(|| {
                 std::env::var("LOOKING_GLASS_TEST_AUDIO_CONFIG")
                     .ok()
                     .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
-                    .unwrap_or_default()
-            })
+            }).as_ref().unwrap_or_else(crate::render::vita_renderer::config)
         };
         #[cfg(not(test))]
         let c = crate::render::vita_renderer::config();
@@ -49,6 +51,7 @@ pub fn settings() -> Settings {
             cue_prefetch: c.audio_cue_prefetch,
             level_cues_extra: c.audio_level_cues_extra,
             named_prefetch: c.audio_named_prefetch,
+            gear_prefetch: c.audio_gear_prefetch,
             player_prefetch: c.audio_player_prefetch,
             mix: c.audio_block_mix,
             preresample: c.audio_preresample,
@@ -78,6 +81,7 @@ pub fn settings() -> Settings {
             cue_prefetch: false,
             level_cues_extra: false,
             named_prefetch: false,
+            gear_prefetch: false,
             player_prefetch: false,
             mix: false,
             preresample: false,

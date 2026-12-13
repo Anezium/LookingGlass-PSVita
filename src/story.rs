@@ -516,7 +516,7 @@ impl Story {
             map,
             #[cfg(feature = "vita_renderer")]
             (_install_voices && crate::render::vita_renderer::config().audio_voice_prefetch)
-                .then(crate::audio::voice::Cache::configured),
+                .then(|| crate::audio::voice::Cache::configured(map)),
         )
     }
 
@@ -1619,6 +1619,30 @@ mod tests {
 #[cfg(all(test, feature = "vita_renderer"))]
 mod voice_cap_census {
     use super::*;
+
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA for the laboratory dialogue"]
+    fn laboratory_replies_fit_without_evicting_any_first_line() {
+        let data = std::env::var("LOOKING_GLASS_TEST_DATA").expect("LOOKING_GLASS_TEST_DATA");
+        let mut assets = Assets::open(std::path::Path::new(&data)).unwrap();
+        let check = |assets: &mut Assets, cache| {
+            let story = Story::load_with_voice_cache(assets, "hatter1", Some(cache));
+            let (bytes, first, paths) = story.prefetched_voices.as_ref().unwrap().census();
+            let need: BTreeSet<_> = story.available.values()
+                .flat_map(|seq| seq.lines.iter().map(|line| line.path.as_str())).collect();
+            assert_eq!(need.len(), 21);
+            assert_eq!(first, (4, 4));
+            let have: BTreeSet<_> = paths.into_iter().collect();
+            assert!(have.is_subset(&need));
+            (bytes, need.difference(&have).map(|p| p.to_string()).collect::<Vec<_>>())
+        };
+        let (regular, missing) = check(&mut assets, crate::audio::voice::Cache::for_cap(false));
+        assert!(regular <= 4 * 1024 * 1024);
+        assert!(missing.iter().any(|p| p.ends_with("/gry002.wav")));
+        let (reserved, missing) = check(&mut assets, crate::audio::voice::Cache::for_level(false, true));
+        assert!(reserved <= 4 * 1024 * 1024 + 1280 * 1024);
+        assert_eq!(missing, Vec::<String>::new());
+    }
 
     /// Every registered voice map at the 1 MiB and the 1.25 MiB WAV cap: PCM bytes, first lines
     /// cached, and the lines whose WAV is over 1 MiB. No map may lose a cached first line.
