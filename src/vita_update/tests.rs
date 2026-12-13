@@ -377,35 +377,69 @@ fn language_matches_the_game_and_fits_the_system_dialog() {
     }
 }
 
-/// Optional offline exercise against a real VPK. Neither input is modified.
+/// Offline install with an optional real previous VPK. Only the temporary
+/// fixture receives files. Both inputs are opened read-only.
 #[test]
 #[ignore = "requires LG_UPDATER_TEST_VPK and LG_UPDATER_TEST_VERSION"]
 fn real_package() {
+    fn unpack(bytes: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), FILES.lines().count());
+        FILES
+            .lines()
+            .map(|name| {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut data).unwrap();
+                (name, data)
+            })
+            .collect()
+    }
+    fn matches(app: &Path, contents: &[(&str, Vec<u8>)]) {
+        for (name, expected) in contents {
+            assert!(
+                fs::read(app.join(name)).unwrap() == *expected,
+                "mismatch in {name}"
+            );
+        }
+    }
+
     let path = std::env::var_os("LG_UPDATER_TEST_VPK").unwrap();
-    let data = fs::read(path).unwrap();
-    let mut f = Fixture::new(data);
+    let mut f = Fixture::new(fs::read(path).unwrap());
     let mut release = f.offer();
     release.version = std::env::var("LG_UPDATER_TEST_VERSION")
         .unwrap()
         .parse()
         .unwrap();
-    assert!(release.version > 100);
-    fs::write(f.app().join(SFO), sfo(b"ALICELG01\0", b"01.00\0")).unwrap();
-    f.fail.push(2 * FILES.lines().count());
+    if let Some(old) = std::env::var_os("LG_UPDATER_FROM_VPK") {
+        for (name, data) in unpack(&fs::read(old).unwrap()) {
+            fs::write(f.app().join(name), data).unwrap();
+        }
+    } else {
+        fs::write(f.app().join(SFO), sfo(b"ALICELG01\0", b"01.00\0")).unwrap();
+    }
+    let current = package::installed(&f.app()).unwrap();
+    assert!(release.version > current);
+    let before: Vec<_> = FILES
+        .lines()
+        .map(|name| (name, fs::read(f.app().join(name)).unwrap()))
+        .collect();
+    let after = unpack(&f.bytes);
+    let renames = 2 * before.iter().zip(&after).filter(|(a, b)| a != b).count();
+    // Fail on the final rename after every earlier changed file has moved.
+    f.fail.push(renames);
     assert_eq!(
-        package::install(&f.app(), &f.scratch(), 100, &release, &f),
+        package::install(&f.app(), &f.scratch(), current, &release, &f),
         Err(Failure::Restored)
     );
-    assert_eq!(package::installed(&f.app()), Some(100));
+    matches(&f.app(), &before);
     f.untouched();
+    assert!(!f.scratch().exists());
     f.fail.clear();
-    package::install(&f.app(), &f.scratch(), 100, &release, &f).unwrap();
+    f.moves.set(0);
+    package::install(&f.app(), &f.scratch(), current, &release, &f).unwrap();
     f.untouched();
+    assert_eq!(f.moves.get(), renames);
     assert_eq!(package::installed(&f.app()), Some(release.version));
-    let mut zip = zip::ZipArchive::new(Cursor::new(&f.bytes)).unwrap();
-    for name in FILES.lines() {
-        let mut expected = Vec::new();
-        std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut expected).unwrap();
-        assert_eq!(fs::read(f.app().join(name)).unwrap(), expected);
-    }
+    matches(&f.app(), &after);
+    assert!(!f.scratch().exists());
 }

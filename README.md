@@ -8,6 +8,8 @@
 > [THIRD_PARTY_NOTICES-vita.txt](THIRD_PARTY_NOTICES-vita.txt) and [LEGAL.md](LEGAL.md) covers the port.
 > Release builds require the explicitly selected library described in
 > [Vita release library selection](tools/VITA-RELEASE-LIBRARIES.md); SDK-only compilation is an explicit private-test mode.
+> The optional [Vita updater](docs/VITA-UPDATER.md) checks GitHub at the title screen.
+> It needs extended homebrew permissions. Standard builds keep safe mode.
 > The rest of this file is the upstream README.
 
 # Looking Glass — American McGee's Alice Re-Remaster

@@ -34,15 +34,16 @@ const FR: Messages = Messages {
         "Garde ux0:data/ALICELG01-update. Réinstalle le VPK officiel avec VitaShell avant de jouer.",
     relaunch: "Mise à jour installée. Relance Alice depuis le LiveArea.",
 };
-const DE:Messages=Messages{
-    prompt:"Update herunterladen, installieren und Alice neu starten?",
-    getting:"Update wird heruntergeladen und geprüft…",
-    writing:"Installation läuft. Lass das Spiel geöffnet.",
-    failed:"Update fehlgeschlagen. Du kannst weiterspielen.",
-    storage:"Installation fehlgeschlagen. Prüfe die Berechtigungen und halte 100 MiB auf ux0: frei.",
-    restored:"Die vorherige Version wurde wiederhergestellt. Starte Alice erneut.",
-    recovery:"Behalte ux0:data/ALICELG01-update. Installiere vor dem Spielen das offizielle VPK erneut mit VitaShell.",
-    relaunch:"Update installiert. Starte Alice erneut im LiveArea.",
+const DE: Messages = Messages {
+    prompt: "Update herunterladen, installieren und Alice neu starten?",
+    getting: "Update wird heruntergeladen und geprüft…",
+    writing: "Installation läuft. Lass das Spiel geöffnet.",
+    failed: "Update fehlgeschlagen. Du kannst weiterspielen.",
+    storage: "Installation fehlgeschlagen. Prüfe die Berechtigungen und halte 100 MiB auf ux0: frei.",
+    restored: "Die vorherige Version wurde wiederhergestellt. Starte Alice erneut.",
+    recovery:
+        "Behalte ux0:data/ALICELG01-update. Installiere vor dem Spielen das offizielle VPK erneut mit VitaShell.",
+    relaunch: "Update installiert. Starte Alice erneut im LiveArea.",
 };
 const ES: Messages = Messages {
     prompt: "¿Descargar la actualización, instalarla y reiniciar Alice?",
