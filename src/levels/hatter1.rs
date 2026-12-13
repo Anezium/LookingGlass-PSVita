@@ -54,6 +54,9 @@ struct Saved {
     stopped: bool,
     doors: Vec<f32>,
     holds: Vec<f32>,
+    /// Missing in earlier saves, which keep their original swing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reverse_swing: Vec<u16>,
     sinks: Vec<f32>,
     hints: [bool; 2],
     scene: Option<Scene>,
@@ -81,6 +84,7 @@ impl Saved {
             stopped: false,
             doors: vec![0.; n],
             holds: vec![0.; n],
+            reverse_swing: Vec::new(),
             sinks: vec![0.; n],
             hints: [false; 2],
             scene: None,
@@ -124,6 +128,13 @@ impl state::State for Saved {
                 && self.doors.len() == self.sinks.len()
                 && self.holds.len() == self.doors.len(),
             "Invalid machinery count"
+        );
+        ensure!(
+            self.reverse_swing.windows(2).all(|pair| pair[0] < pair[1])
+                && self.reverse_swing.iter().all(|&k| {
+                    self.doors.get(usize::from(k)).is_some_and(|&open| open > 0.)
+                }),
+            "Invalid saved swing directions"
         );
         for v in &self.doors {
             state::fraction("door", *v)?;
@@ -631,6 +642,7 @@ impl LevelController for Clockwork {
             s.doors.len() == self.objects.len(),
             "Changed machinery layout"
         );
+        self.validate_swing_leaves(&s)?;
         self.saved = s;
         self.rebuild(map)
     }

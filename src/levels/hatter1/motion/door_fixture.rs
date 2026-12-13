@@ -32,8 +32,10 @@ fn approaches() -> [Approach; 2] {
     [
         Approach { label: "east-corridor", door: 119, start: vec3(-3540., 2728., 192.),
             wish: vec2(1., 0.), behind: vec3(-3408., 2840., 192.) },
+        // The paired door starts sensing the player at y=1485. Keep
+        // this occlusion check one unit outside that closed interval.
         Approach { label: "south-corridor", door: 92, start: vec3(-4864., 1420., 256.),
-            wish: vec2(0., 1.), behind: vec3(-4784., 1488., 256.) },
+            wish: vec2(0., 1.), behind: vec3(-4780., 1484., 256.) },
     ]
 }
 
@@ -85,9 +87,7 @@ fn stage(r: &mut Route, at: Vec3) -> Result<()> {
 fn in_auto_open_zone(r: &Route) -> bool {
     let center = r.player.feet + PLAYER_CENTER;
     let o = own(r);
-    o.objects.iter().any(|d| d.class.contains("door") && d.flags & 64 != 0 && d.flags & (8 | 128) == 0
-        && center.cmpge(d.bounds.0 - vec3(60., 60., 8.) - PLAYER_HALF).all()
-        && center.cmple(d.bounds.1 + vec3(60., 60., 8.) + PLAYER_HALF).all())
+    o.objects.iter().any(|d| d.in_touch_field(center))
 }
 
 fn door_state(r: &Route, k: usize) -> (f32, f32, f32) {
