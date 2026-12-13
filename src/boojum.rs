@@ -176,12 +176,15 @@ impl Boojum {
             Some("sound/character/boojum/death.wav")
         } else {
             self.perception.pain_noise(self.target(0).center);
+            // The approach can enter pain. A scream keeps its current
+            // animation and wave cursor until it finishes or the actor dies.
             if self.state != State::Pain
                 && combat::pain::roll(
                     self.pain_rng.get_or_insert_with(|| combat::pain::placement_seed(self.home)),
                     damage,
                     20.,
                 )
+                && self.state != State::Scream
             {
                 self.state(State::Pain);
                 Some("sound/character/boojum/pain01.wav")
@@ -410,14 +413,56 @@ mod tests {
         }
     }
     #[test]
-    fn light_hits_do_not_force_scream_to_restart() {
+    fn scream_takes_damage_without_interrupting_the_remaining_waves() {
+        let world = World::fixture(&[]);
+        let eye = vec3(185., 0., 50.);
+        let dt = 1. / 120.;
+        let mut clip = timing();
+        clip.attack = 2.2;
+        for (impact, damage, initial, total) in [
+            (90, 1., 0, 6), (90, 20., 0, 6), (101, 20., 1, 6),
+            (90, 70., 0, 0), (101, 70., 1, 1),
+        ] {
+            let mut b = Boojum::new(Vec3::ZERO, 0.);
+            b.active = true;
+            b.state(State::Scream);
+            for _ in 0..impact {
+                b.advance(dt, &world, eye, clip);
+            }
+            assert_eq!(b.shots, initial);
+            let before = b.time;
+            let response = b.hit(damage);
+            if damage < 70. {
+                assert_eq!(b.state, State::Scream);
+                assert_eq!(b.time, before);
+                assert_eq!(b.next_shot as usize, initial as usize);
+                assert_eq!(response, None);
+            } else {
+                assert_eq!(b.state, State::Dead);
+                assert_eq!(response, Some("sound/character/boojum/death.wav"));
+            }
+            assert_eq!(b.health, 70. - damage);
+            let mut saved: Boojum = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+            saved.validate_save().unwrap();
+            for actor in [&mut b, &mut saved] {
+                for _ in impact..174 {
+                    actor.advance(dt, &world, eye, clip);
+                }
+                assert_eq!(actor.shots, total);
+            }
+        }
+    }
+
+    #[test]
+    fn approach_still_allows_pain_and_the_heavy_hit_can_be_fatal() {
         let mut b = Boojum::new(Vec3::ZERO, 0.);
         b.active = true;
-        b.state(State::Scream);
-        assert!(b.hit(1.).is_none());
-        assert_eq!(b.state, State::Scream);
+        assert_eq!(b.state, State::Fly);
         assert!(b.hit(20.).is_some());
         assert_eq!(b.state, State::Pain);
+        assert_eq!(b.health, 50.);
+        assert!(b.hit(50.).is_some());
+        assert_eq!(b.state, State::Dead);
     }
 
     #[test]
