@@ -149,6 +149,8 @@ pub struct Timing {
     death_focus: Vec<Vec3>,
     muzzles: [Vec3; 2],
     gait: [f32; 2],
+    pickup: Vec<Vec3>,
+    alice_gut: Vec3,
 }
 impl Timing {
     fn load(a: &mut Assets) -> Result<Self> {
@@ -158,6 +160,7 @@ impl Timing {
         let mut death_focus = Vec::new();
         let mut muzzles = [Vec3::ZERO; 2];
         let mut gait = [0.; 2];
+        let mut pickup = Vec::new();
         for name in [
             "idle_1", "walk_normal", "walk_stop_scream", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
@@ -178,6 +181,14 @@ impl Timing {
                 let tag = s.bones.iter().position(|b| b.name == tag)
                     .with_context(|| format!("Duchess projectile tag {tag} missing"))?;
                 muzzles[index] = s.global_pose(&c.sample(frame * c.frame_time, false))[tag].translation * d.scale;
+            }
+            if name == "raise" {
+                let tag = s.bones.iter().position(|b| b.name == "tag_pickup")
+                    .context("Duchess tag_pickup missing")?;
+                for frame in 0..c.frames.len() {
+                    let pose = s.global_pose(&c.sample(frame as f32 * c.frame_time, false));
+                    pickup.push(pose[tag].translation * d.scale);
+                }
             }
             if name == "death" {
                 let head = s
@@ -200,6 +211,14 @@ impl Timing {
             }
             clips.insert(name.into(), (c.duration(), c.frame_time));
         }
+        let alice = Definition::load(a, "models/alice.tik")?;
+        let alice_skeleton = Skeleton::parse(&a.read(&format!("{}/{}", alice.path, alice.model))?)?;
+        let held = alice.animations.get("held").context("Alice held animation missing")?;
+        let held = Animation::parse(&a.read(&format!("{}/{held}", alice.path))?, alice_skeleton.bones.len())?;
+        let gut = alice_skeleton.bones.iter().position(|b| b.name == "tag_gut")
+            .context("Alice tag_gut missing")?;
+        let alice_gut = alice_skeleton.global_pose(&held.sample(0., true))[gut].translation * alice.scale;
+        ensure!(!pickup.is_empty() && alice_gut.is_finite(), "Duchess bite tags missing");
         let mut intro_tracks = Vec::new();
         for name in [
             "potears3_kmpx1",
@@ -218,7 +237,15 @@ impl Timing {
             intro_tracks,
             muzzles,
             gait,
+            pickup,
+            alice_gut,
         })
+    }
+    fn pickup(&self, time: f32) -> Vec3 {
+        let frame = (time / self.clips["raise"].1).max(0.);
+        let last = self.pickup.len() - 1;
+        let i = (frame as usize).min(last);
+        self.pickup[i].lerp(self.pickup[(i + 1).min(last)], frame.fract())
     }
     fn duration(&self, action: Action) -> f32 {
         self.clips[action.clip()].0
@@ -909,7 +936,9 @@ impl Duchess {
             .sweep(self.state.feet + Vec3::Z * 64., eye, Vec3::splat(0.5))
             .fraction
             >= 1.;
-        if self.state.action != Action::Phase {
+        // The reach tracks the target. During the bite the hand instead
+        // controls Alice's position, so it must not feed back into our yaw.
+        if !matches!(self.state.action, Action::Phase | Action::Bite) {
             self.state.yaw = delta.y.atan2(delta.x);
         }
         match self.state.action {
@@ -1003,8 +1032,13 @@ impl Duchess {
             }
             Action::Grab => {
                 if self.state.clock >= self.timing.duration(Action::Grab) {
-                    if distance < 120. {
+                    let centre = self.state.feet + Vec3::Z * 64.;
+                    let target = player.feet + crate::collision::PLAYER_CENTER;
+                    if target.distance(centre) < 120. {
                         self.state.home = player.feet;
+                        // Apply the capture hit once, before the three
+                        // animation cues, including when a hold is saved.
+                        out.damage += 2.;
                         self.action(Action::Bite);
                     } else {
                         self.action(Action::Chase);
@@ -1014,7 +1048,12 @@ impl Duchess {
             }
             Action::Bite => {
                 let front = vec3(self.state.yaw.cos(), self.state.yaw.sin(), 0.);
-                let hold = self.state.feet + front * 65. + Vec3::Z * 35.;
+                // Keep Alice attached by her midsection as the hand moves.
+                // Both points are sampled once from the local game data.
+                let facing = Quat::from_rotation_z(self.state.yaw + std::f32::consts::PI);
+                let hold = self.state.feet
+                    + Quat::from_rotation_z(self.state.yaw) * self.timing.pickup(self.state.clock)
+                    - facing * self.timing.alice_gut;
                 if self.state.clock < self.timing.frame(Action::Bite, 64.) && world.body_clear(hold)
                 {
                     player.feet = hold;
@@ -1030,9 +1069,9 @@ impl Duchess {
                         out.damage += 5.;
                     } else {
                         player.velocity = Vec3::ZERO;
-                        player.knockback(
-                            front * 400. + Vec3::new(-front.y, front.x, 0.) * 100. + Vec3::Z * 250.,
-                        );
+                        // World-axis scales of the forward vector. The
+                        // second value is not a sideways impulse.
+                        player.knockback(vec3(front.x * 400., front.y * 100., 250.));
                     }
                     self.state.cue += 1;
                 }
@@ -1873,6 +1912,8 @@ mod tests {
                 death_focus: vec![Vec3::Z * 100.],
                 muzzles: [vec3(34., 0., 80.); 2],
                 gait: [100., 190.],
+                pickup: vec![vec3(65., 0., 75.)],
+                alice_gut: Vec3::Z * 40.,
             },
             objects: vec![],
             groups: vec![],
@@ -1881,6 +1922,104 @@ mod tests {
             essence_origins: [vec3(1000., 1000., 0.); 4],
         }
     }
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn held_player_follows_the_hand_in_the_actual_clip() -> Result<()> {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Missing game data")?;
+        let mut a = Assets::open(std::path::Path::new(&base))?;
+        let mut d = boss();
+        d.timing = Timing::load(&mut a)?;
+        d.action(Action::Bite);
+        let mut p = Player::new(vec3(80., 0., 0.));
+        let mut f = Feedback::default();
+        let world = floor();
+        for frame in [1., 20., 34., 44., 54., 63.] {
+            d.state.clock = d.timing.frame(Action::Bite, frame) - STEP;
+            d.step(&world, &mut p, &mut f);
+            assert_eq!(d.state.yaw, 0.);
+            let gut = p.feet + Quat::from_rotation_z(std::f32::consts::PI) * d.timing.alice_gut;
+            assert!(gut.distance(d.timing.pickup(d.state.clock)) < 0.001);
+            if frame == 20. { assert!(p.feet.z > 55.); }
+            if frame > 30. { assert!((30. ..50.).contains(&p.feet.z)); }
+        }
+        Ok(())
+    }
+
+    fn try_grab(x: f32, z: f32) -> (Duchess, Player, Feedback) {
+        let mut d = boss();
+        d.action(Action::Grab);
+        d.state.clock = d.timing.duration(Action::Grab) - STEP * 0.5;
+        let mut player = Player::new(vec3(x, 0., z));
+        let mut feedback = Feedback::default();
+        d.step(&floor(), &mut player, &mut feedback);
+        (d, player, feedback)
+    }
+
+    #[test]
+    fn held_player_grab_uses_body_centres_at_the_end_of_the_reach() {
+        for (x, z, held) in [
+            (114., 0., true), (116., 0., false), (119., 0., false),
+            (116., 32., true), (120., 32., false), (116., -12., false),
+        ] {
+            let (d, _, f) = try_grab(x, z);
+            assert_eq!(d.state.action == Action::Bite, held, "{x} {z}");
+            if !held { assert_eq!(f.damage, 0.); }
+        }
+    }
+
+    #[test]
+    fn held_player_cannot_steer_the_boss_through_the_attachment() {
+        let (mut d, mut player, mut f) = try_grab(87., 0.);
+        assert_eq!(d.state.action, Action::Bite);
+        let world = floor();
+        d.timing.pickup = vec![vec3(65., 12., 75.)];
+        for _ in 0..156 {
+            d.step(&world, &mut player, &mut f);
+            assert_eq!(d.state.yaw, 0.);
+        }
+        assert!((player.feet.y - 12.).abs() < 0.001);
+    }
+
+    #[test]
+    fn held_player_takes_one_grab_and_three_bites_across_a_save() {
+        let (mut d, mut player, mut f) = try_grab(90., 0.);
+        assert_eq!(f.damage, 2.);
+        let world = floor();
+        let mut changes = vec![f.damage];
+        for step in 0..515 {
+            if step == 60 || step == 300 {
+                d.state = serde_json::from_slice(&serde_json::to_vec(&d.state).unwrap()).unwrap();
+            }
+            d.step(&world, &mut player, &mut f);
+            if Some(&f.damage) != changes.last() { changes.push(f.damage); }
+            if d.state.action != Action::Bite { break; }
+        }
+        assert_eq!(changes, vec![2., 7., 12., 17.]);
+        assert_eq!(d.state.action, Action::Chase);
+    }
+
+    #[test]
+    fn held_player_release_scales_the_world_axes_independently() {
+        for (degrees, expected) in [
+            (0., vec3(400., 0., 250.)),
+            (90., vec3(0., 100., 250.)),
+            (180., vec3(-400., 0., 250.)),
+            (270., vec3(0., -100., 250.)),
+            (274.99, vec3(34.79, -99.62, 250.)),
+            (307.25, vec3(242.12, -79.60, 250.)),
+        ] {
+            let mut d = boss();
+            d.action(Action::Bite);
+            d.state.yaw = f32::to_radians(degrees);
+            d.state.clock = d.timing.frame(Action::Bite, 65.) - STEP * 0.5;
+            d.state.cue = 3;
+            let mut p = Player::new(vec3(d.state.yaw.cos(), d.state.yaw.sin(), 0.) * 65.);
+            let mut f = Feedback::default();
+            d.step(&floor(), &mut p, &mut f);
+            assert!(p.velocity.distance(expected) < 0.08, "{degrees} {:?}", p.velocity);
+        }
+    }
+
     fn floor() -> World {
         World::fixture(&[(vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.))])
     }
