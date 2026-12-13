@@ -290,6 +290,17 @@ impl Stats {
             ..Self::default()
         }
     }
+    /// One-time player commands before the introductory scene. Saved visits
+    /// already own their gauges, even if the player saved during that scene.
+    pub(crate) fn apply_entry_resources(&mut self, map: &str) {
+        if self.alive() {
+            match map {
+                "gvillage" => self.sanity = 80.,
+                "jlair2" => self.full_stats(),
+                _ => {}
+            }
+        }
+    }
     /// What entering a map grants on its own authority, whether or not the campaign baseline
     /// loadout is filled in (a strict chain skips only the baseline).
     pub fn arrival_grants(&mut self, map: &str) {

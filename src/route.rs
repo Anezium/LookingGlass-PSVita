@@ -121,20 +121,8 @@ impl Route {
         carried: Stats,
         difficulty: crate::powerups::Difficulty,
     ) -> Result<Self> {
-        let loaded = crate::campaign::load_visit(assets, name, entry, None, difficulty, true)?;
-        let player = Player::spawn(
-            &loaded.world,
-            crate::interaction::spawn(&loaded.map, entry).0,
-        )
-        .with_context(|| format!("{name} spawn blocked"))?;
-        Self::assemble(
-            assets,
-            name,
-            entry,
-            loaded,
-            player,
-            carried,
-            crate::save::Campaign::default(),
+        Self::enter_carrying(
+            assets, name, entry, carried, crate::save::Campaign::default(), difficulty,
         )
     }
     /// Take the exit this route ended on and enter the next visit the way the viewer does
@@ -1029,6 +1017,13 @@ impl Route {
         result
     }
     pub fn walk(&mut self, goal: Vec3, jump: bool) -> Result<()> {
+        self.travel_to(goal, jump, jump)
+    }
+    /// Run to a waypoint without periodically jumping.
+    pub fn run_to(&mut self, goal: Vec3) -> Result<()> {
+        self.travel_to(goal, false, true)
+    }
+    fn travel_to(&mut self, goal: Vec3, jump: bool, run: bool) -> Result<()> {
         // With tactics on, a fight can leave Alice at a corner of a straight leg that was
         // written from a slightly different spot; plan the way once she stops making progress.
         let mut best = (f32::MAX, 0);
@@ -1063,7 +1058,7 @@ impl Route {
             self.tick(Controls {
                 wish: delta.truncate().normalize_or_zero(),
                 jump: jump && t % 200 == 0,
-                run: jump,
+                run,
                 ..Default::default()
             })?;
         }

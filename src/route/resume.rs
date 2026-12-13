@@ -74,7 +74,7 @@ impl Route {
         assets: &mut Assets,
         name: &str,
         entry: Option<&str>,
-        carried: Stats,
+        mut carried: Stats,
         ledger: Campaign,
         difficulty: Difficulty,
     ) -> Result<Self> {
@@ -84,6 +84,7 @@ impl Route {
             crate::interaction::spawn(&loaded.map, entry).0,
         )
         .with_context(|| format!("{name} spawn blocked"))?;
+        carried.apply_entry_resources(name);
         Self::assemble(assets, name, entry, loaded, player, carried, ledger)
     }
 

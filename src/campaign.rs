@@ -365,6 +365,9 @@ pub async fn arrive_async(
     } else {
         stats.ensure_level_weapons(name, entry);
     }
+    if cached.is_none() {
+        stats.apply_entry_resources(name);
+    }
     Ok(NextVisit {
         map: name.into(),
         entry: entry.map(str::to_owned),
@@ -447,6 +450,78 @@ pub fn check(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn introductory_resource_changes_are_specific_to_the_two_maps() -> Result<()> {
+        let mut stats = Stats::for_level("gvillage", None);
+        stats.set_health(42.)?;
+        assert!(stats.spend_will(73.));
+        stats.apply_entry_resources("jlair1");
+        assert_eq!((stats.sanity(), stats.will()), (42., 27.));
+        stats.apply_entry_resources("gvillage");
+        assert_eq!((stats.sanity(), stats.will()), (80., 27.));
+        stats.apply_entry_resources("jlair2");
+        assert_eq!((stats.sanity(), stats.will()), (100., 100.));
+        assert_eq!(stats.equipped(), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn fresh_village_sets_health_and_continue_preserves_damage() -> Result<()> {
+        use crate::route::Route;
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .ok_or_else(|| anyhow::anyhow!("set LOOKING_GLASS_TEST_DATA to the base directory"))?;
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        for difficulty in [
+            crate::powerups::Difficulty::Easy, crate::powerups::Difficulty::Normal,
+            crate::powerups::Difficulty::Hard, crate::powerups::Difficulty::Nightmare,
+        ] {
+            let initial = Stats::for_level("gvillage", None);
+            let mut r = Route::enter(&mut assets, "gvillage", None, initial, difficulty)?;
+            assert_eq!((r.stats.sanity(), r.stats.will()), (80., 100.));
+            r.stats.set_health(46.)?;
+            assert!(r.stats.spend_will(28.));
+            let saved = serde_json::to_string(&r.checkpoint())?;
+            let resumed = Route::resume(&mut assets, &serde_json::from_str(&saved)?)?;
+            assert_eq!((resumed.stats.sanity(), resumed.stats.will()), (46., 72.));
+            assert_eq!(resumed.stats.equipped(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn jabberwock_exit_restores_both_resources_once_and_keeps_inventory() -> Result<()> {
+        use crate::powerups::Difficulty;
+        use crate::route::Route;
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .ok_or_else(|| anyhow::anyhow!("set LOOKING_GLASS_TEST_DATA to the base directory"))?;
+        let mut assets = Assets::open(std::path::Path::new(&base))?;
+        let mut carried = Stats::for_level("jlair1", Some("jlair1_start1"));
+        carried.set_health(42.)?;
+        assert!(carried.spend_will(73.));
+        let owned = |s: &Stats| std::array::from_fn::<_, { WEAPONS.len() }, _>(|i| s.copies(i));
+        let gear = owned(&carried);
+        let mut prior = Route::enter(
+            &mut assets, "jlair1", Some("jlair1_start1"), carried.clone(), Difficulty::Hard,
+        )?;
+        let exit = ("jlair2".to_owned(), Some("jlair2_start1".to_owned()));
+        prior.transition = Some(exit.clone());
+        assert_eq!((prior.stats.sanity(), prior.stats.will()), (42., 27.));
+        let mut arrived = prior.depart(&mut assets, true)?;
+        assert_eq!((arrived.stats.sanity(), arrived.stats.will()), (100., 100.));
+        assert_eq!(owned(&arrived.stats), gear);
+        arrived.stats.set_health(41.)?;
+        assert!(arrived.stats.spend_will(69.));
+        let mut resumed = Route::resume(&mut assets, &arrived.checkpoint())?;
+        resumed.interactions.prepare_player(&mut resumed.stats, &mut resumed.player);
+        assert_eq!((resumed.stats.sanity(), resumed.stats.will()), (41., 31.));
+        let direct = Route::enter(&mut assets, &exit.0, exit.1.as_deref(), carried, Difficulty::Hard)?;
+        assert_eq!((direct.stats.sanity(), direct.stats.will()), (100., 100.));
+        assert_eq!(owned(&direct.stats), gear);
+        Ok(())
+    }
+
     #[test]
     fn weapons_arrive_after_their_acquisition_level() {
         let expected = [

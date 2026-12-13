@@ -1014,7 +1014,9 @@ fn starting_stats(options: &Options, map: &str, entry: Option<&str>) -> Stats {
     } else if options.hud_preview {
         Stats::preview()
     } else {
-        Stats::for_level(map, entry)
+        let mut fresh = Stats::for_level(map, entry);
+        fresh.apply_entry_resources(map);
+        fresh
     };
     stats.difficulty = options.difficulty;
     stats
