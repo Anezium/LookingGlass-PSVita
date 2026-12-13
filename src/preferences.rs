@@ -246,6 +246,9 @@ pub struct Preferences {
     /// Unset keeps the built-in profile or an existing diagnostic override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vita_cap_30: Option<bool>,
+    /// Older preferences enable checks. Omit the default to preserve replay digests.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_update_check: bool,
     pub bindings: Vec<String>,
     pub pad_bindings: Vec<String>,
     pub pad_sensitivity: f32,
@@ -265,6 +268,7 @@ impl Default for Preferences {
             subtitles: true,
             language: LanguageChoice::Auto,
             vita_cap_30: None,
+            disable_update_check: false,
             bindings: BINDINGS.iter().map(|(_, key)| (*key).to_owned()).collect(),
             pad_bindings: pad_defaults(),
             pad_sensitivity: 1.,

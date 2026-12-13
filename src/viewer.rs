@@ -1606,6 +1606,10 @@ pub async fn run(
         let saves_writable = crate::frame_profile::saves_writable(saves_enabled, bench_session);
         #[cfg(not(target_os = "vita"))]
         let saves_writable = saves_enabled;
+        #[cfg(all(target_os = "vita", feature = "vita_updater"))]
+        if !bench_session && !kit_active && replay.is_none() && options.frames.is_none() {
+            escape_menu.updates = crate::vita_update::Check::begin(&preferences);
+        }
         match start::choose(
             &mut options,
             &mut escape_menu,

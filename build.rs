@@ -17,11 +17,48 @@ fn reads_sce_headroom(mut script: &str) -> bool {
     uses_symbol(script)
 }
 
+// All updater objects live under OUT_DIR so the existing relink capture
+// includes both our C ABI bridge and the exact TLS archives.
+fn build_updater(sdk: &str) {
+    use std::{env, path::PathBuf, process::Command};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=LG_VITA_UPDATE_DEPS");
+    let cache = PathBuf::from(env::var_os("LG_VITA_UPDATE_DEPS")
+        .expect("Set LG_VITA_UPDATE_DEPS and run python3 tools/vita_update_deps.py on that directory"));
+    println!("cargo:rerun-if-changed=tools/vita_update_deps.py");
+    println!("cargo:rerun-if-changed={}", cache.display());
+    assert!(Command::new("python3").args(["-I", "tools/vita_update_deps.py"])
+        .arg(&cache).arg("--extract").arg(&out).status().unwrap().success());
+    for name in ["http", "dialog"] {
+        let source = format!("src/vita_update/{name}.c");
+        let object = out.join(format!("{name}.o"));
+        println!("cargo:rerun-if-changed={source}");
+        assert!(Command::new(format!("{sdk}/bin/arm-vita-eabi-gcc"))
+            .args(["-std=gnu11", "-Os", "-fno-ident", "-Wall", "-Wextra", "-Werror", "-I"])
+            .arg(out.join("include")).arg("-c").arg(source).arg("-o").arg(&object)
+            .status().unwrap().success());
+        println!("cargo:rustc-link-arg={}", object.display());
+    }
+    println!("cargo:rustc-link-arg=-Wl,--start-group");
+    for lib in ["curl", "mbedtls", "mbedx509", "mbedcrypto"] {
+        println!("cargo:rustc-link-arg={}/lib/lib{lib}.a", out.display());
+    }
+    for lib in ["z", "zstd", "SceNet_stub", "SceNetCtl_stub", "SceSysmodule_stub",
+                "SceRtc_stub", "SceAppMgr_stub", "SceIofilemgr_stub", "SceCommonDialog_stub",
+                "SceProcessmgr_stub", "SceLibKernel_stub"] {
+        println!("cargo:rustc-link-arg=-l{lib}");
+    }
+    println!("cargo:rustc-link-arg=-Wl,--end-group");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("vita") {
         // Bind persistent GPU binaries to the exact linked vitaGL archive.
         let sdk = std::env::var("VITASDK").expect("VITASDK is required for binary cache identity");
+        if std::env::var_os("CARGO_FEATURE_VITA_UPDATER").is_some() {
+            build_updater(&sdk);
+        }
         // The release script can put a directory of rebuilt C archives ahead of the SDK's.
         println!("cargo:rerun-if-env-changed=LG_VITA_LIB_DIR");
         let lib_dir = std::env::var("LG_VITA_LIB_DIR").ok().filter(|dir| !dir.is_empty());

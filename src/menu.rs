@@ -348,6 +348,8 @@ fn display_changed(committed: &Preferences, draft: &Preferences) -> bool {
 #[derive(Clone, Copy)]
 enum GameRow {
     Look, InvertLook, Camera, AlwaysRun, Subtitles, Touch, InvertTouch, Deadzone, Language, FrameLimit,
+    #[cfg(feature = "vita_updater")]
+    Updates,
 }
 use GameRow::*;
 
@@ -355,7 +357,9 @@ fn game_rows(vita: bool) -> &'static [(GameRow, f32)] {
     if vita {
         &[(Look, 72.), (InvertLook, 99.), (Camera, 126.), (AlwaysRun, 153.),
           (Subtitles, 180.), (Touch, 207.), (InvertTouch, 234.), (Deadzone, 261.),
-          (Language, 288.), (FrameLimit, 315.)]
+          (Language, 288.), (FrameLimit, 315.),
+          #[cfg(feature = "vita_updater")]
+          (Updates, 342.)]
     } else {
         &[(Look, 80.), (InvertLook, 130.), (Camera, 168.), (AlwaysRun, 222.),
           (Subtitles, 267.), (Language, 293.)]
@@ -372,6 +376,8 @@ impl GameRow {
             Camera => "Camera Distance",
             AlwaysRun => "Always Run",
             Subtitles => "Subtitles",
+            #[cfg(feature = "vita_updater")]
+            Updates => "Check for Updates",
             Touch => "Touch Sensitivity",
             InvertTouch => "Invert Touch",
             Deadzone => "Stick Deadzone",
@@ -386,6 +392,8 @@ impl GameRow {
             InvertLook | InvertTouch => Some(draft.invert_mouse),
             AlwaysRun => Some(draft.always_run),
             Subtitles => Some(draft.subtitles),
+            #[cfg(feature = "vita_updater")]
+            Updates => Some(!draft.disable_update_check),
             _ => None,
         }
     }
@@ -420,6 +428,8 @@ impl GameRow {
             InvertLook | InvertTouch => draft.invert_mouse = !draft.invert_mouse,
             AlwaysRun => draft.always_run = !draft.always_run,
             Subtitles => draft.subtitles = !draft.subtitles,
+            #[cfg(feature = "vita_updater")]
+            Updates => draft.disable_update_check = !draft.disable_update_check,
             Language => draft.language = displayed_language(&draft.language, available).next(available, delta as i32),
             FrameLimit => draft.vita_cap_30 = Some(!draft.vita_cap_30.unwrap_or(false)),
         }
@@ -525,6 +535,8 @@ pub struct Menu {
     pub message: String,
     pub post_game: bool,
     pub frontend: bool,
+    #[cfg(all(target_os = "vita", feature = "vita_updater"))]
+    pub(crate) updates: crate::vita_update::Check,
     layouts: BTreeMap<String, Vec<Widget>>,
     textures: BTreeMap<String, Texture2D>,
     ui: std::rc::Rc<Ui>,
@@ -697,6 +709,8 @@ impl Menu {
             message: String::new(),
             post_game: false,
             frontend: false,
+            #[cfg(all(target_os = "vita", feature = "vita_updater"))]
+            updates: Default::default(),
             layouts,
             textures,
             ui: Ui::load(assets)?,
@@ -1606,6 +1620,13 @@ impl Menu {
             input.update(prefs, focused);
             self.using_pad = input.desktop_pad();
             self.save_film.update_audio(audio.settings, focused);
+            #[cfg(all(target_os = "vita", feature = "vita_updater"))]
+            if focused && self.frontend && page == Page::Main && self.updates.poll(prefs).await {
+                // Consume native confirmation, including the synthetic Cross click.
+                input.suppress();
+                next_frame().await;
+                continue;
+            }
             let previous_selected = self.selected;
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
@@ -2025,6 +2046,21 @@ mod tests {
         assert_eq!(settings_saved(&LanguageChoice::Auto, &draft.language, false), "Settings saved - restart for language");
         assert_eq!(game_buttons(false, &draft, &available[..4], false)[5].text, "Language: English");
         assert_eq!(draft.language.label(), "Italian");
+    }
+
+    #[cfg(feature = "vita_updater")]
+    #[test]
+    fn vita_update_opt_out_is_persistent_and_absent_on_desktop() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(Updates.toggle(&prefs, true), Some(true));
+        assert!(serde_json::to_value(&prefs).unwrap().get("disable_update_check").is_none());
+        assert!(game_buttons(true, &prefs, &[], true).iter().any(|b| b.text == "Check for Updates"));
+        assert!(!game_buttons(false, &prefs, &[], true).iter().any(|b| b.text == "Check for Updates"));
+        Updates.adjust(&mut prefs, true, 1., &[]);
+        let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(Updates.toggle(&restored, true), Some(false));
+        Updates.adjust(&mut prefs, true, -1., &[]);
+        assert!(!prefs.disable_update_check);
     }
 
     #[test]
