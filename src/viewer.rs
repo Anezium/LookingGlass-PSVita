@@ -730,7 +730,7 @@ async fn enter_natural(
     leaving: Level, exit: &crate::campaign::Exit, options: &Options,
 ) -> Result<(Entered, crate::movement::Player, Vec3, f32)> {
     crate::transition_memory::fault("level")?;
-    let visit = crate::campaign::arrive_async(assets, stats, campaign, leaving, exit, false, true).await?;
+    let visit = crate::campaign::arrive_async(assets, stats, campaign, leaving, exit, true).await?;
     let crate::campaign::NextVisit { map, entry, cached, loaded, player, eye, yaw, .. } = visit;
     let entered = finish_entered(assets, loaded, &map, entry.as_deref(), cached.as_ref(), options).await?;
     Ok((entered, player, eye, yaw))
@@ -1014,7 +1014,9 @@ fn starting_stats(options: &Options, map: &str, entry: Option<&str>) -> Stats {
     } else if options.hud_preview {
         Stats::preview()
     } else {
-        Stats::for_level(map, entry)
+        let mut fresh = Stats::for_level(map, entry);
+        fresh.apply_entry_resources(map);
+        fresh
     };
     stats.difficulty = options.difficulty;
     stats

@@ -121,26 +121,14 @@ impl Route {
         carried: Stats,
         difficulty: crate::powerups::Difficulty,
     ) -> Result<Self> {
-        let loaded = crate::campaign::load_visit(assets, name, entry, None, difficulty, true)?;
-        let player = Player::spawn(
-            &loaded.world,
-            crate::interaction::spawn(&loaded.map, entry).0,
-        )
-        .with_context(|| format!("{name} spawn blocked"))?;
-        Self::assemble(
-            assets,
-            name,
-            entry,
-            loaded,
-            player,
-            carried,
-            crate::save::Campaign::default(),
+        Self::enter_carrying(
+            assets, name, entry, carried, crate::save::Campaign::default(), difficulty,
         )
     }
     /// Take the exit this route ended on and enter the next visit the way the viewer does
     /// (`campaign::arrive`): Alice's resources and the ledger of completed visits carry over,
-    /// and a destination whose entrance is obstructed fails the leg. `strict` skips the campaign
-    /// baseline loadout and keeps only what the visits themselves grant.
+    /// and a destination whose entrance is obstructed fails the leg. Use `strict` for the
+    /// gameplay inventory. Diagnostic routes can opt into a chapter kit for isolated legs.
     pub fn depart(self, assets: &mut Assets, strict: bool) -> Result<Self> {
         let exit = self
             .transition
@@ -1029,6 +1017,13 @@ impl Route {
         result
     }
     pub fn walk(&mut self, goal: Vec3, jump: bool) -> Result<()> {
+        self.travel_to(goal, jump, jump)
+    }
+    /// Run to a waypoint without periodically jumping.
+    pub fn run_to(&mut self, goal: Vec3) -> Result<()> {
+        self.travel_to(goal, false, true)
+    }
+    fn travel_to(&mut self, goal: Vec3, jump: bool, run: bool) -> Result<()> {
         // With tactics on, a fight can leave Alice at a corner of a straight leg that was
         // written from a slightly different spot; plan the way once she stops making progress.
         let mut best = (f32::MAX, 0);
@@ -1063,7 +1058,7 @@ impl Route {
             self.tick(Controls {
                 wish: delta.truncate().normalize_or_zero(),
                 jump: jump && t % 200 == 0,
-                run: jump,
+                run,
                 ..Default::default()
             })?;
         }
@@ -1145,6 +1140,48 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires game data in LOOKING_GLASS_TEST_DATA"]
+    fn natural_forest_exit_and_resume_keep_only_the_secret_alice_collected() -> Result<()> {
+        let data = std::env::var_os("LOOKING_GLASS_TEST_DATA")
+            .context("set LOOKING_GLASS_TEST_DATA to the base directory")?;
+        let mut assets = Assets::open(std::path::Path::new(&data))?;
+        let exit = ("hedge1".to_owned(), Some("hedge1_start1".to_owned()));
+        // Starting a chapter directly still supplies its exploration kit.
+        assert_eq!(Stats::for_level(&exit.0, exit.1.as_deref()).copies(8), 1);
+        for collected in [true, false] {
+            let mut forest = Route::new(&mut assets, "wforest", Some("wforest_start2"))?;
+            let reward = forest.pickups.iter().find(|p| p.id == "wforest:73")
+                .context("missing secret reward on the return visit")?;
+            assert_eq!(forest.stats.copies(8), 0);
+            if collected {
+                let messages = crate::inventory::collect(
+                    &mut forest.stats, std::slice::from_ref(reward), reward.origin, &forest.world,
+                );
+                assert_eq!(messages.len(), 1);
+            }
+            assert_eq!(forest.stats.copies(8), u8::from(collected));
+            let leaving = forest.level();
+            let key = leaving.key();
+            let Route { mut stats, mut ledger, .. } = forest;
+            let visit = crate::loading_screen::run_ready(crate::campaign::arrive_async(
+                &mut assets, &mut stats, &mut ledger, leaving, &exit, false,
+            ))?;
+            assert!(ledger.completed.contains(&key));
+            assert_eq!(stats.copies(8), u8::from(collected), "collected = {collected}");
+            let maze = Route::assemble(
+                &mut assets, &visit.map, visit.entry.as_deref(), visit.loaded,
+                visit.player, stats, ledger,
+            )?;
+            let bytes = serde_json::to_vec(&maze.checkpoint())?;
+            drop(maze);
+            let resumed = Route::resume(&mut assets, &serde_json::from_slice(&bytes)?)?;
+            assert_eq!(resumed.stats.copies(8), u8::from(collected));
+            assert_eq!(resumed.stats.collected.contains("wforest:73"), collected);
+        }
+        Ok(())
+    }
 
     /// A 96-unit room with walls on every side. The state space is small, and a goal 70 units east
     /// of its centre lies beyond the east wall, out of reach at the first tolerance and inside the

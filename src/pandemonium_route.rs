@@ -32,7 +32,15 @@ pub fn check(assets: &mut Assets, skip: bool) -> Result<()> {
 pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(0.5)?;
     println!("Pandemonium normal start {:?}", r.player.feet);
-    r.walk(vec3(-3400., 2190., -32.), false)?;
+    // The slow walk stops at the drop under retail movement. Approach
+    // the vine at running speed so Alice can step down to the takeoff.
+    let approach = vec3(-3400., 2190., -32.);
+    let retail = r.player.uses_retail_motion();
+    if retail {
+        r.run_to(approach)?;
+    } else {
+        r.walk(approach, false)?;
+    }
     let target = vec2(-3552., 2032.);
     let launch = if r.player.uses_retail_motion() {
         // The narrow vine must intersect the upright body while the player is
@@ -88,6 +96,12 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.wait(10.)?;
     r.walk(vec3(-4500., 2560., -264.), false)?;
     r.walk(vec3(-5000., 2560., -240.), false)?;
+    // The village starts at 80. Take the small health pickup on the bank
+    // before boarding the cart, using the same walking controls as the climb.
+    if r.stats.sanity() < 100. {
+        r.walk(vec3(-5088., 2560., -240.), false)?;
+        r.walk(vec3(-5000., 2560., -240.), false)?;
+    }
     r.navigate(vec3(-5024., 2200., -160.))?;
     r.navigate(vec3(-5024., 2080., -133.))?;
     r.navigate(vec3(-5024., 1840., -92.))?;
@@ -107,7 +121,11 @@ pub fn drive(r: &mut Route) -> Result<()> {
     r.walk(vec3(-3412., -1036., 440.), false)?;
     for id in [598, 601, 599, 600, 602, 603, 604, 605, 606, 607, 608, 609] {
         let point = crate::interaction::vector(&r.map.entities[id]["origin"]).unwrap();
-        r.walk(point, false)?;
+        if retail {
+            r.run_to(point)?;
+        } else {
+            r.walk(point, false)?;
+        }
     }
     for _ in 0..240 {
         if r.interactions.pandemonium.as_ref().unwrap().state.key {
@@ -130,7 +148,11 @@ pub fn drive(r: &mut Route) -> Result<()> {
     );
     for id in [610, 611, 612, 613, 614, 615, 616, 617, 618, 619] {
         let point = crate::interaction::vector(&r.map.entities[id]["origin"]).unwrap();
-        r.walk(point, false)?;
+        if retail {
+            r.run_to(point)?;
+        } else {
+            r.walk(point, false)?;
+        }
     }
     for _ in 0..600 {
         if r.teleports > 0 {

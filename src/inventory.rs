@@ -290,8 +290,18 @@ impl Stats {
             ..Self::default()
         }
     }
-    /// What entering a map grants on its own authority, whether or not the campaign baseline
-    /// loadout is filled in (a strict chain skips only the baseline).
+    /// One-time player commands before the introductory scene. Saved visits
+    /// already own their gauges, even if the player saved during that scene.
+    pub(crate) fn apply_entry_resources(&mut self, map: &str) {
+        if self.alive() {
+            match map {
+                "gvillage" => self.sanity = 80.,
+                "jlair2" => self.full_stats(),
+                _ => {}
+            }
+        }
+    }
+    /// Grants authored by the destination independently of the starting kit.
     pub fn arrival_grants(&mut self, map: &str) {
         // The original temple entry grants the breathing shell flag. It persists
         // with inventory, including when returning to earlier maps.
@@ -299,10 +309,13 @@ impl Stats {
             self.turtle_air = true;
         }
     }
-    /// Real exits keep earned items, selection, resources and pickup history.
-    /// Fill missing earlier milestones without counting a Dice pickup twice.
+    /// Set up a diagnostic visit with its grants and assumed earlier pickups.
     pub fn ensure_level_weapons(&mut self, map: &str, entry: Option<&str>) {
         self.arrival_grants(map);
+        self.fill_chapter_kit(map, entry);
+    }
+    /// Supply missing milestones for an isolated route without duplicating Dice.
+    pub(crate) fn fill_chapter_kit(&mut self, map: &str, entry: Option<&str>) {
         if let Some(baseline) = crate::campaign::loadout(map, entry) {
             for (owned, minimum) in self.owned.iter_mut().zip(baseline) {
                 *owned = (*owned).max(minimum);
