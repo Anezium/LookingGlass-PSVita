@@ -114,6 +114,8 @@ fn elf() -> Vec<u8> {
     let mut b = vec![0u8; 4096];
     b[..4].copy_from_slice(b"SCE\0");
     b[0x21] = 16;
+    b[0x38] = 128;
+    b[128..136].copy_from_slice(&0x2f00_0000_0000_0001u64.to_le_bytes());
     b[0x40] = 160;
     b[160..167].copy_from_slice(b"\x7fELF\x01\x01\x01");
     b[176..180].copy_from_slice(b"\x04\xfe\x28\0");
@@ -144,6 +146,11 @@ fn vpk(defect: &str) -> Vec<u8> {
             SFO if defect == "version" => sfo(b"ALICELG01\0", b"02.00\0"),
             SFO if defect == "truncated" => vec![0; 24],
             SFO => sfo(b"ALICELG01\0", b"02.01\0"),
+            "eboot.bin" if defect == "other_identity" => {
+                let mut bytes = elf();
+                bytes[128] = 2;
+                bytes
+            }
             "eboot.bin" if defect != "self" => elf(),
             _ => format!("changed-{i}").into_bytes(),
         };
@@ -290,6 +297,7 @@ fn reject_invalid_updates_before_unmount() {
         "link",
         "escape",
         "self",
+        "other_identity",
         "size",
         "sha",
         "downgrade",

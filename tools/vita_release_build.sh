@@ -13,6 +13,8 @@
 #   --private-test builds a non-release test package, permitting the SDK archives.
 #                  Does not generate or claim qualified release notices.
 #   --check-libraries performs only the read-only release-library preflight.
+#   --with-updater opt into the extended homebrew permissions required to update
+#                  ALICELG01. Set LG_VITA_UPDATE_DEPS to the verified offline cache.
 #   --source-bundle NAME  source bundle named in the VPK source offer
 #                  (default: alice-lgpl-<head7>.tar.gz)
 #   --source-bundle-sha256 HEX  SHA-256 of that bundle, written into the offer
@@ -38,6 +40,8 @@ SDK_LIBRARIES="vitaGL:libvitaGL.a vitaShaRK:libvitashark.a SceShaccCgExt:libSceS
 out=""
 lib_dir=""
 private_test=false
+updater=false
+notice_args=()
 check_libraries=false
 source_bundle=""
 source_bundle_sha256=""
@@ -55,6 +59,7 @@ while [ $# -gt 0 ]; do
         --uncapped) FEATURES="$FEATURES,release_uncapped"; shift ;;
         --cap30) shift ;;
         --private-test) private_test=true; shift ;;
+        --with-updater) updater=true; shift ;;
         --check-libraries) check_libraries=true; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -70,6 +75,16 @@ if "$private_test"; then
 else
     python3 -I "$repo/tools/vita_release_libraries.py" --lib-dir "$lib_dir"
     if "$check_libraries"; then exit 0; fi
+fi
+if "$updater"; then
+    : "${LG_VITA_UPDATE_DEPS:?Run python3 tools/vita_update_deps.py on an isolated directory and set LG_VITA_UPDATE_DEPS to it}"
+    if "$private_test"; then
+        echo "--with-updater requires a full VPK with licences and release checks" >&2
+        exit 2
+    fi
+    echo "UPDATER: building with extended homebrew permissions for in-place updates"
+    FEATURES="$FEATURES,vita_updater"
+    notice_args+=(--with-updater)
 fi
 if [ -n "$(git status --porcelain=v1 --untracked-files=all)" ]; then
     echo "refusing to build: the tree has uncommitted or untracked files" >&2
@@ -131,7 +146,13 @@ fi
 [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || { echo "the tree changed during the build" >&2; exit 1; }
 
 cp "$release/looking-glass.elf" "$out/looking-glass.elf"
-cp "$release/looking-glass.self" "$out/eboot.bin"
+if "$updater"; then
+    # Cargo stays safe by default. Change permissions only for this explicit
+    # variant and repackage the converted binary below.
+    "$VITASDK/bin/vita-make-fself" "$release/looking-glass.velf" "$out/eboot.bin"
+else
+    cp "$release/looking-glass.self" "$out/eboot.bin"
+fi
 cp "$release/looking-glass.sfo" "$out/param.sfo"
 cp "$release/looking-glass.vpk" "$out/looking-glass.vpk"
 
@@ -147,12 +168,13 @@ if "$private_test"; then
 else
 python3 -I "$repo/tools/vita_release_libraries.py" --lib-dir "$lib_dir" --link-map "$out/link.map" \
     --output "$out/library-selection.json" | tee -a "$out/libraries.txt"
-python3 -I "$repo/tools/vita_notices.py" --link-map "$out/link.map" --output "$out/THIRD_PARTY_NOTICES-vita.txt" \
+python3 -I "$repo/tools/vita_notices.py" "${notice_args[@]}" --link-map "$out/link.map" --output "$out/THIRD_PARTY_NOTICES-vita.txt" \
     --credits-output "$out/CREDITS.txt" \
     || notices_status=$?
 if [ "$notices_status" -ne 0 ]; then
     echo "FAIL notices generation" | tee -a "$out/check.txt"
-elif cmp -s "$out/THIRD_PARTY_NOTICES-vita.txt" "$repo/THIRD_PARTY_NOTICES-vita.txt"; then
+elif { "$updater" && [ "$(shasum -a 256 "$out/THIRD_PARTY_NOTICES-vita.txt" | cut -d' ' -f1)" = "$(cat "$repo/tools/vita_licenses/updater-notices.sha256")" ]; } ||
+     { ! "$updater" && cmp -s "$out/THIRD_PARTY_NOTICES-vita.txt" "$repo/THIRD_PARTY_NOTICES-vita.txt"; }; then
     echo "PASS THIRD_PARTY_NOTICES-vita.txt matches this link" | tee -a "$out/check.txt"
     if cmp -s "$out/CREDITS.txt" "$repo/CREDITS.txt"; then
         echo "PASS CREDITS.txt matches the notices generator" | tee -a "$out/check.txt"
@@ -249,5 +271,9 @@ sed -i.bak "s|$HOME|~|g" "$out/link.map" && rm -f "$out/link.map.bak"
 if [ "$check_status" -ne 0 ] || grep -q '^FAIL' "$out/check.txt"; then
     echo "release checks failed" >&2
     exit 1
+fi
+if "$updater"; then
+    python3 -I "$repo/tools/vita_updater_audit.py" "$out/looking-glass.vpk" "$APP_VER"
+    cp "$out/looking-glass.vpk" "$out/looking-glass-updater.vpk"
 fi
 if "$private_test"; then echo "private test build done: $out"; else echo "release build checks passed: $out"; fi

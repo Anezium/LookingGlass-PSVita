@@ -121,6 +121,18 @@ fn valid_self(path: &Path) -> bool {
         {
             return None;
         }
+        // This edition needs the ordinary extended homebrew identity. Reject
+        // a different package accidentally published under the updater name.
+        let info = word(&h, 0x38)?;
+        if word(&h, 0x3c)? != 0 || !(128..=65536).contains(&info) || info + 8 > elf {
+            return None;
+        }
+        let mut auth = [0; 8];
+        f.seek(SeekFrom::Start(info as u64)).ok()?;
+        f.read_exact(&mut auth).ok()?;
+        if u64::from_le_bytes(auth) != 0x2f00_0000_0000_0001 {
+            return None;
+        }
         f.seek(SeekFrom::Start(elf as u64)).ok()?;
         let mut arm = [0; 52];
         f.read_exact(&mut arm).ok()?;
