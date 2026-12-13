@@ -86,6 +86,9 @@ pub struct State {
     pub shot_time: f32,
     pub done: BTreeSet<String>,
     pub home: Option<Vec3>,
+    // A save made during the first second of control still owes this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_save_in: Option<f64>,
 }
 fn is_false(v: &bool) -> bool {
     !v
@@ -101,6 +104,10 @@ impl State {
             [self.time, self.line_time, self.shot_time]
                 .iter()
                 .all(|v| v.is_finite() && (0. ..=1e6).contains(v))
+                && self.entry_save_in.is_none_or(|t| {
+                    t > 0. && t <= 1. && !self.legacy && self.done.contains("entry")
+                        && !matches!(self.beat, Some(Beat::Fall | Beat::Rabbit | Beat::Cat | Beat::IntroEnd))
+                })
                 && self.line < 32
                 && self
                     .home
@@ -118,6 +125,9 @@ impl State {
 pub struct Cinema {
     knife_id: usize,
     pub state: State,
+    // Only the live visit can owe a write. Reloading its own checkpoint must
+    // never schedule another one.
+    pub(crate) entry_save_due: bool,
     tracks: BTreeMap<&'static str, Track>,
     points: BTreeMap<String, Transform>,
     durations: BTreeMap<String, f32>,
@@ -141,6 +151,7 @@ impl Cinema {
         Self {
             knife_id: 0,
             state: State::default(),
+            entry_save_due: false,
             tracks: BTreeMap::new(),
             points: BTreeMap::new(),
             durations: BTreeMap::new(),
@@ -271,6 +282,7 @@ impl Cinema {
                 .position(|e| e.get("pickup_thread").is_some_and(|s| s == "knife_cat"))
                 .context("Missing Blade pickup scene")?,
             state: State::default(),
+            entry_save_due: false,
             tracks,
             points,
             durations,
@@ -291,6 +303,7 @@ impl Cinema {
             self.state.done.insert("entry".into());
             self.state.legacy = true;
         }
+        self.entry_save_due = false;
         Ok(())
     }
     fn at(&self, name: &str) -> Vec3 {
@@ -445,20 +458,24 @@ impl Cinema {
             _ => {}
         }
     }
-    fn finish(&mut self, player: &mut Player, world: &World) -> Result<()> {
+    fn finish(&mut self, player: &mut Player, world: &World, skipped: bool) -> Result<()> {
         let Some(id) = self.scene_id() else {
             return Ok(());
         };
-        // Watched and skipped scenes share the final authored Alice marker.
-        // Returning to `home` undid visible walking and teleported her backwards.
-        crate::cinematic::land_player(player, world, self.exit_pose(id))?;
+        crate::cinematic::land_player(player, world, self.exit_pose(id, skipped))?;
+        if id == "entry" && !self.state.legacy && !self.state.done.contains(id) {
+            self.state.entry_save_in = Some(1.);
+        }
         self.state.done.insert(id.into());
         self.state.beat = None;
         self.state.time = 0.;
         Ok(())
     }
-    fn exit_pose(&self, id: &str) -> Transform {
+    fn exit_pose(&self, id: &str, skipped: bool) -> Transform {
         self.points[match id {
+            // The opening skip returns to Alice's first conversation mark,
+            // even after she has walked towards the second one.
+            "entry" if skipped => "alice_cat_talk1",
             "entry" => "alice_cat_talk2",
             "knife_cat" => "alice_knife_node",
             "Torchgnome1_Dialog" => "alice_torch2_talk1",
@@ -472,13 +489,26 @@ impl Cinema {
         let Some(id) = self.scene_id() else {
             return Ok(false);
         };
-        self.finish(player, world)?;
+        self.finish(player, world, true)?;
         story.line_limit = None;
         story.finish_sequence(id);
         Ok(true)
     }
     pub fn advance(&mut self, dt: f32, player: &mut Player, world: &World) -> Result<()> {
-        if dt <= 0. || !self.active() {
+        if dt <= 0. {
+            return Ok(());
+        }
+        if let Some(left) = self.state.entry_save_in {
+            let left = left - f64::from(dt);
+            // 1/50 s in f32 accumulates just short of one second.
+            if left <= 1e-7 {
+                self.state.entry_save_in = None;
+                self.entry_save_due = true;
+            } else {
+                self.state.entry_save_in = Some(left);
+            }
+        }
+        if !self.active() {
             return Ok(());
         }
         if self.state.home.is_none() {
@@ -491,8 +521,8 @@ impl Cinema {
             Some(Beat::Rabbit) if self.state.time >= self.rabbit_duration() => {
                 self.state.start(Beat::Cat)
             }
-            Some(Beat::IntroEnd) if self.state.time >= 3.5 => self.finish(player, world)?,
-            Some(Beat::End(_)) if self.state.time >= 0.5 => self.finish(player, world)?,
+            Some(Beat::IntroEnd) if self.state.time >= 3.5 => self.finish(player, world, false)?,
+            Some(Beat::End(_)) if self.state.time >= 0.5 => self.finish(player, world, false)?,
             Some(Beat::Retreat)
                 if self.state.time
                     >= 0.5
@@ -501,9 +531,9 @@ impl Cinema {
                             .distance(self.at("torchgnome2_pos1"))
                             / self.speeds["c_torchgnome/run"] =>
             {
-                self.finish(player, world)?
+                self.finish(player, world, false)?
             }
-            Some(Beat::Shrink) if self.state.time >= 5.5 => self.finish(player, world)?,
+            Some(Beat::Shrink) if self.state.time >= 5.5 => self.finish(player, world, false)?,
             _ => {}
         }
         if let Some(Beat::Gnome(i)) = self.state.beat {
@@ -917,6 +947,109 @@ pub struct Art {
     material: crate::character::SkinMaterial,
 }
 
+#[test]
+#[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+fn village_entry_skips_return_to_the_first_cat_marker() -> Result<()> {
+    let path = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+    let mut assets = Assets::open(std::path::Path::new(&path))?;
+    let map = Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
+    let mut world = World::from_bsp(&map)?;
+    let mut level = crate::interaction::Interactions::load(&map)?;
+    level.set_entry(&mut assets, &map, "gvillage", None)?;
+    level.sync(&mut world);
+    let at = crate::interaction::spawn(&map, None).0;
+    for beat in [Beat::Fall, Beat::Rabbit, Beat::Cat, Beat::IntroEnd] {
+        let mut cinema = Cinema::load(&mut assets, &map)?;
+        let mut story = Story::load(&mut assets, "gvillage");
+        cinema.begin(&mut story);
+        cinema.state.start(beat);
+        let mut player = Player::spawn(&world, at).context("Village blocked")?;
+        player.velocity = vec3(14., -32., -121.);
+        ensure!(cinema.skip(&mut player, &world, &mut story)?);
+        ensure!(!cinema.active() && cinema.state.done.contains("entry"));
+        ensure!(player.velocity == Vec3::ZERO && world.body_clear(player.feet));
+        ensure!(player.feet.distance(vec3(-4168., 6160., 17.242695)) < 1.0,
+            "Unexpected village skip from {beat:?} at {:?}", player.feet);
+        ensure!(!cinema.skip(&mut player, &world, &mut story)?);
+        let bytes = serde_json::to_vec(&cinema.state)?;
+        let mut again = Cinema::load(&mut assets, &map)?;
+        again.restore(Some(&serde_json::from_slice(&bytes)?))?;
+        again.begin(&mut story);
+        ensure!(!again.active() && again.state.done.contains("entry"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+fn village_entry_checkpoint_follows_both_endings_once_across_a_reload() -> Result<()> {
+    let path = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+    let mut assets = Assets::open(std::path::Path::new(&path))?;
+    let map = Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
+    let world = World::from_bsp(&map)?;
+    let at = crate::interaction::spawn(&map, None).0;
+    for hz in [20, 30, 50, 60, 120] {
+        let dt = 1. / hz as f32;
+        for skipped in [false, true] {
+            let mut c = Cinema::load(&mut assets, &map)?;
+            let mut story = Story::load(&mut assets, "gvillage");
+            let mut player = Player::spawn(&world, at).context("Village blocked")?;
+            c.begin(&mut story);
+            if skipped {
+                ensure!(c.skip(&mut player, &world, &mut story)?);
+            } else {
+                c.state.start(Beat::IntroEnd);
+                c.state.time = 3.49;
+                c.advance(0.02, &mut player, &world)?;
+            }
+            ensure!(!c.active() && !c.entry_save_due && c.state.entry_save_in == Some(1.));
+            for step in 0..hz {
+                ensure!(!c.entry_save_due);
+                if step == hz / 2 {
+                    let bytes = serde_json::to_vec(&c.state)?;
+                    let saved: State = serde_json::from_slice(&bytes)?;
+                    c.restore(Some(&saved))?;
+                    let left = c.state.entry_save_in;
+                    c.advance(0., &mut player, &world)?;
+                    ensure!(left == c.state.entry_save_in && !c.entry_save_due);
+                }
+                c.advance(dt, &mut player, &world)?;
+            }
+            ensure!(c.entry_save_due && c.state.entry_save_in.is_none());
+            let bytes = serde_json::to_vec(&c.state)?;
+            ensure!(!std::str::from_utf8(&bytes)?.contains("entry_save"));
+            c.restore(Some(&serde_json::from_slice(&bytes)?))?;
+            for _ in 0..2 * hz {
+                c.advance(dt, &mut player, &world)?;
+            }
+            ensure!(!c.entry_save_due);
+            c.restore(None)?;
+            c.advance(1.1, &mut player, &world)?;
+            ensure!(!c.entry_save_due);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn village_entry_clock_rejects_bad_remaining_time_and_inconsistent_saves() {
+    let mut state = State::default();
+    state.entry_save_in = Some(0.5);
+    assert!(state.validate().is_err());
+    state.done.insert("entry".into());
+    assert!(state.validate().is_ok());
+    state.legacy = true;
+    assert!(state.validate().is_err());
+    state.legacy = false;
+    state.beat = Some(Beat::IntroEnd);
+    assert!(state.validate().is_err());
+    state.beat = None;
+    for bad in [f64::NAN, f64::INFINITY, -1., 0., 1.01] {
+        state.entry_save_in = Some(bad);
+        assert!(state.validate().is_err());
+    }
+}
+
 /// Actual archive data, time advancement, safe hand-off, and saved scene continuation.
 pub fn check(assets: &mut Assets) -> Result<()> {
     let map = Bsp::parse(&assets.read("maps/gvillage.bsp")?)?;
@@ -961,10 +1094,11 @@ pub fn check(assets: &mut Assets) -> Result<()> {
             let mut time = 0.;
             let mut restored = false;
             let mut essence_restored = false;
+            let mut skipped = false;
             for _ in 0..18000 {
                 let final_pose = c.state.beat.map(|beat| c.alice_pose(beat).3);
                 if c.active() && skip_at.is_some_and(|at| time >= at) {
-                    c.skip(&mut player, &world, &mut story)?;
+                    skipped = c.skip(&mut player, &world, &mut story)?;
                 }
                 c.advance(1. / 60., &mut player, &world)?;
                 if skip_at.is_none() && !c.active() {
@@ -1058,21 +1192,29 @@ pub fn check(assets: &mut Assets) -> Result<()> {
                 player.feet
             );
             ensure!(
-                player.feet.distance(c.exit_pose(event).translation) < 8.1,
+                player.feet.distance(c.exit_pose(event, skipped).translation) < 8.1,
                 "Watched/skipped scene missed its final marker: {event}"
             );
             ensure!(
                 !c.skip(&mut player, &world, &mut story)?,
                 "Completed scene skipped twice"
             );
-            endpoints.push((c.state.done, story.completed, player.feet));
+            endpoints.push((c.state.done, story.completed, player.feet, skipped));
             println!(
                 "PASS village scene {event}, skip {skip_at:?}, {time:.2}s, clear landing {:?}",
                 player.feet
             );
         }
         ensure!(
-            endpoints.windows(2).all(|v| v[0] == v[1]),
+            endpoints.windows(2).all(|v| {
+                let (a, b) = (&v[0], &v[1]);
+                a.0 == b.0 && a.1 == b.1
+                    && if event == "entry" && a.3 != b.3 {
+                        a.2.distance(b.2) > 150.
+                    } else {
+                        a.2 == b.2
+                    }
+            }),
             "Watching/skipping village scene changed progression: {event}"
         );
     }
