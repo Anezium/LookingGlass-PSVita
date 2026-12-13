@@ -931,6 +931,7 @@ impl Player {
             self.tick_climb(world);
             return;
         }
+        let landings_before = self.landings;
         let fall = FallSample {
             feet_z: self.feet.z,
             velocity_z: self.velocity.z,
@@ -1342,6 +1343,13 @@ impl Player {
             self.jump_request = None;
         }
         self.immersion = self.sample_immersion(world, self.feet);
+        // The PC reports one movement event. Entering water on this
+        // landing replaces the impact with a splash. Once Alice is
+        // already in water, keep the normal depth-adjusted impact.
+        if self.landings != landings_before && fall.water_level == 0 && self.immersion.level > 0 {
+            self.landing_event = FallEvent::None;
+            self.landing_speed = 0.;
+        }
     }
 
     fn try_water_jump(&mut self, world: &World, wish: Vec2) -> bool {
@@ -2274,23 +2282,91 @@ mod tests {
     }
 
     #[test]
-    fn landing_scores_with_pre_step_immersion_before_entering_water() {
-        let mut world = floor();
-        world.set_dynamic_liquids(vec![crate::collision::Liquid {
-            contents: 32,
-            volume: crate::collision::Collider::box_bounds(
-                vec3(-100., -100., 0.),
-                vec3(100., 100., 5.),
-            ),
-        }]);
-        let mut player = Player::new(Vec3::Z * 10.);
-        player.velocity.z = -1200.;
-        player.tick(&world, Controls::default());
-        assert_eq!(player.immersion.level, 1);
-        assert_eq!(
-            (player.landings, player.landing_event),
-            (1, FallEvent::Severe)
-        );
+    fn splash_replaces_only_a_landing_from_this_step() {
+        for retail in [false, true] {
+            for (water_top, expected, before) in [
+                (0., FallEvent::Severe, 0), (5., FallEvent::None, 0),
+                (15., FallEvent::Light, 1),
+            ] {
+                let mut world = floor();
+                if water_top > 0. {
+                    world.set_dynamic_liquids(vec![crate::collision::Liquid {
+                        contents: 32,
+                        volume: crate::collision::Collider::box_bounds(
+                            vec3(-100., -100., 0.), vec3(100., 100., water_top),
+                        ),
+                    }]);
+                }
+                let mut p = Player::new(Vec3::Z * 10.);
+                p.retail_motion = retail;
+                p.velocity.z = -1200.;
+                assert_eq!(p.sample_immersion(&world, p.feet).level, before);
+                p.tick(&world, Controls::default());
+                assert_eq!(p.immersion.level, u8::from(water_top > 0.));
+                assert_eq!((p.landings, p.landing_event), (1, expected),
+                    "retail={retail}, water_top={water_top}");
+                assert_eq!(FallEvent::from_score(p.landing_speed.powi(2) * 0.0001), expected);
+                let mut restored: Player = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+                restored.tick(&world, Controls::default());
+                assert_eq!(restored.landings, 1);
+            }
+            // A splash in mid-air is unrelated to the previous impact.
+            let mut world = floor();
+            world.set_dynamic_liquids(vec![crate::collision::Liquid {
+                contents: 32,
+                volume: crate::collision::Collider::box_bounds(
+                    vec3(-100., -100., 0.), vec3(100., 100., 25.),
+                ),
+            }]);
+            let mut p = Player::new(Vec3::Z * 28.);
+            p.retail_motion = retail;
+            p.landings = 2;
+            p.landing_event = FallEvent::Hard;
+            p.landing_speed = 1000.;
+            p.velocity.z = -1010.;
+            p.tick(&world, Controls::default());
+            assert_eq!(p.immersion.level, 1);
+            assert_eq!((p.landings, p.landing_event, p.landing_speed), (2, FallEvent::Hard, 1000.));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn splash_at_potears1_distinguishes_contact_order_on_stock_geometry() -> anyhow::Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("LOOKING_GLASS_TEST_DATA")?);
+        let mut assets = crate::assets::Assets::open(&root)?;
+        let map = crate::bsp::Bsp::parse(&assets.read("maps/potears1.bsp")?)?;
+        let world = World::from_bsp(&map)?;
+        for (x, y, z, speed, before, after, expected) in [
+            (-2365., -90., 212., 840., 0, 1, FallEvent::None),
+            (-2365., -90., 212., 1020., 0, 1, FallEvent::None),
+            (-2365., -90., 212., 1210., 0, 1, FallEvent::None),
+            (-2365., -90., 209.6675, 1209.6, 1, 1, FallEvent::Light),
+            (-2749., -354., 164., 840., 0, 0, FallEvent::Light),
+            (-2749., -354., 164., 1020., 0, 0, FallEvent::Hard),
+            (-2749., -354., 164., 1210., 0, 0, FallEvent::Severe),
+        ] {
+            let mut p = Player::retail(vec3(x, y, z));
+            p.velocity.z = -speed;
+            assert_eq!(p.sample_immersion(&world, p.feet).level, before);
+            p.tick(&world, Controls::default());
+            assert_eq!(p.immersion.level, after);
+            assert_eq!((p.landings, p.landing_event), (1, expected), "at {x} {y} {z}, speed {speed}");
+            let lost = crate::inventory::Stats::default().fall_event(p.landing_event);
+            assert_eq!(lost, crate::inventory::Stats::default().fall(p.landing_speed));
+        }
+        // Last airborne sample from a jump off the limestone ledge. Two
+        // short ticks are enough to land from this point without steering.
+        let mut p = Player::retail(vec3(-2378.4004, -117.86463, 222.7992));
+        p.velocity = vec3(-103.75942, 68.71989, -911.7776);
+        p.tick(&world, Controls::default());
+        assert_eq!((p.landings, p.immersion.level), (0, 0));
+        p.tick(&world, Controls::default());
+        assert_eq!((p.landings, p.immersion.level, p.landing_event), (1, 1, FallEvent::None));
+        // The hull trace stops one collision margin above this plane.
+        let expected = 208. + crate::collision::SKIN;
+        assert!((p.feet.z - expected).abs() < 0.02, "landing z={}, expected {expected}", p.feet.z);
+        Ok(())
     }
 
     fn rope_fixture() -> (World, Player) {
