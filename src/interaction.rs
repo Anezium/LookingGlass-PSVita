@@ -250,6 +250,9 @@ struct Trigger {
     name: String,
     volume: Collider,
     kind: TriggerKind,
+    // Preserve the trigger slot, rule identity and saved state even where the
+    // PC would not spawn a pit or portal at this difficulty.
+    skill_inhibited: bool,
     inside: bool,
     cooldown: f32,
     reported: bool,
@@ -404,6 +407,10 @@ impl Interactions {
     pub fn load(map: &Bsp) -> Result<Self> {
         let mut doors = Vec::new();
         let mut triggers = Vec::new();
+        let allows = |entity: &Entity| {
+            let flags = entity.get("spawnflags").and_then(|s| s.parse().ok()).unwrap_or(0);
+            map.difficulty.allows(flags)
+        };
         for (entity_index, e) in map.entities.iter().enumerate() {
             let Some(index) = model(e, map) else {
                 continue;
@@ -437,6 +444,7 @@ impl Interactions {
                 });
                 continue;
             }
+            let mut skill_inhibited = matches!(class, "trigger_fall" | "trigger_teleport") && !allows(e);
             let kind = match class {
                 "trigger_catmessage" => e.get("target").map(|s| TriggerKind::Dialogue(s.clone())),
                 "trigger_changelevel" => e
@@ -446,12 +454,17 @@ impl Interactions {
                 "trigger_teleport" => e
                     .get("target")
                     .and_then(|name| {
-                        map.entities.iter().find(|t| {
+                        let mut targets = map.entities.iter().filter(|t| {
                             t.get("targetname") == Some(name)
                                 && t.get("classname").is_some_and(|c| c == "func_teleportdest")
+                        });
+                        let first = targets.next()?;
+                        Some(if allows(first) { first } else {
+                            targets.find(|t| allows(t)).unwrap_or(first)
                         })
                     })
                     .and_then(|target| {
+                        skill_inhibited |= !allows(target);
                         Some(TriggerKind::Teleport(
                             vector(target.get("origin")?)?,
                             value(target, "angle", 0.).to_radians(),
@@ -474,6 +487,7 @@ impl Interactions {
                     name: e.get("targetname").cloned().unwrap_or_default(),
                     volume: Collider::model(map, index, origin, Quat::IDENTITY, false)?,
                     kind,
+                    skill_inhibited,
                     inside: false,
                     cooldown: 0.,
                     reported: false,
@@ -1344,7 +1358,8 @@ impl Interactions {
     }
     pub fn hazardous(&self, feet: Vec3) -> bool {
         self.triggers.iter().any(|t| {
-            matches!(t.kind, TriggerKind::Hurt(_) | TriggerKind::Fall)
+            !t.skill_inhibited
+                && matches!(t.kind, TriggerKind::Hurt(_) | TriggerKind::Fall)
                 && self.event_world.enabled(t.id)
                 && self
                     .school
@@ -1672,7 +1687,7 @@ impl Interactions {
             {
                 continue;
             }
-            if t.health > 0. || (t.once && t.fired) {
+            if t.skill_inhibited || t.health > 0. || (t.once && t.fired) {
                 continue;
             }
             crate::phase_census::count_under(crate::phase_census::Region::PlayerMovement,crate::phase_census::Counter::TriggerEligible,1);
@@ -1716,6 +1731,8 @@ impl Interactions {
     fn trigger_effect(&mut self, index: usize) -> Events {
         let mut events = Events::default();
         let t = &mut self.triggers[index];
+        // Script activations can bypass swept contact checks.
+        if t.skill_inhibited { return events; }
         match t.kind.clone() {
             TriggerKind::Dialogue(path) => {
                 if self.map_name == "skool2" && !t.reported {
@@ -3088,6 +3105,115 @@ pub(crate) mod tests {
         assert!(vector("1 2").is_none());
         assert_eq!(vector("1 2 3"), Some(vec3(1., 2., 3.)));
     }
+    #[test]
+    fn overlapping_fall_and_portal_respect_difficulty_and_keep_their_slots() -> Result<()> {
+        use crate::powerups::Difficulty::{Easy, Normal, Hard, Nightmare};
+        let mut map = fixture();
+        let rescue = Entity::from([
+            ("classname".into(), "trigger_teleport".into()),
+            ("model".into(), "*1".into()),
+            ("origin".into(), "0 100 0".into()),
+            ("target".into(), "return".into()),
+            ("spawnflags".into(), "1024".into()),
+        ]);
+        let fall = Entity::from([
+            ("classname".into(), "trigger_fall".into()),
+            ("model".into(), "*1".into()),
+            ("origin".into(), "0 100 0".into()),
+            ("spawnflags".into(), "768".into()),
+        ]);
+        let dest = |flags: &str, pos: &str| Entity::from([
+            ("classname".into(), "func_teleportdest".into()),
+            ("origin".into(), pos.into()),
+            ("targetname".into(), "return".into()),
+            ("spawnflags".into(), flags.into()),
+        ]);
+        map.entities = vec![rescue, fall, dest("256", "40 20 0"), dest("512", "60 20 0")];
+        for (difficulty, target) in [
+            (Easy, Some(vec3(60., 20., 0.))),
+            (Normal, Some(vec3(40., 20., 0.))),
+            (Hard, None),
+            (Nightmare, None),
+        ] {
+            map.difficulty = difficulty;
+            let mut live = Interactions::load(&map)?;
+            assert_eq!(live.triggers.len(), 2);
+            let fatal = target.is_none();
+            assert_eq!(live.hazardous(vec3(32., 100., 0.)), fatal);
+            let contact = live.triggers(0.1, vec3(32., 40., 0.), vec3(32., 160., 0.));
+            assert_eq!(contact.fatal_fall, fatal);
+            assert_eq!(contact.teleport.map(|(position, _)| position), target);
+            let disabled = live.trigger_effect(if fatal { 0 } else { 1 });
+            assert!(!disabled.fatal_fall && disabled.teleport.is_none());
+        }
+        // An absent destination still owns its old slot, but cannot transport Alice.
+        map.difficulty = Easy;
+        map.entities.pop();
+        let mut live = Interactions::load(&map)?;
+        assert_eq!(live.triggers.len(), 2);
+        assert!(live.trigger_effect(0).teleport.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires fortress1 and fortress2 in LOOKING_GLASS_TEST_DATA"]
+    fn fortress_pits_select_rescue_or_fall_for_each_difficulty() -> Result<()> {
+        use crate::powerups::Difficulty::{Easy, Normal, Hard, Nightmare};
+        use anyhow::Context;
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").context("Set LOOKING_GLASS_TEST_DATA")?;
+        let mut assets = crate::assets::Assets::open(std::path::Path::new(&base))?;
+        // Clear columns through the shipped collision volumes. The upper trigger
+        // is not always the rescue. In the first fortress2 pit it is the fall.
+        let columns = [
+            ("fortress1", 11, 141, -160., -1456., -384., -480.),
+            ("fortress1", 12, 129, -3680., 2784., -224., -256.),
+            ("fortress1", 13, 129, -3104., 1888., -80., -256.),
+            ("fortress1", 14, 129, -2208., 3040., -80., -256.),
+            ("fortress1", 15, 129, -3776., 4832., -80., -256.),
+            ("fortress2", 17, 91, 5280., -3496., -192., -176.),
+            ("fortress2", 19, 92, 1744., 896., -408., -472.),
+            ("fortress2", 21, 93, 2592., 3440., -240., -288.),
+        ];
+        let mut failures = Vec::new();
+        for level in ["fortress1", "fortress2"] {
+            let mut map = Bsp::parse(&assets.read(&format!("maps/{level}.bsp"))?)?;
+            for difficulty in [Easy, Normal, Hard, Nightmare] {
+                map.difficulty = difficulty;
+                let rescue = matches!(difficulty, Easy | Normal);
+                let mut live = Interactions::load(&map)?;
+                live.set_entry(&mut assets, &map, level, None)?;
+                let pristine = live.snapshot();
+                for &(_, portal, fall, x, y, z_portal, z_fall) in columns.iter().filter(|c| c.0 == level) {
+                    let top = f32::max(z_portal, z_fall) + 96.;
+                    let bottom = f32::min(z_portal, z_fall) - 4.;
+                    let mut at = vec3(x, y, top);
+                    assert_eq!(map.entities[portal]["classname"], "trigger_teleport");
+                    assert_eq!(map.entities[fall]["classname"], "trigger_fall");
+                    let mut landing = None;
+                    let mut fatal = false;
+                    while at.z > bottom {
+                        let next = at - Vec3::Z * 4.;
+                        let event = live.triggers(1. / 120., at, next);
+                        at = next;
+                        if event.teleport.is_some() || event.fatal_fall {
+                            landing = event.teleport;
+                            fatal = event.fatal_fall;
+                            break;
+                        }
+                    }
+                    let hazard = live.hazardous(vec3(x, y, z_fall - 1.));
+                    if (landing.is_some(), fatal, hazard) != (rescue, !rescue, !rescue) {
+                        failures.push((level, difficulty, portal, fall, at.z, landing, fatal, hazard));
+                    }
+                    live.restore(&pristine, &map)?;
+                }
+            }
+        }
+        assert!(failures.is_empty(), "incorrect pit contacts: {failures:?}");
+        Ok(())
+    }
+
+
     #[test]
     fn fatal_fall_is_swept_paused_and_not_a_recovery_destination() {
         let mut map = fixture();
