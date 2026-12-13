@@ -967,6 +967,16 @@ impl Gpu {
         if drawn != actual { count("vita_actor_lean_fog_free_draws", 1); }
         #[cfg(all(feature = "sim_maps_probe", not(target_os = "vita")))]
         actor_lean::census(p, u, depth_write, drawn, culled_to_zero);
+        // Retain the original depth and blend state. Only the fragment program
+        // changes, and only when its matching pipeline was created at load time.
+        let drawn = if c.fx_model_lean && drawn == Route::Full && lean[5]
+            && actor_lean::alpha_effect(p, u, depth_write)
+        {
+            count("vita_fx_model_lean_draws", 1);
+            Route::ActorLeanOpaqueFogFree
+        } else {
+            drawn
+        };
         let lite = program == Route::Lite;
         if lite { count(if crate::render::vita_renderer::config().fx_unlit_exact {
             "vita_fx_unlit_exact_draws"
@@ -1094,6 +1104,7 @@ impl Gpu {
             let class = match (p.effect, prop, drawn) {
                 (true, _, Route::Full) => "fx_full", (true, _, Route::Lite) => "fx_unlit",
                 (true, _, Route::AddLean) => "fx_add_lean", (true, _, Route::AddFogFree) => "fx_add_fogfree",
+                (true, _, Route::ActorLeanOpaqueFogFree) => "fx_model_lean",
                 (true, ..) => "fx_other",
                 (false, true, Route::Full) => "prop_full", (false, false, Route::Full) => "actor_full",
                 (false, _, Route::Lite) => "actor_unlit", (false, _, Route::CorpseOpaque) => "actor_discard_free",
