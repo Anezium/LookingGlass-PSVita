@@ -862,6 +862,7 @@ mod tests {
             name: "gate".into(),
             volume: Collider::fixture(Vec3::ZERO, Vec3::ONE),
             kind: TriggerKind::Script("thread".into()),
+            skill_inhibited: false,
             inside: false,
             cooldown: 0.,
             reported: false,
